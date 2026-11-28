@@ -17,10 +17,37 @@ export PROJ_SOURCES_FILE="$PROJ_STATE/sources.tsv"
 export PROJ_MANIFEST="$PROJ_STATE/installed.tsv"
 
 proj_init() {
-	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE"
+	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE/presets"
 	touch "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST"
 	grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null || \
 		printf 'mattpocock\thttps://github.com/mattpocock/skills.git\n' >> "$PROJ_SOURCES_FILE"
+	# seed recommended presets for known sources (user-editable; never overwritten)
+	[ -f "$PROJ_STATE/presets/mattpocock.txt" ] || cat > "$PROJ_STATE/presets/mattpocock.txt" <<'EOF'
+# Recommended starter set for mattpocock/skills (README guidance).
+# One skill name per line; edit freely. Install via:
+#   proj → Skills → Browse & install → mattpocock → Install recommended set
+setup-matt-pocock-skills
+ask-matt
+grill-me
+grill-with-docs
+improve-codebase-architecture
+tdd
+EOF
+	[ -f "$PROJ_STATE/presets/pstack.txt" ] || cat > "$PROJ_STATE/presets/pstack.txt" <<'EOF'
+# Recommended starter set for backnotprop/pstack (README "works alone" list,
+# plus the teach dependency chain teach → how, why). Edit freely.
+# NOTE: pstack's tdd collides with mattpocock's tdd — intentionally skipped.
+figure-it-out
+interrogate
+how
+why
+unslop
+bro
+arena
+sharpen
+reflect
+teach
+EOF
 }
 
 # ---------------------------------------------------------------- projects ---
@@ -163,6 +190,12 @@ skill_install_dir() {
 			echo "no SKILL.md in $sdir" >&2
 			return 1
 	fi
+	# warn when this name is already installed from a different source
+	local existing_src
+	existing_src=$(awk -F'\t' -v s="$skill" '$1==s{print $2}' "$PROJ_MANIFEST")
+	if [ -n "$existing_src" ] && [ "$existing_src" != "$src" ]; then
+		echo "warning: '$skill' is installed from '$existing_src'; overwriting with '$src' version" >&2
+	fi
 	dest_root=$(_skill_scope_dir "$scope" "$proj")
 	if [ "$scope" = "project" ] && [ ! -d "$PROJ_ROOT/$proj" ]; then
 		echo "no such project: $proj" >&2
@@ -202,6 +235,15 @@ skill_remove() { # <skill>
 
 skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest
 	cat "$PROJ_MANIFEST"
+}
+
+# ---------------------------------------------------------------- presets ---
+
+# skill_preset <source> → skill names, one per line (empty if no preset)
+skill_preset() {
+	local f="$PROJ_STATE/presets/$1.txt"
+	[ -f "$f" ] && grep -vE '^\s*(#|$)' "$f"
+	return 0
 }
 
 # ----------------------------------------------------------------- server ---
