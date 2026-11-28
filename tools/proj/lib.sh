@@ -116,6 +116,8 @@ skill_list_rows() {
 			cat="root"
 		else
 			cat=$(basename "$(dirname "$skilldir")")
+			# generic wrapper dirs carry no category information
+			[ "$cat" = "skills" ] && cat="root"
 		fi
 		sname=$(awk -F': *' '/^name: */{print $2; exit}' "$f")
 		# first line of the description only; multi-line values are truncated
