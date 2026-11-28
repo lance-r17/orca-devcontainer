@@ -390,6 +390,22 @@ _orca_repo_path() {
 	return 1
 }
 
+# _orca_cli_version → installed Orca CLI version (e.g. 1.4.280)
+_orca_cli_version() {
+	orca-ide --version 2>/dev/null
+}
+
+# _orca_skill_at_tag <repo> <version> <name> → the skill's SKILL.md content at
+# the release tag matching the installed CLI. Fetches just that tag if missing.
+_orca_skill_at_tag() {
+	local repo="$1" ver="$2" name="$3"
+	if ! git -C "$repo" rev-parse --verify -q "v$ver^{commit}" >/dev/null 2>&1; then
+		GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$repo" fetch origin \
+			"refs/tags/v$ver" >/dev/null 2>&1 || return 1
+	fi
+	git -C "$repo" show "v$ver:skills/$name/SKILL.md" 2>/dev/null
+}
+
 # skill_doctor → findings: kind <TAB> skill <TAB> detail
 # Untracked findings carry an origin-aware detail:
 #   proj-cli       — compared against the repo copy (current / STALE)
@@ -408,8 +424,9 @@ skill_doctor() {
 		orca_list=$(orca-ide skills list --json 2>/dev/null)
 	fi
 	local repo_skill_dir="${PROJ_DIR:-/workspaces/orca/tools/proj}/proj-cli"
-	local orca_repo=""
+	local orca_repo="" orca_ver=""
 	orca_repo=$(_orca_repo_path 2>/dev/null)
+	command -v orca-ide >/dev/null 2>&1 && orca_ver=$(_orca_cli_version)
 	# user-scope skill dirs not tracked in the manifest
 	for d in "$HOME"/.agents/skills/*/; do
 		[ -d "$d" ] || continue
@@ -422,11 +439,15 @@ skill_doctor() {
 				detail="origin=proj repo; STALE — refresh: proj self install-skill"
 			fi
 		elif [ -n "$orca_list" ] && printf '%s' "$orca_list" | grep -q "\"$base\""; then
-			if [ -n "$orca_repo" ] && [ -f "$orca_repo/skills/$base/SKILL.md" ]; then
-				if diff -q "$orca_repo/skills/$base/SKILL.md" "${d%/}/SKILL.md" >/dev/null 2>&1; then
-					detail="origin=orca-bundled; matches upstream ($(git -C "$orca_repo" log -1 --format=%h 2>/dev/null))"
+			local upstream=""
+			if [ -n "$orca_repo" ] && [ -n "$orca_ver" ]; then
+				upstream=$(_orca_skill_at_tag "$orca_repo" "$orca_ver" "$base")
+			fi
+			if [ -n "$upstream" ]; then
+				if [ "$upstream" = "$(cat "${d%/}/SKILL.md")" ]; then
+					detail="origin=orca-bundled; matches CLI v$orca_ver"
 				else
-					detail="origin=orca-bundled; differs from upstream main ($(git -C "$orca_repo" log -1 --format=%h 2>/dev/null)) — may just lag the repo; converge to your CLI build: orca-ide skills update"
+					detail="origin=orca-bundled; DIFFERS from CLI v$orca_ver — run: orca-ide skills update --skill $base (add --force if locally modified)"
 				fi
 			else
 				detail="origin=orca-bundled; stub self-refreshes via runtime guide; converge: orca-ide skills update"
