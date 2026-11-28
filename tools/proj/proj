@@ -33,6 +33,7 @@ Skills:
   proj skill sync <source>
   proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
   proj skill remove <skill> --yes
+  proj skill source-remove <name> --yes
   proj skill upgrade
   proj skill doctor [--json]
 
@@ -43,6 +44,7 @@ Orca server:
 
 Misc:
   proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
+  proj self update          pull the devcontainer repo and refresh the skill
 EOF
 }
 
@@ -100,6 +102,10 @@ cli_main() {
 				esac
 			done
 			skill_install "$src" "$skill" "$scope" "$projname" ;;
+		"skill source-remove")
+			[ -n "${1:-}" ] || { echo "usage: proj skill source-remove <name> --yes" >&2; return 2; }
+			require_yes "$@" || return 1
+			skill_source_remove "$1" ;;
 		"skill remove")
 			[ -n "${1:-}" ] || { echo "usage: proj skill remove <skill> --yes" >&2; return 2; }
 			require_yes "$@" || return 1
@@ -117,6 +123,9 @@ cli_main() {
 			pkill -f '[o]rcad.*serve' 2>/dev/null
 			sleep 2
 			bash "$PROJ_DIR/../../.devcontainer/start-orca-server.sh" ;;
+		"self update")
+			git -C "$PROJ_DIR/../.." pull --ff-only \
+				&& cli_main self install-skill ;;
 		"self install-skill")
 			mkdir -p "$HOME/.agents/skills"
 			rm -rf "$HOME/.agents/skills/proj-cli"
@@ -332,7 +341,8 @@ screen_skills() {
 	while true; do
 		local action
 		action=$(gum choose --header "Skills" \
-			"Browse & install" "Installed" "Upgrade installed" "Remove" "Add source" "Doctor" "Back") || return
+			"Browse & install" "Installed" "Upgrade installed" "Remove" \
+			"Add source" "Remove source" "Edit preset" "Doctor" "Back") || return
 		case "$action" in
 			"Browse & install") screen_skills_browse ;;
 			Installed)
@@ -355,11 +365,17 @@ screen_skills() {
 				fi
 				;;
 			Remove)
-				local skill
-				skill=$(skill_installed | cut -f1 | gum filter --placeholder "remove which skill?") || continue
-				[ -n "$skill" ] || continue
-				if gum confirm "Remove skill '$skill'?"; then
-					skill_remove "$skill" && gum style --foreground 3 "removed: $skill"
+				local selected count
+				selected=$(skill_installed | cut -f1 | fzf --multi \
+					--layout=reverse --height=60% \
+					--header="TAB select many · ENTER remove") || continue
+				[ -n "$selected" ] || continue
+				count=$(printf '%s\n' "$selected" | wc -l | tr -d ' ')
+				if gum confirm "Remove $count skill(s)?"; then
+					while IFS= read -r skill; do
+						[ -n "$skill" ] || continue
+						skill_remove "$skill" && gum style --foreground 3 "removed: $skill"
+					done <<< "$selected"
 				fi
 				;;
 			"Add source")
@@ -369,6 +385,23 @@ screen_skills() {
 				[ -n "$name" ] && [ -n "$url" ] || continue
 				skill_source_add "$name" "$url" \
 					&& gum style --foreground 2 "added source: $name"
+				;;
+			"Remove source")
+				local src
+				src=$(skill_sources | cut -f1 | gum choose --header "Remove which source?") || continue
+				[ -n "$src" ] || continue
+				if gum confirm "Remove source '$src' and its cached repo?"; then
+					skill_source_remove "$src" \
+						&& gum style --foreground 3 "removed source: $src"
+				fi
+				;;
+			"Edit preset")
+				local src
+				src=$(skill_sources | cut -f1 | gum choose --header "Edit preset for...") || continue
+				[ -n "$src" ] || continue
+				touch "$PROJ_STATE/presets/$src.txt"
+				"${EDITOR:-vi}" "$PROJ_STATE/presets/$src.txt"
+				gum style --faint "preset saved: $PROJ_STATE/presets/$src.txt"
 				;;
 			Doctor)
 				local findings
@@ -506,14 +539,27 @@ screen_server() {
 
 # --------------------------------------------------------------------- main ---
 
+status_banner() {
+	local server="○ offline" nskills outdated nprojs
+	if server_running; then
+		server="● $(server_advertised_addr):6768"
+	fi
+	nskills=$(wc -l < "$PROJ_MANIFEST" | tr -d ' ')
+	outdated=$(skill_installed_rows | awk -F'\t' '$4=="outdated"' | wc -l | tr -d ' ')
+	nprojs=$(proj_list | wc -l | tr -d ' ')
+	gum style --faint "server $server · $nskills skills ($outdated outdated) · $nprojs projects"
+}
+
 while true; do
+	status_banner
 	choice=$(gum choose --header "proj — devcontainer manager" \
-		"Projects" "Skills" "Issues" "Orca server" "Quit") || break
+		"Projects" "Skills" "Issues" "Orca server" "Self update" "Quit") || break
 	case "$choice" in
 		Projects) screen_projects ;;
 		Skills) screen_skills ;;
 		Issues) screen_issues ;;
 		"Orca server") screen_server ;;
+		"Self update") cli_main self update ;;
 		Quit | "") break ;;
 	esac
 done
