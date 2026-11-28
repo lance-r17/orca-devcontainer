@@ -171,8 +171,27 @@ screen_skills() {
 
 screen_server() {
 	server_status | gum style --border normal --padding "0 1" --border-foreground 4
-	gum confirm "Show recent server log?" && \
-		tail -40 "$HOME/.orca-server/orca-serve.log" 2>/dev/null | gum pager
+	local action
+	action=$(gum choose --header "Orca server" \
+		"Copy pairing URL" "Show recent log" "Back") || return
+	case "$action" in
+		"Copy pairing URL")
+			local url
+			url=$(server_pairing_url)
+			if [ -z "$url" ]; then
+				gum style --foreground 1 "no pairing URL found — is the server running?"
+			elif osc52_copy "$url"; then
+				gum style --foreground 2 "pairing URL copied to clipboard (OSC 52)"
+				gum style --faint "if nothing landed on the clipboard, your terminal may block OSC 52;"
+				gum style --faint "inside tmux, add 'set -g set-clipboard on' to ~/.tmux.conf"
+			else
+				gum style --foreground 1 "copy failed (no writable TTY)"
+			fi
+			;;
+		"Show recent log")
+			tail -40 "$HOME/.orca-server/orca-serve.log" 2>/dev/null | gum pager
+			;;
+	esac
 	true
 }
 

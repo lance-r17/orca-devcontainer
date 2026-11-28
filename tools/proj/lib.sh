@@ -204,6 +204,20 @@ skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest
 
 # ----------------------------------------------------------------- server ---
 
+# server_pairing_url → the latest pairing URL the running server printed
+server_pairing_url() {
+	grep -h 'Pairing URL' "$HOME/.orca-server/orca-serve.log" 2>/dev/null \
+		| tail -1 | awk '{print $NF}'
+}
+
+# osc52_copy <text> — copy to the client terminal's clipboard via OSC 52.
+# Works over SSH/devcontainers; no X11 needed. Through tmux it needs
+# `set -g set-clipboard on` (default is fine in tmux >= 3.3).
+osc52_copy() {
+	[ -n "$1" ] || return 1
+	printf '\e]52;c;%s\a' "$(printf '%s' "$1" | base64 -w0)" > /dev/tty
+}
+
 server_status() {
 	if pgrep -f '[o]rcad.* serve' >/dev/null 2>&1; then
 		echo "orca-ide serve: running"
