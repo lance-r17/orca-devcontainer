@@ -63,3 +63,6 @@ proj server restart --yes              # disconnects clients briefly
   current wording; report that skills are outdated instead.
 - Errors exit non-zero with a message on stderr; stop and report rather than retrying
   in a loop.
+- If you pulled or edited changes to `tools/proj/` in the devcontainer repo, refresh
+  this skill and the CLI cache with `proj self install-skill`; it also runs
+  automatically on every container start.
