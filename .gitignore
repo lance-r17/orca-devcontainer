@@ -1,0 +1,7 @@
+# Orca server runtime state (logs etc.) — never commit
+.orca-server/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

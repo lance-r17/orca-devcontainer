@@ -1,0 +1,43 @@
+# Base image matches what devcontainer.json previously referenced directly.
+FROM mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie
+
+# Install the Orca server (server-only Linux release: orcad runtime + orca-ide CLI).
+# See https://github.com/stablyai/orca/releases — needs no desktop packages,
+# requires glibc >= 2.28 (trixie ships 2.41). Expose the CLI as `orca-ide` on PATH.
+# TARGETARCH is set by BuildKit (amd64/arm64); fall back to uname -m otherwise.
+ARG TARGETARCH
+RUN set -eux; \
+    arch="${TARGETARCH:-$(uname -m)}"; \
+    case "$arch" in \
+        amd64|x86_64)  arch=x64 ;; \
+        arm64|aarch64) arch=arm64 ;; \
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    base=https://github.com/stablyai/orca/releases/latest/download; \
+    cd /tmp; \
+    curl -fsSLO "$base/orca-server-linux-$arch.tar.gz" \
+               -O "$base/orca-server-sha256sums.txt"; \
+    sha256sum --check --ignore-missing orca-server-sha256sums.txt; \
+    mkdir -p /opt/orca-server; \
+    tar -xzf "orca-server-linux-$arch.tar.gz" -C /opt/orca-server --strip-components=1; \
+    ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; \
+    rm -f "orca-server-linux-$arch.tar.gz" orca-server-sha256sums.txt
+
+# Install the Pi coding agent CLI (https://pi.dev) for the `node` user.
+# Requires Node.js >= 22.19, which the base image provides. Installed in the
+# image instead of postCreateCommand so it runs once at build time. Note:
+# devcontainer.json mounts the orca-pi-home volume over /home/node/.pi, which
+# shadows this directory at runtime — a fresh volume is seeded from these
+# contents, but an existing volume keeps its own Pi; re-run the installer
+# inside the container to update it.
+USER node
+RUN curl -fsSL https://pi.dev/install.sh | sh
+USER root
+# Put pi on PATH for all shells (the installer only drops it under ~/.pi).
+# The symlink target resolves through the orca-pi-home volume at runtime.
+RUN ln -sf /home/node/.pi/agent/bin/pi /usr/local/bin/pi
+
+# To run the server once the container is up, e.g.:
+#   orca-ide serve --pairing-address <tailscale-ip-or-hostname>
+# To pin a release instead of tracking latest, replace `latest/download` above
+# with `download/v<version>`.

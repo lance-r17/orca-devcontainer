@@ -1,0 +1,61 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/javascript-node
+{
+	"name": "Node.js",
+	// Built from .devcontainer/Dockerfile, which extends the previous base image
+	// (javascript-node:5-26-trixie) and installs the Orca server (orca-ide).
+	"build": {
+		"dockerfile": "Dockerfile"
+	},
+	"features": {
+		"ghcr.io/devcontainers/features/docker-in-docker:4": {
+			"moby": false
+		},
+		"ghcr.io/devcontainers/features/go:1": {},
+		"ghcr.io/devcontainers/features/python:1": {}
+	},
+
+	// Features to add to the dev container. More info: https://containers.dev/features.
+	// "features": {},
+
+	// Use 'forwardPorts' to make a list of ports inside the container available locally.
+	// 6768 is the fixed Orca server port (see start-orca-server.sh).
+	"forwardPorts": [6768],
+
+	// Persist across container rebuilds with named volumes:
+	// - orca-pi-home:    Pi's home (~/.pi: binary, auth, settings, sessions, user skills)
+	// - orca-workspaces: anything placed in /workspaces outside the repo.
+	// - orca-server-data: Orca server state (~/.config/orca: server identity,
+	//   pairing keys, paired clients). Persisting it keeps pairings valid
+	//   across container rebuilds.
+	// Docker mounts parents before children, so the existing host mount at
+	// /workspaces/orca is applied on top of the volume and is unaffected.
+	"mounts": [
+		"source=orca-pi-home,target=/home/node/.pi,type=volume",
+		"source=orca-workspaces,target=/workspaces,type=volume",
+		"source=orca-server-data,target=/home/node/.config/orca,type=volume"
+	],
+
+	// Use 'postCreateCommand' to run commands after the container is created.
+	// Pi and the Orca server are installed in the Dockerfile; this only fixes
+	// volume ownership on first mount (fresh named volumes can be root-owned).
+	"postCreateCommand": "sudo chown -R node:node /home/node/.pi && sudo chown node:node /workspaces && sudo chown -R node:node /home/node/.config/orca",
+
+	// Start the Orca server in the background every time the container starts.
+	"postStartCommand": "bash .devcontainer/start-orca-server.sh",
+
+	// Address embedded in Orca pairing links. The container's own IP is not
+	// reachable from other machines, so set this to the Docker HOST's address
+	// that clients should dial (port 6768 is forwarded to the host):
+	//   - client on the same machine as Docker: "127.0.0.1"
+	//   - client elsewhere on LAN/Tailscale:  the host's LAN or 100.x.y.z IP
+	"remoteEnv": {
+		"ORCA_PAIRING_ADDRESS": "127.0.0.1"
+	},
+
+	// Configure tool-specific properties.
+	// "customizations": {},
+
+	// Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
+	// "remoteUser": "root"
+}
