@@ -45,7 +45,7 @@
 	// volume ownership on first mount (fresh named volumes can be root-owned).
 	// The recursive chown of /home/node also covers the nested ~/.pi and
 	// ~/.config/orca volumes.
-	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces",
+	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces && bash .devcontainer/../tools/proj/proj self install-skill",
 
 	// Start the Orca server in the background every time the container starts.
 	"postStartCommand": "bash .devcontainer/start-orca-server.sh",
