@@ -120,8 +120,10 @@ cli_main() {
 		"self install-skill")
 			mkdir -p "$HOME/.agents/skills"
 			rm -rf "$HOME/.agents/skills/proj-cli"
-			cp -R "$PROJ_DIR/skill" "$HOME/.agents/skills/proj-cli"
-			echo "installed: $HOME/.agents/skills/proj-cli" ;;
+			# goes through the normal install path so it is tracked in the
+			# manifest (source=self) with staleness detection and upgrade
+			skill_install self proj-cli user \
+				&& echo "installed: $HOME/.agents/skills/proj-cli" ;;
 		*)
 			cli_usage
 			return 2 ;;

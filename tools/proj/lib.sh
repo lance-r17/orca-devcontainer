@@ -180,6 +180,7 @@ skill_sources() { # → name <TAB> url
 
 # skill_sync <name> — clone or fast-forward the cached source repo
 skill_sync() {
+	[ "$1" = "self" ] && return 0   # the devcontainer repo is always present
 	local name="$1" url dir
 	url=$(awk -F'\t' -v n="$name" '$1==n{print $2}' "$PROJ_SOURCES_FILE")
 	if [ -z "$url" ]; then
@@ -232,8 +233,20 @@ skill_show() {
 	[ -n "$d" ] && echo "$d/SKILL.md"
 }
 
+# _source_repo_dir <src> → the git repo root for a source; "self" is the
+# devcontainer repo itself (used for proj-cli, which lives in tools/proj/proj-cli)
+_source_repo_dir() {
+	if [ "$1" = "self" ]; then
+		echo "${PROJ_DIR:-/workspaces/orca/tools/proj}/../.."
+	else
+		echo "$PROJ_CACHE/sources/$1"
+	fi
+}
+
 _skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
-	find "$PROJ_CACHE/sources/$1" -type d -name "$2" -not -path '*/.git/*' \
+	local root
+	root=$(_source_repo_dir "$1")
+	find "$root" -type d -name "$2" -not -path '*/.git/*' \
 		-exec test -f '{}/SKILL.md' ';' -print -quit
 }
 
@@ -270,9 +283,10 @@ skill_install_dir() {
 	cp -R "$sdir" "$dest_root/$skill"
 	# record the last commit touching this skill's directory, so we can
 	# detect later whether the source moved the skill forward
-	local rel sha
-	rel=$(realpath --relative-to="$PROJ_CACHE/sources/$src" "$sdir")
-	sha=$(git -C "$PROJ_CACHE/sources/$src" log -1 --format=%H -- "$rel" 2>/dev/null)
+	local rel sha sroot
+	sroot=$(_source_repo_dir "$src")
+	rel=$(realpath --relative-to="$sroot" "$sdir")
+	sha=$(git -C "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
 	# upsert manifest row
 	grep -v -F "$skill	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
@@ -311,7 +325,7 @@ skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest <TAB> sha
 # skill_status <source> <recorded-sha> <skill> → current | outdated | gone-from-source | unknown
 skill_status() {
 	local src="$1" sha="$2" skill="$3" dir sdir rel head
-	dir="$PROJ_CACHE/sources/$src"
+	dir=$(_source_repo_dir "$src")
 	[ -d "$dir/.git" ] || { echo unknown; return; }
 	sdir=$(_skill_dir_in_source "$src" "$skill")
 	[ -n "$sdir" ] || { echo gone-from-source; return; }
@@ -362,6 +376,20 @@ skill_upgrade() {
 	done < "$PROJ_MANIFEST"
 }
 
+# _orca_repo_path → path of a cloned project whose origin is stablyai/orca
+# (used by doctor to compare Orca-bundled skill stubs against upstream)
+_orca_repo_path() {
+	local d url
+	for d in "$PROJ_ROOT"/*/*/ "$PROJ_ROOT"/*/; do
+		[ -d "$d/.git" ] || continue
+		url=$(git -C "${d%/}" remote get-url origin 2>/dev/null) || continue
+		case "$url" in
+			*stablyai/orca*) echo "${d%/}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # skill_doctor → findings: kind <TAB> skill <TAB> detail
 # Untracked findings carry an origin-aware detail:
 #   proj-cli       — compared against the repo copy (current / STALE)
@@ -379,7 +407,9 @@ skill_doctor() {
 	if command -v orca-ide >/dev/null 2>&1; then
 		orca_list=$(orca-ide skills list --json 2>/dev/null)
 	fi
-	local repo_skill_dir="${PROJ_DIR:-/workspaces/orca/tools/proj}/skill"
+	local repo_skill_dir="${PROJ_DIR:-/workspaces/orca/tools/proj}/proj-cli"
+	local orca_repo=""
+	orca_repo=$(_orca_repo_path 2>/dev/null)
 	# user-scope skill dirs not tracked in the manifest
 	for d in "$HOME"/.agents/skills/*/; do
 		[ -d "$d" ] || continue
@@ -392,7 +422,15 @@ skill_doctor() {
 				detail="origin=proj repo; STALE — refresh: proj self install-skill"
 			fi
 		elif [ -n "$orca_list" ] && printf '%s' "$orca_list" | grep -q "\"$base\""; then
+			if [ -n "$orca_repo" ] && [ -f "$orca_repo/skills/$base/SKILL.md" ]; then
+				if diff -q "$orca_repo/skills/$base/SKILL.md" "${d%/}/SKILL.md" >/dev/null 2>&1; then
+					detail="origin=orca-bundled; matches upstream ($(git -C "$orca_repo" log -1 --format=%h 2>/dev/null))"
+				else
+					detail="origin=orca-bundled; differs from upstream main ($(git -C "$orca_repo" log -1 --format=%h 2>/dev/null)) — may just lag the repo; converge to your CLI build: orca-ide skills update"
+				fi
+			else
 				detail="origin=orca-bundled; stub self-refreshes via runtime guide; converge: orca-ide skills update"
+			fi
 		else
 			detail="origin unknown; cannot check for updates"
 		fi
