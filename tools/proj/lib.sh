@@ -108,7 +108,7 @@ proj_clone() {
 	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* ]]; then
 		gh repo clone "$repo" "$dest"
 	else
-		git clone "$repo" "$dest"
+		git clone --progress "$repo" "$dest"
 	fi
 }
 
