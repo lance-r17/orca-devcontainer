@@ -95,7 +95,8 @@ screen_skills_browse() {
 	selected=$(skill_list_rows "$source_name" | fzf \
 		--delimiter=$'\t' --with-nth=2,3,4,5 \
 		--multi --layout=reverse --height=90% \
-		--header="$source_name — TAB select · ENTER install · type to filter · categories: $cats" \
+		--bind='ctrl-a:select-all,ctrl-d:deselect-all' \
+		--header="$source_name — TAB select many · CTRL-A all · ENTER install · filter by typing · categories: $cats" \
 		--preview='glow --style dark --width ${FZF_PREVIEW_COLUMNS:-80} {1}' \
 		--preview-window='right,55%,border-left') || return
 	[ -n "$selected" ] || return
