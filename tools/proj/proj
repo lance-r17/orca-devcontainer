@@ -190,10 +190,35 @@ screen_projects() {
 				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,SYNC,LAST,REMOTE"
 				;;
 			Clone)
-				local category repo
+				local category repo mode
 				category=$(proj_categories | gum choose --header "Category (default: experiments)") || continue
 				[ -n "$category" ] || continue
-				repo=$(gum input --placeholder "owner/repo or git URL") || continue
+				mode=$(gum choose --header "Clone from" \
+					"My repos" "Search GitHub" "Enter owner/repo or URL") || continue
+				case "$mode" in
+					"My repos")
+						repo=$(gh_my_repos | fzf \
+							--delimiter=$'\t' --with-nth=1,2,3,4,5 \
+							--layout=reverse --height=90% \
+							--header="ENTER picks one repo" \
+							--preview='gh repo view {1} 2>/dev/null | head -60' \
+							--preview-window='right,55%,border-left' | cut -f1) || continue
+						;;
+					"Search GitHub")
+						local q
+						q=$(gum input --placeholder "search query (e.g. agents skills)") || continue
+						[ -n "$q" ] || continue
+						repo=$(gh_search_repos "$q" | fzf \
+							--delimiter=$'\t' --with-nth=1,2,3,4 \
+							--layout=reverse --height=90% \
+							--header="ENTER picks one repo" \
+							--preview='gh repo view {1} 2>/dev/null | head -60' \
+							--preview-window='right,55%,border-left' | cut -f1) || continue
+						;;
+					*)
+						repo=$(gum input --placeholder "owner/repo or git URL") || continue
+						;;
+				esac
 				[ -n "$repo" ] || continue
 				# no spinner here: let git stream live progress to the terminal so
 				# large clones show movement instead of looking stuck

@@ -125,6 +125,51 @@ proj_fetch_all() {
 	done
 }
 
+# --------------------------------------------------------------- github ---
+
+# gh_repo_from_path <path> → owner/repo parsed from the repo's origin
+gh_repo_from_path() {
+	local url
+	url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 1
+	url="${url%.git}"
+	echo "${url##*github.com?}"
+}
+
+# gh_repo_from_project <category/name> → owner/repo
+gh_repo_from_project() {
+	gh_repo_from_path "$PROJ_ROOT/$1"
+}
+
+# gh_my_repos → nameWithOwner <TAB> description <TAB> lang <TAB> stars <TAB> pushed-date
+gh_my_repos() {
+	gh repo list --limit 200 --json nameWithOwner,description,primaryLanguage,stargazerCount,pushedAt \
+		--jq '.[] | [.nameWithOwner, (.description // "-"), (.primaryLanguage.name // "-"), (.stargazerCount|tostring), (.pushedAt[0:10])] | @tsv'
+}
+
+# gh_search_repos <query> → fullName <TAB> description <TAB> lang <TAB> stars
+gh_search_repos() {
+	gh search repos "$1" --limit 50 --json fullName,description,language,stargazersCount \
+		--jq '.[] | [.fullName, (.description // "-"), (.language // "-"), (.stargazersCount|tostring)] | @tsv'
+}
+
+# gh_issues <owner/repo> → number <TAB> title <TAB> labels <TAB> created-date
+gh_issues() {
+	gh issue list --repo "$1" --state open --limit 100 --json number,title,labels,createdAt \
+		--jq '.[] | [.number|tostring, .title, ([.labels[].name] | join(",")), (.createdAt[0:10])] | @tsv'
+}
+
+gh_issue_create() { # <owner/repo> <title> <body>
+	gh issue create --repo "$1" --title "$2" --body "${3:-}"
+}
+
+gh_issue_comment() { # <owner/repo> <number> <body>
+	gh issue comment "$2" --repo "$1" --body "$3"
+}
+
+gh_issue_close() { # <owner/repo> <number>
+	gh issue close "$2" --repo "$1"
+}
+
 # proj_clone <category> <owner/name | git-url> — category may be "root"
 proj_clone() {
 	local category="$1" repo="$2" name dest
@@ -176,6 +221,13 @@ skill_source_add() { # <name> <git-url>
 
 skill_sources() { # → name <TAB> url
 	cat "$PROJ_SOURCES_FILE"
+}
+
+# skill_source_remove <name> — removes the registry row and cached clone
+skill_source_remove() {
+	grep -v -F "$1	" "$PROJ_SOURCES_FILE" > "$PROJ_SOURCES_FILE.tmp" || true
+	mv "$PROJ_SOURCES_FILE.tmp" "$PROJ_SOURCES_FILE"
+	rm -rf "$PROJ_CACHE/sources/$1"
 }
 
 # skill_sync <name> — clone or fast-forward the cached source repo
