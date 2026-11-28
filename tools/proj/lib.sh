@@ -375,6 +375,33 @@ server_pairing_url() {
 		| tail -1 | awk '{print $NF}'
 }
 
+# server_advertised_addr → host part of the last advertised endpoint
+server_advertised_addr() {
+	grep -h 'Advertised endpoint' "$HOME/.orca-server/orca-serve.log" 2>/dev/null \
+		| tail -1 | sed -E 's#.*ws://([^:]+).*#\1#'
+}
+
+# server_pair_url — ask the RUNNING server for a fresh pairing link (no
+# restart needed); prints the orca:// URL only. Address preference:
+# $ORCA_PAIRING_ADDRESS, else the currently advertised endpoint's host.
+server_pair_url() {
+	local addr="${1:-${ORCA_PAIRING_ADDRESS:-$(server_advertised_addr)}}"
+	if [ -z "$addr" ]; then
+		echo "no pairing address known (set ORCA_PAIRING_ADDRESS)" >&2
+		return 1
+	fi
+	if ! pgrep -f '[o]rcad.* serve' >/dev/null 2>&1; then
+		echo "server is not running" >&2
+		return 1
+	fi
+	orca-ide pair --address "$addr" 2>&1 | grep -o 'orca://[^[:space:]]*' | head -1
+}
+
+# server_running → 0 if orca-ide serve is up
+server_running() {
+	pgrep -f '[o]rcad.* serve' >/dev/null 2>&1
+}
+
 # osc52_copy <text> — copy to the client terminal's clipboard via OSC 52.
 # Works over SSH/devcontainers; no X11 needed. Through tmux it needs
 # `set -g set-clipboard on` (default is fine in tmux >= 3.3).

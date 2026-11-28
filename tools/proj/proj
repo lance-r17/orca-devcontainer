@@ -235,7 +235,7 @@ screen_server() {
 	server_status | gum style --border normal --padding "0 1" --border-foreground 4
 	local action
 	action=$(gum choose --header "Orca server" \
-		"Copy pairing URL" "Show recent log" "Back") || return
+		"Copy pairing URL" "New pairing link" "Show recent log" "Restart server" "Back") || return
 	case "$action" in
 		"Copy pairing URL")
 			local url
@@ -250,8 +250,31 @@ screen_server() {
 				gum style --foreground 1 "copy failed (no writable TTY)"
 			fi
 			;;
+		"New pairing link")
+			# asks the running server for a fresh, revocable link — no restart
+			local fresh
+			fresh=$(server_pair_url)
+			if [ -z "$fresh" ]; then
+				gum style --foreground 1 "could not create a pairing link (server running?)"
+			else
+				gum style --border normal --padding "0 1" --border-foreground 2 "$fresh"
+				if osc52_copy "$fresh"; then
+					gum style --foreground 2 "copied to clipboard (OSC 52)"
+				fi
+			fi
+			;;
 		"Show recent log")
 			tail -40 "$HOME/.orca-server/orca-serve.log" 2>/dev/null | gum pager
+			;;
+		"Restart server")
+			if ! gum confirm "Restart orca-ide serve? (clients disconnect briefly)"; then
+				return
+			fi
+			pkill -f '[o]rcad.*serve' 2>/dev/null
+			sleep 2
+			spin_do "Starting server..." bash "$PROJ_DIR/../../.devcontainer/start-orca-server.sh"
+			sleep 3
+			server_status | gum style --border normal --padding "0 1" --border-foreground 4
 			;;
 	esac
 	true
