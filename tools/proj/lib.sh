@@ -155,7 +155,7 @@ gh_search_repos() {
 # gh_issues <owner/repo> → number <TAB> title <TAB> labels <TAB> created-date
 gh_issues() {
 	gh issue list --repo "$1" --state open --limit 100 --json number,title,labels,createdAt \
-		--jq '.[] | [.number|tostring, .title, ([.labels[].name] | join(",")), (.createdAt[0:10])] | @tsv'
+		--jq '.[] | [(.number|tostring), .title, ([.labels[].name] | join(",")), (.createdAt[0:10])] | @tsv'
 }
 
 gh_issue_create() { # <owner/repo> <title> <body>

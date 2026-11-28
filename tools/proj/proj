@@ -386,6 +386,73 @@ screen_skills() {
 	done
 }
 
+# ------------------------------------------------------------------ issues ---
+
+pick_issue_repo() { # → owner/repo
+	local choice proj_rel default_repo
+	default_repo=$(gh_repo_from_path "$PROJ_DIR/../.." 2>/dev/null)
+	choice=$(gum choose --header "Issues for which repo?" \
+		"${default_repo:-lance-r17/orca-devcontainer} (this repo)" "Pick a project...") || return 1
+	if [[ "$choice" == "Pick a project..." ]]; then
+		proj_rel=$(pick_project) || return 1
+		[ -n "$proj_rel" ] || return 1
+		gh_repo_from_project "$proj_rel"
+	else
+		echo "$default_repo"
+	fi
+}
+
+screen_issues() {
+	local repo
+	repo=$(pick_issue_repo) || return
+	[ -n "$repo" ] || return
+	while true; do
+		local mode
+		mode=$(gum choose --header "Issues · $repo" \
+			"Browse open issues" "Create issue" "Back") || return
+		case "$mode" in
+			"Browse open issues")
+				local num action body
+				num=$(gh_issues "$repo" | fzf \
+					--delimiter=$'\t' --with-nth=1,2,3,4 \
+					--layout=reverse --height=90% \
+					--header="open issues · ENTER for actions" \
+					--preview="gh issue view {1} --repo $repo --comments 2>/dev/null | head -60" \
+					--preview-window='right,55%,border-left' | cut -f1) || break
+				[ -n "$num" ] || break
+				action=$(gum choose --header "Issue #$num" \
+					"Comment" "Close" "Back") || continue
+				case "$action" in
+					Comment)
+						body=$(gum input --placeholder "comment body") || continue
+						[ -n "$body" ] || continue
+						gh_issue_comment "$repo" "$num" "$body" \
+							&& gum style --foreground 2 "commented on #$num"
+						;;
+					Close)
+						if gum confirm "Close issue #$num?"; then
+							gh_issue_close "$repo" "$num" \
+								&& gum style --foreground 3 "closed #$num"
+						fi
+						;;
+					esac
+				;;
+			"Create issue")
+				local title body
+				title=$(gum input --placeholder "issue title") || continue
+				[ -n "$title" ] || continue
+				body=$(gum write --placeholder "body (markdown)") || body=""
+				if gh_issue_create "$repo" "$title" "$body" >/dev/null; then
+					gum style --foreground 2 "issue created in $repo"
+				else
+					gum style --foreground 1 "create failed"
+				fi
+				;;
+			Back | "") return ;;
+		esac
+	done
+}
+
 # ------------------------------------------------------------------ server ---
 
 screen_server() {
@@ -441,10 +508,11 @@ screen_server() {
 
 while true; do
 	choice=$(gum choose --header "proj — devcontainer manager" \
-		"Projects" "Skills" "Orca server" "Quit") || break
+		"Projects" "Skills" "Issues" "Orca server" "Quit") || break
 	case "$choice" in
 		Projects) screen_projects ;;
 		Skills) screen_skills ;;
+		Issues) screen_issues ;;
 		"Orca server") screen_server ;;
 		Quit | "") break ;;
 	esac
