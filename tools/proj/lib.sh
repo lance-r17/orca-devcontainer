@@ -67,27 +67,60 @@ proj_categories() {
 	done | sort
 }
 
-_proj_emit_repo() { # <dir> <category>
-	local d="$1" cat="$2" name branch dirty url
+_proj_emit_repo() { # <dir> <category> — epoch-prefixed row for sorting
+	local d="$1" cat="$2" name branch dirty url sync last_ts last_rel a b
 	name=$(basename "$d")
+	if ! git -C "$d" rev-parse --verify HEAD >/dev/null 2>&1; then
+		# empty or broken repo (no commits)
+		printf '0\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+			"$name" "$cat" "(empty)" "-" "-" "-" "$(git -C "$d" remote get-url origin 2>/dev/null || echo '-')"
+		return
+	fi
 	branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
 	dirty=$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
 	url=$(git -C "$d" remote get-url origin 2>/dev/null || echo '-')
-	printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$cat" "$branch" "$dirty" "$url"
+	sync="-"
+	if git -C "$d" rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+		read -r a b <<< "$(git -C "$d" rev-list --left-right --count 'HEAD...@{upstream}' 2>/dev/null)"
+		sync="↑${a:-0}↓${b:-0}"
+	fi
+	last_ts=$(git -C "$d" log -1 --format='%ct' 2>/dev/null)
+	last_rel=$(git -C "$d" log -1 --format='%cr' 2>/dev/null || echo '-')
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"${last_ts:-0}" "$name" "$cat" "$branch" "$dirty" "$sync" "$last_rel" "$url"
 }
 
-# proj_list → name <TAB> category <TAB> branch <TAB> dirty-files <TAB> remote
+# proj_list → name <TAB> category <TAB> branch <TAB> dirty <TAB> sync <TAB> last-commit <TAB> remote
+# sorted by most recent commit first; sync/last-commit use local refs only
+# (run a Fetch all to refresh them)
 proj_list() {
 	local d sub
-	for d in "$PROJ_ROOT"/*/; do
-		[ -d "$d" ] || continue
-		if [ -d "$d/.git" ]; then
-			_proj_emit_repo "${d%/}" "root"
+	{
+		for d in "$PROJ_ROOT"/*/; do
+			[ -d "$d" ] || continue
+			if [ -d "$d/.git" ]; then
+				_proj_emit_repo "${d%/}" "root"
+			else
+				for sub in "$d"*/; do
+					[ -d "$sub/.git" ] || continue
+					_proj_emit_repo "${sub%/}" "$(basename "${d%/}")"
+				done
+			fi
+		done
+	} | sort -t$'\t' -k1,1 -rn | cut -f2-
+}
+
+# proj_fetch_all — fetch every project quietly; prints one line per repo.
+# GIT_TERMINAL_PROMPT=0 so a private/unreachable remote fails fast instead
+# of hanging on a credential prompt.
+proj_fetch_all() {
+	local d
+	for d in "$PROJ_ROOT"/*/ "$PROJ_ROOT"/*/*/; do
+		[ -d "$d/.git" ] || continue
+		if GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$d" fetch --all --quiet 2>/dev/null; then
+			echo "fetched: $(basename "${d%/}")"
 		else
-			for sub in "$d"*/; do
-				[ -d "$sub/.git" ] || continue
-				_proj_emit_repo "${sub%/}" "$(basename "${d%/}")"
-			done
+			echo "fetch failed: $(basename "${d%/}")"
 		fi
 	done
 }
@@ -106,10 +139,13 @@ proj_clone() {
 		return 1
 	fi
 	mkdir -p "$(dirname "$dest")"
-	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* ]]; then
+	# route GitHub repos through gh so auth is handled; plain git clone for
+	# other hosts (with terminal prompts off, so private repos fail fast
+	# instead of hanging on a credential prompt)
+	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* || "$repo" == *github.com* ]]; then
 		gh repo clone "$repo" "$dest"
 	else
-		git clone --progress "$repo" "$dest"
+		GIT_TERMINAL_PROMPT=0 git clone --progress "$repo" "$dest"
 	fi
 }
 

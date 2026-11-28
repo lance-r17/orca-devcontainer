@@ -52,10 +52,15 @@ screen_projects() {
 	while true; do
 		local action
 		action=$(gum choose --header "Projects  ·  $PROJ_ROOT" \
-			"List" "Clone" "Open shell" "Delete" "Back") || return
+			"List" "Fetch all" "Clone" "Open shell" "Delete" "Back") || return
 		case "$action" in
 			List)
-				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,REMOTE"
+				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,SYNC,LAST,REMOTE"
+				gum style --faint "SYNC = ahead↑/behind↓ upstream (local refs; run Fetch all to refresh)"
+				;;
+			"Fetch all")
+				spin_do "Fetching all projects..." proj_fetch_all
+				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,SYNC,LAST,REMOTE"
 				;;
 			Clone)
 				local category repo
