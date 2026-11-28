@@ -246,6 +246,21 @@ skill_preset() {
 	return 0
 }
 
+# skill_preset_rows <source> → skill <TAB> status <TAB> installed-from <TAB> scope
+skill_preset_rows() {
+	local s from scope status
+	skill_preset "$1" | while read -r s; do
+		from=$(awk -F'\t' -v n="$s" '$1==n{print $2}' "$PROJ_MANIFEST")
+		scope=$(awk -F'\t' -v n="$s" '$1==n{print $3}' "$PROJ_MANIFEST")
+		if [ -n "$from" ]; then
+			status="✓"
+		else
+			status="–"; from="-"; scope="-"
+		fi
+		printf '%s\t%s\t%s\t%s\n' "$s" "$status" "$from" "$scope"
+	done
+}
+
 # ----------------------------------------------------------------- server ---
 
 # server_pairing_url → the latest pairing URL the running server printed

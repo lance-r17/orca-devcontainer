@@ -109,6 +109,13 @@ screen_skills_browse() {
 		mode=$(gum choose --header "$source_name ($preset_count recommended)" \
 			"Install recommended set" "Browse all skills") || return
 		if [ "$mode" = "Install recommended set" ]; then
+			local already
+			already=$(skill_preset_rows "$source_name" | awk -F'\t' '$2=="✓"' | wc -l | tr -d ' ')
+			skill_preset_rows "$source_name" | tsv_to_table "SKILL,INSTALLED,SOURCE,SCOPE"
+			if [ "$already" -gt 0 ]; then
+				gum style --faint "$already of $preset_count already installed — they will be refreshed"
+			fi
+			gum confirm "Install these $preset_count skills?" || return
 			local sc scope project
 			sc=$(pick_scope) || return
 			read -r scope project <<< "$sc"
