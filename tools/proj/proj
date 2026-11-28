@@ -8,6 +8,131 @@ PROJ_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$PROJ_DIR/lib.sh"
 proj_init
 
+# ------------------------------------------------------------------- cli ---
+# Non-interactive command surface for agents and automation. Runs before the
+# gum check: CLI mode needs no TTY and no gum/fzf.
+
+cli_usage() {
+	cat <<'EOF'
+proj — devcontainer project & skill manager
+
+TUI:        proj            (no arguments)
+
+Projects:
+  proj project list [--json]
+  proj project categories [--json]
+  proj project clone <category> <owner/repo|url>
+  proj project delete <category/name> --yes
+  proj project fetch-all
+
+Skills:
+  proj skill sources [--json]
+  proj skill list <source> [--json]
+  proj skill installed [--json]
+  proj skill preset <source>
+  proj skill sync <source>
+  proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
+  proj skill remove <skill> --yes
+  proj skill upgrade
+  proj skill doctor [--json]
+
+Orca server:
+  proj server status [--json]
+  proj server pair-url [address]
+  proj server restart --yes
+
+Misc:
+  proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
+EOF
+}
+
+require_yes() { # destructive non-interactive ops must pass --yes
+	local a
+	for a in "$@"; do [ "$a" = "--yes" ] && return 0; done
+	echo "refusing without --yes (non-interactive destructive op)" >&2
+	return 1
+}
+
+cli_main() {
+	local area="${1:-}" verb="${2:-}"
+	[ $# -ge 2 ] && shift 2 || { cli_usage; return 2; }
+	case "$area $verb" in
+		"project list")
+			if [ "${1:-}" = "--json" ]; then proj_list | tsv_to_json name category branch changes sync last remote
+			else proj_list; fi ;;
+		"project categories")
+			if [ "${1:-}" = "--json" ]; then proj_categories | awk '{print $0"\t"}' | tsv_to_json name
+			else proj_categories; fi ;;
+		"project clone")
+			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj project clone <category> <owner/repo|url>" >&2; return 2; }
+			proj_clone "$1" "$2" ;;
+		"project delete")
+			[ -n "${1:-}" ] || { echo "usage: proj project delete <category/name> --yes" >&2; return 2; }
+			require_yes "$@" || return 1
+			proj_delete "$1" ;;
+		"project fetch-all") proj_fetch_all ;;
+		"skill sources")
+			if [ "${1:-}" = "--json" ]; then skill_sources | tsv_to_json name url
+			else skill_sources; fi ;;
+		"skill list")
+			[ -n "${1:-}" ] || { echo "usage: proj skill list <source> [--json]" >&2; return 2; }
+			if [ "${2:-}" = "--json" ]; then skill_list_rows "$1" | tsv_to_json path category skill installed description
+			else skill_list_rows "$1"; fi ;;
+		"skill installed")
+			if [ "${1:-}" = "--json" ]; then skill_installed_rows | tsv_to_json skill source scope status sha
+			else skill_installed_rows; fi ;;
+		"skill preset")
+			[ -n "${1:-}" ] || { echo "usage: proj skill preset <source>" >&2; return 2; }
+			skill_preset "$1" ;;
+		"skill sync")
+			[ -n "${1:-}" ] || { echo "usage: proj skill sync <source>" >&2; return 2; }
+			skill_sync "$1" ;;
+		"skill install")
+			local src="${1:-}" skill="${2:-}"
+			[ -n "$src" ] && [ -n "$skill" ] || { echo "usage: proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]" >&2; return 2; }
+			shift 2
+			local scope="user" projname=""
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--scope) scope="${2:?--scope needs a value}"; shift 2 ;;
+					--project) projname="${2:?--project needs a value}"; shift 2 ;;
+					*) echo "unknown flag: $1" >&2; return 2 ;;
+				esac
+			done
+			skill_install "$src" "$skill" "$scope" "$projname" ;;
+		"skill remove")
+			[ -n "${1:-}" ] || { echo "usage: proj skill remove <skill> --yes" >&2; return 2; }
+			require_yes "$@" || return 1
+			skill_remove "$1" ;;
+		"skill upgrade") skill_upgrade ;;
+		"skill doctor")
+			if [ "${1:-}" = "--json" ]; then skill_doctor | tsv_to_json kind skill detail
+			else skill_doctor; fi ;;
+		"server status")
+			if [ "${1:-}" = "--json" ]; then server_status_fields | kv_to_json
+			else server_status; fi ;;
+		"server pair-url") server_pair_url "${1:-}" ;;
+		"server restart")
+			require_yes "$@" || return 1
+			pkill -f '[o]rcad.*serve' 2>/dev/null
+			sleep 2
+			bash "$PROJ_DIR/../../.devcontainer/start-orca-server.sh" ;;
+		"self install-skill")
+			mkdir -p "$HOME/.agents/skills"
+			rm -rf "$HOME/.agents/skills/proj-cli"
+			cp -R "$PROJ_DIR/skill" "$HOME/.agents/skills/proj-cli"
+			echo "installed: $HOME/.agents/skills/proj-cli" ;;
+		*)
+			cli_usage
+			return 2 ;;
+	esac
+}
+
+if [ $# -gt 0 ]; then
+	cli_main "$@"
+	exit $?
+fi
+
 if ! command -v gum >/dev/null 2>&1; then
 	echo "proj requires gum (https://github.com/charmbracelet/gum)." >&2
 	echo "It is installed in the devcontainer image; rebuild the container." >&2

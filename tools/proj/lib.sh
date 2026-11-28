@@ -403,6 +403,47 @@ skill_preset_rows() {
 	done
 }
 
+# ------------------------------------------------------------- json helpers ---
+
+# tsv_to_json <col1> <col2> ... — reads TSV rows on stdin → JSON array of objects
+tsv_to_json() {
+	awk -F'\t' -v cols="$*" '
+		BEGIN { n=split(cols,c," "); printf "["; first=1 }
+		{
+			if (!first) printf ","; first=0; printf "{"
+			for (i=1;i<=n;i++) {
+				v=$i; gsub(/\\/,"\\\\",v); gsub(/"/,"\\\"",v)
+				printf "%s\"%s\":\"%s\"", (i>1?",":""), c[i], v
+			}
+			printf "}"
+		}
+		END { print "]" }'
+}
+
+# kv_to_json — reads key<TAB>value lines → a single JSON object
+kv_to_json() {
+	awk -F'\t' '
+		BEGIN { printf "{"; first=1 }
+		{
+			k=$1; v=$2
+			gsub(/\\/,"\\\\",k); gsub(/"/,"\\\"",k)
+			gsub(/\\/,"\\\\",v); gsub(/"/,"\\\"",v)
+			printf "%s\"%s\":\"%s\"", (first?"":","), k, v; first=0
+		}
+		END { print "}" }'
+}
+
+# server_status_fields → running/endpoint/pairing_url as key<TAB>value lines
+server_status_fields() {
+	local running="false" endpoint="" url=""
+	if server_running; then
+		running="true"
+		endpoint=$(grep -h 'Advertised endpoint' "$HOME/.orca-server/orca-serve.log" 2>/dev/null | tail -1 | awk '{print $NF}')
+		url=$(server_pairing_url)
+	fi
+	printf 'running\t%s\nendpoint\t%s\npairing_url\t%s\n' "$running" "$endpoint" "$url"
+}
+
 # ----------------------------------------------------------------- server ---
 
 # server_pairing_url → the latest pairing URL the running server printed
