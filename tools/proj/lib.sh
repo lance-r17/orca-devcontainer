@@ -363,18 +363,40 @@ skill_upgrade() {
 }
 
 # skill_doctor → findings: kind <TAB> skill <TAB> detail
+# Untracked findings carry an origin-aware detail:
+#   proj-cli       — compared against the repo copy (current / STALE)
+#   orca-bundled   — stub self-refreshes at runtime via `orca-ide skills get`;
+#                    `orca-ide skills update` converges stubs after Orca upgrades
+#   unknown        — no source of truth, cannot check
 skill_doctor() {
-	local s _src _scope dest _sha d base
+	local s _src _scope dest _sha d base detail orca_list=""
 	# manifest entries whose files vanished
 	while IFS=$'\t' read -r s _src _scope dest _sha; do
 		[ -n "$s" ] || continue
 		[ -d "$dest" ] || printf 'missing-files\t%s\t%s\n' "$s" "$dest"
 	done < "$PROJ_MANIFEST"
+	# bundled-skill names from the Orca CLI, if present
+	if command -v orca-ide >/dev/null 2>&1; then
+		orca_list=$(orca-ide skills list --json 2>/dev/null)
+	fi
+	local repo_skill_dir="${PROJ_DIR:-/workspaces/orca/tools/proj}/skill"
 	# user-scope skill dirs not tracked in the manifest
 	for d in "$HOME"/.agents/skills/*/; do
 		[ -d "$d" ] || continue
 		base=$(basename "$d")
-		grep -q -F "$base	" "$PROJ_MANIFEST" || printf 'untracked\t%s\t%s\n' "$base" "$d"
+		grep -q -F "$base	" "$PROJ_MANIFEST" && continue
+		if [ "$base" = "proj-cli" ] && [ -d "$repo_skill_dir" ]; then
+			if diff -rq "$repo_skill_dir" "${d%/}" >/dev/null 2>&1; then
+				detail="origin=proj repo; current"
+			else
+				detail="origin=proj repo; STALE — refresh: proj self install-skill"
+			fi
+		elif [ -n "$orca_list" ] && printf '%s' "$orca_list" | grep -q "\"$base\""; then
+				detail="origin=orca-bundled; stub self-refreshes via runtime guide; converge: orca-ide skills update"
+		else
+			detail="origin unknown; cannot check for updates"
+		fi
+		printf 'untracked\t%s\t%s\n' "$base" "$detail"
 	done
 	return 0
 }
