@@ -23,23 +23,29 @@
 	"forwardPorts": [6768],
 
 	// Persist across container rebuilds with named volumes:
+	// - orca-node-home:   the whole home dir (~/.claude, ~/.codex, ~/.ssh,
+	//   ~/.gitconfig, shell history, ~/.local, dotfiles, ...)
 	// - orca-pi-home:    Pi's home (~/.pi: binary, auth, settings, sessions, user skills)
-	// - orca-workspaces: anything placed in /workspaces outside the repo.
 	// - orca-server-data: Orca server state (~/.config/orca: server identity,
 	//   pairing keys, paired clients). Persisting it keeps pairings valid
 	//   across container rebuilds.
-	// Docker mounts parents before children, so the existing host mount at
-	// /workspaces/orca is applied on top of the volume and is unaffected.
+	// - orca-workspaces: anything placed in /workspaces outside the repo.
+	// Docker mounts parents before children, so the ~/.pi and ~/.config/orca
+	// mounts apply on top of the home volume and keep their existing data, and
+	// the host mount at /workspaces/orca sits on top of orca-workspaces.
 	"mounts": [
+		"source=orca-node-home,target=/home/node,type=volume",
 		"source=orca-pi-home,target=/home/node/.pi,type=volume",
-		"source=orca-workspaces,target=/workspaces,type=volume",
-		"source=orca-server-data,target=/home/node/.config/orca,type=volume"
+		"source=orca-server-data,target=/home/node/.config/orca,type=volume",
+		"source=orca-workspaces,target=/workspaces,type=volume"
 	],
 
 	// Use 'postCreateCommand' to run commands after the container is created.
 	// Pi and the Orca server are installed in the Dockerfile; this only fixes
 	// volume ownership on first mount (fresh named volumes can be root-owned).
-	"postCreateCommand": "sudo chown -R node:node /home/node/.pi && sudo chown node:node /workspaces && sudo chown -R node:node /home/node/.config/orca",
+	// The recursive chown of /home/node also covers the nested ~/.pi and
+	// ~/.config/orca volumes.
+	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces",
 
 	// Start the Orca server in the background every time the container starts.
 	"postStartCommand": "bash .devcontainer/start-orca-server.sh",
