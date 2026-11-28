@@ -1,6 +1,9 @@
 # Orca server runtime state (logs etc.) — never commit
 .orca-server/
 
+# Secrets — never commit
+.devcontainer/.env
+
 # OS / editor noise
 .DS_Store
 Thumbs.db
