@@ -28,8 +28,9 @@ spin_do() {
 	gum spin --spinner dot --title "$title" -- bash -c '"$@"' _ "$@"
 }
 
-pick_project() { # → prints project name
-	proj_list | cut -f1 | gum filter --placeholder "pick a project"
+pick_project() { # → prints project path relative to $PROJ_ROOT (category/name)
+	proj_list | awk -F'\t' '{ if ($2=="root") print $1; else print $2"/"$1 }' \
+		| gum filter --placeholder "pick a project"
 }
 
 # pick_scope → prints "user" or "project <name>"; returns 1 if cancelled
@@ -54,14 +55,16 @@ screen_projects() {
 			"List" "Clone" "Open shell" "Delete" "Back") || return
 		case "$action" in
 			List)
-				proj_list | tsv_to_table "NAME,BRANCH,CHANGES,REMOTE"
+				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,REMOTE"
 				;;
 			Clone)
-				local repo
+				local category repo
+				category=$(proj_categories | gum choose --header "Category (default: experiments)") || continue
+				[ -n "$category" ] || continue
 				repo=$(gum input --placeholder "owner/repo or git URL") || continue
 				[ -n "$repo" ] || continue
-				if spin_do "Cloning $repo..." proj_clone "$repo"; then
-					gum style --foreground 2 "cloned: $repo"
+				if spin_do "Cloning $repo into $category/..." proj_clone "$category" "$repo"; then
+					gum style --foreground 2 "cloned: $category/$(basename "$repo" .git)"
 				else
 					gum style --foreground 1 "clone failed: $repo"
 				fi

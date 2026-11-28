@@ -52,32 +52,59 @@ EOF
 
 # ---------------------------------------------------------------- projects ---
 
-# proj_list → name <TAB> branch <TAB> dirty-files <TAB> remote
-proj_list() {
-	local d name branch dirty url
+# proj_categories → category subfolder names (experiments first = safe default).
+# A category is any directory directly under $PROJ_ROOT that is not itself a
+# git repo; repos cloned at the top level count as category "root".
+proj_categories() {
+	local d
+	echo "experiments"
 	for d in "$PROJ_ROOT"/*/; do
 		[ -d "$d" ] || continue
-		name=$(basename "$d")
+		[ -d "$d/.git" ] && continue
+		[ "$(basename "$d")" = "experiments" ] && continue
+		basename "$d"
+	done | sort
+}
+
+_proj_emit_repo() { # <dir> <category>
+	local d="$1" cat="$2" name branch dirty url
+	name=$(basename "$d")
+	branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+	dirty=$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+	url=$(git -C "$d" remote get-url origin 2>/dev/null || echo '-')
+	printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$cat" "$branch" "$dirty" "$url"
+}
+
+# proj_list → name <TAB> category <TAB> branch <TAB> dirty-files <TAB> remote
+proj_list() {
+	local d sub
+	for d in "$PROJ_ROOT"/*/; do
+		[ -d "$d" ] || continue
 		if [ -d "$d/.git" ]; then
-			branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
-			dirty=$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-			url=$(git -C "$d" remote get-url origin 2>/dev/null || echo '-')
-			printf '%s\t%s\t%s\t%s\n' "$name" "$branch" "$dirty" "$url"
+			_proj_emit_repo "${d%/}" "root"
 		else
-			printf '%s\t-\t-\t(not a git repo)\n' "$name"
+			for sub in "$d"*/; do
+				[ -d "$sub/.git" ] || continue
+				_proj_emit_repo "${sub%/}" "$(basename "${d%/}")"
+			done
 		fi
 	done
 }
 
-# proj_clone <owner/name | git-url> → clones into $PROJ_ROOT
+# proj_clone <category> <owner/name | git-url> — category may be "root"
 proj_clone() {
-	local repo="$1" name dest
+	local category="$1" repo="$2" name dest
 	name=$(basename "$repo" .git)
-	dest="$PROJ_ROOT/$name"
+	if [ "$category" = "root" ]; then
+		dest="$PROJ_ROOT/$name"
+	else
+		dest="$PROJ_ROOT/$category/$name"
+	fi
 	if [ -e "$dest" ]; then
 		echo "already exists: $dest" >&2
 		return 1
 	fi
+	mkdir -p "$(dirname "$dest")"
 	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* ]]; then
 		gh repo clone "$repo" "$dest"
 	else
