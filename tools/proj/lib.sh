@@ -9,11 +9,12 @@
 #   $PROJ_STATE/sources.tsv       name <TAB> git-url
 #   $PROJ_STATE/installed.tsv     skill <TAB> source <TAB> scope <TAB> dest-dir
 
-PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
-PROJ_CACHE="${PROJ_CACHE:-$HOME/.cache/proj}"
-PROJ_STATE="${PROJ_STATE:-$HOME/.config/proj}"
-PROJ_SOURCES_FILE="$PROJ_STATE/sources.tsv"
-PROJ_MANIFEST="$PROJ_STATE/installed.tsv"
+# Exported so subshells spawned by `gum spin -- bash -c ...` inherit them.
+export PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
+export PROJ_CACHE="${PROJ_CACHE:-$HOME/.cache/proj}"
+export PROJ_STATE="${PROJ_STATE:-$HOME/.config/proj}"
+export PROJ_SOURCES_FILE="$PROJ_STATE/sources.tsv"
+export PROJ_MANIFEST="$PROJ_STATE/installed.tsv"
 
 proj_init() {
 	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE"
@@ -70,6 +71,11 @@ proj_delete() {
 # ----------------------------------------------------------------- skills ---
 
 skill_source_add() { # <name> <git-url>
+	case "$1" in
+		*[!a-zA-Z0-9._-]*|'')
+			echo "invalid source name '$1' (use letters, digits, dash, dot, underscore)" >&2
+			return 1 ;;
+	esac
 	if awk -F'\t' -v n="$1" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
 		echo "source already exists: $1" >&2
 		return 1

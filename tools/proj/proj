@@ -18,6 +18,16 @@ tsv_to_table() { # <comma-separated column names> — reads TSV on stdin
 	gum table --print --separator $'\t' --columns "$1"
 }
 
+# spin_do <title> <lib.sh function> [args...]
+# gum spin execs its command directly, so it cannot see shell functions.
+# Export the function and invoke it through a child bash, which imports
+# exported functions from the environment.
+spin_do() {
+	local title="$1"; shift
+	export -f "$1"
+	gum spin --spinner dot --title "$title" -- bash -c '"$@"' _ "$@"
+}
+
 pick_project() { # → prints project name
 	proj_list | cut -f1 | gum filter --placeholder "pick a project"
 }
@@ -37,8 +47,7 @@ screen_projects() {
 				local repo
 				repo=$(gum input --placeholder "owner/repo or git URL") || continue
 				[ -n "$repo" ] || continue
-				if gum spin --spinner dot --title "Cloning $repo..." -- \
-					proj_clone "$repo"; then
+				if spin_do "Cloning $repo..." proj_clone "$repo"; then
 					gum style --foreground 2 "cloned: $repo"
 				else
 					gum style --foreground 1 "clone failed: $repo"
@@ -70,8 +79,7 @@ screen_skills_browse() {
 	local source_name
 	source_name=$(skill_sources | cut -f1 | gum choose --header "Skill source") || return
 	[ -n "$source_name" ] || return
-	if ! gum spin --spinner dot --title "Syncing $source_name..." -- \
-		skill_sync "$source_name"; then
+	if ! spin_do "Syncing $source_name..." skill_sync "$source_name"; then
 		gum style --foreground 1 "sync failed for $source_name"
 		return
 	fi
@@ -139,7 +147,7 @@ screen_skills() {
 				local s
 				skill_sources | cut -f1 | while read -r s; do
 					[ -n "$s" ] || continue
-					gum spin --spinner dot --title "Syncing $s..." -- skill_sync "$s" \
+					spin_do "Syncing $s..." skill_sync "$s" \
 						&& gum style --foreground 2 "synced: $s" \
 						|| gum style --foreground 1 "sync failed: $s"
 				done
