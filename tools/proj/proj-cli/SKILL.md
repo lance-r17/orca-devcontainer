@@ -66,4 +66,3 @@ proj server restart --yes              # disconnects clients briefly
 - If you pulled or edited changes to `tools/proj/` in the devcontainer repo, refresh
   this skill and the CLI cache with `proj self install-skill`; it also runs
   automatically on every container start.
-<!-- test -->
