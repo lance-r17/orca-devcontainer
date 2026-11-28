@@ -103,17 +103,40 @@ skill_sync() {
 	fi
 }
 
-# skill_list_available <source> → skill <TAB> description
-skill_list_available() {
-	local dir="$PROJ_CACHE/sources/$1" f sname desc
+# skill_list_rows <source> → path <TAB> category <TAB> skill <TAB> status <TAB> description
+# category = name of the directory holding the skill dir (e.g. engineering,
+# productivity); "root" when the skill sits directly under the source root.
+# status = ✓ when the skill is recorded in the install manifest, else blank.
+skill_list_rows() {
+	local dir="$PROJ_CACHE/sources/$1" f skilldir cat sname desc status
 	[ -d "$dir" ] || return 0
 	find "$dir" -name SKILL.md -not -path '*/.git/*' | sort | while read -r f; do
+		skilldir=$(dirname "$f")
+		if [ "$(dirname "$skilldir")" = "$dir" ]; then
+			cat="root"
+		else
+			cat=$(basename "$(dirname "$skilldir")")
+		fi
 		sname=$(awk -F': *' '/^name: */{print $2; exit}' "$f")
 		# first line of the description only; multi-line values are truncated
 		desc=$(awk '/^description: */{sub(/^description: *>?-? */,""); gsub(/^"|"$/,""); print; exit}' "$f")
-		[ -n "$sname" ] || sname=$(basename "$(dirname "$f")")
-		printf '%s\t%s\n' "$sname" "$desc"
+		[ -n "$sname" ] || sname=$(basename "$skilldir")
+		status=" "
+		awk -F'\t' -v s="$sname" '$1==s{f=1} END{exit !f}' "$PROJ_MANIFEST" && status="✓"
+		printf '%s\t%s\t%s\t%s\t%s\n' "$f" "$cat" "$sname" "$status" "$desc"
 	done
+}
+
+# skill_list_available <source> → category <TAB> skill <TAB> description
+skill_list_available() {
+	skill_list_rows "$1" | cut -f2,3,5
+}
+
+# skill_show <source> <skill> → absolute path of the skill's SKILL.md
+skill_show() {
+	local d
+	d=$(_skill_dir_in_source "$1" "$2")
+	[ -n "$d" ] && echo "$d/SKILL.md"
 }
 
 _skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
@@ -129,14 +152,14 @@ _skill_scope_dir() { # <user|project> [project-name]
 	fi
 }
 
-# skill_install <source> <skill> <user|project> [project-name]
-skill_install() {
-	local src="$1" skill="$2" scope="${3:-user}" proj="${4:-}"
-	local sdir dest_root
-	sdir=$(_skill_dir_in_source "$src" "$skill")
-	if [ -z "$sdir" ]; then
-		echo "skill not found in $src: $skill (run a sync first)" >&2
-		return 1
+# skill_install_dir <source> <skill-dir> <user|project> [project-name]
+skill_install_dir() {
+	local src="$1" sdir="$2" scope="${3:-user}" proj="${4:-}"
+	local skill dest_root
+	skill=$(basename "$sdir")
+	if [ ! -f "$sdir/SKILL.md" ]; then
+			echo "no SKILL.md in $sdir" >&2
+			return 1
 	fi
 	dest_root=$(_skill_scope_dir "$scope" "$proj")
 	if [ "$scope" = "project" ] && [ ! -d "$PROJ_ROOT/$proj" ]; then
@@ -150,6 +173,17 @@ skill_install() {
 	grep -v -F "$skill	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
 	printf '%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" >> "$PROJ_MANIFEST"
+}
+
+# skill_install <source> <skill> <user|project> [project-name]
+skill_install() {
+	local sdir
+	sdir=$(_skill_dir_in_source "$1" "$2")
+	if [ -z "$sdir" ]; then
+		echo "skill not found in $1: $2 (run a sync first)" >&2
+		return 1
+	fi
+	skill_install_dir "$1" "$sdir" "${3:-user}" "${4:-}"
 }
 
 skill_remove() { # <skill>

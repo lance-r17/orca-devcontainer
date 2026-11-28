@@ -83,16 +83,22 @@ screen_skills_browse() {
 		gum style --foreground 1 "sync failed for $source_name"
 		return
 	fi
-	# multi-select skills; installed ones are marked
-	local picked
-	picked=$(skill_list_available "$source_name" | while IFS=$'\t' read -r s d; do
-		if awk -F'\t' -v s="$s" '$1==s{f=1} END{exit !f}' "$PROJ_MANIFEST"; then
-			printf '%s ✓ — %s\n' "$s" "$d"
-		else
-			printf '%s — %s\n' "$s" "$d"
-		fi
-	done | gum choose --no-limit --header "Install skills from $source_name (✓ = installed)") || return
-	[ -n "$picked" ] || return
+	if ! command -v fzf >/dev/null 2>&1; then
+		gum style --foreground 1 "fzf is required for browsing; rebuild the container"
+		return
+	fi
+	# fzf browser: left = category/skill/status/description rows, right = the
+	# highlighted skill's SKILL.md rendered by glow. Rows are TSV; column 1
+	# (SKILL.md path) is hidden from display but available to the preview.
+	local cats selected
+	cats=$(skill_list_rows "$source_name" | cut -f2 | sort -u | paste -sd', ' -)
+	selected=$(skill_list_rows "$source_name" | fzf \
+		--delimiter=$'\t' --with-nth=2,3,4,5 \
+		--multi --layout=reverse --height=90% \
+		--header="$source_name — TAB select · ENTER install · type to filter · categories: $cats" \
+		--preview='glow --style dark --width ${FZF_PREVIEW_COLUMNS:-80} {1}' \
+		--preview-window='right,55%,border-left') || return
+	[ -n "$selected" ] || return
 
 	local scope project=""
 	scope=$(gum choose --header "Install scope" "user (~/.agents/skills)" "project (.agents/skills)") || return
@@ -104,17 +110,19 @@ screen_skills_browse() {
 		scope="user"
 	fi
 
-	local line skill
+	local line skilldir skill
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		skill=${line%% *}
-		if skill_install "$source_name" "$skill" "$scope" "$project"; then
+		skilldir=$(dirname "$(printf '%s' "$line" | cut -f1)")
+		skill=$(basename "$skilldir")
+		if skill_install_dir "$source_name" "$skilldir" "$scope" "$project"; then
 			gum style --foreground 2 "installed: $skill ($scope)"
 		else
 			gum style --foreground 1 "failed: $skill"
 		fi
-	done <<< "$picked"
-	[[ "$scope" == user* ]] && gum style --faint "run /reload in an active pi session to pick up new skills"
+	done <<< "$selected"
+	[ "$scope" = "user" ] && gum style --faint "run /reload in an active pi session to pick up new skills"
+	return 0
 }
 
 screen_skills() {

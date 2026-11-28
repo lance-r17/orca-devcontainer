@@ -24,7 +24,7 @@ RUN set -eux; \
     rm -f "orca-server-linux-$arch.tar.gz" orca-server-sha256sums.txt
 
 # Install the GitHub CLI (gh) from the official apt repository, plus tmux,
-# plus gum (Charm) for the proj TUI in tools/proj.
+# plus gum and glow (Charm) and fzf for the proj TUI in tools/proj.
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg; \
     chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg; \
@@ -35,7 +35,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" \
         > /etc/apt/sources.list.d/charm.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends gh tmux gum; \
+    apt-get install -y --no-install-recommends gh tmux gum glow fzf; \
     rm -rf /var/lib/apt/lists/*
 
 # Install the Pi coding agent CLI (https://pi.dev) for the `node` user.
