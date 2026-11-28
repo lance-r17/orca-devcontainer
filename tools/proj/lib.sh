@@ -7,7 +7,8 @@
 #   $PROJ_ROOT                    cloned projects (default /workspaces/projects)
 #   $PROJ_CACHE/sources/<name>    cached clones of skill source repos
 #   $PROJ_STATE/sources.tsv       name <TAB> git-url
-#   $PROJ_STATE/installed.tsv     skill <TAB> source <TAB> scope <TAB> dest-dir
+#   $PROJ_STATE/installed.tsv     skill <TAB> source <TAB> scope <TAB> dest-dir <TAB> source-sha-at-install
+#     (sha = last commit touching the skill's own directory; empty for legacy rows)
 
 # Exported so subshells spawned by `gum spin -- bash -c ...` inherit them.
 export PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
@@ -231,10 +232,15 @@ skill_install_dir() {
 	mkdir -p "$dest_root"
 	rm -rf "${dest_root:?}/$skill"
 	cp -R "$sdir" "$dest_root/$skill"
+	# record the last commit touching this skill's directory, so we can
+	# detect later whether the source moved the skill forward
+	local rel sha
+	rel=$(realpath --relative-to="$PROJ_CACHE/sources/$src" "$sdir")
+	sha=$(git -C "$PROJ_CACHE/sources/$src" log -1 --format=%H -- "$rel" 2>/dev/null)
 	# upsert manifest row
 	grep -v -F "$skill	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
-	printf '%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" >> "$PROJ_MANIFEST"
+	printf '%s\t%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" "$sha" >> "$PROJ_MANIFEST"
 }
 
 # skill_install <source> <skill> <user|project> [project-name]
@@ -260,8 +266,81 @@ skill_remove() { # <skill>
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
 }
 
-skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest
+skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest <TAB> sha
 	cat "$PROJ_MANIFEST"
+}
+
+# --------------------------------------------------------- skills lifecycle ---
+
+# skill_status <source> <recorded-sha> <skill> → current | outdated | gone-from-source | unknown
+skill_status() {
+	local src="$1" sha="$2" skill="$3" dir sdir rel head
+	dir="$PROJ_CACHE/sources/$src"
+	[ -d "$dir/.git" ] || { echo unknown; return; }
+	sdir=$(_skill_dir_in_source "$src" "$skill")
+	[ -n "$sdir" ] || { echo gone-from-source; return; }
+	[ -n "$sha" ] || { echo unknown; return; }
+	rel=$(realpath --relative-to="$dir" "$sdir")
+	head=$(git -C "$dir" log -1 --format=%H -- "$rel" 2>/dev/null)
+	if [ "$sha" = "$head" ]; then echo current; else echo outdated; fi
+}
+
+# skill_installed_rows → skill <TAB> source <TAB> scope <TAB> status <TAB> short-sha
+skill_installed_rows() {
+	local s src scope dest sha status
+	while IFS=$'\t' read -r s src scope dest sha; do
+		[ -n "$s" ] || continue
+		status=$(skill_status "$src" "$sha" "$s")
+		printf '%s\t%s\t%s\t%s\t%s\n' "$s" "$src" "$scope" "$status" "${sha:0:7}"
+	done < "$PROJ_MANIFEST"
+}
+
+# skill_upgrade — reinstall outdated (or sha-less legacy) skills from their
+# sources; prints one line per action
+skill_upgrade() {
+	local s src scope dest sha status projrel newsha
+	while IFS=$'\t' read -r s src scope dest sha; do
+		[ -n "$s" ] || continue
+		status=$(skill_status "$src" "$sha" "$s")
+		case "$status" in
+			current) ;;
+			outdated | unknown)
+				projrel=""
+				if [ "$scope" = "project" ]; then
+					projrel=${dest%/.agents/skills/$s}
+					projrel=${projrel#"$PROJ_ROOT"/}
+				fi
+				if skill_install "$src" "$s" "$scope" "$projrel" 2>/dev/null; then
+					newsha=$(awk -F'\t' -v n="$s" '$1==n{print $5}' "$PROJ_MANIFEST")
+					if [ "$status" = outdated ]; then
+						echo "upgraded: $s (${sha:0:7} → ${newsha:0:7})"
+					else
+						echo "refreshed: $s (no recorded sha)"
+					fi
+				else
+					echo "FAILED: $s"
+				fi ;;
+			gone-from-source)
+				echo "warning: $s no longer exists in $src — left as-is" ;;
+		esac
+	done < "$PROJ_MANIFEST"
+}
+
+# skill_doctor → findings: kind <TAB> skill <TAB> detail
+skill_doctor() {
+	local s _src _scope dest _sha d base
+	# manifest entries whose files vanished
+	while IFS=$'\t' read -r s _src _scope dest _sha; do
+		[ -n "$s" ] || continue
+		[ -d "$dest" ] || printf 'missing-files\t%s\t%s\n' "$s" "$dest"
+	done < "$PROJ_MANIFEST"
+	# user-scope skill dirs not tracked in the manifest
+	for d in "$HOME"/.agents/skills/*/; do
+		[ -d "$d" ] || continue
+		base=$(basename "$d")
+		grep -q -F "$base	" "$PROJ_MANIFEST" || printf 'untracked\t%s\t%s\n' "$base" "$d"
+	done
+	return 0
 }
 
 # ---------------------------------------------------------------- presets ---

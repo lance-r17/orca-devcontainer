@@ -175,11 +175,27 @@ screen_skills() {
 	while true; do
 		local action
 		action=$(gum choose --header "Skills" \
-			"Browse & install" "Installed" "Remove" "Add source" "Update all sources" "Back") || return
+			"Browse & install" "Installed" "Upgrade installed" "Remove" "Add source" "Doctor" "Back") || return
 		case "$action" in
 			"Browse & install") screen_skills_browse ;;
 			Installed)
-				skill_installed | tsv_to_table "SKILL,SOURCE,SCOPE,PATH"
+				skill_installed_rows | tsv_to_table "SKILL,SOURCE,SCOPE,STATUS,SHA"
+				gum style --faint "status needs synced sources (see Upgrade installed)"
+				;;
+			"Upgrade installed")
+				local s
+				skill_sources | cut -f1 | while read -r s; do
+					[ -n "$s" ] || continue
+					spin_do "Syncing $s..." skill_sync "$s"
+				done
+				local out
+				out=$(skill_upgrade)
+				if [ -z "$out" ]; then
+					gum style --foreground 2 "all installed skills are current"
+				else
+					echo "$out" | gum style --border normal --padding "0 1"
+					gum style --faint "run /reload in an active pi session to pick up changes"
+				fi
 				;;
 			Remove)
 				local skill
@@ -197,15 +213,16 @@ screen_skills() {
 				skill_source_add "$name" "$url" \
 					&& gum style --foreground 2 "added source: $name"
 				;;
-			"Update all sources")
-				local s
-				skill_sources | cut -f1 | while read -r s; do
-					[ -n "$s" ] || continue
-					spin_do "Syncing $s..." skill_sync "$s" \
-						&& gum style --foreground 2 "synced: $s" \
-						|| gum style --foreground 1 "sync failed: $s"
-				done
-				gum style --faint "re-install skills from Browse to pick up updates"
+			Doctor)
+				local findings
+				findings=$(skill_doctor)
+				if [ -z "$findings" ]; then
+					gum style --foreground 2 "no issues found"
+				else
+					echo "$findings" | tsv_to_table "KIND,SKILL,DETAIL"
+					gum style --faint "untracked: present in ~/.agents/skills but not installed via proj"
+					gum style --faint "missing-files: manifest entry whose files were deleted; Remove it to clean up"
+				fi
 				;;
 			Back | "") return ;;
 		esac
