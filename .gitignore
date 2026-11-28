@@ -4,6 +4,9 @@
 # Secrets — never commit
 .devcontainer/.env
 
+# Project-scoped agent skills installed via proj (third-party content)
+/.agents/
+
 # OS / editor noise
 .DS_Store
 Thumbs.db

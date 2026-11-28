@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# proj — operations layer. Plain bash functions, no UI dependencies.
+# Sourced by the `proj` TUI; can also be used directly from scripts:
+#   source lib.sh && proj_init && proj_clone mattpocock/skills
+#
+# State:
+#   $PROJ_ROOT                    cloned projects (default /workspaces/projects)
+#   $PROJ_CACHE/sources/<name>    cached clones of skill source repos
+#   $PROJ_STATE/sources.tsv       name <TAB> git-url
+#   $PROJ_STATE/installed.tsv     skill <TAB> source <TAB> scope <TAB> dest-dir
+
+PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
+PROJ_CACHE="${PROJ_CACHE:-$HOME/.cache/proj}"
+PROJ_STATE="${PROJ_STATE:-$HOME/.config/proj}"
+PROJ_SOURCES_FILE="$PROJ_STATE/sources.tsv"
+PROJ_MANIFEST="$PROJ_STATE/installed.tsv"
+
+proj_init() {
+	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE"
+	touch "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST"
+	grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null || \
+		printf 'mattpocock\thttps://github.com/mattpocock/skills.git\n' >> "$PROJ_SOURCES_FILE"
+}
+
+# ---------------------------------------------------------------- projects ---
+
+# proj_list → name <TAB> branch <TAB> dirty-files <TAB> remote
+proj_list() {
+	local d name branch dirty url
+	for d in "$PROJ_ROOT"/*/; do
+		[ -d "$d" ] || continue
+		name=$(basename "$d")
+		if [ -d "$d/.git" ]; then
+			branch=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+			dirty=$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+			url=$(git -C "$d" remote get-url origin 2>/dev/null || echo '-')
+			printf '%s\t%s\t%s\t%s\n' "$name" "$branch" "$dirty" "$url"
+		else
+			printf '%s\t-\t-\t(not a git repo)\n' "$name"
+		fi
+	done
+}
+
+# proj_clone <owner/name | git-url> → clones into $PROJ_ROOT
+proj_clone() {
+	local repo="$1" name dest
+	name=$(basename "$repo" .git)
+	dest="$PROJ_ROOT/$name"
+	if [ -e "$dest" ]; then
+		echo "already exists: $dest" >&2
+		return 1
+	fi
+	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* ]]; then
+		gh repo clone "$repo" "$dest"
+	else
+		git clone "$repo" "$dest"
+	fi
+}
+
+# proj_delete <name> — refuses anything outside $PROJ_ROOT
+proj_delete() {
+	local dest
+	dest=$(realpath -m "$PROJ_ROOT/$1")
+	case "$dest" in
+		"$PROJ_ROOT"/*) rm -rf "$dest" ;;
+		*) echo "refusing to delete outside $PROJ_ROOT: $dest" >&2; return 1 ;;
+	esac
+}
+
+# ----------------------------------------------------------------- skills ---
+
+skill_source_add() { # <name> <git-url>
+	if awk -F'\t' -v n="$1" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
+		echo "source already exists: $1" >&2
+		return 1
+	fi
+	printf '%s\t%s\n' "$1" "$2" >> "$PROJ_SOURCES_FILE"
+}
+
+skill_sources() { # → name <TAB> url
+	cat "$PROJ_SOURCES_FILE"
+}
+
+# skill_sync <name> — clone or fast-forward the cached source repo
+skill_sync() {
+	local name="$1" url dir
+	url=$(awk -F'\t' -v n="$name" '$1==n{print $2}' "$PROJ_SOURCES_FILE")
+	if [ -z "$url" ]; then
+		echo "unknown source: $name" >&2
+		return 1
+	fi
+	dir="$PROJ_CACHE/sources/$name"
+	if [ -d "$dir/.git" ]; then
+		git -C "$dir" pull --ff-only --quiet
+	else
+		git clone --depth 1 --quiet "$url" "$dir"
+	fi
+}
+
+# skill_list_available <source> → skill <TAB> description
+skill_list_available() {
+	local dir="$PROJ_CACHE/sources/$1" f sname desc
+	[ -d "$dir" ] || return 0
+	find "$dir" -name SKILL.md -not -path '*/.git/*' | sort | while read -r f; do
+		sname=$(awk -F': *' '/^name: */{print $2; exit}' "$f")
+		# first line of the description only; multi-line values are truncated
+		desc=$(awk '/^description: */{sub(/^description: *>?-? */,""); gsub(/^"|"$/,""); print; exit}' "$f")
+		[ -n "$sname" ] || sname=$(basename "$(dirname "$f")")
+		printf '%s\t%s\n' "$sname" "$desc"
+	done
+}
+
+_skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
+	find "$PROJ_CACHE/sources/$1" -type d -name "$2" -not -path '*/.git/*' \
+		-exec test -f '{}/SKILL.md' ';' -print -quit
+}
+
+_skill_scope_dir() { # <user|project> [project-name]
+	if [ "$1" = "user" ]; then
+		echo "$HOME/.agents/skills"
+	else
+		echo "$PROJ_ROOT/$2/.agents/skills"
+	fi
+}
+
+# skill_install <source> <skill> <user|project> [project-name]
+skill_install() {
+	local src="$1" skill="$2" scope="${3:-user}" proj="${4:-}"
+	local sdir dest_root
+	sdir=$(_skill_dir_in_source "$src" "$skill")
+	if [ -z "$sdir" ]; then
+		echo "skill not found in $src: $skill (run a sync first)" >&2
+		return 1
+	fi
+	dest_root=$(_skill_scope_dir "$scope" "$proj")
+	if [ "$scope" = "project" ] && [ ! -d "$PROJ_ROOT/$proj" ]; then
+		echo "no such project: $proj" >&2
+		return 1
+	fi
+	mkdir -p "$dest_root"
+	rm -rf "${dest_root:?}/$skill"
+	cp -R "$sdir" "$dest_root/$skill"
+	# upsert manifest row
+	grep -v -F "$skill	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
+	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
+	printf '%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" >> "$PROJ_MANIFEST"
+}
+
+skill_remove() { # <skill>
+	local dest
+	dest=$(awk -F'\t' -v s="$1" '$1==s{print $4}' "$PROJ_MANIFEST")
+	if [ -z "$dest" ]; then
+		echo "not installed: $1" >&2
+		return 1
+	fi
+	rm -rf "$dest"
+	grep -v -F "$1	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
+	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
+}
+
+skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest
+	cat "$PROJ_MANIFEST"
+}
+
+# ----------------------------------------------------------------- server ---
+
+server_status() {
+	if pgrep -f '[o]rcad.* serve' >/dev/null 2>&1; then
+		echo "orca-ide serve: running"
+		grep -h 'Advertised endpoint' "$HOME/.orca-server/orca-serve.log" 2>/dev/null | tail -1
+		grep -h 'Pairing URL' "$HOME/.orca-server/orca-serve.log" 2>/dev/null | tail -1
+	else
+		echo "orca-ide serve: not running"
+	fi
+}

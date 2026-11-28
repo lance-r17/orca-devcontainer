@@ -23,14 +23,19 @@ RUN set -eux; \
     ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; \
     rm -f "orca-server-linux-$arch.tar.gz" orca-server-sha256sums.txt
 
-# Install the GitHub CLI (gh) from the official apt repository, plus tmux.
+# Install the GitHub CLI (gh) from the official apt repository, plus tmux,
+# plus gum (Charm) for the proj TUI in tools/proj.
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /usr/share/keyrings/githubcli-archive-keyring.gpg; \
     chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg; \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
         > /etc/apt/sources.list.d/github-cli.list; \
+    curl -fsSL https://repo.charm.sh/apt/gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/charm.gpg; \
+    echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" \
+        > /etc/apt/sources.list.d/charm.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends gh tmux; \
+    apt-get install -y --no-install-recommends gh tmux gum; \
     rm -rf /var/lib/apt/lists/*
 
 # Install the Pi coding agent CLI (https://pi.dev) for the `node` user.
@@ -46,6 +51,10 @@ USER root
 # Put pi on PATH for all shells (the installer only drops it under ~/.pi).
 # The symlink target resolves through the orca-pi-home volume at runtime.
 RUN ln -sf /home/node/.pi/agent/bin/pi /usr/local/bin/pi
+
+# Put the proj TUI (tools/proj in this repo) on PATH; the target resolves
+# once the workspace is mounted into the container.
+RUN ln -sf /workspaces/orca/tools/proj/proj /usr/local/bin/proj
 
 # To run the server once the container is up, e.g.:
 #   orca-ide serve --pairing-address <tailscale-ip-or-hostname>
