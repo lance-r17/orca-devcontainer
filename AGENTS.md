@@ -4,7 +4,7 @@
 
 ### Issue tracker
 
-Issues are tracked as GitHub issues on `lance-r17/orca`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues are tracked as GitHub issues on `lance-r17/orca-devcontainer`, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Domain docs
 
