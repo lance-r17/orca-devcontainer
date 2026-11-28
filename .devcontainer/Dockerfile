@@ -23,6 +23,16 @@ RUN set -eux; \
     ln -sf /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; \
     rm -f "orca-server-linux-$arch.tar.gz" orca-server-sha256sums.txt
 
+# Install the GitHub CLI (gh) from the official apt repository.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        -o /usr/share/keyrings/githubcli-archive-keyring.gpg; \
+    chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gh; \
+    rm -rf /var/lib/apt/lists/*
+
 # Install the Pi coding agent CLI (https://pi.dev) for the `node` user.
 # Requires Node.js >= 22.19, which the base image provides. Installed in the
 # image instead of postCreateCommand so it runs once at build time. Note:
