@@ -576,8 +576,10 @@ screen_web() {
 			web_registered | awk -F'\t' '{printf "reg:%s\t%s (%s) port %s — %s\n", $1, $1, $3, $2, $5}'
 			web_list | awk -F'\t' '{printf "live:%s\tport %s (%s) — %s\n", $1, $1, $3, $6}'
 		} | awk '!seen[$0]++')
-		rows=$(echo "new:start — start a new managed service"$'\n'"$rows")
-		sel=$(echo "$rows" | gum filter --placeholder "pick a service") || return
+		rows=$(echo "new:✚ START A NEW MANAGED SERVICE — run a command as a daemon; auto-restarts after rebuild"$'\n'"$rows")
+		sel=$(echo "$rows" | gum filter \
+			--header "Web services — pick the ✚ row to start a new service; any other row to manage it" \
+			--placeholder "filter services...") || return
 		[ -n "$sel" ] || continue
 		kind=${sel%%:*}
 		key=${sel#*:}; key=${key%%$'\t'*}
