@@ -20,6 +20,14 @@ proj project categories [--json]    # name + description of each category
 proj project clone <category> <owner/repo|url>   # gh-authenticated for GitHub
 proj project move <category/name> <target|root>  # re-categorize; rewrites skill paths
 proj project fetch-all              # refresh all remotes (never hangs on auth prompts)
+proj web list [--json]              # discovered listening services (port/process/URLs)
+proj web url <port> [--local|--tailnet]   # one URL; tailnet = iPhone via Tailscale
+proj web qr <port> [--png <path>]   # ASCII QR of the tailnet URL, or PNG file for bots
+proj web registered [--json]        # managed services (name/port/status/command)
+proj web start <name> <port> -- <cmd>   # register + daemonize; auto-restarts on container start
+proj web stop|restart <name>        # lifecycle; restart re-runs the registered command
+proj web logs <name>                # print the service log
+proj web rm <name> --yes            # stop + drop the registration
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
 

@@ -273,6 +273,191 @@ proj_delete() {
 	esac
 }
 
+# -------------------------------------------------------------- web services ---
+# Issue #4, increment 1: passive discovery (no registry, no lifecycle yet).
+
+# web_ts_name → this node's tailnet DNS name (no trailing dot), falling back
+# to the 100.x address; empty when tailscaled is not running.
+web_ts_name() {
+	local name
+	name=$(timeout 5 tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null)
+	name=${name%.}
+	if [ -n "$name" ]; then
+		echo "$name"
+		return
+	fi
+	timeout 5 tailscale ip -4 2>/dev/null | head -1
+}
+
+# web_list → port <TAB> bind <TAB> process <TAB> pid <TAB> local_url <TAB> tailnet_url
+# Discovers listening TCP sockets; hides tailscaled/agy internals.
+web_list() {
+	local tsname hide_pids
+	tsname=$(web_ts_name)
+	# hide sockets owned by the tailscaled/agy daemons (their comm name shows
+	# up as thread names like "MainThread", so filter by pid, not name)
+	hide_pids=$( { pgrep -x tailscaled; pgrep -x agy; pgrep -f '[a]gy remote-control serve'; pgrep -f '[v]scode-server/bin'; } 2>/dev/null)
+	ss -tlnpH 2>/dev/null | while read -r _ _ _ local_addr _ procs; do
+		local bind port proc pid tailnet
+		bind=${local_addr%:*}
+		bind=${bind%\%*}
+		bind="${bind#[}"
+		bind="${bind%]}"
+		port=${local_addr##*:}
+		port=${port%%\%*}
+		[[ $port =~ ^[0-9]+$ ]] || continue
+		proc=$(echo "$procs" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+		pid=$(echo "$procs" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+		if [ -n "$pid" ] && echo "$hide_pids" | grep -qx "$pid"; then
+			continue
+		fi
+		[ -z "$proc" ] && proc="?"
+		tailnet="-"
+		[ -n "$tsname" ] && tailnet="http://$tsname:$port"
+		printf '%s\t%s\t%s\t%s\thttp://localhost:%s\t%s\n' \
+			"$port" "$bind" "$proc" "${pid:-0}" "$port" "$tailnet"
+	done | sort -n
+}
+
+# web_url <port> [local|tailnet] → print one URL (default: tailnet)
+web_url() {
+	local port="$1" kind="${2:-tailnet}" tsname
+	if [ "$kind" = "local" ]; then
+		echo "http://localhost:$port"
+		return 0
+	fi
+	tsname=$(web_ts_name)
+	if [ -z "$tsname" ]; then
+		echo "tailscaled is not running" >&2
+		return 1
+	fi
+	echo "http://$tsname:$port"
+}
+
+# web_qr <port> [png-path] — ASCII QR of the tailnet URL to stdout, or PNG file
+web_qr() {
+	local url
+	url=$(web_url "$1" tailnet) || return 1
+	if [ -n "${2:-}" ]; then
+		qrencode -o "$2" "$url" || return 1
+		echo "wrote $2 ($url)"
+	else
+		qrencode -t ANSIUTF8i "$url"
+	fi
+}
+
+# ---- web service registry (issue #5, increment 2: managed services) ----
+
+PROJ_WEB_REGISTRY="$PROJ_STATE/web.tsv"   # name <TAB> port <TAB> command
+PROJ_WEB_LOGS="$PROJ_STATE/web-logs"
+
+# web_port_pid <port> → pid of the process listening on that port, or empty
+web_port_pid() {
+	ss -tlnpH 2>/dev/null | awk -v port="$1" '$4 ~ (":" port "$") {print $6}' \
+		| sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1
+}
+
+# web_registered → name <TAB> port <TAB> status <TAB> pid <TAB> command
+web_registered() {
+	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
+	local name port cmd pid
+	while IFS=$'\t' read -r name port cmd; do
+		[ -n "$name" ] || continue
+		pid=$(web_port_pid "$port")
+		if [ -n "$pid" ]; then
+			printf '%s\t%s\trunning\t%s\t%s\n' "$name" "$port" "$pid" "$cmd"
+		else
+			printf '%s\t%s\tstopped\t0\t%s\n' "$name" "$port" "$cmd"
+		fi
+	done < "$PROJ_WEB_REGISTRY"
+}
+
+_web_registry_touch() { mkdir -p "$PROJ_STATE" && touch "$PROJ_WEB_REGISTRY"; }
+
+# web_start <name> <port> <command...> — register and launch as a daemon.
+web_start() {
+	local name="$1" port="$2" i
+	shift 2
+	[ $# -gt 0 ] || { echo "usage: web_start <name> <port> <command...>" >&2; return 2; }
+	_web_registry_touch
+	if awk -F'\t' -v n="$name" '$1==n{f=1}END{exit !f}' "$PROJ_WEB_REGISTRY"; then
+		echo "name already registered: $name" >&2
+		return 1
+	fi
+	if [ -n "$(web_port_pid "$port")" ]; then
+		echo "port $port is already in use" >&2
+		return 1
+	fi
+	mkdir -p "$PROJ_WEB_LOGS"
+	nohup bash -c "$*" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
+	for i in 1 2 3 4 5; do
+		sleep 1
+		[ -n "$(web_port_pid "$port")" ] && break
+	done
+	printf '%s\t%s\t%s\n' "$name" "$port" "$*" >> "$PROJ_WEB_REGISTRY"
+	if [ -z "$(web_port_pid "$port")" ]; then
+		echo "warning: $name started but nothing listens on $port yet; see $PROJ_WEB_LOGS/$name.log" >&2
+	fi
+}
+
+# web_stop <name> — stop the listener, keep the registration
+web_stop() {
+	local row port pid
+	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
+	port=$(echo "$row" | cut -f2)
+	pid=$(web_port_pid "$port")
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null
+}
+
+# web_restart <name> — stop (if running) and re-run the registered command
+web_restart() {
+	local row cmd
+	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
+	cmd=$(echo "$row" | cut -f3-)
+	web_stop "$1" >/dev/null 2>&1
+	sleep 1
+	mkdir -p "$PROJ_WEB_LOGS"
+	nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$1.log" 2>&1 &
+}
+
+# web_rm <name> — stop if running and drop the registration
+web_rm() {
+	_web_registry_touch
+	web_stop "$1" >/dev/null 2>&1
+	awk -F'\t' -v n="$1" '$1!=n' "$PROJ_WEB_REGISTRY" > "$PROJ_WEB_REGISTRY.tmp"
+	mv "$PROJ_WEB_REGISTRY.tmp" "$PROJ_WEB_REGISTRY"
+}
+
+# web_logs <name> — print the service log
+web_logs() {
+	local f="$PROJ_WEB_LOGS/$1.log"
+	[ -f "$f" ] || { echo "no log for: $1" >&2; return 1; }
+	cat "$f"
+}
+
+# web_autostart — replay the registry at container start (idempotent: skips
+# ports that are already served)
+web_autostart() {
+	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
+	local name port cmd
+	while IFS=$'\t' read -r name port cmd; do
+		[ -n "$name" ] || continue
+		if [ -z "$(web_port_pid "$port")" ]; then
+			mkdir -p "$PROJ_WEB_LOGS"
+			nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
+			echo "web autostart: $name (port $port)"
+		fi
+	done < "$PROJ_WEB_REGISTRY"
+}
+
+_web_registry_row() { # <name> → registry row, or fail
+	_web_registry_touch
+	local row
+	row=$(awk -F'\t' -v n="$1" '$1==n' "$PROJ_WEB_REGISTRY")
+	[ -n "$row" ] || return 1
+	echo "$row"
+}
+
 # ----------------------------------------------------------------- skills ---
 
 skill_source_add() { # <name> <git-url>
