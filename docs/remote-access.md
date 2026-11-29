@@ -32,6 +32,8 @@ the iPhone's Orca pairing continues through the desktop app's Orca Cloud relay.
 
 ## Daily use
 
+- Health check (auto-started, no real service needed):
+  `http://orca-devcontainer.<tailnet>.ts.net:16768` shows live tailnet status.
 - Start any service in the container, e.g. `python3 -m http.server 3000`.
 - On the iPhone (Tailscale app active, works on cellular and Wi-Fi):
   open `http://orca-devcontainer.<tailnet>.ts.net:3000`.
