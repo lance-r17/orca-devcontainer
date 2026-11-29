@@ -22,6 +22,7 @@ Projects:
   proj project list [--json]
   proj project categories [--json]
   proj project clone <category> <owner/repo|url>
+  proj project move <category/name> <target-category|root>
   proj project delete <category/name> --yes
   proj project fetch-all
 
@@ -68,6 +69,9 @@ cli_main() {
 		"project clone")
 			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj project clone <category> <owner/repo|url>" >&2; return 2; }
 			proj_clone "$1" "$2" ;;
+		"project move")
+			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj project move <category/name> <target-category|root>" >&2; return 2; }
+			proj_move "$1" "$2" ;;
 		"project delete")
 			[ -n "${1:-}" ] || { echo "usage: proj project delete <category/name> --yes" >&2; return 2; }
 			require_yes "$@" || return 1
@@ -164,6 +168,17 @@ spin_do() {
 	gum spin --spinner dot --title "$title" -- bash -c '"$@"' _ "$@"
 }
 
+# pick_category <header> [allow-root] → prints category name (or "root")
+pick_category() {
+	local header="$1" allow_root="${2:-}" line
+	{
+		proj_category_rows | while IFS=$'\t' read -r c d; do
+			printf '%s — %s\n' "$c" "$d"
+		done
+		[ "$allow_root" = "allow-root" ] && echo "root — top level (no category)"
+	} | gum choose --header "$header" | sed 's/ — .*//'
+}
+
 pick_project() { # → prints project path relative to $PROJ_ROOT (category/name)
 	proj_list | awk -F'\t' '{ if ($2=="root") print $1; else print $2"/"$1 }' \
 		| gum filter --placeholder "pick a project"
@@ -188,7 +203,7 @@ screen_projects() {
 	while true; do
 		local action
 		action=$(gum choose --header "Projects  ·  $PROJ_ROOT" \
-			"List" "Fetch all" "Clone" "Open shell" "Delete" "Back") || return
+			"List" "Fetch all" "Clone" "Move" "Open shell" "Delete" "Back") || return
 		case "$action" in
 			List)
 				proj_list | tsv_to_table "NAME,CATEGORY,BRANCH,CHANGES,SYNC,LAST,REMOTE"
@@ -200,10 +215,7 @@ screen_projects() {
 				;;
 			Clone)
 				local category repo mode
-				category=$(proj_category_rows | while IFS=$'\t' read -r c d; do
-					printf '%s — %s\n' "$c" "$d"
-				done | gum choose --header "Category (default: experiments)") || continue
-				category=${category%% — *}
+				category=$(pick_category "Category (default: experiments)") || continue
 				[ -n "$category" ] || continue
 				mode=$(gum choose --header "Clone from" \
 					"My repos" "Search GitHub" "Enter owner/repo or URL") || continue
@@ -239,6 +251,22 @@ screen_projects() {
 					gum style --foreground 2 "cloned: $category/$(basename "$repo" .git)"
 				else
 					gum style --foreground 1 "clone failed: $repo"
+				fi
+				;;
+			Move)
+				local rel target
+				rel=$(pick_project) || continue
+				[ -n "$rel" ] || continue
+				target=$(pick_category "Move $rel to..." allow-root) || continue
+				[ -n "$target" ] || continue
+				if ! gum confirm "Move $rel → $target/$(basename "$rel")?"; then
+					continue
+				fi
+				if proj_move "$rel" "$target"; then
+					gum style --foreground 2 "moved: $rel → $target/$(basename "$rel")"
+					gum style --faint "note: open terminals and Orca sessions still reference the old path"
+				else
+					gum style --foreground 1 "move failed: $rel"
 				fi
 				;;
 			"Open shell")

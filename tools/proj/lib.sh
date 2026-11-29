@@ -211,6 +211,40 @@ proj_clone() {
 	fi
 }
 
+# proj_move <category/name> <target-category|"root"> — move a project between
+# categories. Rewrites manifest rows for project-scope skills so doctor and
+# upgrade keep working. Refuses path escapes and existing targets.
+proj_move() {
+	local rel="$1" target="$2" src dest name tmp
+	src=$(realpath -m "$PROJ_ROOT/$rel")
+	case "$src" in
+		"$PROJ_ROOT"/*) ;;
+		*) echo "refusing to move outside $PROJ_ROOT: $rel" >&2; return 1 ;;
+	esac
+	[ -d "$src" ] || { echo "no such project: $rel" >&2; return 1; }
+	name=$(basename "$src")
+	if [ "$target" = "root" ]; then
+		dest="$PROJ_ROOT/$name"
+	else
+		dest="$PROJ_ROOT/$target/$name"
+	fi
+	if [ "$src" = "$dest" ]; then
+		echo "already in $target" >&2
+		return 1
+	fi
+	if [ -e "$dest" ]; then
+		echo "target exists: $dest" >&2
+		return 1
+	fi
+	mkdir -p "$(dirname "$dest")"
+	mv "$src" "$dest"
+	# rewrite project-scope manifest rows pointing into the old path
+	tmp="$PROJ_MANIFEST.tmp"
+	awk -F'\t' -v old="$src/" -v new="$dest/" 'BEGIN{OFS="\t"}
+		{ if (index($4, old) == 1) $4 = new substr($4, length(old)+1); print }' \
+		"$PROJ_MANIFEST" > "$tmp" && mv "$tmp" "$PROJ_MANIFEST"
+}
+
 # proj_delete <name> — refuses anything outside $PROJ_ROOT
 proj_delete() {
 	local dest
@@ -337,8 +371,9 @@ skill_install_dir() {
 			return 1
 	fi
 	# warn when this name is already installed from a different source
+	# (manifest identity is name+scope: the same skill may exist per scope)
 	local existing_src
-	existing_src=$(awk -F'\t' -v s="$skill" '$1==s{print $2}' "$PROJ_MANIFEST")
+	existing_src=$(awk -F'\t' -v s="$skill" -v sc="$scope" '$1==s && $3==sc{print $2}' "$PROJ_MANIFEST")
 	if [ -n "$existing_src" ] && [ "$existing_src" != "$src" ]; then
 		echo "warning: '$skill' is installed from '$existing_src'; overwriting with '$src' version" >&2
 	fi
@@ -356,8 +391,8 @@ skill_install_dir() {
 	sroot=$(_source_repo_dir "$src")
 	rel=$(realpath --relative-to="$sroot" "$sdir")
 	sha=$(git -C "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
-	# upsert manifest row
-	grep -v -F "$skill	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
+	# upsert manifest row (identity = name+scope)
+	awk -F'\t' -v s="$skill" -v sc="$scope" '!($1==s && $3==sc)' "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp"
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
 	printf '%s\t%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" "$sha" >> "$PROJ_MANIFEST"
 }
@@ -373,15 +408,19 @@ skill_install() {
 	skill_install_dir "$1" "$sdir" "${3:-user}" "${4:-}"
 }
 
-skill_remove() { # <skill>
-	local dest
-	dest=$(awk -F'\t' -v s="$1" '$1==s{print $4}' "$PROJ_MANIFEST")
-	if [ -z "$dest" ]; then
-		echo "not installed: $1" >&2
+skill_remove() { # <skill> [scope] — removes matching installs and rows
+	local rows found=0 s src scope dest sha
+	rows=$(awk -F'\t' -v s="$1" -v sc="${2:-}" '$1==s && (sc=="" || $3==sc)' "$PROJ_MANIFEST")
+	if [ -z "$rows" ]; then
+		echo "not installed: $1${2:+ (scope $2)}" >&2
 		return 1
 	fi
-	rm -rf "$dest"
-	grep -v -F "$1	" "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp" || true
+	while IFS=$'\t' read -r s src scope dest sha; do
+		[ -n "$s" ] || continue
+		[ -n "$dest" ] && rm -rf "$dest"
+		found=1
+	done <<< "$rows"
+	awk -F'\t' -v s="$1" -v sc="${2:-}" '!($1==s && (sc=="" || $3==sc))' "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp"
 	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
 }
 

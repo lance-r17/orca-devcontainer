@@ -18,6 +18,7 @@ Projects live in `/workspaces/projects/<category>/<name>`. Categories:
 proj project list [--json]          # name, category, branch, changes, sync, last, remote
 proj project categories [--json]    # name + description of each category
 proj project clone <category> <owner/repo|url>   # gh-authenticated for GitHub
+proj project move <category/name> <target|root>  # re-categorize; rewrites skill paths
 proj project fetch-all              # refresh all remotes (never hangs on auth prompts)
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
