@@ -348,8 +348,8 @@ web_qr() {
 
 # ---- web service registry (issue #5, increment 2: managed services) ----
 
-PROJ_WEB_REGISTRY="$PROJ_CONFIG/web.tsv"   # name <TAB> port <TAB> command
-PROJ_WEB_LOGS="$PROJ_CONFIG/web-logs"
+PROJ_WEB_REGISTRY="$PROJ_STATE/web.tsv"   # name <TAB> port <TAB> command
+PROJ_WEB_LOGS="$PROJ_STATE/web-logs"
 
 # web_port_pid <port> → pid of the process listening on that port, or empty
 web_port_pid() {
@@ -367,12 +367,12 @@ web_registered() {
 		if [ -n "$pid" ]; then
 			printf '%s\t%s\trunning\t%s\t%s\n' "$name" "$port" "$pid" "$cmd"
 		else
-			printf '%s\t%s\tstopped\t0\t%s\n' "$name" "$port" "0" "$cmd"
+			printf '%s\t%s\tstopped\t0\t%s\n' "$name" "$port" "$cmd"
 		fi
 	done < "$PROJ_WEB_REGISTRY"
 }
 
-_web_registry_touch() { mkdir -p "$PROJ_CONFIG" && touch "$PROJ_WEB_REGISTRY"; }
+_web_registry_touch() { mkdir -p "$PROJ_STATE" && touch "$PROJ_WEB_REGISTRY"; }
 
 # web_start <name> <port> <command...> — register and launch as a daemon.
 web_start() {
