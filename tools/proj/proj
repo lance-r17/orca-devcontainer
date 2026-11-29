@@ -43,6 +43,11 @@ Orca server:
   proj server pair-url [address]
   proj server restart --yes
 
+Web services (discovered listeners; issue #4):
+  proj web list [--json]
+  proj web url <port> [--local|--tailnet]   default: --tailnet
+  proj web qr <port> [--png <path>]         ASCII QR of the tailnet URL
+
 Misc:
   proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
   proj self update          pull the devcontainer repo and refresh the skill
@@ -137,6 +142,19 @@ cli_main() {
 			# manifest (source=self) with staleness detection and upgrade
 			skill_install self proj-cli user \
 				&& echo "installed: $HOME/.agents/skills/proj-cli" ;;
+		"web list")
+			if [ "${1:-}" = "--json" ]; then web_list | tsv_to_json port bind process pid local_url tailnet_url
+			else web_list; fi ;;
+		"web url")
+			[ -n "${1:-}" ] || { echo "usage: proj web url <port> [--local|--tailnet]" >&2; return 2; }
+			kind="tailnet"
+			[ "${2:-}" = "--local" ] && kind="local"
+			[ "${2:-}" = "--tailnet" ] && kind="tailnet"
+			web_url "$1" "$kind" ;;
+		"web qr")
+			[ -n "${1:-}" ] || { echo "usage: proj web qr <port> [--png <path>]" >&2; return 2; }
+			if [ "${2:-}" = "--png" ]; then web_qr "$1" "${3:-qr-$1.png}"
+			else web_qr "$1"; fi ;;
 		*)
 			cli_usage
 			return 2 ;;
@@ -517,6 +535,48 @@ screen_issues() {
 	done
 }
 
+# --------------------------------------------------------------------- web ---
+
+screen_web() {
+	while true; do
+		local rows row port action url
+		rows=$(web_list | awk -F'\t' '{printf "%s  %s  %s\n", $1, $3, $6}')
+		if [ -z "$rows" ]; then
+			gum style --faint "no discovered listeners (tailscaled/agy internals hidden)"
+			return
+		fi
+		row=$(echo "$rows" | gum filter --placeholder "pick a service (port  process  tailnet-url)") || return
+		[ -n "$row" ] || continue
+		port=${row%% *}
+		action=$(gum choose --header "port $port" \
+			"Copy local URL" "Copy tailnet URL" "Show QR (tailnet)" "Back") || continue
+		case "$action" in
+			"Copy local URL")
+				if osc52_copy "http://localhost:$port"; then
+					gum style --foreground 2 "copied: http://localhost:$port"
+				else
+					gum style --foreground 1 "copy failed (no writable TTY)"
+				fi ;;
+			"Copy tailnet URL")
+				url=$(web_url "$port" tailnet) || { gum style --foreground 1 "$url"; continue; }
+				if osc52_copy "$url"; then
+					gum style --foreground 2 "copied: $url"
+				else
+					gum style --foreground 1 "copy failed (no writable TTY)"
+				fi ;;
+			"Show QR (tailnet)")
+				if url=$(web_url "$port" tailnet); then
+					gum style --foreground 4 "$url"
+					web_qr "$port"
+				else
+					gum style --foreground 1 "$url"
+				fi
+				gum input --placeholder "press enter to continue" >/dev/null ;;
+			Back | "") return ;;
+		esac
+	done
+}
+
 # ------------------------------------------------------------------ server ---
 
 screen_server() {
@@ -584,11 +644,12 @@ status_banner() {
 while true; do
 	status_banner
 	choice=$(gum choose --header "proj — devcontainer manager" \
-		"Projects" "Skills" "Issues" "Orca server" "Self update" "Quit") || break
+		"Projects" "Skills" "Issues" "Web services" "Orca server" "Self update" "Quit") || break
 	case "$choice" in
 		Projects) screen_projects ;;
 		Skills) screen_skills ;;
 		Issues) screen_issues ;;
+		"Web services") screen_web ;;
 		"Orca server") screen_server ;;
 		"Self update") cli_main self update ;;
 		Quit | "") break ;;

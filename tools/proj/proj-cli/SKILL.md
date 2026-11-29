@@ -20,6 +20,9 @@ proj project categories [--json]    # name + description of each category
 proj project clone <category> <owner/repo|url>   # gh-authenticated for GitHub
 proj project move <category/name> <target|root>  # re-categorize; rewrites skill paths
 proj project fetch-all              # refresh all remotes (never hangs on auth prompts)
+proj web list [--json]              # discovered listening services (port/process/URLs)
+proj web url <port> [--local|--tailnet]   # one URL; tailnet = iPhone via Tailscale
+proj web qr <port> [--png <path>]   # ASCII QR of the tailnet URL, or PNG file for bots
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
 

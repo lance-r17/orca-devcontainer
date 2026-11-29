@@ -35,7 +35,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     echo "deb [signed-by=/etc/apt/keyrings/charm.gpg] https://repo.charm.sh/apt/ * *" \
         > /etc/apt/sources.list.d/charm.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends gh tmux gum glow fzf; \
+    apt-get install -y --no-install-recommends gh tmux gum glow fzf qrencode; \
     rm -rf /var/lib/apt/lists/*
 
 # Tailscale: mesh VPN client for reaching devcontainer services from remote

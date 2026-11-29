@@ -273,6 +273,79 @@ proj_delete() {
 	esac
 }
 
+# -------------------------------------------------------------- web services ---
+# Issue #4, increment 1: passive discovery (no registry, no lifecycle yet).
+
+# web_ts_name → this node's tailnet DNS name (no trailing dot), falling back
+# to the 100.x address; empty when tailscaled is not running.
+web_ts_name() {
+	local name
+	name=$(timeout 5 tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' 2>/dev/null)
+	name=${name%.}
+	if [ -n "$name" ]; then
+		echo "$name"
+		return
+	fi
+	timeout 5 tailscale ip -4 2>/dev/null | head -1
+}
+
+# web_list → port <TAB> bind <TAB> process <TAB> pid <TAB> local_url <TAB> tailnet_url
+# Discovers listening TCP sockets; hides tailscaled/agy internals.
+web_list() {
+	local tsname hide_pids
+	tsname=$(web_ts_name)
+	# hide sockets owned by the tailscaled/agy daemons (their comm name shows
+	# up as thread names like "MainThread", so filter by pid, not name)
+	hide_pids=$( { pgrep -x tailscaled; pgrep -x agy; pgrep -f '[a]gy remote-control serve'; pgrep -f '[v]scode-server/bin'; } 2>/dev/null)
+	ss -tlnpH 2>/dev/null | while read -r _ _ _ local_addr _ procs; do
+		local bind port proc pid tailnet
+		bind=${local_addr%:*}
+		bind=${bind%\%*}
+		bind="${bind#[}"
+		bind="${bind%]}"
+		port=${local_addr##*:}
+		port=${port%%\%*}
+		[[ $port =~ ^[0-9]+$ ]] || continue
+		proc=$(echo "$procs" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p')
+		pid=$(echo "$procs" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+		if [ -n "$pid" ] && echo "$hide_pids" | grep -qx "$pid"; then
+			continue
+		fi
+		[ -z "$proc" ] && proc="?"
+		tailnet="-"
+		[ -n "$tsname" ] && tailnet="http://$tsname:$port"
+		printf '%s\t%s\t%s\t%s\thttp://localhost:%s\t%s\n' \
+			"$port" "$bind" "$proc" "${pid:-0}" "$port" "$tailnet"
+	done | sort -n
+}
+
+# web_url <port> [local|tailnet] → print one URL (default: tailnet)
+web_url() {
+	local port="$1" kind="${2:-tailnet}" tsname
+	if [ "$kind" = "local" ]; then
+		echo "http://localhost:$port"
+		return 0
+	fi
+	tsname=$(web_ts_name)
+	if [ -z "$tsname" ]; then
+		echo "tailscaled is not running" >&2
+		return 1
+	fi
+	echo "http://$tsname:$port"
+}
+
+# web_qr <port> [png-path] — ASCII QR of the tailnet URL to stdout, or PNG file
+web_qr() {
+	local url
+	url=$(web_url "$1" tailnet) || return 1
+	if [ -n "${2:-}" ]; then
+		qrencode -o "$2" "$url" || return 1
+		echo "wrote $2 ($url)"
+	else
+		qrencode -t ANSIUTF8 "$url"
+	fi
+}
+
 # ----------------------------------------------------------------- skills ---
 
 skill_source_add() { # <name> <git-url>
