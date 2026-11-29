@@ -63,8 +63,8 @@ cli_main() {
 			if [ "${1:-}" = "--json" ]; then proj_list | tsv_to_json name category branch changes sync last remote
 			else proj_list; fi ;;
 		"project categories")
-			if [ "${1:-}" = "--json" ]; then proj_categories | awk '{print $0"\t"}' | tsv_to_json name
-			else proj_categories; fi ;;
+			if [ "${1:-}" = "--json" ]; then proj_category_rows | tsv_to_json name description
+			else proj_category_rows; fi ;;
 		"project clone")
 			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj project clone <category> <owner/repo|url>" >&2; return 2; }
 			proj_clone "$1" "$2" ;;
@@ -200,7 +200,10 @@ screen_projects() {
 				;;
 			Clone)
 				local category repo mode
-				category=$(proj_categories | gum choose --header "Category (default: experiments)") || continue
+				category=$(proj_category_rows | while IFS=$'\t' read -r c d; do
+					printf '%s — %s\n' "$c" "$d"
+				done | gum choose --header "Category (default: experiments)") || continue
+				category=${category%% — *}
 				[ -n "$category" ] || continue
 				mode=$(gum choose --header "Clone from" \
 					"My repos" "Search GitHub" "Enter owner/repo or URL") || continue

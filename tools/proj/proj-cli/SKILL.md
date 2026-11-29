@@ -16,7 +16,7 @@ Projects live in `/workspaces/projects/<category>/<name>`. Categories:
 
 ```bash
 proj project list [--json]          # name, category, branch, changes, sync, last, remote
-proj project categories [--json]
+proj project categories [--json]    # name + description of each category
 proj project clone <category> <owner/repo|url>   # gh-authenticated for GitHub
 proj project fetch-all              # refresh all remotes (never hangs on auth prompts)
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
@@ -56,9 +56,10 @@ proj server restart --yes              # disconnects clients briefly
 - Parse output with `--json` on read commands; write commands print human lines.
 - Never run `project delete`, `skill remove`, or `server restart` unless the user
   explicitly asked for that operation in this conversation.
-- `project clone` picks the category by intent: `experiments` for spikes and
-  throwaways, `learning` for tutorials/reference clones, `oss` for upstreams you
-  contribute to, `work`/`personal`/`tools` otherwise. Ask the user when unclear.
+- `project clone` picks the category by intent (see `proj project categories` for
+  each one's description): `experiments` for spikes and throwaways, `learning` for
+  tutorials/reference clones, `oss` for upstreams you contribute to,
+  `work`/`personal`/`tools` otherwise. Ask the user when unclear.
 - Do not run `skill upgrade` in the middle of a task that depends on a skill's
   current wording; report that skills are outdated instead.
 - Errors exit non-zero with a message on stderr; stop and report rather than retrying

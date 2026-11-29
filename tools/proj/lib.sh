@@ -67,6 +67,23 @@ proj_categories() {
 	done | sort
 }
 
+# proj_category_rows → category <TAB> description (experiments first)
+# Descriptions for the canonical categories; extra folders get "(custom)".
+proj_category_rows() {
+	local -A descs=(
+		[experiments]="spikes, prototypes, throwaway code"
+		[learning]="tutorials, courses, katas, reference clones"
+		[oss]="open-source projects you contribute to"
+		[personal]="your own serious side projects"
+		[tools]="personal tooling, scripts, dotfiles"
+		[work]="professional or client repositories"
+	)
+	local c
+	proj_categories | while read -r c; do
+		printf '%s\t%s\n' "$c" "${descs[$c]:-(custom category)}"
+	done
+}
+
 _proj_emit_repo() { # <dir> <category> — epoch-prefixed row for sorting
 	local d="$1" cat="$2" name branch dirty url sync last_ts last_rel a b
 	name=$(basename "$d")
