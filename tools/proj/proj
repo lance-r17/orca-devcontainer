@@ -43,6 +43,19 @@ Orca server:
   proj server pair-url [address]
   proj server restart --yes
 
+Web services (discovered listeners; issue #4):
+  proj web list [--json]
+  proj web url <port> [--local|--tailnet]   default: --tailnet
+  proj web qr <port> [--png <path>]         ASCII QR of the tailnet URL
+
+Web services (registered daemons; issue #5):
+  proj web registered [--json]
+  proj web start <name> <port> -- <command...>
+  proj web stop|restart <name>
+  proj web logs <name>
+  proj web rm <name> --yes
+  proj web autostart                        replay registered services (postStart)
+
 Misc:
   proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
   proj self update          pull the devcontainer repo and refresh the skill
@@ -137,6 +150,43 @@ cli_main() {
 			# manifest (source=self) with staleness detection and upgrade
 			skill_install self proj-cli user \
 				&& echo "installed: $HOME/.agents/skills/proj-cli" ;;
+		"web list")
+			if [ "${1:-}" = "--json" ]; then web_list | tsv_to_json port bind process pid local_url tailnet_url
+			else web_list; fi ;;
+		"web url")
+			[ -n "${1:-}" ] || { echo "usage: proj web url <port> [--local|--tailnet]" >&2; return 2; }
+			kind="tailnet"
+			[ "${2:-}" = "--local" ] && kind="local"
+			[ "${2:-}" = "--tailnet" ] && kind="tailnet"
+			web_url "$1" "$kind" ;;
+		"web qr")
+			[ -n "${1:-}" ] || { echo "usage: proj web qr <port> [--png <path>]" >&2; return 2; }
+			if [ "${2:-}" = "--png" ]; then web_qr "$1" "${3:-qr-$1.png}"
+			else web_qr "$1"; fi ;;
+		"web registered")
+			if [ "${1:-}" = "--json" ]; then web_registered | tsv_to_json name port status pid command
+			else web_registered; fi ;;
+		"web start")
+			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj web start <name> <port> -- <command...>" >&2; return 2; }
+			name="$1"; port="$2"; shift 2
+			[ "${1:-}" = "--" ] && shift
+			web_start "$name" "$port" "$@" ;;
+		"web stop")
+			[ -n "${1:-}" ] || { echo "usage: proj web stop <name>" >&2; return 2; }
+			web_stop "$1" ;;
+		"web restart")
+			[ -n "${1:-}" ] || { echo "usage: proj web restart <name>" >&2; return 2; }
+			web_restart "$1" ;;
+		"web rm")
+			[ -n "${1:-}" ] || { echo "usage: proj web rm <name> --yes" >&2; return 2; }
+			name="$1"; shift
+			require_yes "$@" || return 1
+			web_rm "$name" ;;
+		"web logs")
+			[ -n "${1:-}" ] || { echo "usage: proj web logs <name>" >&2; return 2; }
+			web_logs "$1" ;;
+		"web autostart")
+			web_autostart ;;
 		*)
 			cli_usage
 			return 2 ;;
@@ -517,6 +567,122 @@ screen_issues() {
 	done
 }
 
+# --------------------------------------------------------------------- web ---
+
+screen_web() {
+	local green=$'\033[32m' bright=$'\033[1;92m' red=$'\033[1;91m' dim=$'\033[2m' reset=$'\033[0m'
+	while true; do
+		local tsname tsip up=0 down=0
+		local name port status pid cmd bind proc local_url tailnet
+		tsname=$(web_ts_name)
+		tsip=$(timeout 5 tailscale ip -4 2>/dev/null | head -1)
+		# fzf line format: kind <TAB> display <TAB> name <TAB> port
+		# (--with-nth shows only the display column; parse uses fields 1/3/4)
+		local rows regports
+		regports=$(web_registered | cut -f2)
+		rows=$( {
+			web_registered | while IFS=$'\t' read -r name port status pid cmd; do
+				[ -n "$name" ] || continue
+				local tag
+				if [ "$status" = "running" ]; then tag="${bright}[ UP ]${reset}"; else tag="${red}[DOWN]${reset}"; fi
+				printf 'reg\t%-16s %-8s %-7s %s\t%s\t%s\n' "$name" "$tag" "$port" "http://$tsname:$port" "$name" "$port"
+			done
+			web_list | while IFS=$'\t' read -r port bind proc pid local_url tailnet; do
+				[ -n "$port" ] || continue
+				echo "$regports" | grep -qx "$port" && continue   # shown as registered
+				local label="$proc"
+				case "$port" in
+					6768) label="orca-server" ;;
+					16768) label="healthcheck" ;;
+				esac
+				printf 'live\t%-16s %-8s %-7s %s\t%s\t%s\n' "$label" "${green}[ UP ]${reset}" "$port" "$tailnet" "$label" "$port"
+			done
+		} )
+		local out key sel kind
+		out=$(echo "$rows" | fzf --delimiter=$'\t' --with-nth=2 --ansi \
+			--expect=tab \
+			--color='fg:green,hl:10,prompt:10,pointer:10,header:8,border:green' \
+			--border --prompt="[web@${tsname%%.*}]# " \
+			--header="┌─[ WEB://SERVICES ]─[ node: ${tsname%%.*} ]─[ tailnet ${tsip:-offline} ]
+  ✚ [TAB] spawn new service · daemonize a command, auto-respawns after rebuild
+  [↑↓] navigate · [type] filter · [enter] manage · [esc] quit" \
+			--layout=reverse --info=inline) || return
+		key=$(echo "$out" | sed -n '1p')
+		sel=$(echo "$out" | sed -n '2p')
+		if [ "$key" = "tab" ]; then
+			_web_start_flow
+			continue
+		fi
+		[ -n "$sel" ] || continue
+		kind=$(echo "$sel" | cut -f1)
+		name=$(echo "$sel" | cut -f3)
+		port=$(echo "$sel" | cut -f4)
+		_web_manage "$kind" "$name" "$port"
+	done
+}
+
+_web_start_flow() {
+	local name port cmd
+	name=$(gum input --placeholder "name") || return
+	[ -n "$name" ] || return
+	port=$(gum input --placeholder "port") || return
+	[ -n "$port" ] || return
+	cmd=$(gum input --placeholder "command (e.g. python3 -m http.server $port --directory /tmp)") || return
+	[ -n "$cmd" ] || return
+	if web_start "$name" "$port" "$cmd"; then
+		gum style --foreground 2 "started: $name on port $port"
+	else
+		gum style --foreground 1 "start failed: $name (name taken or port busy)"
+	fi
+}
+
+_web_manage() { # <kind> <name|proc> <port>
+	local kind="$1" name="$2" port="$3" action url
+	while true; do
+		if [ "$kind" = "reg" ]; then
+			action=$(gum choose --header "$name (port $port)" \
+				"Copy local URL" "Copy tailnet URL" "Show QR (tailnet)" \
+				"Restart" "Stop" "Start" "Logs" "Unregister" "Back") || return
+		else
+			action=$(gum choose --header "$name (port $port)" \
+				"Copy local URL" "Copy tailnet URL" "Show QR (tailnet)" "Back") || return
+		fi
+		case "$action" in
+			"Copy local URL")
+				if osc52_copy "http://localhost:$port"; then
+					gum style --foreground 2 "copied: http://localhost:$port"
+				else
+					gum style --foreground 1 "copy failed (no writable TTY)"
+				fi ;;
+			"Copy tailnet URL")
+				url=$(web_url "$port" tailnet) || { gum style --foreground 1 "$url"; continue; }
+				if osc52_copy "$url"; then
+					gum style --foreground 2 "copied: $url"
+				else
+					gum style --foreground 1 "copy failed (no writable TTY)"
+				fi ;;
+			"Show QR (tailnet)")
+				if url=$(web_url "$port" tailnet); then
+					{ web_qr "$port"; echo; echo "$url"; echo "scan to open on any tailnet device"; } \
+						| gum style --border normal --border-foreground 2 --padding "0 2"
+				else
+					gum style --foreground 1 "$url"
+				fi
+				gum input --placeholder "press enter to continue" >/dev/null ;;
+			Restart) spin_do "restarting $name..." web_restart "$name" ;;
+			Stop) web_stop "$name" && gum style --foreground 2 "stopped: $name" ;;
+			Start) spin_do "starting $name..." web_restart "$name" ;;
+			Logs) web_logs "$name" | gum pager ;;
+			Unregister)
+				if gum confirm "unregister $name (stops it first)?"; then
+					web_rm "$name" && gum style --foreground 2 "removed: $name"
+					return
+				fi ;;
+			Back | "") return ;;
+		esac
+	done
+}
+
 # ------------------------------------------------------------------ server ---
 
 screen_server() {
@@ -584,11 +750,12 @@ status_banner() {
 while true; do
 	status_banner
 	choice=$(gum choose --header "proj — devcontainer manager" \
-		"Projects" "Skills" "Issues" "Orca server" "Self update" "Quit") || break
+		"Projects" "Skills" "Issues" "Web services" "Orca server" "Self update" "Quit") || break
 	case "$choice" in
 		Projects) screen_projects ;;
 		Skills) screen_skills ;;
 		Issues) screen_issues ;;
+		"Web services") screen_web ;;
 		"Orca server") screen_server ;;
 		"Self update") cli_main self update ;;
 		Quit | "") break ;;
