@@ -580,7 +580,7 @@ screen_web() {
 		sel=$(echo "$rows" | gum filter --placeholder "pick a service") || return
 		[ -n "$sel" ] || continue
 		kind=${sel%%:*}
-		key=${sel#*:}; key=${key%%\t*}
+		key=${sel#*:}; key=${key%%$'\t'*}
 		if [ "$kind" = "new" ]; then
 			name=$(gum input --placeholder "name") || continue
 			[ -n "$name" ] || continue
