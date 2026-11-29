@@ -56,11 +56,12 @@ EOF
 # proj_categories → category subfolder names (experiments first = safe default).
 # A category is any directory directly under $PROJ_ROOT that is not itself a
 # git repo; repos cloned at the top level count as category "root".
-proj_categories() {
+	proj_categories() {
 	local d
 	echo "experiments"
 	for d in "$PROJ_ROOT"/*/; do
 		[ -d "$d" ] || continue
+		[ -L "${d%/}" ] && continue   # compat symlinks from proj_move
 		[ -d "$d/.git" ] && continue
 		[ "$(basename "$d")" = "experiments" ] && continue
 		basename "$d"
@@ -114,11 +115,13 @@ proj_list() {
 	local d sub
 	{
 		for d in "$PROJ_ROOT"/*/; do
+			[ -L "${d%/}" ] && continue   # compat symlink from proj_move
 			[ -d "$d" ] || continue
 			if [ -d "$d/.git" ]; then
 				_proj_emit_repo "${d%/}" "root"
 			else
 				for sub in "$d"*/; do
+					[ -L "${sub%/}" ] && continue
 					[ -d "$sub/.git" ] || continue
 					_proj_emit_repo "${sub%/}" "$(basename "${d%/}")"
 				done
@@ -133,6 +136,7 @@ proj_list() {
 proj_fetch_all() {
 	local d
 	for d in "$PROJ_ROOT"/*/ "$PROJ_ROOT"/*/*/; do
+		[ -L "${d%/}" ] && continue
 		[ -d "$d/.git" ] || continue
 		if GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$d" fetch --all --quiet 2>/dev/null; then
 			echo "fetched: $(basename "${d%/}")"
@@ -222,6 +226,10 @@ proj_move() {
 		*) echo "refusing to move outside $PROJ_ROOT: $rel" >&2; return 1 ;;
 	esac
 	[ -d "$src" ] || { echo "no such project: $rel" >&2; return 1; }
+	if [ -L "$PROJ_ROOT/$rel" ]; then
+		echo "$rel is a compat symlink; move its target instead: $(readlink "$PROJ_ROOT/$rel")" >&2
+		return 1
+	fi
 	name=$(basename "$src")
 	if [ "$target" = "root" ]; then
 		dest="$PROJ_ROOT/$name"
@@ -238,6 +246,10 @@ proj_move() {
 	fi
 	mkdir -p "$(dirname "$dest")"
 	mv "$src" "$dest"
+	# compat symlink at the old path keeps open terminals, Orca sessions and
+	# IDE windows working; listings skip it (see the -L guards) and doctor
+	# reports it for later cleanup
+	ln -s "$dest" "$src"
 	# rewrite project-scope manifest rows pointing into the old path
 	tmp="$PROJ_MANIFEST.tmp"
 	awk -F'\t' -v old="$src/" -v new="$dest/" 'BEGIN{OFS="\t"}
@@ -245,9 +257,15 @@ proj_move() {
 		"$PROJ_MANIFEST" > "$tmp" && mv "$tmp" "$PROJ_MANIFEST"
 }
 
-# proj_delete <name> — refuses anything outside $PROJ_ROOT
+# proj_delete <name> — refuses anything outside $PROJ_ROOT.
+# A symlink (compat link left by proj_move) is removed as a link: the real
+# repo at its target is never touched.
 proj_delete() {
 	local dest
+	if [ -L "$PROJ_ROOT/$1" ]; then
+		rm -f "$PROJ_ROOT/$1"
+		return 0
+	fi
 	dest=$(realpath -m "$PROJ_ROOT/$1")
 	case "$dest" in
 		"$PROJ_ROOT"/*) rm -rf "$dest" ;;
@@ -489,6 +507,7 @@ skill_upgrade() {
 _orca_repo_path() {
 	local d url
 	for d in "$PROJ_ROOT"/*/*/ "$PROJ_ROOT"/*/; do
+		[ -L "${d%/}" ] && continue
 		[ -d "$d/.git" ] || continue
 		url=$(git -C "${d%/}" remote get-url origin 2>/dev/null) || continue
 		case "$url" in
@@ -564,6 +583,13 @@ skill_doctor() {
 			detail="origin unknown; cannot check for updates"
 		fi
 		printf 'untracked\t%s\t%s\n' "$base" "$detail"
+	done
+	# compat symlinks left by proj_move (old project paths)
+	for d in "$PROJ_ROOT"/*/ "$PROJ_ROOT"/*/*/; do
+		if [ -L "${d%/}" ]; then
+			printf 'compat-link\t%s\t→ %s (delete via project delete when nothing references it)\n' \
+				"${d#"$PROJ_ROOT"/}" "$(readlink "${d%/}")"
+		fi
 	done
 	return 0
 }

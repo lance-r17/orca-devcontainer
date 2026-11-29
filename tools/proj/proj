@@ -264,7 +264,7 @@ screen_projects() {
 				fi
 				if proj_move "$rel" "$target"; then
 					gum style --foreground 2 "moved: $rel → $target/$(basename "$rel")"
-					gum style --faint "note: open terminals and Orca sessions still reference the old path"
+					gum style --faint "a compat symlink keeps the old path working; doctor lists it for cleanup"
 				else
 					gum style --foreground 1 "move failed: $rel"
 				fi
