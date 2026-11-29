@@ -346,6 +346,118 @@ web_qr() {
 	fi
 }
 
+# ---- web service registry (issue #5, increment 2: managed services) ----
+
+PROJ_WEB_REGISTRY="$PROJ_CONFIG/web.tsv"   # name <TAB> port <TAB> command
+PROJ_WEB_LOGS="$PROJ_CONFIG/web-logs"
+
+# web_port_pid <port> → pid of the process listening on that port, or empty
+web_port_pid() {
+	ss -tlnpH 2>/dev/null | awk -v port="$1" '$4 ~ (":" port "$") {print $6}' \
+		| sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1
+}
+
+# web_registered → name <TAB> port <TAB> status <TAB> pid <TAB> command
+web_registered() {
+	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
+	local name port cmd pid
+	while IFS=$'\t' read -r name port cmd; do
+		[ -n "$name" ] || continue
+		pid=$(web_port_pid "$port")
+		if [ -n "$pid" ]; then
+			printf '%s\t%s\trunning\t%s\t%s\n' "$name" "$port" "$pid" "$cmd"
+		else
+			printf '%s\t%s\tstopped\t0\t%s\n' "$name" "$port" "0" "$cmd"
+		fi
+	done < "$PROJ_WEB_REGISTRY"
+}
+
+_web_registry_touch() { mkdir -p "$PROJ_CONFIG" && touch "$PROJ_WEB_REGISTRY"; }
+
+# web_start <name> <port> <command...> — register and launch as a daemon.
+web_start() {
+	local name="$1" port="$2" i
+	shift 2
+	[ $# -gt 0 ] || { echo "usage: web_start <name> <port> <command...>" >&2; return 2; }
+	_web_registry_touch
+	if awk -F'\t' -v n="$name" '$1==n{f=1}END{exit !f}' "$PROJ_WEB_REGISTRY"; then
+		echo "name already registered: $name" >&2
+		return 1
+	fi
+	if [ -n "$(web_port_pid "$port")" ]; then
+		echo "port $port is already in use" >&2
+		return 1
+	fi
+	mkdir -p "$PROJ_WEB_LOGS"
+	nohup bash -c "$*" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
+	for i in 1 2 3 4 5; do
+		sleep 1
+		[ -n "$(web_port_pid "$port")" ] && break
+	done
+	printf '%s\t%s\t%s\n' "$name" "$port" "$*" >> "$PROJ_WEB_REGISTRY"
+	if [ -z "$(web_port_pid "$port")" ]; then
+		echo "warning: $name started but nothing listens on $port yet; see $PROJ_WEB_LOGS/$name.log" >&2
+	fi
+}
+
+# web_stop <name> — stop the listener, keep the registration
+web_stop() {
+	local row port pid
+	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
+	port=$(echo "$row" | cut -f2)
+	pid=$(web_port_pid "$port")
+	[ -n "$pid" ] && kill "$pid" 2>/dev/null
+}
+
+# web_restart <name> — stop (if running) and re-run the registered command
+web_restart() {
+	local row cmd
+	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
+	cmd=$(echo "$row" | cut -f3-)
+	web_stop "$1" >/dev/null 2>&1
+	sleep 1
+	mkdir -p "$PROJ_WEB_LOGS"
+	nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$1.log" 2>&1 &
+}
+
+# web_rm <name> — stop if running and drop the registration
+web_rm() {
+	_web_registry_touch
+	web_stop "$1" >/dev/null 2>&1
+	awk -F'\t' -v n="$1" '$1!=n' "$PROJ_WEB_REGISTRY" > "$PROJ_WEB_REGISTRY.tmp"
+	mv "$PROJ_WEB_REGISTRY.tmp" "$PROJ_WEB_REGISTRY"
+}
+
+# web_logs <name> — print the service log
+web_logs() {
+	local f="$PROJ_WEB_LOGS/$1.log"
+	[ -f "$f" ] || { echo "no log for: $1" >&2; return 1; }
+	cat "$f"
+}
+
+# web_autostart — replay the registry at container start (idempotent: skips
+# ports that are already served)
+web_autostart() {
+	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
+	local name port cmd
+	while IFS=$'\t' read -r name port cmd; do
+		[ -n "$name" ] || continue
+		if [ -z "$(web_port_pid "$port")" ]; then
+			mkdir -p "$PROJ_WEB_LOGS"
+			nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
+			echo "web autostart: $name (port $port)"
+		fi
+	done < "$PROJ_WEB_REGISTRY"
+}
+
+_web_registry_row() { # <name> → registry row, or fail
+	_web_registry_touch
+	local row
+	row=$(awk -F'\t' -v n="$1" '$1==n' "$PROJ_WEB_REGISTRY")
+	[ -n "$row" ] || return 1
+	echo "$row"
+}
+
 # ----------------------------------------------------------------- skills ---
 
 skill_source_add() { # <name> <git-url>
