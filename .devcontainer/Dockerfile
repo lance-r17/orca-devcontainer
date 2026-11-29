@@ -38,6 +38,17 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     apt-get install -y --no-install-recommends gh tmux gum glow fzf; \
     rm -rf /var/lib/apt/lists/*
 
+# Tailscale: mesh VPN client for reaching devcontainer services from remote
+# devices (e.g. iPhone on cellular) without opening ports or rented infra.
+# Runs in userspace-networking mode at container start (start-tailscaled.sh).
+RUN curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
+		-o /usr/share/keyrings/tailscale-archive-keyring.gpg; \
+	curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list \
+		-o /etc/apt/sources.list.d/tailscale.list; \
+	apt-get update; \
+	apt-get install -y --no-install-recommends tailscale; \
+	rm -rf /var/lib/apt/lists/*
+
 # Install the Pi coding agent CLI (https://pi.dev) for the `node` user.
 # Requires Node.js >= 22.19, which the base image provides. Installed in the
 # image instead of postCreateCommand so it runs once at build time. Note:
