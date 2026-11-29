@@ -47,9 +47,10 @@
 	// ~/.config/orca volumes.
 	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces && bash .devcontainer/../tools/proj/proj self install-skill",
 
-	// Start the Orca server in the background every time the container starts,
-	// and refresh the proj-cli agent skill from the repo (cheap, idempotent).
-	"postStartCommand": "bash .devcontainer/start-orca-server.sh && bash tools/proj/proj self install-skill",
+	// Start the Orca server and the Antigravity remote-control daemon in the
+	// background every time the container starts, and refresh the proj-cli
+	// agent skill from the repo (cheap, idempotent).
+	"postStartCommand": "bash .devcontainer/start-orca-server.sh && bash .devcontainer/start-agy-remote-control.sh && bash tools/proj/proj self install-skill",
 
 	// Address embedded in Orca pairing links. The container's own IP is not
 	// reachable from other machines, so set this to the Docker HOST's address
