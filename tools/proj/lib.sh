@@ -342,7 +342,7 @@ web_qr() {
 		qrencode -o "$2" "$url" || return 1
 		echo "wrote $2 ($url)"
 	else
-		qrencode -t ANSIUTF8 "$url"
+		qrencode -t ANSIUTF8i "$url"
 	fi
 }
 

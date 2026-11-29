@@ -570,23 +570,30 @@ screen_issues() {
 # --------------------------------------------------------------------- web ---
 
 screen_web() {
+	local green=$'\033[32m' bright=$'\033[1;92m' red=$'\033[1;91m' dim=$'\033[2m' reset=$'\033[0m'
 	while true; do
-		local tsname kinds=() names=() ports=() regports=() i=1
+		local tsname tsip kinds=() names=() ports=() regports=() i=1 up=0 down=0
 		local name port status pid cmd bind proc local_url tailnet
 		tsname=$(web_ts_name)
+		tsip=$(timeout 5 tailscale ip -4 2>/dev/null | head -1)
+		printf '%s┌─[ WEB://SERVICES ]─[ node: %s ]─[ tailnet %s ]%s\n' \
+			"$dim" "${tsname%%.*}" "${tsip:-offline}" "$reset"
 		gum style --border double --border-foreground 2 --padding "0 1" --bold \
-			"✚  S — START A NEW MANAGED SERVICE" \
-			"   run a command as a daemon; auto-restarts after rebuild"
-		gum style --faint "$(printf '  %-3s %-16s %-10s %-7s %s' '#' SERVICE STATUS PORT 'TAILNET URL')"
+			"✚ [S]PAWN NEW SERVICE" \
+			"  daemonize a command · auto-respawn after rebuild"
+		gum style --faint "$(printf '  %-3s %-16s %-8s %-7s %s' '#' SERVICE STATUS PORT 'ENDPOINT (tailnet)')"
 		# registered services first (with status), then discovered-only listeners
 		while IFS=$'\t' read -r name port status pid cmd; do
 			[ -n "$name" ] || continue
 			kinds+=("reg"); names+=("$name"); ports+=("$port"); regports+=("$port")
-			local dot="○"
-			[ "$status" = "running" ] && dot="●"
-			local turl="-"
+			local tag color turl="-"
+			if [ "$status" = "running" ]; then
+				tag="[ UP ]"; color="$bright"; up=$((up + 1))
+			else
+				tag="[DOWN]"; color="$red"; down=$((down + 1))
+			fi
 			[ -n "$tsname" ] && turl="http://$tsname:$port"
-			printf '  %-3s %-16s %s %-8s %-7s %s\n' "$i" "$name" "$dot" "$status" "$port" "$turl"
+			printf '  %-3s %-16s %s%-8s%s %-7s %s\n' "$i" "$name" "$color" "$tag" "$reset" "$port" "$turl"
 			i=$((i + 1))
 		done < <(web_registered)
 		while IFS=$'\t' read -r port bind proc pid local_url tailnet; do
@@ -594,21 +601,23 @@ screen_web() {
 			if printf '%s\n' "${regports[@]:-}" | grep -qx "$port" 2>/dev/null; then
 				continue   # already shown as registered
 			fi
-			kinds+=("live"); names+=("$proc"); ports+=("$port")
 			local label="$proc"
 			case "$port" in
 				6768) label="orca-server" ;;
 				16768) label="healthcheck" ;;
 			esac
-			names[$((i - 1))]="$label"
-			printf '  %-3s %-16s %-10s %-7s %s\n' "$i" "$label" "live" "$port" "$tailnet"
+			kinds+=("live"); names+=("$label"); ports+=("$port")
+			up=$((up + 1))
+			printf '  %-3s %-16s %s%-8s%s %-7s %s\n' "$i" "$label" "$green" "[ UP ]" "$reset" "$port" "$tailnet"
 			i=$((i + 1))
 		done < <(web_list)
 		if [ "$i" -eq 1 ]; then
 			gum style --faint "  (no services discovered yet)"
 		fi
+		printf '%s▲%s up · ▼%s down%s\n' "$bright" "$up" "$down" "$reset"
+		printf '%s[S] spawn · [#] manage · [Q] quit%s\n' "$dim" "$reset"
 		local choice
-		choice=$(gum input --placeholder "number to manage, S to start, Q to quit") || return
+		choice=$(gum input --prompt "[web@${tsname%%.*}]# ") || return
 		case "$choice" in
 			[Qq] | "") return ;;
 			[Ss]) _web_start_flow; continue ;;
@@ -662,8 +671,8 @@ _web_manage() { # <kind> <name|proc> <port>
 				fi ;;
 			"Show QR (tailnet)")
 				if url=$(web_url "$port" tailnet); then
-					gum style --foreground 4 "$url"
-					web_qr "$port"
+					{ web_qr "$port"; echo; echo "$url"; echo "scan to open on any tailnet device"; } \
+						| gum style --border normal --border-foreground 2 --padding "0 2"
 				else
 					gum style --foreground 1 "$url"
 				fi
