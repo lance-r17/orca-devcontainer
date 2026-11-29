@@ -47,10 +47,16 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # inside the container to update it.
 USER node
 RUN curl -fsSL https://pi.dev/install.sh | sh
+# Antigravity CLI (agy): single self-updating binary at ~/.local/bin/agy.
+# Needs glibc >= 2.28 / glibcxx >= 3.4.25 (trixie satisfies both).
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 USER root
 # Put pi on PATH for all shells (the installer only drops it under ~/.pi).
 # The symlink target resolves through the orca-pi-home volume at runtime.
 RUN ln -sf /home/node/.pi/agent/bin/pi /usr/local/bin/pi
+# agy lives in ~/.local/bin (covered by the home volume); symlink so it is on
+# PATH even in shells whose PATH lacks ~/.local/bin.
+RUN ln -sf /home/node/.local/bin/agy /usr/local/bin/agy
 
 # Put the proj TUI (tools/proj in this repo) on PATH; the target resolves
 # once the workspace is mounted into the container.
