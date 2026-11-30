@@ -5,7 +5,17 @@ FROM mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie
 # See https://github.com/stablyai/orca/releases — needs no desktop packages,
 # requires glibc >= 2.28 (trixie ships 2.41). Expose the CLI as `orca-ide` on PATH.
 # TARGETARCH is set by BuildKit (amd64/arm64); fall back to uname -m otherwise.
+#
+# Cache behaviour: Docker caches layers by instruction text, so a plain
+# `curl releases/latest/download` RUN would only fetch "latest" ONCE and every
+# later rebuild would reuse the stale cached layer. The small ADD below is
+# re-validated against the remote file (ETag/Last-Modified) on EVERY build:
+# when a new release ships, the sums file's content changes, this layer's
+# cache busts, and the RUN re-executes with the fresh tarball. Pinning
+# ORCA_VERSION makes the ARG value part of the cache key instead.
 ARG TARGETARCH
+ARG ORCA_VERSION=latest
+ADD https://github.com/stablyai/orca/releases/latest/download/orca-server-sha256sums.txt /tmp/orca-server-sha256sums.txt
 RUN set -eux; \
     arch="${TARGETARCH:-$(uname -m)}"; \
     case "$arch" in \
@@ -13,10 +23,14 @@ RUN set -eux; \
         arm64|aarch64) arch=arm64 ;; \
         *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
-    base=https://github.com/stablyai/orca/releases/latest/download; \
+    if [ "$ORCA_VERSION" = "latest" ]; then \
+        base=https://github.com/stablyai/orca/releases/latest/download; \
+    else \
+        base="https://github.com/stablyai/orca/releases/download/$ORCA_VERSION"; \
+        curl -fsSLo /tmp/orca-server-sha256sums.txt "$base/orca-server-sha256sums.txt"; \
+    fi; \
     cd /tmp; \
-    curl -fsSLO "$base/orca-server-linux-$arch.tar.gz" \
-               -O "$base/orca-server-sha256sums.txt"; \
+    curl -fsSLO "$base/orca-server-linux-$arch.tar.gz"; \
     sha256sum --check --ignore-missing orca-server-sha256sums.txt; \
     mkdir -p /opt/orca-server; \
     tar -xzf "orca-server-linux-$arch.tar.gz" -C /opt/orca-server --strip-components=1; \
