@@ -40,8 +40,36 @@ else
 fi
 port="${ORCA_SERVE_PORT:-6768}"
 
-nohup orca-ide serve --port "$port" --pairing-address "$addr" \
-	>>"$LOG_FILE" 2>&1 &
+# orcad enforces a single-instance lock on its data root (~/.config/orca,
+# shared via the volume). During a devcontainer rebuild swap, the OLD
+# container's orcad can still be alive holding that lock when this script
+# runs in the NEW container — orcad then exits shortly after start
+# (lock "held" or holder "unverifiable" from this pid namespace), and the
+# server never comes up. A few seconds later the old container dies, the
+# stale lock is reclaimable, and a retry succeeds. So: verify survival and
+# retry instead of fire-and-forget.
+attempt=0
+max_attempts=10
+while [ "$attempt" -lt "$max_attempts" ]; do
+	nohup orca-ide serve --port "$port" --pairing-address "$addr" \
+		>>"$LOG_FILE" 2>&1 &
+	pid=$!
+	alive=0
+	for _ in $(seq 1 5); do
+		sleep 1
+		if kill -0 "$pid" 2>/dev/null; then alive=1; break; fi
+	done
+	if [ "$alive" -eq 1 ]; then
+		echo "orca-ide serve started (pid $pid), port $port, pairing address $addr"
+		echo "logs: $LOG_FILE"
+		exit 0
+	fi
+	attempt=$((attempt + 1))
+	if [ "$attempt" -lt "$max_attempts" ]; then
+		echo "orca-ide serve exited early (attempt $attempt/$max_attempts) — waiting for the data-root instance lock to free up..." >&2
+		sleep 5
+	fi
+done
 
-echo "orca-ide serve started (pid $!), port $port, pairing address $addr"
-echo "logs: $LOG_FILE"
+echo "WARNING: orca-ide serve did not stay up after $max_attempts attempts; see $LOG_FILE" >&2
+exit 0
