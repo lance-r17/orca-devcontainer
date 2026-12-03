@@ -26,3 +26,20 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   bound to port 6768, state in `~/.config/orca` (persisted volume).
 - **Pairing link** — the `orca://pair?...` URL a client uses to pair with the server.
   Fresh links come from `orca-ide pair` (no restart); treat them like passwords.
+
+## kb & researcher
+
+- **Knowledge vault** — the personal Git repository of Markdown notes at
+  `/workspaces/projects/personal/knowledge` (`$KB_ROOT`), housing canonical notes
+  under `notes/<domain>/<slug>.md`, temporary `drafts/`, generated `INDEX.md`,
+  and disposable `.kb/index.sqlite`.
+- **Draft** — an unapproved, in-progress research file at `drafts/<slug>.md`
+  (gitignored and excluded from default KB search) refined across review rounds.
+- **Topic note** — a canonical, citation-backed living Markdown note at
+  `notes/<domain>/<slug>.md`, updated in place on re-research with a `## Changelog`
+  and `verified_at` / optional `review_after` staleness metadata.
+- **`kb`** — the CLI, SQLite FTS5 indexer, dual-transport (`stdio` + Streamable
+  HTTP `/mcp`) MCP server, and read-only Web Knowledge Reader in `tools/kb/`.
+- **`researcher`** — the iterative multi-round research skill installed from
+  `tools/kb/skills/researcher/` that enforces KB-first lookup, draft staging,
+  concise round briefs, and explicit promotion gating.
