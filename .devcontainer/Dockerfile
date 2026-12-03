@@ -83,9 +83,10 @@ RUN ln -sf /home/node/.pi/agent/bin/pi /usr/local/bin/pi
 # PATH even in shells whose PATH lacks ~/.local/bin.
 RUN ln -sf /home/node/.local/bin/agy /usr/local/bin/agy
 
-# Put the proj TUI (tools/proj in this repo) on PATH; the target resolves
-# once the workspace is mounted into the container.
-RUN ln -sf /workspaces/orca/tools/proj/proj /usr/local/bin/proj
+# Put the proj TUI (tools/proj in this repo) and kb tool (tools/kb) on PATH;
+# targets resolve once the workspace is mounted into the container.
+RUN ln -sf /workspaces/orca/tools/proj/proj /usr/local/bin/proj && \
+    ln -sf /workspaces/orca/tools/kb/kb /usr/local/bin/kb
 
 # To run the server once the container is up, e.g.:
 #   orca-ide serve --pairing-address <tailscale-ip-or-hostname>

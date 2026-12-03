@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# kb — CLI, MCP server, and Web Reader for the environment Knowledge Base.
+set -euo pipefail
+
+KB_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+exec node --no-warnings "$KB_DIR/bin/kb.mjs" "$@"
