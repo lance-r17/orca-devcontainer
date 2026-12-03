@@ -736,6 +736,122 @@ screen_server() {
 
 # --------------------------------------------------------------------- main ---
 
+# orca_logo — 34x11 cell (34x22 half-block px) "Cargo Carrier" sprite in ANSI
+# 256-color with transparent background and dark/light-safe rim contours.
+orca_logo() {
+	printf '%b\n' \
+		'         \e[38;5;214m█\e[48;5;166m▀\e[48;5;208m▀\e[48;5;166m▀\e[48;5;208m▀\e[48;5;166m▀\e[48;5;208m▀\e[48;5;166m▀\e[0m\e[38;5;214m█\e[0m         \e[38;5;159m▀\e[38;5;231m▄\e[0m \e[38;5;231m▄\e[38;5;159m▀\e[0m  ' \
+		'         \e[38;5;214;48;5;130m▀\e[38;5;166m▀\e[38;5;208m▀\e[38;5;166m▀\e[38;5;208m▀\e[38;5;166m▀\e[38;5;208m▀\e[38;5;166m▀\e[38;5;214m▀\e[0m    \e[38;5;67m▄\e[48;5;234m▀▀\e[0m    \e[38;5;159m▀\e[0m    ' \
+		'\e[38;5;67m▄\e[48;5;234m▀▀\e[0m\e[38;5;67m▄▄\e[48;5;234m▀▀\e[0m\e[38;5;79m█\e[48;5;30m▀\e[48;5;36m▀\e[48;5;30m▀\e[48;5;36m▀\e[48;5;30m▀\e[0m\e[38;5;79m█\e[38;5;75m█\e[48;5;25m▀\e[48;5;32m▀\e[48;5;25m▀\e[48;5;32m▀\e[48;5;25m▀\e[48;5;32m▀\e[48;5;25m▀\e[0m\e[38;5;75m█\e[38;5;67m█\e[38;5;234m██▄\e[0m       ' \
+		' \e[38;5;67m▀\e[38;5;234m▀███\e[38;5;67m▀\e[38;5;79;48;5;23m▀\e[38;5;30m▀\e[38;5;36m▀\e[38;5;30m▀\e[38;5;36m▀\e[38;5;30m▀\e[38;5;79m▀\e[38;5;75;48;5;24m▀\e[38;5;25m▀\e[38;5;32m▀\e[38;5;25m▀\e[38;5;32m▀\e[38;5;25m▀\e[38;5;32m▀\e[38;5;25m▀\e[38;5;75m▀\e[0m\e[38;5;234m████\e[38;5;67m▄▄\e[0m     ' \
+		'   \e[38;5;67m▀\e[38;5;234;48;5;67m▀\e[0m\e[38;5;234m██▄\e[0m   \e[38;5;243m▄█\e[48;5;234m▀\e[0m\e[38;5;234m███████████████\e[38;5;67;48;5;234m▀\e[0m\e[38;5;67m█▄\e[0m  ' \
+		'     \e[38;5;67m█\e[38;5;234m████\e[38;5;243;48;5;234m▀▀\e[0m\e[38;5;234m███████████\e[38;5;231;48;5;234m▀\e[0m\e[38;5;231m███\e[38;5;234;48;5;231m▀\e[0m\e[38;5;234m███\e[38;5;67;48;5;234m▀\e[0m\e[38;5;67m▄\e[0m ' \
+		'      \e[38;5;234;48;5;236m▀\e[0m\e[38;5;234m███████████\e[48;5;231m▀▀▀▀\e[0m\e[38;5;234m███████████\e[38;5;67;48;5;234m▀\e[0m' \
+		'       \e[38;5;234;48;5;236m▀\e[0m\e[38;5;234m██████\e[48;5;231m▀▀\e[0m\e[38;5;231m████████\e[38;5;234;48;5;231m▀▀▀▀▀▀▀▀\e[48;5;247m▀\e[0m ' \
+		'    \e[38;5;159m▄\e[38;5;231m▄\e[0m  \e[38;5;236m▀\e[38;5;234;48;5;236m▀\e[0m\e[38;5;234m██\e[48;5;231m▀\e[0m\e[38;5;231m███████\e[48;5;252m▀\e[48;5;234m▀▀▀▀\e[48;5;252m▀\e[0m\e[38;5;231m████\e[48;5;247m▀\e[0m\e[38;5;247m▀\e[38;5;159m▄\e[0m ' \
+		' \e[38;5;31m▄\e[38;5;231;48;5;45m▀\e[0m\e[38;5;45m███\e[38;5;159;48;5;31m▀\e[0m\e[38;5;231m▄▄\e[48;5;45m▀\e[0m\e[38;5;45m█\e[38;5;231;48;5;31m▀\e[48;5;159m▀\e[48;5;247m▀▀▀▀▀\e[48;5;159m▀\e[0m\e[38;5;247m▀\e[0m \e[38;5;234;48;5;31m▀\e[0m\e[38;5;234m███\e[48;5;31m▀\e[0m \e[38;5;247;48;5;231m▀\e[48;5;45m▀▀\e[0m\e[38;5;31m▄\e[38;5;231;48;5;45m▀\e[0m\e[38;5;45m█\e[38;5;159;48;5;31m▀\e[0m' \
+		'\e[38;5;31m▀█\e[38;5;45;48;5;31m▀▀▀▀\e[0m\e[38;5;31m████\e[38;5;45;48;5;31m▀▀\e[0m\e[38;5;31m█\e[38;5;231;48;5;31m▀▀▀▀\e[0m\e[38;5;31m██\e[38;5;45;48;5;31m▀\e[0m\e[38;5;31m█\e[38;5;234;48;5;31m▀\e[48;5;45m▀\e[0m\e[38;5;31m█\e[38;5;45;48;5;31m▀\e[0m\e[38;5;31m█\e[38;5;45;48;5;31m▀▀▀\e[0m\e[38;5;31m███▀\e[0m '
+}
+
+launch_banner() {
+	local cols=""
+	cols=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
+	[ -n "$cols" ] || cols="${COLUMNS:-80}"
+	[[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+
+	local no_color=0
+	if [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
+		no_color=1
+	fi
+
+	local c_cyan="" c_green="" c_yellow="" c_dim="" c_bold="" c_reset=""
+	if [ "$no_color" -eq 0 ]; then
+		c_cyan=$'\033[38;5;39m'
+		c_green=$'\033[38;5;42m'
+		c_yellow=$'\033[38;5;214m'
+		c_dim=$'\033[2m'
+		c_bold=$'\033[1m'
+		c_reset=$'\033[0m'
+	fi
+
+	local addr server_line tsname tsip short_ts tailnet_line
+	if server_running; then
+		addr=$(server_advertised_addr)
+		server_line="${c_green}●${c_reset} ${addr:-127.0.0.1}:6768"
+	else
+		server_line="${c_dim}○ offline${c_reset}"
+	fi
+
+	tsname=$(web_ts_name)
+	tsip=$(timeout 2 tailscale ip -4 2>/dev/null | head -1)
+	if [ -n "$tsname" ]; then
+		if [[ "$tsname" == *.* && ! "$tsname" =~ ^[0-9.]+$ ]]; then
+			short_ts="${tsname%%.*}"
+		else
+			short_ts="$tsname"
+		fi
+		if [ -n "$tsip" ] && [ "$short_ts" != "$tsip" ]; then
+			tailnet_line="${c_green}●${c_reset} $short_ts ${c_dim}($tsip)${c_reset}"
+		else
+			tailnet_line="${c_green}●${c_reset} $short_ts"
+		fi
+	else
+		tailnet_line="${c_dim}○ offline${c_reset}"
+	fi
+
+	local nskills outdated skills_note skills_line
+	nskills=$(wc -l < "$PROJ_MANIFEST" | tr -d ' ')
+	outdated=$(skill_installed_rows | awk -F'\t' '$4=="outdated"' | wc -l | tr -d ' ')
+	if [ "$outdated" -gt 0 ]; then
+		skills_note="${c_yellow}($outdated outdated)${c_reset}"
+	else
+		skills_note="${c_dim}(0 outdated)${c_reset}"
+	fi
+	skills_line="$nskills installed $skills_note"
+
+	local prows nprojs=0 ncats=0 repo_word="repos" cat_word="categories" projs_line
+	prows=$(proj_list)
+	if [ -n "$prows" ]; then
+		nprojs=$(printf '%s\n' "$prows" | wc -l | tr -d ' ')
+		ncats=$(printf '%s\n' "$prows" | cut -f2 | sort -u | wc -l | tr -d ' ')
+	fi
+	[ "$nprojs" -eq 1 ] && repo_word="repo"
+	[ "$ncats" -eq 1 ] && cat_word="category"
+	if [ "$nprojs" -eq 0 ]; then
+		projs_line="${c_dim}0 repos${c_reset}"
+	else
+		projs_line="$nprojs $repo_word across $ncats $cat_word"
+	fi
+
+	local info_block
+	info_block=$(printf '%s\n' \
+		"${c_bold}${c_cyan}proj${c_reset} ${c_dim}·${c_reset} ${c_bold}orca devcontainer${c_reset}" \
+		"${c_dim}────────────────────────────${c_reset}" \
+		"${c_dim}server  ${c_reset} $server_line" \
+		"${c_dim}tailnet ${c_reset} $tailnet_line" \
+		"${c_dim}skills  ${c_reset} $skills_line" \
+		"${c_dim}projects${c_reset} $projs_line")
+
+	local info_w min_wide=68
+	info_w=$(printf '%s\n' "$info_block" | sed $'s/\033\\[[0-9;]*m//g' | wc -L | tr -d ' ')
+	if [ -n "$info_w" ] && [ $(( 36 + info_w )) -gt "$min_wide" ]; then
+		min_wide=$(( 36 + info_w ))
+	fi
+
+	if [ "$no_color" -eq 1 ] || [ "$cols" -lt 36 ]; then
+		printf '%s\n\n' "$info_block"
+	elif [ "$cols" -ge "$min_wide" ]; then
+		gum join --horizontal --align center \
+			"$(orca_logo)" \
+			"$(gum style --padding "0 0 0 2" "$info_block")"
+		echo
+	else
+		orca_logo
+		printf '\n%s\n\n' "$info_block"
+	fi
+}
+
 status_banner() {
 	local server="○ offline" nskills outdated nprojs
 	if server_running; then
@@ -747,9 +863,17 @@ status_banner() {
 	gum style --faint "server $server · $nskills skills ($outdated outdated) · $nprojs projects"
 }
 
+first_run=1
 while true; do
-	status_banner
-	choice=$(gum choose --header "proj — devcontainer manager" \
+	if [ "$first_run" -eq 1 ]; then
+		launch_banner
+		menu_header="Select an area"
+		first_run=0
+	else
+		status_banner
+		menu_header="proj — devcontainer manager"
+	fi
+	choice=$(gum choose --header "$menu_header" \
 		"Projects" "Skills" "Issues" "Web services" "Orca server" "Self update" "Quit") || break
 	case "$choice" in
 		Projects) screen_projects ;;
