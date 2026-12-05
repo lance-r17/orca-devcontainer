@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermetic test suite for tools/proj (manifest export/apply, bot-sync, skill doctor).
+# Hermetic offline test suite for tools/proj (manifest export/apply, bot-sync, skill doctor).
 set -euo pipefail
 
 PROJ_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -11,6 +11,14 @@ cleanup() {
 	rm -rf "$TEST_TMP_ROOT"
 }
 trap cleanup EXIT
+
+# Strict offline Git enforcement for all fixture commands and proj invocations.
+TEST_GITCONFIG="$TEST_TMP_ROOT/gitconfig"
+printf '[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[protocol]\n\tallow = never\n[protocol "file"]\n\tallow = always\n' > "$TEST_GITCONFIG"
+export GIT_ALLOW_PROTOCOL=file
+export GIT_TERMINAL_PROMPT=0
+export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_GLOBAL="$TEST_GITCONFIG"
 
 fail() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -56,7 +64,6 @@ make_sandbox() {
 	local sb
 	sb=$(mktemp -d "$TEST_TMP_ROOT/sb-XXXXXX")
 	mkdir -p "$sb/home" "$sb/bare"
-	printf '[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n' > "$sb/gitconfig"
 	printf '%s\n' "$sb"
 }
 
@@ -74,9 +81,10 @@ run_proj() {
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
 		GIT_TERMINAL_PROMPT=0 \
 		GIT_CONFIG_NOSYSTEM=1 \
-		GIT_CONFIG_GLOBAL="$sb/gitconfig" \
+		GIT_CONFIG_GLOBAL="$TEST_GITCONFIG" \
 		"$PROJ_BIN" "$@"
 }
 
@@ -88,8 +96,8 @@ make_bare_repo() {
 	git init -b main "$work" >/dev/null 2>&1
 	mkdir -p "$(dirname "$work/$rel_file")"
 	printf '%s\n' "$content" > "$work/$rel_file"
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$sb/gitconfig" git -C "$work" add -A
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$sb/gitconfig" git -C "$work" commit -m "init $name" >/dev/null 2>&1
+	git -C "$work" add -A
+	git -C "$work" commit -m "init $name" >/dev/null 2>&1
 	git -C "$work" remote add origin "$bare"
 	git -C "$work" push -u origin main >/dev/null 2>&1
 	rm -rf "$work"
@@ -103,8 +111,8 @@ add_skill_commit() {
 	git clone "$bare" "$work" >/dev/null 2>&1
 	mkdir -p "$(dirname "$work/$skill_path")"
 	printf '%s\n' "$content" > "$work/$skill_path"
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$sb/gitconfig" git -C "$work" add -A
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$sb/gitconfig" git -C "$work" commit -m "$msg" >/dev/null 2>&1
+	git -C "$work" add -A
+	git -C "$work" commit -m "$msg" >/dev/null 2>&1
 	git -C "$work" push origin main >/dev/null 2>&1
 	rm -rf "$work"
 }
@@ -118,10 +126,15 @@ run_test() {
 
 # ----------------------------------------------------------------------------
 test_manifest_export() {
-	local sb bare_app bare_root bare_skills m1 m2 out1 out2
+	local sb bare_app bare_root bare_matt bare_skills m1 m2 out1 out2
 	sb=$(make_sandbox)
 	bare_app=$(make_bare_repo "$sb" "app-alpha" "README.md" "alpha")
 	bare_root=$(make_bare_repo "$sb" "root-tool" "README.md" "root")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/matt-skill/SKILL.md" "---
+name: matt-skill
+description: Offline starter skill
+---
+v1")
 	bare_skills=$(make_bare_repo "$sb" "demo-skills" "skills/alpha-skill/SKILL.md" "---
 name: alpha-skill
 description: Alpha demo skill
@@ -135,38 +148,38 @@ v1" "add beta-skill"
 
 	mkdir -p "$sb/projects/work" "$sb/projects/experiments/no-remote"
 	git clone "$bare_app" "$sb/projects/work/app-alpha" >/dev/null 2>&1
-	# Use credentialed URL on origin to verify scrubbing without hitting network.
+	# Use clean http(s) userinfo to test warning + stripping without hitting network.
 	git -C "$sb/projects/work/app-alpha" remote set-url origin "https://user:secretpass@github.com/example/app-alpha.git"
 	git clone "$bare_root" "$sb/projects/root-tool" >/dev/null 2>&1
-	git -C "$sb/projects/root-tool" remote set-url origin "https://x-access-token:tokroot@github.com/example/root-tool.git"
+	git -C "$sb/projects/root-tool" remote set-url origin "https://deploy:secretroot@github.com/example/root-tool.git"
 	git init -b main "$sb/projects/experiments/no-remote" >/dev/null 2>&1
 	printf 'TOP_SECRET=should_never_export\n' > "$sb/projects/work/app-alpha/.env"
 
 	mkdir -p "$sb/state"
-	printf 'mattpocock\thttps://fake_token_123@github.com/mattpocock/skills.git\n' > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/state/sources.tsv"
 	printf 'demo-skills\t%s\n' "$bare_skills" >> "$sb/state/sources.tsv"
 	run_proj "$sb" skill sync demo-skills >/dev/null
 	run_proj "$sb" skill install demo-skills alpha-skill --scope user >/dev/null
 	run_proj "$sb" skill install demo-skills beta-skill --scope project --project work/app-alpha >/dev/null
 	run_proj "$sb" skill install demo-skills alpha-skill --scope project --project root-tool >/dev/null
 
-	printf 'docs-site\t8080\tAPI_KEY=websecret1 --token=websecret2 https://u:p@example.com/hook PORT=8080 python3 -m http.server 8080\n' > "$sb/state/web.tsv"
+	printf 'docs-site\t8080\tPORT=8080 python3 -m http.server 8080\n' > "$sb/state/web.tsv"
 
 	m1="$sb/manifest-1"
 	m2="$sb/manifest-2"
 	out1=$(run_proj "$sb" manifest export "$m1" --json)
-	printf '%s' "$out1" | jq -e '.include_web == false and .counts.projects == 2 and .counts.skills_sources == 2 and .counts.skills_installed == 3' >/dev/null
+	printf '%s' "$out1" | jq -e '.include_web == false and .web_executable_config == false and .counts.projects == 2 and .counts.skills_sources == 2 and .counts.skills_installed == 3' >/dev/null
 	[ ! -e "$m1/web.tsv" ] || fail "web.tsv should not be created without --include-web"
 
 	local warnings
 	warnings=$(printf '%s' "$out1" | jq -r '.warnings | join("\n")')
 	assert_contains "$warnings" "experiments/no-remote" "export warns on repo without origin"
+	assert_contains "$warnings" "stripped http(s) userinfo" "export warns when stripping http(s) userinfo"
 
 	# Verify credential scrubbing and no .env leakage
-	assert_file_not_contains "$m1/projects.tsv" "secretpass" "projects.tsv scrubs pass"
-	assert_file_not_contains "$m1/projects.tsv" "tokroot" "projects.tsv scrubs token"
+	assert_file_not_contains "$m1/projects.tsv" "secretpass" "projects.tsv strips pass"
+	assert_file_not_contains "$m1/projects.tsv" "secretroot" "projects.tsv strips pass"
 	assert_file_not_contains "$m1/projects.tsv" "should_never_export" "projects.tsv does not leak .env"
-	assert_file_not_contains "$m1/skills-sources.tsv" "fake_token_123" "skills-sources.tsv scrubs token"
 	assert_contains "$(cat "$m1/projects.tsv")" $'root\thttps://github.com/example/root-tool.git' "root project scrubbed"
 	assert_contains "$(cat "$m1/projects.tsv")" $'work\thttps://github.com/example/app-alpha.git' "work project scrubbed"
 
@@ -184,17 +197,14 @@ v1" "add beta-skill"
 	assert_eq "$(wc -l < "$m1/skills-sources.tsv" | tr -d ' ')" "$live_src_count" "sources count matches live"
 	assert_eq "$(wc -l < "$m1/skills-installed.tsv" | tr -d ' ')" "$live_inst_count" "installed count matches live"
 
-	# Verify determinism + --include-web scrubbing
+	# Verify determinism + --include-web executable warning header
 	out2=$(run_proj "$sb" manifest export "$m2" --include-web --json)
-	printf '%s' "$out2" | jq -e '.include_web == true and .counts.web == 1' >/dev/null
+	printf '%s' "$out2" | jq -e '.include_web == true and .web_executable_config == true and .counts.web == 1' >/dev/null
 	cmp -s "$m1/projects.tsv" "$m2/projects.tsv" || fail "projects.tsv is not deterministic"
 	cmp -s "$m1/skills-sources.tsv" "$m2/skills-sources.tsv" || fail "skills-sources.tsv is not deterministic"
 	cmp -s "$m1/skills-installed.tsv" "$m2/skills-installed.tsv" || fail "skills-installed.tsv is not deterministic"
-	assert_file_not_contains "$m2/web.tsv" "websecret1" "web.tsv scrubs env secret"
-	assert_file_not_contains "$m2/web.tsv" "websecret2" "web.tsv scrubs flag token"
-	assert_file_not_contains "$m2/web.tsv" "u:p@" "web.tsv scrubs URL creds"
-	assert_contains "$(cat "$m2/web.tsv")" "API_KEY=<redacted>" "web.tsv redacts API_KEY"
-	assert_contains "$(cat "$m2/web.tsv")" "PORT=8080 python3 -m http.server 8080" "web.tsv preserves safe args"
+	assert_contains "$(cat "$m2/web.tsv")" "WARNING: executable autostart configuration" "web.tsv marks executable config"
+	assert_contains "$(cat "$m2/web.tsv")" "PORT=8080 python3 -m http.server 8080" "web.tsv preserves safe command"
 }
 
 # ----------------------------------------------------------------------------
@@ -236,17 +246,23 @@ root v1" "add root-skill"
 	mdir="$sb_src/exported"
 	run_proj "$sb_src" manifest export "$mdir" --include-web --json >/dev/null
 
-	# Fresh sandbox dry-run MUST make zero filesystem mutations
+	# Fresh sandbox dry-run with --include-web previews cleanly without --trust-web-commands and mutates nothing
 	dry_out=$(run_proj "$sb_dst" manifest apply "$mdir" --dry-run --include-web --json)
-	printf '%s' "$dry_out" | jq -e '.dry_run == true and .noop == false and .applied_changes == 0 and .planned_changes == 8 and (.errors | length == 0)' >/dev/null
+	printf '%s' "$dry_out" | jq -e '.dry_run == true and .include_web == true and .trust_web_commands == false and .noop == false and .applied_changes == 0 and .planned_changes == 8 and (.errors | length == 0)' >/dev/null
 	[ ! -e "$sb_dst/state" ] || fail "dry-run must not create PROJ_STATE"
 	[ ! -e "$sb_dst/projects" ] || fail "dry-run must not create PROJ_ROOT"
 	[ ! -e "$sb_dst/cache" ] || fail "dry-run must not create PROJ_CACHE"
 	[ ! -e "$sb_dst/home/.agents" ] || fail "dry-run must not create ~/.agents"
 
-	# Real apply restores everything cleanly
-	apply_out=$(run_proj "$sb_dst" manifest apply "$mdir" --include-web --json)
-	printf '%s' "$apply_out" | jq -e '.dry_run == false and .noop == false and .applied_changes == 8 and (.errors | length == 0)' >/dev/null
+	# Real apply with --include-web MUST fail closed without --trust-web-commands
+	if run_proj "$sb_dst" manifest apply "$mdir" --include-web --json >/dev/null 2>&1; then
+		fail "manifest apply --include-web without --trust-web-commands must fail closed"
+	fi
+	[ ! -e "$sb_dst/state" ] || fail "failed --include-web apply must not create PROJ_STATE"
+
+	# Real apply with --trust-web-commands restores everything cleanly
+	apply_out=$(run_proj "$sb_dst" manifest apply "$mdir" --include-web --trust-web-commands --json)
+	printf '%s' "$apply_out" | jq -e '.dry_run == false and .trust_web_commands == true and .noop == false and .applied_changes == 8 and (.errors | length == 0)' >/dev/null
 
 	[ -d "$sb_dst/projects/work/app-one/.git" ] || fail "missing cloned work repo"
 	[ -d "$sb_dst/projects/root-one/.git" ] || fail "missing cloned root repo"
@@ -260,15 +276,20 @@ root v1" "add root-skill"
 	printf '%s' "$noop_out" | jq -e '.noop == true and .planned_changes == 0 and .applied_changes == 0 and (.errors | length == 0)' >/dev/null
 
 	# Verify real apply is idempotent
-	noop_out=$(run_proj "$sb_dst" manifest apply "$mdir" --include-web --json)
+	noop_out=$(run_proj "$sb_dst" manifest apply "$mdir" --include-web --trust-web-commands --json)
 	printf '%s' "$noop_out" | jq -e '.noop == true and .planned_changes == 0 and .applied_changes == 0 and (.errors | length == 0)' >/dev/null
 }
 
 # ----------------------------------------------------------------------------
 test_manifest_apply_preservation_and_force() {
-	local sb bare_repo bare_src bare_alt mdir out
+	local sb bare_repo bare_matt bare_src bare_alt mdir out
 	sb=$(make_sandbox)
 	bare_repo=$(make_bare_repo "$sb" "app-dirty" "README.md" "clean")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/matt-skill/SKILL.md" "---
+name: matt-skill
+description: Offline mattpocock
+---
+v1")
 	bare_src=$(make_bare_repo "$sb" "src-main" "skills/my-skill/SKILL.md" "---
 name: my-skill
 description: Main skill
@@ -282,7 +303,9 @@ alt-version")
 
 	mkdir -p "$sb/projects/work" "$sb/state"
 	git clone "$bare_repo" "$sb/projects/work/app-dirty" >/dev/null 2>&1
-	printf 'src-main\t%s\n' "$bare_src" > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/state/sources.tsv"
+	printf 'src-main\t%s\n' "$bare_src" >> "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
 	run_proj "$sb" skill sync src-main >/dev/null
 	run_proj "$sb" skill install src-main my-skill --scope user >/dev/null
 	printf 'app\t3000\tnode old.js\n' > "$sb/state/web.tsv"
@@ -320,17 +343,17 @@ version-2" "bump to v2"
 	# 4. Local edit on up-to-date skill preserved without --force, overwritten with --force
 	printf 'local-tweak\n' > "$sb/home/.agents/skills/my-skill/SKILL.md"
 	# Differing source URL and web config in manifest
-	printf 'src-main\t%s\n' "$bare_alt" > "$mdir/skills-sources.tsv"
+	printf 'mattpocock\t%s\nsrc-main\t%s\n' "$bare_matt" "$bare_alt" > "$mdir/skills-sources.tsv"
 	printf 'app\t4000\tnode new.js\n' > "$mdir/web.tsv"
 
-	out=$(run_proj "$sb" manifest apply "$mdir" --include-web --json)
-	printf '%s' "$out" | jq -e '.sources[0].action == "skip" and .skills[0].action == "noop" and .web[0].action == "skip"' >/dev/null
+	out=$(run_proj "$sb" manifest apply "$mdir" --include-web --trust-web-commands --json)
+	printf '%s' "$out" | jq -e '(.sources[] | select(.name=="src-main") | .action == "skip") and .skills[0].action == "noop" and .web[0].action == "skip"' >/dev/null
 	assert_contains "$(cat "$sb/home/.agents/skills/my-skill/SKILL.md")" "local-tweak" "local edit preserved without --force"
 	assert_contains "$(cat "$sb/state/web.tsv")" "node old.js" "web config preserved without --force"
 
 	# Now apply with --force
-	out=$(run_proj "$sb" manifest apply "$mdir" --include-web --force --json)
-	printf '%s' "$out" | jq -e '.sources[0].action == "update" and .skills[0].action == "reinstall" and .web[0].action == "update"' >/dev/null
+	out=$(run_proj "$sb" manifest apply "$mdir" --include-web --trust-web-commands --force --json)
+	printf '%s' "$out" | jq -e '(.sources[] | select(.name=="src-main") | .action == "update") and .skills[0].action == "reinstall" and .web[0].action == "update"' >/dev/null
 	assert_contains "$(cat "$sb/home/.agents/skills/my-skill/SKILL.md")" "alt-version" "--force reinstalls skill from updated source"
 	assert_contains "$(cat "$sb/state/web.tsv")" "node new.js" "--force updates web entry"
 	assert_contains "$(cat "$sb/projects/work/app-dirty/README.md")" "dirty-edit" "dirty worktree preserved even with --force"
@@ -339,11 +362,55 @@ version-2" "bump to v2"
 }
 
 # ----------------------------------------------------------------------------
-test_manifest_apply_unsafe_paths_rejected() {
-	local sb mdir
+test_manifest_apply_source_refresh_tracking() {
+	local sb bare_matt bare_src mdir out
+	sb=$(make_sandbox)
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_src=$(make_bare_repo "$sb" "refresh-src" "skills/r/SKILL.md" "---
+name: r
+description: r
+---
+v1")
+	mkdir -p "$sb/state"
+	printf 'mattpocock\t%s\nrefresh-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync refresh-src >/dev/null
+	run_proj "$sb" skill install refresh-src r --scope user >/dev/null
+
+	mdir="$sb/snapshot"
+	run_proj "$sb" manifest export "$mdir" --json >/dev/null
+
+	# Advance remote source repo without changing the installed skill path
+	add_skill_commit "$sb" "$bare_src" "README.md" "upstream advance" "bump README"
+
+	out=$(run_proj "$sb" manifest apply "$mdir" --json)
+	printf '%s' "$out" | jq -e '
+		.noop == false and
+		.applied_changes == 1 and
+		(.sources[] | select(.name=="refresh-src") | .action == "updated") and
+		(.sources[] | select(.name=="mattpocock") | .action == "noop")
+	' >/dev/null
+
+	# Immediate repeat apply must now report true noop
+	out=$(run_proj "$sb" manifest apply "$mdir" --json)
+	printf '%s' "$out" | jq -e '
+		.noop == true and
+		.applied_changes == 0 and
+		(.sources[] | select(.name=="refresh-src") | .action == "noop")
+	' >/dev/null
+}
+
+# ----------------------------------------------------------------------------
+test_manifest_apply_unsafe_paths_and_urls_rejected() {
+	local sb mdir outside bare_ok
 	sb=$(make_sandbox)
 	mdir="$sb/bad-manifest"
-	mkdir -p "$mdir"
+	outside="$sb/outside"
+	mkdir -p "$mdir" "$outside"
 
 	# 1. Traversal in skills-installed.tsv
 	printf 'evil\tsrc\tproject\t../escape/.agents/skills/evil\tabcd\n' > "$mdir/skills-installed.tsv"
@@ -366,16 +433,132 @@ test_manifest_apply_unsafe_paths_rejected() {
 	fi
 	rm -f "$mdir/projects.tsv"
 
-	# 4. Unsafe control character (\r) in skills-sources.tsv
+	# 4. Unsafe control character (\r) and NUL byte in skills-sources.tsv
 	printf 'good\thttps://github.com/example/skills.git\r\n' > "$mdir/skills-sources.tsv"
 	if run_proj "$sb" manifest apply "$mdir" --json >/dev/null 2>&1; then
 		fail "expected rejection for CR control char in skills-sources.tsv"
 	fi
-
-	# 5. NUL byte in skills-sources.tsv
 	printf 'good\thttps://github.com/example/\0skills.git\n' > "$mdir/skills-sources.tsv"
 	if run_proj "$sb" manifest apply "$mdir" --json >/dev/null 2>&1; then
 		fail "expected rejection for NUL byte in skills-sources.tsv"
+	fi
+	rm -f "$mdir/skills-sources.tsv"
+
+	# 5. Rejected URL shapes on apply: query string, fragment, unsupported scheme, SSH password, banned token
+	local bad_url
+	for bad_url in \
+		"https://github.com/example/repo.git?token=secret" \
+		"https://github.com/example/repo.git#frag" \
+		"ftp://example.com/repo.git" \
+		"ssh://git:secretpass@github.com/example/repo.git" \
+		"https://x-access-token:tok@github.com/example/repo.git" \
+		"https://github_pat_abc123@github.com/example/repo.git"; do
+		printf 'work\t%s\n' "$bad_url" > "$mdir/projects.tsv"
+		if run_proj "$sb" manifest apply "$mdir" --dry-run --json >/dev/null 2>&1; then
+			fail "expected manifest apply to reject URL: $bad_url"
+		fi
+	done
+	rm -f "$mdir/projects.tsv"
+
+	# 6. Rejected URL and web command on export MUST leave zero partial snapshot files
+	local sb_exp snap_partial
+	sb_exp=$(make_sandbox)
+	bare_ok=$(make_bare_repo "$sb_exp" "ok-repo" "README.md" "ok")
+	mkdir -p "$sb_exp/projects/work" "$sb_exp/state"
+	git clone "$bare_ok" "$sb_exp/projects/work/ok-repo" >/dev/null 2>&1
+	git -C "$sb_exp/projects/work/ok-repo" remote set-url origin "https://github.com/example/ok-repo.git?token=leak"
+	printf 'mattpocock\t%s\n' "$bare_ok" > "$sb_exp/state/sources.tsv"
+	snap_partial="$sb_exp/no-partial-snap"
+	if run_proj "$sb_exp" manifest export "$snap_partial" --json >/dev/null 2>&1; then
+		fail "expected manifest export to reject ?token= URL"
+	fi
+	[ ! -e "$snap_partial/projects.tsv" ] || fail "failed export must not write partial snapshot"
+
+	git -C "$sb_exp/projects/work/ok-repo" remote set-url origin "https://github.com/example/ok-repo.git"
+	printf 'badsvc\t8080\tAPI_KEY=secret123 python3 -m http.server 8080\n' > "$sb_exp/state/web.tsv"
+	if run_proj "$sb_exp" manifest export "$snap_partial" --include-web --json >/dev/null 2>&1; then
+		fail "expected manifest export --include-web to fail closed on inline secret"
+	fi
+	[ ! -e "$snap_partial/projects.tsv" ] || fail "failed web export must not commit partial projects.tsv"
+}
+
+# ----------------------------------------------------------------------------
+test_containment_symlink_escapes() {
+	local sb bare_repo bare_matt bare_src mdir outside
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside/cat" "$outside/skills-dest" "$outside/cache-src" "$outside/manifest"
+	bare_repo=$(make_bare_repo "$sb" "app-sym" "README.md" "ok")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_src=$(make_bare_repo "$sb" "sym-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+
+	mdir="$sb/snap"
+	mkdir -p "$mdir"
+	printf 'mattpocock\t%s\nsym-src\t%s\n' "$bare_matt" "$bare_src" > "$mdir/skills-sources.tsv"
+	printf 'work\t%s\n' "$bare_repo" > "$mdir/projects.tsv"
+	printf 's1\tsym-src\tuser\t~/.agents/skills/s1\t\n' > "$mdir/skills-installed.tsv"
+
+	# 1. Symlinked category directory rejected (dry-run and real)
+	mkdir -p "$sb/projects"
+	ln -s "$outside/cat" "$sb/projects/work"
+	if run_proj "$sb" manifest apply "$mdir" --dry-run --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked category dir"
+	fi
+	rm -f "$sb/projects/work"
+
+	# 2. Symlinked .agents/skills and target skill dir rejected (apply and skill install)
+	mkdir -p "$sb/home/.agents"
+	ln -s "$outside/skills-dest" "$sb/home/.agents/skills"
+	if run_proj "$sb" manifest apply "$mdir" --dry-run --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked ~/.agents/skills"
+	fi
+	rm -f "$sb/home/.agents/skills"
+	mkdir -p "$sb/home/.agents/skills"
+	ln -s "$outside/skills-dest" "$sb/home/.agents/skills/s1"
+	if run_proj "$sb" manifest apply "$mdir" --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked skill target dir"
+	fi
+	if run_proj "$sb" skill install sym-src s1 --scope user >/dev/null 2>&1; then
+		fail "expected skill install rejection for symlinked skill target dir"
+	fi
+	rm -rf "$sb/home/.agents/skills/s1"
+
+	# 3. Symlinked source cache dir rejected (apply and skill sync)
+	mkdir -p "$sb/cache/sources" "$sb/state"
+	printf 'sym-src\t%s\n' "$bare_src" > "$sb/state/sources.tsv"
+	ln -s "$outside/cache-src" "$sb/cache/sources/sym-src"
+	if run_proj "$sb" manifest apply "$mdir" --dry-run --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked source cache dir"
+	fi
+	if run_proj "$sb" skill sync sym-src >/dev/null 2>&1; then
+		fail "expected skill sync rejection for symlinked source cache dir"
+	fi
+	rm -f "$sb/cache/sources/sym-src"
+
+	# 4. Symlinked manifest TSV escaping <dir> rejected on apply
+	printf 'work\t%s\n' "$bare_repo" > "$outside/manifest/escape.tsv"
+	mv "$mdir/projects.tsv" "$mdir/projects.tsv.bak"
+	ln -s "$outside/manifest/escape.tsv" "$mdir/projects.tsv"
+	if run_proj "$sb" manifest apply "$mdir" --dry-run --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked projects.tsv escaping <dir>"
+	fi
+	rm -f "$mdir/projects.tsv"
+	mv "$mdir/projects.tsv.bak" "$mdir/projects.tsv"
+
+	# 5. Symlinked export target file rejected on manifest export
+	local exp_dir="$sb/exp-sym"
+	mkdir -p "$exp_dir"
+	ln -s "$outside/manifest/out.tsv" "$exp_dir/projects.tsv"
+	if run_proj "$sb" manifest export "$exp_dir" --json >/dev/null 2>&1; then
+		fail "expected manifest export to refuse overwriting symlinked projects.tsv"
 	fi
 }
 
@@ -386,7 +569,7 @@ test_bot_sync_allowlist_and_modes() {
 	backup="$sb/backup"
 	mkdir -p "$backup"
 
-	# Seed live bot with allowlisted and forbidden files
+	# Seed live bot WITHOUT positive ownership first (must fail closed without --adopt)
 	mkdir -p "$sb/orca-bots/env-bot/skills/helper/.git" "$sb/orca-bots/env-bot/skills/.git" "$sb/orca-bots/env-bot/memory"
 	printf '# Env Bot Soul\nOriginal charter\n' > "$sb/orca-bots/env-bot/SOUL.md"
 	printf '# Helper Skill\n' > "$sb/orca-bots/env-bot/skills/helper/SKILL.md"
@@ -412,16 +595,22 @@ test_bot_sync_allowlist_and_modes() {
 		fail "expected error on traversal bot id"
 	fi
 
-	# Dry-run export creates nothing
-	out=$(run_proj "$sb" bot-sync export "$backup" --bots env-bot --dry-run --json)
-	printf '%s' "$out" | jq -e '.mode == "export" and .dry_run == true and .noop == false and .synced == ["env-bot"]' >/dev/null
+	# Unmarked live bot refused fail-closed without --adopt
+	out=$(run_proj "$sb" bot-sync export "$backup" --bots env-bot --json)
+	printf '%s' "$out" | jq -e '.refused == ["env-bot"] and .synced == [] and .bots[0].reason == "unverified-ownership"' >/dev/null
+	[ ! -e "$backup/bots/env-bot" ] || fail "unverified bot must not be exported without --adopt"
+
+	# Dry-run export with --adopt creates nothing
+	out=$(run_proj "$sb" bot-sync export "$backup" --bots env-bot --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '.mode == "export" and .dry_run == true and .adopt == true and .noop == false and .synced == ["env-bot"]' >/dev/null
 	[ ! -e "$backup/bots" ] || fail "bot-sync export --dry-run must not create backup/bots"
 
-	# Export via subcommand
-	out=$(run_proj "$sb" bot-sync export "$backup" --bots env-bot --json)
+	# Export with --adopt stamps .env-bot-managed and enforces strict allowlist
+	out=$(run_proj "$sb" bot-sync export "$backup" --bots env-bot --adopt --json)
 	printf '%s' "$out" | jq -e '.mode == "export" and .dry_run == false and .synced == ["env-bot"] and .applied_changes == 1' >/dev/null
 	[ -f "$backup/bots/env-bot/SOUL.md" ] || fail "SOUL.md not exported"
 	[ -f "$backup/bots/env-bot/skills/helper/SKILL.md" ] || fail "skills/ not exported"
+	[ -f "$backup/bots/env-bot/.env-bot-managed" ] || fail "backup .env-bot-managed should be stamped"
 	[ ! -e "$backup/bots/env-bot/skills/.env" ] || fail ".env must not be exported"
 	[ ! -e "$backup/bots/env-bot/skills/cert.key" ] || fail "*.key must not be exported"
 	[ ! -e "$backup/bots/env-bot/skills/.git" ] || fail ".git must not be exported"
@@ -431,14 +620,14 @@ test_bot_sync_allowlist_and_modes() {
 	[ ! -e "$backup/bots/env-bot/MEMORY.md" ] || fail "MEMORY.md must not be exported"
 	[ ! -e "$backup/bots/env-bot/memory" ] || fail "memory/ must not be exported"
 
-	# Idempotent dry-run after export
+	# Idempotent dry-run after export (without --adopt now that ownership marker exists!)
 	out=$(run_proj "$sb" bot-sync "$backup" --mode export --bots env-bot --dry-run --json)
 	printf '%s' "$out" | jq -e '.noop == true and .unchanged == ["env-bot"]' >/dev/null
 
-	# Mutate live SOUL.md and skills/, add protected files in live bot, test apply via bots.tsv
+	# Mutate live SOUL.md and skills/, keep protected files in live bot, test apply via bots.tsv
 	printf '# Modified Local Soul\n' > "$sb/orca-bots/env-bot/SOUL.md"
 	printf 'stale\n' > "$sb/orca-bots/env-bot/skills/stale.md"
-	printf 'env-bot\tEnvironment manager\n' > "$backup/bots.tsv"
+	printf 'env-bot\tenvironment\n' > "$backup/bots.tsv"
 
 	out=$(run_proj "$sb" bot-sync "$backup" --dry-run --json)
 	printf '%s' "$out" | jq -e '.mode == "apply" and .dry_run == true and .synced == ["env-bot"]' >/dev/null
@@ -454,6 +643,15 @@ test_bot_sync_allowlist_and_modes() {
 	assert_eq "$(cat "$sb/orca-bots/env-bot/MEMORY.md")" "# Live MEMORY" "MEMORY.md preserved"
 	assert_eq "$(cat "$sb/orca-bots/env-bot/memory/2026.md")" "daily" "memory/ preserved"
 	assert_eq "$(cat "$sb/home/.config/orca/state.db")" "orca-internal" "~/.config/orca untouched"
+
+	# Fresh-volume restore cleanly restores verified backup and becomes noop afterwards
+	local sb_fresh
+	sb_fresh=$(make_sandbox)
+	out=$(ORCA_BOTS_DIR="$sb_fresh/orca-bots" run_proj "$sb_fresh" bot-sync apply "$backup" --json)
+	printf '%s' "$out" | jq -e '.synced == ["env-bot"] and .errors == []' >/dev/null
+	[ -f "$sb_fresh/orca-bots/env-bot/.env-bot-managed" ] || fail "fresh restore stamps .env-bot-managed"
+	out=$(ORCA_BOTS_DIR="$sb_fresh/orca-bots" run_proj "$sb_fresh" bot-sync apply "$backup" --dry-run --json)
+	printf '%s' "$out" | jq -e '.noop == true and .unchanged == ["env-bot"]' >/dev/null
 
 	# Also test PROJ_BOT_SYNC_BOTS and bots/bots.txt declaration
 	rm -f "$backup/bots.tsv"
@@ -471,74 +669,127 @@ test_bot_sync_safety_fences() {
 	sb=$(make_sandbox)
 	backup="$sb/backup"
 	outside="$sb/outside"
-	mkdir -p "$backup/bots" "$sb/orca-bots" "$outside"
+	mkdir -p "$backup/bots" "$sb/orca-bots" "$sb/state" "$outside"
 	printf 'outside secret\n' > "$outside/SOUL.md"
 
-	# 1. Valid bot (should sync)
-	mkdir -p "$backup/bots/env-bot"
-	printf '# Env Bot\n' > "$backup/bots/env-bot/SOUL.md"
+	# 0. Symlinked backup bots/ dir escaping <dir> MUST fail closed
+	local bad_bkp="$sb/bad-bkp"
+	mkdir -p "$bad_bkp"
+	ln -s "$outside" "$bad_bkp/bots"
+	if run_proj "$sb" bot-sync apply "$bad_bkp" --bots env-bot --json >/dev/null 2>&1; then
+		fail "expected rejection for symlinked <dir>/bots"
+	fi
 
-	# 2. Glob excluded bots (--exclude, env, exclude.txt)
-	mkdir -p "$backup/bots/repo-alpha" "$backup/bots/repo-beta" "$backup/bots/ignored-bot"
-	printf '# Repo Alpha\n' > "$backup/bots/repo-alpha/SOUL.md"
-	printf '# Repo Beta\n' > "$backup/bots/repo-beta/SOUL.md"
-	printf '# Ignored\n' > "$backup/bots/ignored-bot/SOUL.md"
+	# 1. Verified env bot (should sync)
+	mkdir -p "$backup/bots/env-bot/skills/local"
+	printf '<!-- env-bot-managed -->\n# Env Bot\n' > "$backup/bots/env-bot/SOUL.md"
+	printf '# Skill\n' > "$backup/bots/env-bot/skills/local/SKILL.md"
+
+	# 2. Glob excluded bots (--exclude, env, exclude.txt, $PROJ_STATE/bot-sync-exclude.txt)
+	mkdir -p "$backup/bots/repo-alpha" "$backup/bots/repo-beta" "$backup/bots/ignored-bot" "$backup/bots/state-excl-bot"
+	printf '<!-- env-bot-managed -->\n# Repo Alpha\n' > "$backup/bots/repo-alpha/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# Repo Beta\n' > "$backup/bots/repo-beta/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# Ignored\n' > "$backup/bots/ignored-bot/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# State Excluded\n' > "$backup/bots/state-excl-bot/SOUL.md"
 	printf 'ignored-*\n' > "$backup/bots/exclude.txt"
+	printf 'state-excl-*\n' > "$sb/state/bot-sync-exclude.txt"
 
-	# 3. Marker file (.repo-managed / .proj-bot-ignore)
-	mkdir -p "$backup/bots/marker-bot" "$sb/orca-bots/dst-marker-bot"
+	# 3. Unmarked bot (ZERO markers, NO --exclude) MUST be refused fail-closed
+	mkdir -p "$backup/bots/unmarked-bot"
+	printf '# Unmarked Bot\n' > "$backup/bots/unmarked-bot/SOUL.md"
+
+	# 4. Marker file (.repo-managed / .proj-bot-ignore) + git-tracked bot dir
+	mkdir -p "$backup/bots/marker-bot" "$sb/orca-bots/dst-marker-bot" "$backup/bots/dst-marker-bot" "$backup/bots/git-bot" "$sb/orca-bots/git-bot"
 	printf '# Marker Bot\n' > "$backup/bots/marker-bot/SOUL.md"
 	touch "$backup/bots/marker-bot/.repo-managed"
-	mkdir -p "$backup/bots/dst-marker-bot"
 	printf '# Dst Marker Bot\n' > "$backup/bots/dst-marker-bot/SOUL.md"
 	touch "$sb/orca-bots/dst-marker-bot/.proj-bot-ignore"
+	printf '# Git Bot\n' > "$backup/bots/git-bot/SOUL.md"
+	git init -b main "$sb/orca-bots/git-bot" >/dev/null 2>&1
 
-	# 4. SOUL.md provenance markers
-	mkdir -p "$backup/bots/soul-hdr-bot" "$backup/bots/soul-kv-bot"
+	# 5. SOUL.md & bot.json provenance markers
+	mkdir -p "$backup/bots/soul-hdr-bot" "$backup/bots/soul-kv-bot" "$backup/bots/json-flag-bot" "$sb/orca-bots/json-owner-bot" "$backup/bots/json-owner-bot"
 	printf '<!-- repo-managed -->\n# Managed\n' > "$backup/bots/soul-hdr-bot/SOUL.md"
 	printf 'repo_managed: true\n# Managed\n' > "$backup/bots/soul-kv-bot/SOUL.md"
-
-	# 5. bot.json metadata markers
-	mkdir -p "$backup/bots/json-flag-bot" "$sb/orca-bots/json-owner-bot" "$backup/bots/json-owner-bot"
 	printf '# Json Flag\n' > "$backup/bots/json-flag-bot/SOUL.md"
 	printf '{"repo_managed": true}\n' > "$backup/bots/json-flag-bot/bot.json"
 	printf '# Json Owner\n' > "$backup/bots/json-owner-bot/SOUL.md"
 	printf '{"managed_by": "repo-sync"}\n' > "$sb/orca-bots/json-owner-bot/bot.json"
 
-	# 6. Symlink escapes (dir, SOUL.md, nested skills/, broken symlink)
+	# 6. Symlink escapes + cross-bot symlink aliases (both SOUL.md and skills/)
 	ln -s "$outside" "$backup/bots/sym-dir-bot"
 	mkdir -p "$backup/bots/sym-soul-bot"
 	ln -s "$outside/SOUL.md" "$backup/bots/sym-soul-bot/SOUL.md"
 	mkdir -p "$backup/bots/sym-skill-bot/skills"
 	ln -s "$outside/SOUL.md" "$backup/bots/sym-skill-bot/skills/escape.md"
 	mkdir -p "$backup/bots/sym-dst-bot" "$sb/orca-bots/sym-dst-bot"
-	printf '# Safe Source\n' > "$backup/bots/sym-dst-bot/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# Safe Source\n' > "$backup/bots/sym-dst-bot/SOUL.md"
 	ln -s "$outside/SOUL.md" "$sb/orca-bots/sym-dst-bot/SOUL.md"
+	mkdir -p "$backup/bots/cross-soul-bot" "$backup/bots/cross-skill-bot/skills"
+	ln -s "../env-bot/SOUL.md" "$backup/bots/cross-soul-bot/SOUL.md"
+	ln -s "../../env-bot/skills/local" "$backup/bots/cross-skill-bot/skills/alias"
 
 	out=$(PROJ_BOT_SYNC_EXCLUDE="repo-beta" run_proj "$sb" bot-sync apply "$backup" \
-		--bots "env-bot,repo-alpha,repo-beta,ignored-bot,marker-bot,dst-marker-bot,soul-hdr-bot,soul-kv-bot,json-flag-bot,json-owner-bot,sym-dir-bot,sym-soul-bot,sym-skill-bot,sym-dst-bot" \
+		--bots "env-bot,repo-alpha,repo-beta,ignored-bot,state-excl-bot,unmarked-bot,marker-bot,dst-marker-bot,git-bot,soul-hdr-bot,soul-kv-bot,json-flag-bot,json-owner-bot,sym-dir-bot,sym-soul-bot,sym-skill-bot,sym-dst-bot,cross-soul-bot,cross-skill-bot" \
 		--exclude "repo-a*" --json)
 
 	printf '%s' "$out" | jq -e '
 		.synced == ["env-bot"] and
-		(.refused | length == 13) and
+		(.refused | length == 18) and
 		(.errors | length == 0)
 	' >/dev/null
 
 	[ -f "$sb/orca-bots/env-bot/SOUL.md" ] || fail "valid env-bot should sync"
-	[ ! -e "$sb/orca-bots/repo-alpha" ] || fail "repo-alpha should be refused"
-	[ ! -e "$sb/orca-bots/repo-beta" ] || fail "repo-beta should be refused"
-	[ ! -e "$sb/orca-bots/ignored-bot" ] || fail "ignored-bot should be refused"
-	[ ! -e "$sb/orca-bots/marker-bot" ] || fail "marker-bot should be refused"
-	[ ! -e "$sb/orca-bots/dst-marker-bot/SOUL.md" ] || fail "dst-marker-bot should not be overwritten"
-	[ ! -e "$sb/orca-bots/soul-hdr-bot" ] || fail "soul-hdr-bot should be refused"
-	[ ! -e "$sb/orca-bots/soul-kv-bot" ] || fail "soul-kv-bot should be refused"
-	[ ! -e "$sb/orca-bots/json-flag-bot" ] || fail "json-flag-bot should be refused"
-	[ ! -e "$sb/orca-bots/json-owner-bot/SOUL.md" ] || fail "json-owner-bot should not be overwritten"
-	[ ! -e "$sb/orca-bots/sym-dir-bot" ] || fail "sym-dir-bot should be refused"
-	[ ! -e "$sb/orca-bots/sym-soul-bot" ] || fail "sym-soul-bot should be refused"
-	[ ! -e "$sb/orca-bots/sym-skill-bot" ] || fail "sym-skill-bot should be refused"
+	[ ! -e "$sb/orca-bots/unmarked-bot" ] || fail "unmarked-bot must be refused fail-closed"
+	[ ! -e "$sb/orca-bots/cross-soul-bot" ] || fail "cross-soul-bot alias must be refused"
+	[ ! -e "$sb/orca-bots/cross-skill-bot" ] || fail "cross-skill-bot alias must be refused"
 	assert_eq "$(cat "$outside/SOUL.md")" "outside secret" "target symlink escape must not overwrite outside file"
+
+	# Also verify --adopt CANNOT bypass negative repo-owned fences, excludes, git-tracked, or cross-bot aliases!
+	out=$(PROJ_BOT_SYNC_EXCLUDE="repo-beta" run_proj "$sb" bot-sync apply "$backup" \
+		--bots "unmarked-bot,repo-alpha,git-bot,marker-bot,cross-soul-bot" \
+		--exclude "repo-a*" --adopt --json)
+	printf '%s' "$out" | jq -e '
+		.synced == ["unmarked-bot"] and
+		(.refused | sort) == ["cross-soul-bot", "git-bot", "marker-bot", "repo-alpha"]
+	' >/dev/null
+	[ -f "$sb/orca-bots/unmarked-bot/.env-bot-managed" ] || fail "--adopt should onboard unmarked env bot"
+	[ ! -e "$sb/orca-bots/repo-alpha" ] || fail "--adopt must still refuse excluded bot"
+	[ ! -e "$sb/orca-bots/marker-bot" ] || fail "--adopt must still refuse marked bot"
+	[ ! -f "$sb/orca-bots/git-bot/SOUL.md" ] || fail "--adopt must still refuse git-tracked bot"
+	[ ! -e "$sb/orca-bots/cross-soul-bot" ] || fail "--adopt must still refuse cross-bot symlink alias"
+
+	# Verify cross-bot symlink alias ALSO fails in export mode + dry-run
+	mkdir -p "$sb/orca-bots/live-cross"
+	ln -s "../env-bot/SOUL.md" "$sb/orca-bots/live-cross/SOUL.md"
+	out=$(run_proj "$sb" bot-sync export "$backup" --bots live-cross --dry-run --adopt --json)
+	printf '%s' "$out" | jq -e '.refused == ["live-cross"] and .bots[0].reason == "symlink-escape"' >/dev/null
+}
+
+# ----------------------------------------------------------------------------
+test_bot_sync_scan_error_propagation() {
+	local sb backup shim_bin out rc
+	sb=$(make_sandbox)
+	backup="$sb/backup"
+	shim_bin="$sb/shim-bin"
+	mkdir -p "$sb/orca-bots/env-bot/skills/s" "$backup" "$shim_bin"
+	printf '<!-- env-bot-managed -->\n# Env Bot\n' > "$sb/orca-bots/env-bot/SOUL.md"
+	printf '# Skill\n' > "$sb/orca-bots/env-bot/skills/s/SKILL.md"
+
+	# Failing rsync shim on PATH
+	printf '#!/usr/bin/env bash\necho "simulated rsync I/O failure" >&2\nexit 23\n' > "$shim_bin/rsync"
+	chmod +x "$shim_bin/rsync"
+
+	rc=0
+	out=$(PATH="$shim_bin:$PATH" run_proj "$sb" bot-sync export "$backup" --bots env-bot --dry-run --json 2>/dev/null) || rc=$?
+	[ "$rc" -ne 0 ] || fail "bot-sync --dry-run must exit non-zero when rsync scan fails"
+	printf '%s' "$out" | jq -e '
+		.noop == false and
+		.bots[0].action == "failed" and
+		.bots[0].reason == "skills-scan-failed" and
+		(.errors | length == 1) and
+		(.errors[0] | contains("simulated rsync I/O failure"))
+	' >/dev/null
 }
 
 # ----------------------------------------------------------------------------
@@ -577,9 +828,14 @@ test_skill_doctor_category_hygiene() {
 
 # ----------------------------------------------------------------------------
 test_cli_human_modes_and_flags() {
-	local sb bare_src bare_app mdir out
+	local sb bare_matt bare_src bare_app mdir out
 	sb=$(make_sandbox)
 	bare_app=$(make_bare_repo "$sb" "cli-app" "README.md" "cli app")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: Offline mattpocock
+---
+m")
 	bare_src=$(make_bare_repo "$sb" "cli-src" "skills/cli-skill/SKILL.md" "---
 name: cli-skill
 description: CLI test skill
@@ -589,7 +845,8 @@ from source")
 	mkdir -p "$sb/projects/tools" "$sb/state" "$sb/home/.agents/skills/cli-skill"
 	git clone "$bare_app" "$sb/projects/tools/cli-app" >/dev/null 2>&1
 	git -C "$sb/projects/tools/cli-app" remote set-url origin "git@github.com:example/cli-app.git"
-	printf 'cli-src\t%s\n' "$bare_src" > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\ncli-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
 	run_proj "$sb" skill sync cli-src >/dev/null
 	run_proj "$sb" skill install cli-src cli-skill --scope user >/dev/null
 
@@ -618,9 +875,9 @@ from source")
 
 	# Flag-before-dir and conflicting mode checks on bot-sync
 	mkdir -p "$sb2/orca-bots/env-bot" "$sb2/bot-backup"
-	printf '# Env Bot\n' > "$sb2/orca-bots/env-bot/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# Env Bot\n' > "$sb2/orca-bots/env-bot/SOUL.md"
 	out=$(run_proj "$sb2" bot-sync --mode export --bots env-bot "$sb2/bot-backup")
-	assert_contains "$out" "env-bot: sync [SOUL.md]" "human bot-sync export output"
+	assert_contains "$out" "env-bot: sync [SOUL.md, .env-bot-managed]" "human bot-sync export output"
 
 	if run_proj "$sb2" bot-sync export "$sb2/bot-backup" --mode apply --bots env-bot >/dev/null 2>&1; then
 		fail "expected failure on conflicting subcommand and --mode"
@@ -628,16 +885,21 @@ from source")
 
 	out=$(run_proj "$sb2" --help)
 	assert_contains "$out" "proj manifest export" "help lists manifest export"
+	assert_contains "$out" "--trust-web-commands" "help lists --trust-web-commands"
 	assert_contains "$out" "proj bot-sync" "help lists bot-sync"
+	assert_contains "$out" "--adopt" "help lists --adopt"
 }
 
 # ----------------------------------------------------------------------------
-run_test "manifest export determinism, scrubbing, portability, and --include-web" test_manifest_export
-run_test "manifest apply dry-run zero-mutation, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
+run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
+run_test "manifest apply dry-run zero-mutation, --trust-web-commands, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
 run_test "manifest apply preservation, upgrades, and --force semantics" test_manifest_apply_preservation_and_force
-run_test "manifest apply rejects unsafe paths and control/NUL bytes" test_manifest_apply_unsafe_paths_rejected
-run_test "bot-sync export/apply allowlist, modes, and declaration sources" test_bot_sync_allowlist_and_modes
-run_test "bot-sync safety fences against repo-owned bots and symlink escapes" test_bot_sync_safety_fences
+run_test "manifest apply reports updated vs noop on source cache refresh" test_manifest_apply_source_refresh_tracking
+run_test "manifest apply/export reject unsafe paths, control/NUL bytes, and invalid URLs/web secrets" test_manifest_apply_unsafe_paths_and_urls_rejected
+run_test "containment checks reject symlinked categories, skill dirs, caches, and snapshot TSVs" test_containment_symlink_escapes
+run_test "bot-sync export/apply allowlist, positive ownership, --adopt, and declaration sources" test_bot_sync_allowlist_and_modes
+run_test "bot-sync safety fences against unmarked/repo-owned bots and cross-bot symlinks" test_bot_sync_safety_fences
+run_test "bot-sync propagates rsync skill scan failures in --dry-run and real mode" test_bot_sync_scan_error_propagation
 run_test "skill doctor emits non-fatal category hygiene warnings without false positives" test_skill_doctor_category_hygiene
 run_test "CLI human output, flag ordering, untracked preservation, and help text" test_cli_human_modes_and_flags
 

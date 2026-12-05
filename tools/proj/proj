@@ -37,12 +37,12 @@ Skills:
   proj skill upgrade
   proj skill doctor [--json]
 
-Manifests:
+Recovery snapshots:
   proj manifest export <dir> [--include-web] [--json]
-  proj manifest apply <dir> [--dry-run] [--include-web] [--force] [--json]
+  proj manifest apply <dir> [--dry-run] [--include-web] [--trust-web-commands] [--force] [--json]
 
 Bot sync:
-  proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--dry-run] [--json]
+  proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--adopt] [--dry-run] [--json]
 
 Orca server:
   proj server status [--json]
@@ -76,7 +76,7 @@ require_yes() { # destructive non-interactive ops must pass --yes
 }
 
 cli_manifest() {
-	local verb="${1:-}" dir="" include_web=0 dry_run=0 force=0 json=0
+	local verb="${1:-}" dir="" include_web=0 dry_run=0 force=0 json=0 trust_web_commands=0
 	shift || true
 	case "$verb" in
 		export)
@@ -104,6 +104,7 @@ cli_manifest() {
 				case "$1" in
 					--dry-run) dry_run=1; shift ;;
 					--include-web) include_web=1; shift ;;
+					--trust-web-commands) trust_web_commands=1; shift ;;
 					--force) force=1; shift ;;
 					--json) json=1; shift ;;
 					-h|--help) cli_usage; return 0 ;;
@@ -118,8 +119,8 @@ cli_manifest() {
 				if [ -z "$dir" ]; then dir="$1"; shift
 				else echo "unexpected argument: $1" >&2; return 2; fi
 			done
-			[ -n "$dir" ] || { echo "usage: proj manifest apply <dir> [--dry-run] [--include-web] [--force] [--json]" >&2; return 2; }
-			manifest_apply "$dir" "$dry_run" "$include_web" "$force" "$json" ;;
+			[ -n "$dir" ] || { echo "usage: proj manifest apply <dir> [--dry-run] [--include-web] [--trust-web-commands] [--force] [--json]" >&2; return 2; }
+			manifest_apply "$dir" "$dry_run" "$include_web" "$force" "$json" "$trust_web_commands" ;;
 		*)
 			echo "usage: proj manifest <export|apply> <dir> ..." >&2
 			return 2 ;;
@@ -127,7 +128,7 @@ cli_manifest() {
 }
 
 cli_bot_sync() {
-	local subcmd_mode="" flag_mode="" dir="" bots_csv="" exclude_csv="" dry_run=0 json=0
+	local subcmd_mode="" flag_mode="" dir="" bots_csv="" exclude_csv="" dry_run=0 json=0 adopt=0
 	if [ "${1:-}" = "apply" ] || [ "${1:-}" = "export" ]; then
 		subcmd_mode="$1"
 		shift
@@ -148,6 +149,7 @@ cli_bot_sync() {
 					return 2
 				fi
 				flag_mode="$2"; shift 2 ;;
+			--adopt) adopt=1; shift ;;
 			--dry-run) dry_run=1; shift ;;
 			--json) json=1; shift ;;
 			-h|--help) cli_usage; return 0 ;;
@@ -166,9 +168,9 @@ cli_bot_sync() {
 		echo "conflicting bot-sync mode: $subcmd_mode vs --mode $flag_mode" >&2
 		return 2
 	fi
-	[ -n "$dir" ] || { echo "usage: proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--dry-run] [--json]" >&2; return 2; }
+	[ -n "$dir" ] || { echo "usage: proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--adopt] [--dry-run] [--json]" >&2; return 2; }
 	local mode="${subcmd_mode:-${flag_mode:-apply}}"
-	bot_sync "$mode" "$dir" "$bots_csv" "$exclude_csv" "$dry_run" "$json"
+	bot_sync "$mode" "$dir" "$bots_csv" "$exclude_csv" "$dry_run" "$json" "$adopt"
 }
 
 cli_main() {

@@ -19,6 +19,18 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
 - **Manifest** — `~/.config/proj/installed.tsv`, the record of proj-managed installs.
   Skills present in `~/.agents/skills` but absent from the manifest are *untracked*
   (e.g. Orca-bundled skills) and left alone.
+- **Recovery snapshot** — the portable declarative directory exported and applied by
+  `proj manifest export|apply` (`projects.tsv`, `skills-sources.tsv`,
+  `skills-installed.tsv`, and optional executable `web.tsv`).
+- **Environment bot** — a machine-local Orca bot under
+  `${ORCA_BOTS_DIR:-$HOME/.orca/bots}/<bot-id>/` carrying positive environment
+  ownership (`.env-bot-managed`, `<!-- env-bot-managed -->` /
+  `proj-bot-owner: environment`, `"managedBy": "environment"`, or an explicit
+  `environment` column in `bots.tsv`), whose `SOUL.md` and `skills/` are eligible
+  for `proj bot-sync`.
+- **Repo-managed bot** — a project-owned bot whose parity is governed by a
+  repository (`.repo-managed`, `.proj-bot-ignore`, Git tracking, `SOUL.md`/`bot.json`
+  repo provenance, or exclude globs) and always refused by `proj bot-sync`.
 
 ## Orca
 
