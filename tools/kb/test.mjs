@@ -915,6 +915,72 @@ async function run() {
       });
     });
 
+    await test("runSetup skips redundant chmod when tracked kb launcher is already 0o755 on read-only checkout", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const roToolDir = path.join(sandbox, "ro-tools-kb");
+        const roSkillDir = path.join(roToolDir, "skills", "researcher");
+        fs.mkdirSync(roSkillDir, { recursive: true });
+        fs.copyFileSync(KB_BIN, path.join(roToolDir, "kb"));
+        fs.chmodSync(path.join(roToolDir, "kb"), 0o755);
+        fs.copyFileSync(
+          path.join(KB_DIR, "skills", "researcher", "SKILL.md"),
+          path.join(roSkillDir, "SKILL.md")
+        );
+
+        const targetDir = path.join(sandbox, "ro-vault");
+        const origChmodSync = fs.chmodSync;
+        let chmodCalledOnRo = false;
+
+        fs.chmodSync(roToolDir, 0o555);
+        fs.chmodSync = (p, mode) => {
+          const resolved = path.resolve(String(p));
+          if (resolved.startsWith(roToolDir)) {
+            chmodCalledOnRo = true;
+            const err = new Error(`EROFS: read-only file system, chmod '${resolved}'`);
+            err.code = "EROFS";
+            throw err;
+          }
+          return origChmodSync(p, mode);
+        };
+
+        try {
+          const res = runSetup({
+            kbRoot: targetDir,
+            skipWeb: true,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            toolDir: roToolDir,
+          });
+          assert.equal(chmodCalledOnRo, false);
+          assert.equal(fs.readlinkSync(tmpSysBin), path.join(roToolDir, "kb"));
+          assert.ok(fs.existsSync(res.skill.destDir));
+          assert.ok(fs.existsSync(path.join(targetDir, ".kb", "index.sqlite")));
+        } finally {
+          fs.chmodSync = origChmodSync;
+          fs.chmodSync(roToolDir, 0o755);
+        }
+
+        // Verify chmod still repairs a writable non-0755 launcher.
+        const rwToolDir = path.join(sandbox, "rw-tools-kb");
+        const rwSkillDir = path.join(rwToolDir, "skills", "researcher");
+        fs.mkdirSync(rwSkillDir, { recursive: true });
+        fs.copyFileSync(KB_BIN, path.join(rwToolDir, "kb"));
+        fs.chmodSync(path.join(rwToolDir, "kb"), 0o644);
+        fs.copyFileSync(
+          path.join(KB_DIR, "skills", "researcher", "SKILL.md"),
+          path.join(rwSkillDir, "SKILL.md")
+        );
+        runSetup({
+          kbRoot: path.join(sandbox, "rw-vault"),
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: path.join(sandbox, "rw-sys-bin", "kb"),
+          toolDir: rwToolDir,
+        });
+        assert.equal(fs.statSync(path.join(rwToolDir, "kb")).mode & 0o777, 0o755);
+      });
+    });
+
     process.stdout.write("\nAll tools/kb tests passed.\n");
   } finally {
     if (prevToken === undefined) delete process.env.KB_MCP_TOKEN;

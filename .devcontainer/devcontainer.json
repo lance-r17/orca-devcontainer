@@ -61,9 +61,15 @@
 		"ORCA_PAIRING_ADDRESS": "127.0.0.1"
 	},
 
-	// Load secrets (e.g. GH_TOKEN) from a gitignored env file. Create it from
-	// .devcontainer/.env.example before rebuilding — Docker fails to start the
-	// container if the file is missing.
+	// Auto-create gitignored .devcontainer/.env (mode 0600) from .env.example on
+	// fresh clones before Docker reads --env-file in runArgs. Never overwrites
+	// an existing regular .env, fails closed on symlinks/non-regular files, and
+	// keeps KB_REMOTE opt-in. On native Windows without `sh` on PATH (outside
+	// WSL / Git Bash), copy .devcontainer/.env.example to .devcontainer/.env first.
+	"initializeCommand": ["sh", ".devcontainer/ensure-env.sh"],
+
+	// Load optional overrides/secrets (e.g. GH_TOKEN, KB_REMOTE) from the
+	// gitignored env file auto-bootstrapped above (or copied from .env.example).
 	"runArgs": ["--env-file", "${localWorkspaceFolder}/.devcontainer/.env"],
 
 	// Configure tool-specific properties.

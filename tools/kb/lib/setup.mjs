@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { defaultKbRoot, initVault, reindexVault } from "./store.mjs";
 
@@ -40,8 +40,8 @@ function symlinkForce(target, linkPath, { allowSudo = false } = {}) {
   }
 }
 
-function installResearcherSkill(homeDir) {
-  const skillSrcDir = path.join(KB_TOOL_DIR, "skills", "researcher");
+function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR) {
+  const skillSrcDir = path.join(toolDir, "skills", "researcher");
   if (!fs.existsSync(path.join(skillSrcDir, "SKILL.md"))) {
     throw new Error(`Missing skill source directory: ${skillSrcDir}`);
   }
@@ -166,34 +166,8 @@ function configurePiMcp(kbCmd) {
   return { status: "configured" };
 }
 
-function sleepMs(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function spawnDetachedWebService(homeDir, kbCmd, port, checkFn) {
-  const projState = process.env.PROJ_STATE || path.join(homeDir, ".config", "proj");
-  const logDir = path.join(projState, "web-logs");
-  fs.mkdirSync(logDir, { recursive: true });
-  const logPath = path.join(logDir, "kb-mcp.log");
-  const logFd = fs.openSync(logPath, "a");
-  try {
-    const child = spawn(kbCmd, ["serve", "--port", String(port)], {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-    });
-    child.unref();
-  } finally {
-    fs.closeSync(logFd);
-  }
-  for (let i = 0; i < 20; i++) {
-    sleepMs(100);
-    if (checkFn()?.status === "running") return true;
-  }
-  return false;
-}
-
-function configureProjWeb(homeDir, kbCmd, port) {
-  const repoProj = path.resolve(KB_TOOL_DIR, "..", "proj", "proj");
+function configureProjWeb(homeDir, kbCmd, port, toolDir = KB_TOOL_DIR) {
+  const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
     ? repoProj
     : commandExists("proj")
@@ -221,17 +195,11 @@ function configureProjWeb(homeDir, kbCmd, port) {
   }
 
   if (!existing) {
-    // Register in proj's web.tsv via `proj web start`, then ensure it runs in a
-    // detached session (`setsid`) so it survives parent PTY/process-group exit.
     execFileSync(
       projBin,
       ["web", "start", "kb-mcp", String(port), "--", kbCmd, "serve", "--port", String(port)],
       { stdio: ["ignore", "pipe", "pipe"] }
     );
-    execFileSync(projBin, ["web", "stop", "kb-mcp"], {
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    spawnDetachedWebService(homeDir, kbCmd, port, readRegistered);
     return { status: "started", port };
   }
 
@@ -239,7 +207,9 @@ function configureProjWeb(homeDir, kbCmd, port) {
     return { status: "running", port };
   }
 
-  spawnDetachedWebService(homeDir, kbCmd, port, readRegistered);
+  execFileSync(projBin, ["web", "restart", "kb-mcp"], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   return { status: "restarted", port };
 }
 
@@ -342,6 +312,7 @@ export function runSetup({
   kbRemote = process.env.KB_REMOTE || "",
   homeDir = os.homedir(),
   sysBin = "/usr/local/bin/kb",
+  toolDir = KB_TOOL_DIR,
 } = {}) {
   const cloned = cloneVaultIfNeeded(kbRoot, kbRemote);
   const vault = initVault(kbRoot);
@@ -349,8 +320,10 @@ export function runSetup({
     reindexVault(vault);
   }
 
-  const selfBin = fs.realpathSync(path.join(KB_TOOL_DIR, "kb"));
-  fs.chmodSync(selfBin, 0o755);
+  const selfBin = fs.realpathSync(path.join(toolDir, "kb"));
+  if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
+    fs.chmodSync(selfBin, 0o755);
+  }
 
   const sysLinked = symlinkForce(selfBin, sysBin, {
     allowSudo: true,
@@ -359,11 +332,11 @@ export function runSetup({
   symlinkForce(selfBin, localBin);
 
   const kbCmd = fs.existsSync(sysBin) ? sysBin : selfBin;
-  const skill = installResearcherSkill(homeDir);
+  const skill = installResearcherSkill(homeDir, toolDir);
   const antigravity = configureAntigravityMcp(homeDir, kbCmd);
   const codex = configureCodexMcp(kbCmd);
   const pi = configurePiMcp(kbCmd);
-  const web = skipWeb ? { status: "skipped (--skip-web)" } : configureProjWeb(homeDir, kbCmd, port);
+  const web = skipWeb ? { status: "skipped (--skip-web)" } : configureProjWeb(homeDir, kbCmd, port, toolDir);
 
   return {
     vault,

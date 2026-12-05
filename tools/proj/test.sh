@@ -7,7 +7,41 @@ PROJ_BIN="$PROJ_DIR/proj"
 unset PROJ_BOT_SYNC_BOTS PROJ_BOT_SYNC_EXCLUDE
 
 TEST_TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/proj-test-XXXXXX")
+declare -a TEST_CLEANUP_PIDS=()
+declare -a TEST_CLEANUP_SANDBOXES=()
+
+register_cleanup_pid() {
+	TEST_CLEANUP_PIDS+=("$1")
+}
+
+register_cleanup_sandbox() {
+	TEST_CLEANUP_SANDBOXES+=("$1")
+}
+
 cleanup() {
+	local pid sb meta_file mpid
+	for sb in "${TEST_CLEANUP_SANDBOXES[@]:-}"; do
+		[ -d "$sb/state/web-run" ] || continue
+		for meta_file in "$sb"/state/web-run/*.meta; do
+			[ -f "$meta_file" ] || continue
+			mpid=$(jq -r '.pid // empty' "$meta_file" 2>/dev/null || true)
+			if [[ "$mpid" =~ ^[0-9]+$ ]] && [ "$mpid" -gt 1 ]; then
+				kill -TERM "$mpid" 2>/dev/null || true
+			fi
+		done
+	done
+	for pid in "${TEST_CLEANUP_PIDS[@]:-}"; do
+		if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+			kill -TERM "$pid" 2>/dev/null || true
+		fi
+	done
+	sleep 0.1
+	for pid in "${TEST_CLEANUP_PIDS[@]:-}"; do
+		if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+			kill -KILL "$pid" 2>/dev/null || true
+		fi
+		wait "$pid" 2>/dev/null || true
+	done
 	rm -rf "$TEST_TMP_ROOT"
 }
 trap cleanup EXIT
@@ -64,7 +98,18 @@ make_sandbox() {
 	local sb
 	sb=$(mktemp -d "$TEST_TMP_ROOT/sb-XXXXXX")
 	mkdir -p "$sb/home" "$sb/bare"
+	register_cleanup_sandbox "$sb"
 	printf '%s\n' "$sb"
+}
+
+alloc_free_port() {
+	python3 -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+'
 }
 
 run_proj() {
@@ -79,6 +124,8 @@ run_proj() {
 		PROJ_MANIFEST="$sb/state/installed.tsv" \
 		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -100,6 +147,8 @@ run_proj_timeout() {
 		PROJ_MANIFEST="$sb/state/installed.tsv" \
 		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -1710,6 +1759,397 @@ v2" "origin v2"
 }
 
 # ----------------------------------------------------------------------------
+test_devcontainer_ensure_env() {
+	local sb repo_root ensure_script dc_dir mode_octal canary
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+	ensure_script="$repo_root/.devcontainer/ensure-env.sh"
+	[ -x "$ensure_script" ] || fail "missing executable ensure-env.sh"
+
+	# (a) Creates .env with 0600 mode from .env.example when missing (workspace path with spaces)
+	dc_dir="$sb/space dir/.devcontainer"
+	mkdir -p "$dc_dir"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_dir/.env.example"
+	sh "$ensure_script" "$dc_dir"
+	[ -f "$dc_dir/.env" ] && [ ! -L "$dc_dir/.env" ] || fail ".env was not created as regular file"
+	mode_octal=$(stat -c '%a' "$dc_dir/.env")
+	assert_eq "$mode_octal" "600" ".env mode should be 0600"
+	cmp -s "$dc_dir/.env" "$dc_dir/.env.example" || fail ".env contents should match .env.example"
+	assert_not_contains "$(grep -v '^[[:space:]]*#' "$dc_dir/.env" || true)" "KB_REMOTE=" "KB_REMOTE must remain commented/opt-in"
+
+	# (b) Preserves existing regular .env untouched
+	printf 'CUSTOM_VAR=keep_me\n' > "$dc_dir/.env"
+	chmod 600 "$dc_dir/.env"
+	sh "$ensure_script" "$dc_dir"
+	assert_eq "$(cat "$dc_dir/.env")" "CUSTOM_VAR=keep_me" "existing .env must not be overwritten"
+
+	# (c) Missing .env and missing .env.example creates empty 0600 .env
+	local dc_no_ex="$sb/no-example/.devcontainer"
+	mkdir -p "$dc_no_ex"
+	sh "$ensure_script" "$dc_no_ex"
+	[ -f "$dc_no_ex/.env" ] && [ ! -s "$dc_no_ex/.env" ] || fail "empty .env should be created when example missing"
+	assert_eq "$(stat -c '%a' "$dc_no_ex/.env")" "600" "empty .env mode should be 0600"
+
+	# (d) Symlinked .env (valid and dangling) and directory .env fail closed
+	canary="$sb/canary-outside.env"
+	printf 'OUTSIDE_SECRET=untouched\n' > "$canary"
+	local dc_sym="$sb/sym-env/.devcontainer"
+	mkdir -p "$dc_sym"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_sym/.env.example"
+	ln -s "$canary" "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on symlinked .env"
+	fi
+	assert_eq "$(cat "$canary")" "OUTSIDE_SECRET=untouched" "symlink target must remain untouched"
+
+	rm -f "$dc_sym/.env"
+	ln -s "$sb/dangling-target.env" "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on dangling symlink .env"
+	fi
+	[ ! -e "$sb/dangling-target.env" ] || fail "dangling symlink target must not be created"
+
+	rm -f "$dc_sym/.env"
+	mkdir -p "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed when .env is a directory"
+	fi
+	rmdir "$dc_sym/.env"
+
+	# (e) Symlinked .env.example fails closed
+	ln -s "$canary" "$dc_sym/.env.example.link"
+	mv "$dc_sym/.env.example.link" "$dc_sym/.env.example"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on symlinked .env.example"
+	fi
+	[ ! -e "$dc_sym/.env" ] || fail ".env must not be created when .env.example is symlinked"
+}
+
+# ----------------------------------------------------------------------------
+test_skill_source_remove_containment() {
+	local sb outside bare_matt bare_legit bare_other bad_id
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside/target" "$sb/state" "$sb/cache/sources"
+	printf 'CANARY_SAFE\n' > "$outside/canary.txt"
+	printf 'EXTERNAL_DIR_SAFE\n' > "$outside/target/keep.txt"
+
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_legit=$(make_bare_repo "$sb" "legit-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+	bare_other=$(make_bare_repo "$sb" "a-legit-src" "skills/s2/SKILL.md" "---
+name: s2
+description: s2
+---
+v1")
+
+	printf 'mattpocock\t%s\nlegit-src\t%s\na-legit-src\t%s\n' \
+		"$bare_matt" "$bare_legit" "$bare_other" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync legit-src >/dev/null
+	run_proj "$sb" skill sync a-legit-src >/dev/null
+
+	# 1. Invalid / traversal / control-char source names rejected
+	for bad_id in "" "." ".." "../outside" "/tmp/evil" "-rf" "bad/name" "bad name" 'bad\name'; do
+		if run_proj "$sb" skill source-remove "$bad_id" --yes >/dev/null 2>&1; then
+			fail "expected skill source-remove to reject invalid id: $bad_id"
+		fi
+	done
+	assert_eq "$(cat "$outside/canary.txt")" "CANARY_SAFE" "outside canary intact after invalid source ids"
+
+	# 2. Unregistered source name rejected even when cache dir exists
+	mkdir -p "$sb/cache/sources/unregistered-dir"
+	printf 'keep\n' > "$sb/cache/sources/unregistered-dir/file.txt"
+	if run_proj "$sb" skill source-remove "unregistered-dir" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject unregistered source"
+	fi
+	[ -f "$sb/cache/sources/unregistered-dir/file.txt" ] || fail "unregistered cache dir should remain intact"
+
+	# 3. Symlinked cache entry escaping $PROJ_CACHE rejected without deleting external target or registry row
+	printf 'sym-src\t%s\n' "$bare_legit" >> "$sb/state/sources.tsv"
+	ln -s "$outside/target" "$sb/cache/sources/sym-src"
+	if run_proj "$sb" skill source-remove "sym-src" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject symlinked cache target"
+	fi
+	[ -f "$outside/target/keep.txt" ] || fail "external symlink target must remain intact"
+	grep -q '^sym-src	' "$sb/state/sources.tsv" || fail "rejected symlink source-remove must not drop registry row"
+
+	# 4. Symlinked sources.tsv fails closed
+	cp "$sb/state/sources.tsv" "$sb/state/sources.tsv.bak"
+	rm -f "$sb/state/sources.tsv"
+	ln -s "$outside/canary.txt" "$sb/state/sources.tsv"
+	if run_proj "$sb" skill source-remove "legit-src" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject symlinked sources.tsv"
+	fi
+	assert_eq "$(cat "$outside/canary.txt")" "CANARY_SAFE" "symlinked sources.tsv canary untouched"
+	rm -f "$sb/state/sources.tsv"
+	mv "$sb/state/sources.tsv.bak" "$sb/state/sources.tsv"
+
+	# 5. Legitimate registered source removes cleanly and does NOT match prefix/substring siblings
+	run_proj "$sb" skill source-remove "legit-src" --yes
+	[ ! -e "$sb/cache/sources/legit-src" ] || fail "legit-src cache should be removed"
+	if grep -q '^legit-src	' "$sb/state/sources.tsv"; then
+		fail "legit-src row should be removed from sources.tsv"
+	fi
+	grep -q '^a-legit-src	' "$sb/state/sources.tsv" || fail "a-legit-src sibling row must remain intact"
+	[ -d "$sb/cache/sources/a-legit-src/.git" ] || fail "a-legit-src cache must remain intact"
+}
+
+# ----------------------------------------------------------------------------
+test_proj_web_lifecycle_ownership_and_port_conflict() {
+	local sb port out status_json managed_pid new_pid unrelated_pid busy_pid rc
+	sb=$(make_sandbox)
+	mkdir -p "$sb/www"
+	printf 'hello web\n' > "$sb/www/index.html"
+	port=$(alloc_free_port)
+
+	# 1. Normal managed lifecycle: start -> status -> registered -> logs -> stop -> restart -> rm
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web start demo "$port" -- \
+		python3 -m http.server "$port" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
+
+	[ -f "$sb/state/web-run/demo.meta" ] && [ ! -L "$sb/state/web-run/demo.meta" ] || fail "missing demo.meta"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/demo.meta")" "600" "demo.meta should be 0600"
+
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "running" and (.pid | tonumber) > 1' >/dev/null
+	managed_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should be alive"
+
+	out=$(run_proj "$sb" web registered --json)
+	printf '%s' "$out" | jq -e --arg p "$managed_pid" 'length == 1 and .[0].name == "demo" and .[0].status == "running" and .[0].pid == $p' >/dev/null
+
+	run_proj "$sb" web logs demo >/dev/null
+
+	run_proj "$sb" web stop demo
+	! kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should have exited after stop"
+	[ ! -e "$sb/state/web-run/demo.meta" ] || fail "demo.meta should be cleaned up on stop"
+
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "stopped" and .pid == "0"' >/dev/null
+
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web restart demo
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "running" and (.pid | tonumber) > 1' >/dev/null
+	new_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	[ "$new_pid" != "$managed_pid" ] || fail "restart should launch a fresh managed pid"
+
+	run_proj "$sb" web rm demo --yes
+	! kill -0 "$new_pid" 2>/dev/null || fail "managed pid $new_pid should exit on web rm"
+	[ ! -e "$sb/state/web-run/demo.meta" ] || fail "demo.meta should be removed on web rm"
+	[ -z "$(cat "$sb/state/web.tsv")" ] || fail "web.tsv should be empty after web rm"
+
+	# 2. PID reuse / unrelated process protection (stale starttime & tampered starttime without PROJ_WEB env)
+	sleep 60 &
+	unrelated_pid=$!
+	register_cleanup_pid "$unrelated_pid"
+
+	mkdir -p "$sb/state/web-run"
+	printf 'stale-svc\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":1,"starttime":"1","instance_id":"fake","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process on PID reuse (mismatch starttime)"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "stale metadata should be cleaned up on stop"
+
+	# Even if starttime+pgid in metadata were spoofed to match unrelated sleep, missing PROJ_WEB_* env markers MUST prevent signaling
+	local real_pgid real_start
+	read -r real_pgid real_start < <(python3 -c '
+import sys
+raw = open(f"/proc/{sys.argv[1]}/stat").read().strip()
+fields = raw[raw.rfind(")") + 2:].split()
+print(fields[2], fields[19])
+' "$unrelated_pid")
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"fake-id","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$real_pgid" "$real_start" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process lacking PROJ_WEB_* env markers"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "unverified metadata should be cleaned up on stop"
+
+	# 3. Port occupied by unrelated listener
+	python3 -c '
+import socket, time, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(5)
+while True:
+    time.sleep(1)
+' "$port" &
+	busy_pid=$!
+	register_cleanup_pid "$busy_pid"
+	for _ in $(seq 1 30); do
+		ss -tlnH 2>/dev/null | grep -q ":${port}\b" && break
+		sleep 0.1
+	done
+
+	if PROJ_WEB_START_WAIT_MS=200 run_proj "$sb" web start clash "$port" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must fail when port is already occupied"
+	fi
+	kill -0 "$busy_pid" 2>/dev/null || fail "failed web start must leave unrelated port listener alive"
+	if grep -q '^clash	' "$sb/state/web.tsv"; then
+		fail "failed web start must not register clash in web.tsv"
+	fi
+
+	printf 'busy-svc\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+	status_json=$(run_proj "$sb" web status busy-svc --json)
+	printf '%s' "$status_json" | jq -e '.name == "busy-svc" and .status == "port-conflict" and .pid == "0"' >/dev/null
+	out=$(run_proj "$sb" web registered --json)
+	printf '%s' "$out" | jq -e '.[0].status == "port-conflict" and .[0].pid == "0"' >/dev/null
+
+	rc=0
+	run_proj "$sb" web stop busy-svc >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "web stop must refuse signaling unrelated listener on port-conflict"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web stop killed unrelated listener!"
+
+	rc=0
+	run_proj "$sb" web restart busy-svc >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "web restart must fail on port-conflict"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web restart killed unrelated listener!"
+
+	rc=0
+	run_proj "$sb" web autostart >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "web autostart must fail on port-conflict"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web autostart killed unrelated listener!"
+}
+
+# ----------------------------------------------------------------------------
+test_proj_web_concurrency_and_symlink_fences() {
+	local sb outside p1 p2 p3 p4 pids=() i ok_count=0 bad_name
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside" "$sb/state"
+	printf 'OUTSIDE_WEB_CANARY\n' > "$outside/canary.txt"
+
+	# 1. Parallel distinct web start calls serialize without corrupting web.tsv
+	p1=$(alloc_free_port); p2=$(alloc_free_port); p3=$(alloc_free_port); p4=$(alloc_free_port)
+	for i in 1 2 3 4; do
+		local pp
+		eval "pp=\$p$i"
+		PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start "par-$i" "$pp" -- sleep 60 >/dev/null &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || fail "parallel distinct web start failed"
+	done
+	assert_eq "$(wc -l < "$sb/state/web.tsv" | tr -d ' ')" "4" "all 4 parallel starts should persist cleanly"
+	for i in 1 2 3 4; do
+		run_proj "$sb" web status "par-$i" --json | jq -e '.status == "running" and (.pid | tonumber) > 1' >/dev/null
+		run_proj "$sb" web rm "par-$i" --yes
+	done
+
+	# 2. Parallel duplicate web start calls allow exactly one winner
+	pids=()
+	for i in 1 2 3 4; do
+		(
+			if PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start dup-svc "$p1" -- sleep 60 >/dev/null 2>&1; then
+				touch "$sb/win-$i"
+			fi
+		) &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || true
+	done
+	ok_count=$(find "$sb" -maxdepth 1 -name 'win-*' | wc -l | tr -d ' ')
+	assert_eq "$ok_count" "1" "exactly 1 parallel duplicate web start should win"
+	assert_eq "$(grep -c '^dup-svc	' "$sb/state/web.tsv")" "1" "web.tsv should contain exactly 1 dup-svc row"
+	run_proj "$sb" web rm dup-svc --yes
+
+	# 3. Parallel web autostart calls launch exactly once per service
+	printf 'auto-a\t%s\techo AUTO_LAUNCH_A; sleep 60\nauto-b\t%s\techo AUTO_LAUNCH_B; sleep 60\n' "$p1" "$p2" > "$sb/state/web.tsv"
+	pids=()
+	for i in 1 2 3 4; do
+		run_proj "$sb" web autostart >/dev/null &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || fail "parallel web autostart failed"
+	done
+	assert_eq "$(grep -c 'AUTO_LAUNCH_A' "$sb/state/web-logs/auto-a.log")" "1" "auto-a must launch exactly once across parallel autostarts"
+	assert_eq "$(grep -c 'AUTO_LAUNCH_B' "$sb/state/web-logs/auto-b.log")" "1" "auto-b must launch exactly once across parallel autostarts"
+	run_proj "$sb" web rm auto-a --yes
+	run_proj "$sb" web rm auto-b --yes
+
+	# 4. Invalid service names fail closed
+	for bad_name in "" "." ".." "../evil" "-dash" "bad/name" "bad name"; do
+		if run_proj "$sb" web start "$bad_name" "$p1" -- sleep 60 >/dev/null 2>&1; then
+			fail "web start must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web stop "$bad_name" >/dev/null 2>&1; then
+			fail "web stop must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web status "$bad_name" >/dev/null 2>&1; then
+			fail "web status must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web logs "$bad_name" >/dev/null 2>&1; then
+			fail "web logs must reject invalid name: $bad_name"
+		fi
+	done
+
+	# 5. Symlinked web.tsv, web.lock, web-run, meta, web-logs, and log paths fail closed
+	local sb_sym
+	sb_sym=$(make_sandbox)
+	mkdir -p "$sb_sym/state"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web.tsv"
+	if run_proj "$sb_sym" web start sym-tsv "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web.tsv"
+	fi
+	if run_proj "$sb_sym" web registered >/dev/null 2>&1; then
+		fail "web registered must reject symlinked web.tsv"
+	fi
+	rm -f "$sb_sym/state/web.tsv"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web.lock"
+	if run_proj "$sb_sym" web start sym-lock "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web.lock"
+	fi
+	rm -f "$sb_sym/state/web.lock"
+
+	ln -s "$outside" "$sb_sym/state/web-run"
+	if run_proj "$sb_sym" web start sym-run "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web-run dir"
+	fi
+	rm -f "$sb_sym/state/web-run"
+
+	ln -s "$outside" "$sb_sym/state/web-logs"
+	if run_proj "$sb_sym" web start sym-logsdir "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web-logs dir"
+	fi
+	rm -f "$sb_sym/state/web-logs"
+
+	mkdir -p "$sb_sym/state/web-run" "$sb_sym/state/web-logs"
+	ln -s "$outside/canary.txt" "$sb_sym/state/web-run/sym-meta.meta"
+	if run_proj "$sb_sym" web start sym-meta "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked .meta file"
+	fi
+	rm -f "$sb_sym/state/web-run/sym-meta.meta"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web-logs/sym-log.log"
+	if run_proj "$sb_sym" web start sym-log "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked .log file"
+	fi
+	if run_proj "$sb_sym" web logs sym-log >/dev/null 2>&1; then
+		fail "web logs must reject symlinked .log file"
+	fi
+	rm -f "$sb_sym/state/web-logs/sym-log.log"
+
+	assert_eq "$(cat "$outside/canary.txt")" "OUTSIDE_WEB_CANARY" "outside canary must remain untouched after all symlink fences"
+}
+
+# ----------------------------------------------------------------------------
 run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
 run_test "manifest apply dry-run zero-mutation, --trust-web-commands, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
 run_test "manifest apply preservation, upgrades, and --force semantics" test_manifest_apply_preservation_and_force
@@ -1729,5 +2169,9 @@ run_test "bot-sync enforces strict non-symlink checks and read-only --adopt --dr
 run_test "live state preflight, atomic mktemp, and cache .git containment checks" test_live_state_preflight_temp_trap_and_cache_git
 run_test "manifest apply sanitizes inherited git env overrides during refresh" test_manifest_apply_sanitized_git_env_overrides
 run_test "cache upstream validation blocks rogue remotes, insteadOf rewrites, unsafe merge refs, and detached HEAD" test_cache_upstream_remote_mismatch_and_insteadof_guards
+run_test "devcontainer ensure-env.sh creates 0600 .env idempotently and rejects symlinks" test_devcontainer_ensure_env
+run_test "skill source-remove enforces strict identifier, registry membership, and PROJ_CACHE containment" test_skill_source_remove_containment
+run_test "proj web persists/verifies process ownership and blocks signaling unrelated PIDs or port listeners" test_proj_web_lifecycle_ownership_and_port_conflict
+run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences
 
 printf 'All tools/proj tests passed.\n'

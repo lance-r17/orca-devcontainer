@@ -57,6 +57,7 @@ Web services (discovered listeners; issue #4):
 
 Web services (registered daemons; issue #5):
   proj web registered [--json]
+  proj web status [<name>] [--json]
   proj web start <name> <port> -- <command...>
   proj web stop|restart <name>
   proj web logs <name>
@@ -267,9 +268,8 @@ cli_main() {
 				&& cli_main self install-skill ;;
 		"self install-skill")
 			mkdir -p "$HOME/.agents/skills"
-			rm -rf "$HOME/.agents/skills/proj-cli"
 			# goes through the normal install path so it is tracked in the
-			# manifest (source=self) with staleness detection and upgrade
+			# manifest (source=self) with containment checks and staleness tracking
 			skill_install self proj-cli user \
 				&& echo "installed: $HOME/.agents/skills/proj-cli" ;;
 		"web list")
@@ -288,6 +288,15 @@ cli_main() {
 		"web registered")
 			if [ "${1:-}" = "--json" ]; then web_registered | tsv_to_json name port status pid command
 			else web_registered; fi ;;
+		"web status")
+			if [ $# -eq 0 ] || [ "${1:-}" = "--json" ]; then
+				if [ "${1:-}" = "--json" ]; then web_registered | tsv_to_json name port status pid command
+				else web_registered; fi
+			else
+				local sname="$1"
+				if [ "${2:-}" = "--json" ]; then web_status_json "$sname"
+				else web_status "$sname"; fi
+			fi ;;
 		"web start")
 			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj web start <name> <port> -- <command...>" >&2; return 2; }
 			name="$1"; port="$2"; shift 2
@@ -709,7 +718,13 @@ screen_web() {
 			web_registered | while IFS=$'\t' read -r name port status pid cmd; do
 				[ -n "$name" ] || continue
 				local tag
-				if [ "$status" = "running" ]; then tag="${bright}[ UP ]${reset}"; else tag="${red}[DOWN]${reset}"; fi
+				if [ "$status" = "running" ]; then
+					tag="${bright}[ UP ]${reset}"
+				elif [ "$status" = "port-conflict" ]; then
+					tag="${red}[CONF]${reset}"
+				else
+					tag="${red}[DOWN]${reset}"
+				fi
 				printf 'reg\t%-16s %-8s %-7s %s\t%s\t%s\n' "$name" "$tag" "$port" "http://$tsname:$port" "$name" "$port"
 			done
 			web_list | while IFS=$'\t' read -r port bind proc pid local_url tailnet; do
