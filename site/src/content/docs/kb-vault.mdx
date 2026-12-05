@@ -1,0 +1,81 @@
+---
+title: kb Knowledge Vault & Dual MCP Reference
+description: Git-backed Markdown vault, SQLite FTS5 indexing, dual stdio + Streamable HTTP /mcp server on port 6770, and the researcher workflow.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`kb` (`tools/kb/kb` → `tools/kb/bin/kb.mjs`) turns `/workspaces/projects/personal/knowledge` (`$KB_ROOT`) into a single shared knowledge vault indexed with Node.js built-in SQLite (`node:sqlite`) FTS5 and exposed to agents over **both** local `stdio` MCP and Streamable HTTP `/mcp` plus a read-only Web Knowledge Reader on port `:6770`.
+
+## Vault Layout & Storage Engine
+
+| Path inside `$KB_ROOT` | Git Status | Purpose |
+| :--- | :--- | :--- |
+| `notes/<domain>/<slug>.md` | Tracked | Canonical, citation-backed living topic notes (`verified_at`, optional `review_after`, `confidence`, `sources`). |
+| `INDEX.md` | Tracked | Auto-generated catalog of canonical notes, rebuilt automatically on `kb promote` and `kb reindex`. |
+| `drafts/<slug>.md` | Gitignored | In-progress iterative drafts staged via `kb save-draft`; excluded from default search until promoted. |
+| `.kb/index.sqlite` | Gitignored | Disposable SQLite WAL database (`notes`, `notes_fts` using `porter unicode61`, plus reserved `note_embeddings` table). |
+
+If `$KB_ROOT` does not exist yet on a fresh volume and `KB_REMOTE` is configured in `.devcontainer/.env`, `kb setup` clones `KB_REMOTE` first (using `gh repo clone` for authenticated GitHub remotes or `git clone`) before running `initVault` and `reindexVault`.
+
+## Complete `kb` CLI Reference
+
+```bash
+kb init                                     # initialize vault dirs, .gitignore, INDEX.md, Git & SQLite
+kb status [--json]                          # vault root, canonical/stale/draft counts, Git & remote state
+kb search <query> [--domain X] [--tag Y] [--drafts] [--stale] [--limit N] [--json]
+kb get <domain/slug|slug|draft:slug> [--json]
+kb topics [--domain X] [--tag Y] [--stale] [--json]
+kb drafts [--json]
+kb save-draft <slug> [--stdin | --title T --domain D --summary S --body B --source U ...] [--json]
+kb promote <slug> [--domain D] [--into <slug>] [--note "..."] [--json]
+kb delete-draft <slug> [--json]
+kb reindex [--json]                         # rebuild INDEX.md and SQLite FTS5 from Markdown
+kb remote <set <url> | create-github [name] | push> [--json]
+kb setup [--skip-web] [--port 6770] [--json]
+kb mcp                                      # stdio JSON-RPC 2.0 MCP server (read + write)
+kb serve [--port 6770] [--host 0.0.0.0]     # Streamable HTTP MCP (/mcp) + Web Reader (/)
+```
+
+- Multi-value flags on `kb save-draft`: repeat `--tag`, `--source`, `--related`, and `--question` as needed, plus `--confidence high|medium|low`, `--review-after YYYY-MM-DD`, and `--target-slug`.
+- `kb promote` validates frontmatter and sources, moves or updates `notes/<domain>/<slug>.md` (appending `## Changelog` when updating via `--into` or `target_slug`), deletes `drafts/<slug>.md`, updates `INDEX.md` + FTS5, and commits **only** `[relPath, "INDEX.md"]` by pathspec so unrelated vault edits are never swept into the commit.
+
+## Dual MCP Server & Web Reader (`:6770`)
+
+`kb setup` registers `kb` across installed agent runtimes and starts the `kb-mcp` web daemon on port `6770` via `proj web`:
+
+- **Antigravity**: `~/.gemini/config/mcp_config.json` (`mcpServers.kb` → `kb mcp`)
+- **Codex CLI**: `codex mcp add kb -- /usr/local/bin/kb mcp`
+- **Pi**: `pi mcp add kb --exposure deferred -- /usr/local/bin/kb mcp`
+
+### HTTP Endpoints (`kb serve`)
+
+| Endpoint | Auth & Access | Behavior |
+| :--- | :--- | :--- |
+| `POST /mcp` | Unauthenticated = read-only; `Authorization: Bearer $KB_MCP_TOKEN` = read + write | Streamable HTTP JSON-RPC 2.0 MCP (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`). |
+| `DELETE /mcp` | Open | Session close confirmation (`{ ok: true }`). |
+| `GET /` | Read-only (no `drafts/`) | Web Knowledge Reader UI with domain/tag filters, stale badges, and instant FTS5 search. |
+| `GET /health` | Read-only | Returns `{ ok: true, ...status }` from `getStatus(kbRoot)`. |
+| `GET /api/notes` | Read-only (`includeDrafts: false`) | Query params `q`, `domain`, `tag`, `stale` (`1`/`true`), `limit`. |
+| `GET /api/notes/<domain>/<slug>` | Read-only | Returns validated canonical note JSON (`400` on invalid slug, `404` if missing). |
+
+<Aside type="caution" title="HTTP draft & write isolation">
+When `KB_MCP_TOKEN` is unset or mismatched on `POST /mcp`, write tools (`kb_save_draft`, `kb_promote`, `kb_delete_draft`) are hidden and rejected with `-32001`, and `draft:*` notes remain inaccessible over both HTTP MCP and the Web Reader.
+</Aside>
+
+### MCP Tools & Resources
+
+- **Read tools** (stdio + HTTP): `kb_search`, `kb_get`, `kb_list_topics`, `kb_status`.
+- **Write tools** (stdio always; HTTP only with valid `Bearer $KB_MCP_TOKEN`): `kb_save_draft`, `kb_promote`, `kb_delete_draft`.
+- **MCP resources**: `kb://index` (`INDEX.md`) and `kb://note/<domain>/<slug>`.
+
+## `researcher` Skill & Staleness Tracking
+
+`kb setup` installs `tools/kb/skills/researcher` into `~/.agents/skills/researcher` (`source=self`, `scope=user`). The skill enforces a four-stage workflow:
+
+1. **Check Existing Knowledge**: Query `kb_search` / `kb_list_topics` before investigating externally.
+2. **Primary-Source Investigation**: Stage findings into `drafts/<slug>.md` with primary citations and optional `review_after` (`YYYY-MM-DD`).
+3. **Iterative Refinement**: Present tight round briefs and refine the draft across follow-up rounds.
+4. **Explicit Approval Gate**: Call `kb_promote` **only** after the user explicitly signs off. Any note whose `review_after` date has passed automatically carries `[STALE]` warnings across CLI, MCP, and Web Reader search results.
+
+Next: Configure zero-host-port mobile access via [Tailscale Userspace Mesh](../remote-access/).

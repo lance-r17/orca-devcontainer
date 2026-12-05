@@ -1,0 +1,71 @@
+---
+title: Tailscale Userspace Mesh & Mobile Access
+description: Reach devcontainer web services from remote devices over Tailscale userspace-networking with zero open host ports and live :16768 healthchecks.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Web services started inside the devcontainer are reachable from any device on your tailnet (including an iPhone on cellular) via an in-container Tailscale mesh node. **No ports are opened on the Docker host**, nothing is exposed to the public internet, and no paid relay infrastructure is required.
+
+## Scope & Architecture
+
+- **Additional web services only**: Tailscale exposes container `localhost` web listeners (`:6770`, `:16768`, or your app's dev server) to your tailnet. Orca pairing and control traffic remains unchanged via `forwardPorts: [6768]` or the Orca Cloud relay.
+- **Userspace networking**: The container has `/dev/net/tun` without `CAP_NET_ADMIN`, so `.devcontainer/start-tailscaled.sh` launches `tailscaled --tun=userspace-networking --statedir="$HOME/.local/share/tailscale"` (and creates `/run/tailscale` owned by the `node` user).
+- **Outbound-only NAT traversal**: Because `tailscaled` dials outbound only, CGNAT on the host network does not block connectivity. Traffic is WireGuard-encrypted end to end, with Tailscale DERP relays automatically carrying encrypted packets when carrier NAT prevents direct P2P.
+- **Hostname**: `start-tailscaled.sh` runs `tailscale up --hostname=orca-devcontainer --timeout=10s`, so any localhost service on `<port>` resolves over MagicDNS at `http://orca-devcontainer.<tailnet>.ts.net:<port>` (or the node's `100.x.y.z` IP if MagicDNS is disabled).
+
+## One-Time Tailnet Enrollment
+
+1. Sign up for a free Tailscale account, install the Tailscale client on your phone or laptop, and keep **MagicDNS** enabled.
+2. On first container start, `postStartCommand` executes `bash .devcontainer/start-tailscaled.sh` (you can also run it manually if needed). Open the printed `https://login.tailscale.com/a/...` authentication URL in a browser and approve the `orca-devcontainer` machine.
+3. Done. Node state persists inside `orca-node-home` at `~/.local/share/tailscale`, so you will not be prompted again across container rebuilds.
+
+<Aside type="note" title="Built-in :16768 health check">
+`postStartCommand` starts `.devcontainer/tailscale-healthcheck.py` on port `16768` (`6768 + 10000`) automatically. Open `http://orca-devcontainer.<tailnet>.ts.net:16768` from your phone to verify live `tailscale ip -4` and `tailscale status` output without running any separate app server.
+</Aside>
+
+## Mobile Preview & QR Code Workflow
+
+Combine `proj web start` with `proj web qr` to launch any web preview and scan its Tailnet URL directly on your phone:
+
+```bash
+# 1. Start and register a persistent web service (auto-restarts across container rebuilds)
+proj web start docs-preview 3000 -- python3 -m http.server 3000
+
+# 2. Verify active listeners and their Tailnet URLs
+proj web list --json
+proj web url 3000 --tailnet
+
+# 3. Render an ANSI QR code in your terminal (or export PNG with --png)
+proj web qr 3000
+proj web qr 16768
+```
+
+You can also browse `http://orca-devcontainer.<tailnet>.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader.
+
+## Operational Constraints
+
+- **Host sleep behavior**: The container's Tailnet node stays online only while the host machine is awake. When running Orca on macOS, Orca Desktop's keep-awake assertion (`caffeinate`) keeps the devcontainer alive while Orca runs; sleeping the host takes both this node and Orca access offline together.
+- **iOS single-VPN limit**: iOS permits only one active system VPN profile at a time — active third-party VPN apps conflict with Tailscale on mobile.
+
+## Troubleshooting
+
+```bash
+# Check tailscaled process & logs
+pgrep -x tailscaled
+tail -n 50 ~/.tailscaled.log
+
+# Check node connectivity & assigned 100.x address
+tailscale status
+tailscale ip -4
+
+# Restart userspace daemon cleanly
+pkill -x tailscaled && bash .devcontainer/start-tailscaled.sh
+
+# Re-authenticate if node key expired
+tailscale up --hostname=orca-devcontainer
+
+# Inspect healthcheck process & log
+pgrep -f 'tailscale-healthcheck\.py'
+tail -n 30 ~/.tailscale-healthcheck.log
+```

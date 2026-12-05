@@ -1,0 +1,71 @@
+---
+import { getLocaleFromPathname, withBase } from '../../utils/paths';
+
+const { siteTitle } = Astro.locals.starlightRoute;
+const locale = getLocaleFromPathname(Astro.url.pathname);
+const homeHref = withBase(locale === 'zh-cn' ? '/zh-cn/' : '/');
+---
+
+<a href={homeHref} class="vm-site-title" translate="no">
+	<svg
+		class="vm-site-mark"
+		width="22"
+		height="22"
+		viewBox="0 0 24 24"
+		fill="none"
+		aria-hidden="true"
+	>
+		<polygon
+			points="12,2 21,7 12,12 3,7"
+			stroke="rgba(255,255,255,0.85)"
+			stroke-width="1.2"
+			fill="rgba(56,189,248,0.18)"
+		/>
+		<polygon
+			points="3,7 12,12 12,22 3,17"
+			stroke="rgba(255,255,255,0.45)"
+			stroke-width="1.1"
+			fill="rgba(99,102,241,0.12)"
+		/>
+		<polygon
+			points="12,12 21,7 21,17 12,22"
+			stroke="rgba(56,189,248,0.75)"
+			stroke-width="1.1"
+			fill="rgba(56,189,248,0.08)"
+		/>
+	</svg>
+	<span class="vm-site-wordmark">{siteTitle}</span>
+</a>
+
+<style>
+	.vm-site-title {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.6rem;
+		text-decoration: none;
+		color: #ffffff;
+		min-width: 0;
+		white-space: nowrap;
+	}
+
+	.vm-site-mark {
+		flex-shrink: 0;
+	}
+
+	.vm-site-wordmark {
+		font-family: var(--vm-font-display);
+		font-size: 0.9rem;
+		font-weight: 700;
+		letter-spacing: 0.08em;
+		color: #ffffff;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	@media (max-width: 28rem) {
+		.vm-site-wordmark {
+			font-size: 0.78rem;
+			letter-spacing: 0.04em;
+		}
+	}
+</style>

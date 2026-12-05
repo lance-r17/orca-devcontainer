@@ -1,0 +1,960 @@
+---
+import { MONOLITH_PILLARS, QUICK_CLONE_COMMAND } from '../data/architecture';
+import { type SiteLocale, withBase } from '../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+
+const pillarsPayload = MONOLITH_PILLARS.map((pillar, index) => ({
+  index,
+  id: pillar.id,
+  codeLabel: pillar.codeLabel,
+  title: isZh ? pillar.shortTitle['zh-cn'] : pillar.shortTitle.en,
+  accent: pillar.accent,
+  command: pillar.command,
+  summary: isZh ? pillar.summary['zh-cn'] : pillar.summary.en,
+  ctaLabel: isZh ? pillar.ctaLabel['zh-cn'] : pillar.ctaLabel.en,
+  ctaHref: withBase(isZh ? `/zh-cn${pillar.route}` : pillar.route),
+  telemetry: pillar.telemetry.map((t) => ({
+    label: isZh ? t.label['zh-cn'] : t.label.en,
+    value: t.value,
+  })),
+}));
+
+const initial = pillarsPayload[0];
+const quickstartHref = withBase(isZh ? '/zh-cn/quickstart/' : '/quickstart/');
+const archHref = withBase(isZh ? '/zh-cn/architecture/' : '/architecture/');
+
+function prismGeometry(p: (typeof MONOLITH_PILLARS)[number]['prism']) {
+  const topY = p.baseY - p.height;
+  const hw = p.halfWidth;
+  const dy = p.depthY;
+
+  const topNorth = `${p.x},${topY - dy}`;
+  const topEast = `${p.x + hw},${topY}`;
+  const topSouth = `${p.x},${topY + dy}`;
+  const topWest = `${p.x - hw},${topY}`;
+
+  const baseNorth = `${p.x},${p.baseY - dy}`;
+  const baseEast = `${p.x + hw},${p.baseY}`;
+  const baseSouth = `${p.x},${p.baseY + dy}`;
+  const baseWest = `${p.x - hw},${p.baseY}`;
+
+  const mid1Y = topY + Math.round(p.height * 0.34);
+  const mid2Y = topY + Math.round(p.height * 0.68);
+
+  const shaftTop = Math.max(4, topY - dy - 54);
+  const shaftPolygon = `${p.x - hw * 0.85},${shaftTop} ${p.x + hw * 0.85},${shaftTop} ${topEast} ${topSouth} ${topWest}`;
+  const floorBleed = `${baseWest} ${baseSouth} ${baseEast} ${p.x + hw * 1.1},${p.baseY + dy + 42} ${p.x - hw * 1.1},${p.baseY + dy + 42}`;
+
+  return {
+    topFace: `${topNorth} ${topEast} ${topSouth} ${topWest}`,
+    leftFace: `${topWest} ${topSouth} ${baseSouth} ${baseWest}`,
+    rightFace: `${topSouth} ${topEast} ${baseEast} ${baseSouth}`,
+    backSpine: `M ${topNorth} L ${baseNorth}`,
+    strata1: `M ${p.x - hw},${mid1Y} L ${p.x},${mid1Y + dy} L ${p.x + hw},${mid1Y}`,
+    strata2: `M ${p.x - hw},${mid2Y} L ${p.x},${mid2Y + dy} L ${p.x + hw},${mid2Y}`,
+    rimHighlight: `M ${topWest} L ${topNorth} L ${topEast} M ${topSouth} L ${baseSouth}`,
+    shaftPolygon,
+    floorBleed,
+    baseRing: `${p.x},${p.baseY - dy - 4} ${p.x + hw + 10},${p.baseY} ${p.x},${p.baseY + dy + 6} ${p.x - hw - 10},${p.baseY}`,
+    labelY: p.baseY + dy + 28,
+  };
+}
+
+// Clip isometric floor grid segments cleanly inside [30, 1130] x [205, 350] so no SVG child overflows viewBox
+function clipSegment(x1: number, y1: number, x2: number, y2: number): string | null {
+  const minX = 30, maxX = 1130, minY = 205, maxY = 350;
+  let t0 = 0, t1 = 1;
+  const dx = x2 - x1, dy = y2 - y1;
+  const checks: Array<[number, number]> = [
+    [-dx, x1 - minX],
+    [dx, maxX - x1],
+    [-dy, y1 - minY],
+    [dy, maxY - y1],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return null;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  const cx1 = Math.round((x1 + t0 * dx) * 10) / 10;
+  const cy1 = Math.round((y1 + t0 * dy) * 10) / 10;
+  const cx2 = Math.round((x1 + t1 * dx) * 10) / 10;
+  const cy2 = Math.round((y1 + t1 * dy) * 10) / 10;
+  return `M ${cx1},${cy1} L ${cx2},${cy2}`;
+}
+
+const floorLines: string[] = [];
+for (let i = -10; i <= 10; i++) {
+  const x0 = 580 + i * 78;
+  const a = clipSegment(x0 - 280, 200, x0 + 220, 365);
+  const b = clipSegment(x0 + 280, 200, x0 - 220, 365);
+  if (a) floorLines.push(a);
+  if (b) floorLines.push(b);
+}
+---
+
+<section
+  class="vm-hero not-content"
+  data-vm-hero
+  data-active-index="0"
+  data-copy-label={isZh ? '复制' : 'COPY'}
+  data-copied-label={isZh ? '已复制' : 'COPIED'}
+  data-pillars={JSON.stringify(pillarsPayload)}
+>
+  <div class="vm-hero-header">
+    <div class="vm-headline-col">
+      <div class="vm-kicker-line">
+        <span class="vm-kicker-num">01</span>
+        <span class="vm-kicker-label">VOID MONOLITH // ORCA DEVCONTAINER</span>
+      </div>
+      <h1 id="_top" class="vm-hero-title">
+        <span>{isZh ? '持久化云端开发容器。' : 'Persistent Devcontainer.'}</span>
+        <span class="vm-hero-title-muted">
+          {isZh ? '零配置跨重建迁移。' : 'Zero Rebuild Drift.'}
+        </span>
+      </h1>
+      <p class="vm-hero-lead">
+        {isZh
+          ? '集成 Orca 无头服务端 (:6768)、proj 项目与技能管家、kb FTS5 双传输知识库 (:6770) 与用户态 Tailscale 网格 (:16768)，跨越容器重建永久保留工作现场。'
+          : 'Headless Orca runtime (:6768), proj workspace & skill manager, kb FTS5/MCP vault (:6770), and userspace Tailnet mesh (:16768) layered over 4 persistent Docker named volumes.'}
+      </p>
+    </div>
+
+    <div class="vm-action-col">
+      <div class="vm-clone-strip">
+        <span class="vm-clone-tag">{isZh ? '快速克隆' : 'QUICK CLONE'}</span>
+        <div class="vm-clone-row">
+          <code class="vm-clone-code" id="vm-clone-cmd">{QUICK_CLONE_COMMAND}</code>
+          <button
+            type="button"
+            class="vm-copy-btn"
+            data-copy-target="vm-clone-cmd"
+            aria-label={isZh ? '复制克隆命令' : 'Copy git clone command'}
+          >
+            {isZh ? '复制' : 'COPY'}
+          </button>
+        </div>
+      </div>
+      <div class="vm-hero-links">
+        <a href={quickstartHref} class="vm-primary-link">
+          {isZh ? '01 // 开始配置 .env →' : '01 // Quickstart & .env →'}
+        </a>
+        <a href={archHref} class="vm-secondary-link">
+          {isZh ? '02 // 查看 4 卷拓扑' : '02 // 4-Volume Topology'}
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <div class="vm-monolith-stage">
+    <svg
+      class="vm-monolith-svg"
+      viewBox="0 0 1160 365"
+      role="group"
+      aria-label={isZh ? '五柱等轴测玻璃方碑架构图' : 'Interactive 5-pillar isometric glass monolith architecture'}
+    >
+      <defs>
+        <radialGradient id="vm-floor-fade" cx="50%" cy="66%" r="54%">
+          <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34" />
+          <stop offset="62%" stop-color="#ffffff" stop-opacity="0.1" />
+          <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+        </radialGradient>
+        <mask id="vm-floor-mask">
+          <rect x="0" y="180" width="1160" height="185" fill="url(#vm-floor-fade)" />
+        </mask>
+        <filter id="vm-shaft-blur" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="14" />
+        </filter>
+        <filter id="vm-floor-blur" x="-40%" y="-40%" width="180%" height="180%">
+          <feGaussianBlur stdDeviation="11" />
+        </filter>
+        {MONOLITH_PILLARS.map((pillar) => (
+          <>
+            <linearGradient id={`vm-shaft-${pillar.id}`} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color={pillar.accent} stop-opacity="0" />
+              <stop offset="55%" stop-color={pillar.accent} stop-opacity="0.14" />
+              <stop offset="100%" stop-color={pillar.accent} stop-opacity="0.48" />
+            </linearGradient>
+            <linearGradient id={`vm-bleed-${pillar.id}`} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color={pillar.accent} stop-opacity="0.45" />
+              <stop offset="100%" stop-color="#050507" stop-opacity="0" />
+            </linearGradient>
+            <linearGradient id={`vm-glass-left-${pillar.id}`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color={pillar.accent} stop-opacity="0.34" />
+              <stop offset="65%" stop-color={pillar.accent} stop-opacity="0.1" />
+              <stop offset="100%" stop-color="#050507" stop-opacity="0.7" />
+            </linearGradient>
+            <linearGradient id={`vm-glass-right-${pillar.id}`} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color={pillar.accent} stop-opacity="0.22" />
+              <stop offset="80%" stop-color="#050507" stop-opacity="0.75" />
+              <stop offset="100%" stop-color="#050507" stop-opacity="0.95" />
+            </linearGradient>
+            <linearGradient id={`vm-glass-top-${pillar.id}`} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#ffffff" stop-opacity="0.45" />
+              <stop offset="100%" stop-color={pillar.accent} stop-opacity="0.4" />
+            </linearGradient>
+          </>
+        ))}
+      </defs>
+
+      {/* Subtle isometric obsidian grid vanishing into #050507 */}
+      <g mask="url(#vm-floor-mask)" stroke="rgba(255,255,255,0.2)" stroke-width="0.75" fill="none">
+        {floorLines.map((d) => <path d={d} />)}
+      </g>
+
+      {/* Subtle horizontal baseline rule connecting the 5 monolith bases */}
+      <line
+        x1="150"
+        y1="316"
+        x2="1010"
+        y2="316"
+        stroke="rgba(255,255,255,0.08)"
+        stroke-width="1"
+      />
+
+      {MONOLITH_PILLARS.map((pillar, index) => {
+        const g = prismGeometry(pillar.prism);
+        const isInitial = index === 0;
+        return (
+          <g
+            class:list={['vm-pillar', { 'is-active': isInitial }]}
+            data-pillar-index={index}
+            data-pillar-id={pillar.id}
+            style={`--pillar-accent: ${pillar.accent};`}
+            tabindex="0"
+            role="button"
+            aria-pressed={isInitial ? 'true' : 'false'}
+            aria-label={`${pillar.codeLabel} — ${isZh ? pillar.shortTitle['zh-cn'] : pillar.shortTitle.en}`}
+          >
+            {/* Volumetric light shaft rising from prism top */}
+            <polygon
+              class="vm-pillar-shaft"
+              points={g.shaftPolygon}
+              fill={`url(#vm-shaft-${pillar.id})`}
+              filter="url(#vm-shaft-blur)"
+            />
+
+            {/* Soft downward glow bleeding into pitch-black obsidian floor */}
+            <polygon
+              class="vm-pillar-bleed"
+              points={g.floorBleed}
+              fill={`url(#vm-bleed-${pillar.id})`}
+              filter="url(#vm-floor-blur)"
+            />
+
+            {/* Grounded isometric footprint ring */}
+            <polygon
+              class="vm-pillar-footprint"
+              points={g.baseRing}
+              fill="none"
+              stroke={pillar.accent}
+              stroke-width="1"
+            />
+
+            {/* Internal back spine wireframe */}
+            <path
+              class="vm-pillar-wire"
+              d={g.backSpine}
+              fill="none"
+              stroke="rgba(255,255,255,0.22)"
+              stroke-width="0.75"
+              stroke-dasharray="3 4"
+            />
+
+            {/* Left volumetric glass face */}
+            <polygon
+              class="vm-face-left"
+              points={g.leftFace}
+              fill={`url(#vm-glass-left-${pillar.id})`}
+              stroke="rgba(255,255,255,0.22)"
+              stroke-width="1"
+            />
+
+            {/* Right volumetric glass face */}
+            <polygon
+              class="vm-face-right"
+              points={g.rightFace}
+              fill={`url(#vm-glass-right-${pillar.id})`}
+              stroke="rgba(255,255,255,0.16)"
+              stroke-width="1"
+            />
+
+            {/* Top diamond face */}
+            <polygon
+              class="vm-face-top"
+              points={g.topFace}
+              fill={`url(#vm-glass-top-${pillar.id})`}
+              stroke={pillar.accent}
+              stroke-width="1.2"
+            />
+
+            {/* Internal architectural glass strata lines */}
+            <path class="vm-strata" d={g.strata1} fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="0.75" />
+            <path class="vm-strata" d={g.strata2} fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="0.75" />
+
+            {/* Specular rim highlight */}
+            <path
+              class="vm-rim"
+              d={g.rimHighlight}
+              fill="none"
+              stroke={pillar.accent}
+              stroke-width="1.4"
+            />
+
+            {/* Coordinate label */}
+            <text
+              class="vm-pillar-svg-label"
+              x={pillar.prism.x}
+              y={g.labelY}
+              text-anchor="middle"
+            >
+              {pillar.codeLabel}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  </div>
+
+  {/* 5-Pillar Horizontal Hairline Ledger */}
+  <div class="vm-ledger" role="tablist" aria-label={isZh ? '选择架构方碑节点' : 'Select architecture pillar'}>
+    {pillarsPayload.map((pillar, index) => (
+      <button
+        type="button"
+        role="tab"
+        aria-selected={index === 0 ? 'true' : 'false'}
+        class:list={['vm-ledger-btn', { 'is-active': index === 0 }]}
+        data-pillar-trigger={index}
+        style={`--pillar-accent: ${pillar.accent};`}
+      >
+        <span class="vm-ledger-code">{pillar.codeLabel}</span>
+        <span class="vm-ledger-name">{pillar.title}</span>
+      </button>
+    ))}
+  </div>
+
+  {/* Frameless Horizontal-Rule Telemetry & CLI Strip */}
+  <div class="vm-telemetry-strip" style={`--active-accent: ${initial.accent};`} data-vm-telemetry>
+    <div class="vm-telemetry-top">
+      <div class="vm-telemetry-intro">
+        <span class="vm-telemetry-code" data-vm-active-code>{initial.codeLabel}</span>
+        <p class="vm-telemetry-summary" data-vm-active-summary>{initial.summary}</p>
+      </div>
+      <div class="vm-telemetry-cmd-wrap">
+        <code class="vm-telemetry-cmd" id="vm-active-cli" data-vm-active-cmd>{initial.command}</code>
+        <button
+          type="button"
+          class="vm-copy-btn"
+          data-copy-target="vm-active-cli"
+          aria-label={isZh ? '复制当前节点命令' : 'Copy pillar command'}
+        >
+          {isZh ? '复制' : 'COPY'}
+        </button>
+        <a class="vm-telemetry-cta" href={initial.ctaHref} data-vm-active-cta>
+          {initial.ctaLabel}
+        </a>
+      </div>
+    </div>
+
+    <dl class="vm-telemetry-metrics" data-vm-metrics>
+      {initial.telemetry.map((item) => (
+        <div class="vm-metric-cell">
+          <dt>{item.label}</dt>
+          <dd>{item.value}</dd>
+        </div>
+      ))}
+    </dl>
+  </div>
+</section>
+
+<script>
+  function initVoidMonolithHero() {
+    const heroes = document.querySelectorAll<HTMLElement>('[data-vm-hero]');
+    for (const hero of heroes) {
+      if (hero.dataset.initialized === 'true') continue;
+      hero.dataset.initialized = 'true';
+
+      const raw = hero.dataset.pillars;
+      if (!raw) continue;
+      const pillars = JSON.parse(raw) as Array<{
+        index: number;
+        id: string;
+        codeLabel: string;
+        title: string;
+        accent: string;
+        command: string;
+        summary: string;
+        ctaLabel: string;
+        ctaHref: string;
+        telemetry: Array<{ label: string; value: string }>;
+      }>;
+
+      const svgPillars = hero.querySelectorAll<SVGGElement>('.vm-pillar[data-pillar-index]');
+      const ledgerBtns = hero.querySelectorAll<HTMLButtonElement>('[data-pillar-trigger]');
+      const telemetryStrip = hero.querySelector<HTMLElement>('[data-vm-telemetry]');
+      const activeCodeEl = hero.querySelector<HTMLElement>('[data-vm-active-code]');
+      const activeSummaryEl = hero.querySelector<HTMLElement>('[data-vm-active-summary]');
+      const activeCmdEl = hero.querySelector<HTMLElement>('[data-vm-active-cmd]');
+      const activeCtaEl = hero.querySelector<HTMLAnchorElement>('[data-vm-active-cta]');
+      const metricsEl = hero.querySelector<HTMLElement>('[data-vm-metrics]');
+
+      const setActive = (idx: number) => {
+        const pillar = pillars[idx];
+        if (!pillar) return;
+        hero.dataset.activeIndex = String(idx);
+
+        for (const el of svgPillars) {
+          const elIdx = Number(el.dataset.pillarIndex);
+          const active = elIdx === idx;
+          el.classList.toggle('is-active', active);
+          el.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+
+        for (const btn of ledgerBtns) {
+          const btnIdx = Number(btn.dataset.pillarTrigger);
+          const active = btnIdx === idx;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        }
+
+        if (telemetryStrip) telemetryStrip.style.setProperty('--active-accent', pillar.accent);
+        if (activeCodeEl) activeCodeEl.textContent = pillar.codeLabel;
+        if (activeSummaryEl) activeSummaryEl.textContent = pillar.summary;
+        if (activeCmdEl) activeCmdEl.textContent = pillar.command;
+        if (activeCtaEl) {
+          activeCtaEl.textContent = pillar.ctaLabel;
+          activeCtaEl.href = pillar.ctaHref;
+        }
+        if (metricsEl) {
+          const cells = metricsEl.querySelectorAll<HTMLElement>('.vm-metric-cell');
+          pillar.telemetry.forEach((item, i) => {
+            const cell = cells[i];
+            if (!cell) return;
+            const dt = cell.querySelector('dt');
+            const dd = cell.querySelector('dd');
+            if (dt) dt.textContent = item.label;
+            if (dd) dd.textContent = item.value;
+          });
+        }
+      };
+
+      for (const el of svgPillars) {
+        const idx = Number(el.dataset.pillarIndex);
+        el.addEventListener('mouseenter', () => setActive(idx));
+        el.addEventListener('click', () => setActive(idx));
+        el.addEventListener('focus', () => setActive(idx));
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setActive(idx);
+          } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            const next = (idx + 1) % pillars.length;
+            setActive(next);
+            svgPillars[next]?.focus();
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            const prev = (idx - 1 + pillars.length) % pillars.length;
+            setActive(prev);
+            svgPillars[prev]?.focus();
+          }
+        });
+      }
+
+      for (const btn of ledgerBtns) {
+        const idx = Number(btn.dataset.pillarTrigger);
+        btn.addEventListener('mouseenter', () => setActive(idx));
+        btn.addEventListener('click', () => setActive(idx));
+        btn.addEventListener('focus', () => setActive(idx));
+      }
+
+      const copyBtns = hero.querySelectorAll<HTMLButtonElement>('[data-copy-target]');
+      const copyDefault = hero.dataset.copyLabel || 'COPY';
+      const copiedText = hero.dataset.copiedLabel || 'COPIED';
+
+      for (const copyBtn of copyBtns) {
+        copyBtn.addEventListener('click', async () => {
+          const targetId = copyBtn.dataset.copyTarget;
+          const targetEl = targetId ? document.getElementById(targetId) : null;
+          const text = targetEl?.textContent?.trim();
+          if (!text) return;
+          try {
+            await navigator.clipboard.writeText(text);
+          } catch {
+            // Fallback silently in restricted headless contexts
+          }
+          copyBtn.textContent = copiedText;
+          copyBtn.dataset.copied = 'true';
+          window.setTimeout(() => {
+            copyBtn.textContent = copyDefault;
+            delete copyBtn.dataset.copied;
+          }, 1400);
+        });
+      }
+    }
+  }
+
+  initVoidMonolithHero();
+  document.addEventListener('astro:page-load', initVoidMonolithHero);
+</script>
+
+<style>
+  .vm-hero {
+    position: relative;
+    padding-top: 0.35rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-hero-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: end;
+    padding-bottom: 1.15rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  @media (min-width: 64rem) {
+    .vm-hero-header {
+      grid-template-columns: minmax(0, 1.28fr) minmax(30.5rem, 1fr);
+      gap: 1.25rem 2.25rem;
+    }
+  }
+
+  .vm-headline-col {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-kicker-line {
+    display: flex;
+    align-items: baseline;
+    gap: 0.65rem;
+    margin-bottom: 0.55rem;
+    font-family: var(--vm-font-mono);
+  }
+
+  .vm-kicker-num {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.28);
+  }
+
+  .vm-kicker-label {
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    color: #838998;
+  }
+
+  .vm-hero-title {
+    margin: 0;
+    font-family: var(--vm-font-display);
+    font-size: clamp(1.95rem, 3.25vw, 3.05rem);
+    line-height: 1.04;
+    letter-spacing: -0.045em;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  :global(html[lang='zh-CN']) .vm-hero-title {
+    font-size: clamp(1.9rem, 3.05vw, 2.85rem);
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+
+  .vm-hero-title-muted {
+    display: block;
+    color: rgba(255, 255, 255, 0.36);
+  }
+
+  .vm-hero-lead {
+    margin: 0.75rem 0 0;
+    max-width: 58ch;
+    font-size: 0.96rem;
+    line-height: 1.6;
+    color: #a1a7b5;
+  }
+
+  .vm-action-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    justify-self: stretch;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-clone-strip {
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 0.65rem 0;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-clone-tag {
+    display: block;
+    font-family: var(--vm-font-mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.12em;
+    color: #717684;
+    margin-bottom: 0.35rem;
+  }
+
+  .vm-clone-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-clone-code {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: var(--vm-font-mono);
+    font-size: 0.74rem;
+    color: #e4e7ef;
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .vm-copy-btn {
+    flex-shrink: 0;
+    background: #0b0c10;
+    color: #d4d8e2;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 2px;
+    padding: 0.25rem 0.6rem;
+    font-family: var(--vm-font-mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease;
+  }
+
+  .vm-copy-btn:hover,
+  .vm-copy-btn[data-copied='true'] {
+    border-color: #38bdf8;
+    color: #38bdf8;
+  }
+
+  .vm-hero-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.25rem;
+    align-items: center;
+    font-family: var(--vm-font-mono);
+    font-size: 0.8rem;
+  }
+
+  .vm-primary-link {
+    color: #ffffff;
+    text-decoration: none;
+    border-bottom: 1px solid #38bdf8;
+    padding-bottom: 0.15rem;
+    transition: color 140ms ease;
+  }
+
+  .vm-primary-link:hover {
+    color: #38bdf8;
+  }
+
+  .vm-secondary-link {
+    color: #a1a7b5;
+    text-decoration: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding-bottom: 0.15rem;
+    transition: color 140ms ease, border-color 140ms ease;
+  }
+
+  .vm-secondary-link:hover {
+    color: #ffffff;
+    border-bottom-color: rgba(255, 255, 255, 0.45);
+  }
+
+  /* Full-bleed floating 5-pillar isometric stage: NO card box, NO outer border */
+  .vm-monolith-stage {
+    width: 100%;
+    max-width: 100%;
+    overflow: hidden;
+    margin: 0.35rem 0 0;
+  }
+
+  .vm-monolith-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 315px;
+    overflow: hidden;
+  }
+
+  .vm-pillar {
+    cursor: pointer;
+    outline: none;
+    transition: opacity 220ms ease;
+  }
+
+  .vm-pillar .vm-pillar-shaft,
+  .vm-pillar .vm-pillar-bleed,
+  .vm-pillar .vm-pillar-footprint {
+    opacity: 0;
+    transition: opacity 240ms ease;
+  }
+
+  .vm-pillar .vm-face-left,
+  .vm-pillar .vm-face-right,
+  .vm-pillar .vm-face-top {
+    opacity: 0.16;
+    transition: opacity 220ms ease;
+  }
+
+  .vm-pillar .vm-rim {
+    opacity: 0.25;
+    transition: opacity 220ms ease;
+  }
+
+  .vm-pillar .vm-strata {
+    opacity: 0.35;
+    transition: opacity 220ms ease;
+  }
+
+  .vm-pillar-svg-label {
+    font-family: var(--vm-font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    fill: #717684;
+    transition: fill 200ms ease;
+  }
+
+  .vm-pillar.is-active .vm-pillar-shaft {
+    opacity: 0.95;
+  }
+
+  .vm-pillar.is-active .vm-pillar-bleed,
+  .vm-pillar.is-active .vm-pillar-footprint {
+    opacity: 1;
+  }
+
+  .vm-pillar.is-active .vm-face-left,
+  .vm-pillar.is-active .vm-face-right,
+  .vm-pillar.is-active .vm-face-top {
+    opacity: 1;
+  }
+
+  .vm-pillar.is-active .vm-rim,
+  .vm-pillar.is-active .vm-strata {
+    opacity: 0.92;
+  }
+
+  .vm-pillar.is-active .vm-pillar-svg-label {
+    fill: #ffffff;
+    font-weight: 600;
+  }
+
+  .vm-pillar:focus-visible .vm-face-top {
+    stroke: #ffffff;
+    stroke-width: 2;
+  }
+
+  /* 5-Column Horizontal Hairline Ledger */
+  .vm-ledger {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .vm-ledger-btn {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.2rem;
+    background: transparent;
+    border: none;
+    border-top: 2px solid transparent;
+    padding: 0.68rem 0.75rem 0.68rem 0;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 180ms ease, color 180ms ease;
+  }
+
+  .vm-ledger-code {
+    font-family: var(--vm-font-mono);
+    font-size: 0.69rem;
+    letter-spacing: 0.08em;
+    color: #717684;
+  }
+
+  .vm-ledger-name {
+    font-size: 0.88rem;
+    font-weight: 500;
+    color: #a1a7b5;
+  }
+
+  .vm-ledger-btn:hover .vm-ledger-name,
+  .vm-ledger-btn.is-active .vm-ledger-name {
+    color: #ffffff;
+  }
+
+  .vm-ledger-btn.is-active {
+    border-top-color: var(--pillar-accent, #38bdf8);
+  }
+
+  .vm-ledger-btn.is-active .vm-ledger-code {
+    color: var(--pillar-accent, #38bdf8);
+  }
+
+  /* Frameless Horizontal-Rule Telemetry & CLI Strip */
+  .vm-telemetry-strip {
+    padding: 0.95rem 0 0.2rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .vm-telemetry-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.85rem 2rem;
+    padding-bottom: 0.8rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .vm-telemetry-intro {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    max-width: 62ch;
+  }
+
+  .vm-telemetry-code {
+    font-family: var(--vm-font-mono);
+    font-size: 0.75rem;
+    letter-spacing: 0.1em;
+    color: var(--active-accent, #38bdf8);
+  }
+
+  .vm-telemetry-summary {
+    margin: 0;
+    font-size: 0.93rem;
+    color: #d4d8e2;
+    line-height: 1.5;
+  }
+
+  .vm-telemetry-cmd-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .vm-telemetry-cmd {
+    font-family: var(--vm-font-mono);
+    font-size: 0.8rem;
+    color: #ffffff;
+    background: #0b0c10 !important;
+    border: 1px solid rgba(255, 255, 255, 0.14) !important;
+    border-radius: 2px;
+    padding: 0.3rem 0.6rem !important;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .vm-telemetry-cta {
+    font-family: var(--vm-font-mono);
+    font-size: 0.78rem;
+    color: #ffffff;
+    text-decoration: none;
+    border-bottom: 1px solid var(--active-accent, #38bdf8);
+    padding-bottom: 0.12rem;
+    margin-inline-start: 0.35rem;
+  }
+
+  .vm-telemetry-cta:hover {
+    color: var(--active-accent, #38bdf8);
+  }
+
+  .vm-telemetry-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 2.25rem;
+    margin: 0;
+    padding: 0.7rem 0;
+  }
+
+  .vm-metric-cell {
+    flex: 1 1 13rem;
+    min-width: 0;
+  }
+
+  .vm-metric-cell dt {
+    font-family: var(--vm-font-mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.1em;
+    color: #717684;
+  }
+
+  .vm-metric-cell dd {
+    margin: 0.2rem 0 0;
+    font-family: var(--vm-font-mono);
+    font-size: 0.82rem;
+    color: #d4d8e2;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 56rem) {
+    .vm-ledger {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .vm-ledger-btn:last-child {
+      grid-column: 1 / -1;
+    }
+
+    .vm-telemetry-metrics {
+      flex-direction: column;
+    }
+  }
+
+  @media (max-width: 48rem) {
+    .vm-clone-code {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+  }
+
+  @media (max-width: 34rem) {
+    .vm-monolith-svg {
+      max-height: 215px;
+    }
+
+    .vm-pillar-svg-label {
+      font-size: 9px;
+    }
+  }
+</style>

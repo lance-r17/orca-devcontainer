@@ -1,0 +1,88 @@
+---
+import { getLocaleFromPathname } from '../../utils/paths';
+
+const PAGE_TITLE_ID = '_top';
+
+const { entry } = Astro.locals.starlightRoute;
+const locale = getLocaleFromPathname(Astro.url.pathname);
+const cleanSlug = entry.id.replace(/^zh-cn\/?/, '').replace(/\/index$/, '');
+const isLanding = cleanSlug === '' || cleanSlug === 'index';
+
+const SECTION_CODE: Record<string, { code: string; en: string; 'zh-cn': string }> = {
+	quickstart: { code: '01', en: 'QUICKSTART // ENV & PAIRING', 'zh-cn': '01 // 快速开始与配对' },
+	architecture: { code: '02', en: 'ARCHITECTURE // 4 VOLUMES', 'zh-cn': '02 // 系统架构与四卷拓扑' },
+	'proj-cli': { code: '03', en: 'PROJ CLI // WORKSPACE & WEB', 'zh-cn': '03 // PROJ CLI 与服务管理' },
+	'kb-vault': { code: '04', en: 'KB VAULT // FTS5 & DUAL MCP', 'zh-cn': '04 // KB 知识库与双传输 MCP' },
+	'remote-access': { code: '05', en: 'TAILNET // USERSPACE MESH', 'zh-cn': '05 // TAILNET 用户态远程访问' },
+};
+
+const meta = SECTION_CODE[cleanSlug];
+---
+
+{!isLanding && (
+	<div class="vm-page-header">
+		{meta && (
+			<div class="vm-page-index" aria-hidden="true">
+				<span class="vm-page-numeral">{meta.code}</span>
+				<span class="vm-page-code">{locale === 'zh-cn' ? meta['zh-cn'] : meta.en}</span>
+			</div>
+		)}
+		<h1 id={PAGE_TITLE_ID} class="vm-page-title">{entry.data.title}</h1>
+		{entry.data.description && (
+			<p class="vm-page-subtitle">{entry.data.description}</p>
+		)}
+	</div>
+)}
+
+<style>
+	.vm-page-header {
+		padding-bottom: 1.5rem;
+		border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+	}
+
+	.vm-page-index {
+		display: flex;
+		align-items: baseline;
+		gap: 0.75rem;
+		margin-bottom: 0.75rem;
+		font-family: var(--sl-font-mono);
+	}
+
+	.vm-page-numeral {
+		font-size: 1.35rem;
+		font-weight: 700;
+		letter-spacing: -0.04em;
+		color: rgba(255, 255, 255, 0.22);
+		line-height: 1;
+	}
+
+	.vm-page-code {
+		font-size: 0.75rem;
+		letter-spacing: 0.1em;
+		color: #717684;
+		text-transform: uppercase;
+	}
+
+	.vm-page-title {
+		margin: 0;
+		font-family: var(--vm-font-display);
+		font-size: clamp(2rem, 4vw, 3rem);
+		line-height: 1.06;
+		letter-spacing: -0.045em;
+		font-weight: 700;
+		color: #ffffff;
+	}
+
+	:global(html[lang='zh-CN']) .vm-page-title {
+		letter-spacing: -0.02em;
+		line-height: 1.15;
+	}
+
+	.vm-page-subtitle {
+		margin: 0.85rem 0 0;
+		font-size: 1.02rem;
+		line-height: 1.65;
+		color: #a1a7b5;
+		max-width: 62ch;
+	}
+</style>

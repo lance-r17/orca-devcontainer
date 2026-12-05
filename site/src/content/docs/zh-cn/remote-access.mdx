@@ -1,0 +1,71 @@
+---
+title: Tailscale 用户态网格与零端口远程访问
+description: 通过容器内用户态 Tailscale 网格安全访问 devcontainer Web 服务，无需宿主机开放任何端口，内置 :16768 健康检查端点。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+容器内启动的任意 Web 服务均可通过内置的 Tailscale 网格节点安全访问（例如使用手机在蜂窝网络下直接预览开发界面）。**宿主机无需开放任何入站端口**，不暴露任何服务到公网，也无需购买中转服务器。
+
+## 定位范围与实现原理
+
+- **适用范围**：仅面向容器内新增 Web 服务（如 `:6770` 知识库阅读器、`:16768` 健康检查或自行启动的开发服务器）。Orca 桌面与移动端自身连接保持原有通道不变，继续通过 `forwardPorts: [6768]` 或 Orca Cloud 中继通信。
+- **用户态网络模式**：容器具备 `/dev/net/tun` 但没有 `CAP_NET_ADMIN` 权限，因此 `.devcontainer/start-tailscaled.sh` 使用 `tailscaled --tun=userspace-networking --statedir="$HOME/.local/share/tailscale"` 启动用户态守护进程，并将运行时套接字目录 `/run/tailscale` 授权给 `node` 用户。
+- **出站穿透与加密中继**：`tailscaled` 仅主动向外部建立连接，因此宿主机处于 CGNAT 后方也不会受阻。端到端流量由 WireGuard 加密；若运营商 NAT 阻断 P2P 直连，Tailscale DERP 节点会自动以加密形式中继传输。
+- **节点主机名**：启动脚本执行 `tailscale up --hostname=orca-devcontainer --timeout=10s`，所有监听在容器 `localhost:<port>` 的服务均可通过 MagicDNS 地址 `http://orca-devcontainer.<tailnet>.ts.net:<port>` 访问（若关闭 MagicDNS，也可直接使用节点的 `100.x.y.z` 地址）。
+
+## 一次性接入配置
+
+1. 注册免费 Tailscale 账号并在手机/笔记本客户端登录，保持默认开启 **MagicDNS**。
+2. 首次启动容器时，`postStartCommand` 会自动运行 `bash .devcontainer/start-tailscaled.sh`（也可在容器内手动触发）。在浏览器打开终端输出的 `https://login.tailscale.com/a/...` 授权链接，批准 `orca-devcontainer` 加入你的 Tailnet。
+3. 配置完成。节点密钥保存在 `orca-node-home` 卷的 `~/.local/share/tailscale` 中，后续重建容器不会再次要求登录。
+
+<Aside type="note" title="内置 :16768 健康检查端点">
+`postStartCommand` 会在 `16768` 端口（`6768 + 10000`）自动运行 `.devcontainer/tailscale-healthcheck.py`。在手机浏览器打开 `http://orca-devcontainer.<tailnet>.ts.net:16768`，无需额外启动应用即可实时验证容器时间、`tailscale ip -4` 与 `tailscale status`。
+</Aside>
+
+## 移动预览与二维码工作流
+
+搭配 `proj web start` 与 `proj web qr`，可一键将本地调试服务变为持久守护进程并在终端生成手机扫码地址：
+
+```bash
+# 1. 启动并注册持久化 Web 服务（容器重建后自动重启）
+proj web start docs-preview 3000 -- python3 -m http.server 3000
+
+# 2. 查看正在监听的服务与对应 Tailnet URL
+proj web list --json
+proj web url 3000 --tailnet
+
+# 3. 在终端输出 ANSI 二维码（或加 --png 导出图片文件）
+proj web qr 3000
+proj web qr 16768
+```
+
+同样地，在手机上打开 `http://orca-devcontainer.<tailnet>.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。
+
+## 使用限制与注意事项
+
+- **随宿主机睡眠离线**：容器内 Tailscale 节点仅在宿主机处于唤醒状态时在线。macOS 运行 Orca 时，Orca 桌面端的防休眠断言（`caffeinate`）会维持环境在线；当宿主机进入睡眠后，Tailnet 节点与 Orca 远程控制将同步离线。
+- **iOS 单 VPN 限制**：iOS 系统同一时间仅允许激活一个 VPN 配置文件，在手机端同时开启其他 VPN 应用会与 Tailscale 冲突。
+
+## 常见排查命令
+
+```bash
+# 检查 tailscaled 进程与日志
+pgrep -x tailscaled
+tail -n 50 ~/.tailscaled.log
+
+# 查看节点联机状态与分配的 100.x IP
+tailscale status
+tailscale ip -4
+
+# 平滑重启用户态守护进程
+pkill -x tailscaled && bash .devcontainer/start-tailscaled.sh
+
+# 若节点密钥过期则重新拉起认证
+tailscale up --hostname=orca-devcontainer
+
+# 检查 :16768 健康检查进程与日志
+pgrep -f 'tailscale-healthcheck\.py'
+tail -n 30 ~/.tailscale-healthcheck.log
+```

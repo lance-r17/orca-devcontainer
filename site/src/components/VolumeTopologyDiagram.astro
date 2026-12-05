@@ -1,0 +1,198 @@
+---
+import { VOLUMES } from '../data/architecture';
+import type { SiteLocale } from '../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<figure class="vm-topology-figure not-content">
+  <svg
+    class="vm-topology-svg"
+    viewBox="0 0 880 340"
+    role="img"
+    aria-label={
+      isZh
+        ? '四重命名卷分层挂载拓扑图：orca-node-home 与子卷 orca-pi-home、orca-server-data，以及 orca-workspaces 与宿主机挂载层'
+        : '4 named Docker volumes parent-before-child layering topology diagram'
+    }
+  >
+    <defs>
+      <linearGradient id="vt-cyan-top" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32" />
+        <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.08" />
+      </linearGradient>
+      <linearGradient id="vt-indigo-top" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#6366f1" stop-opacity="0.45" />
+        <stop offset="100%" stop-color="#6366f1" stop-opacity="0.14" />
+      </linearGradient>
+      <linearGradient id="vt-coral-top" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#ff6b35" stop-opacity="0.45" />
+        <stop offset="100%" stop-color="#ff6b35" stop-opacity="0.14" />
+      </linearGradient>
+      <linearGradient id="vt-blue-top" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4f8ff7" stop-opacity="0.32" />
+        <stop offset="100%" stop-color="#4f8ff7" stop-opacity="0.08" />
+      </linearGradient>
+    </defs>
+
+    {/* Subtle horizontal baseline */}
+    <line x1="20" y1="305" x2="860" y2="305" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
+
+    {/* LEFT STACK: Home Volume Layering (orca-node-home -> orca-pi-home + orca-server-data) */}
+    <text x="235" y="28" text-anchor="middle" class="vt-stack-heading">
+      {isZh ? '01 // HOME 卷父子叠加层' : '01 // HOME VOLUME STACK'}
+    </text>
+
+    {/* Parent slab: orca-node-home (/home/node) */}
+    <polygon points="235,172 395,212 235,252 75,212" fill="url(#vt-cyan-top)" stroke="#38bdf8" stroke-width="1.2" />
+    <polygon points="75,212 235,252 235,274 75,234" fill="rgba(56,189,248,0.1)" stroke="rgba(56,189,248,0.5)" stroke-width="1" />
+    <polygon points="235,252 395,212 395,234 235,274" fill="rgba(5,5,7,0.75)" stroke="rgba(56,189,248,0.38)" stroke-width="1" />
+
+    {/* Vertical dashed connectors to child volumes */}
+    <line x1="168" y1="142" x2="168" y2="195" stroke="rgba(99,102,241,0.65)" stroke-width="1" stroke-dasharray="3 3" />
+    <line x1="305" y1="142" x2="305" y2="195" stroke="rgba(255,107,53,0.65)" stroke-width="1" stroke-dasharray="3 3" />
+
+    {/* Child 1: orca-pi-home (/home/node/.pi) */}
+    <polygon points="168,86 232,104 168,122 104,104" fill="url(#vt-indigo-top)" stroke="#6366f1" stroke-width="1.2" />
+    <polygon points="104,104 168,122 168,144 104,126" fill="rgba(99,102,241,0.18)" stroke="rgba(99,102,241,0.65)" stroke-width="1" />
+    <polygon points="168,122 232,104 232,126 168,144" fill="rgba(5,5,7,0.8)" stroke="rgba(99,102,241,0.5)" stroke-width="1" />
+    <text x="168" y="66" text-anchor="middle" class="vt-label-accent" fill="#818cf8">orca-pi-home</text>
+    <text x="168" y="79" text-anchor="middle" class="vt-path">/home/node/.pi</text>
+
+    {/* Child 2: orca-server-data (/home/node/.config/orca) */}
+    <polygon points="305,86 369,104 305,122 241,104" fill="url(#vt-coral-top)" stroke="#ff6b35" stroke-width="1.2" />
+    <polygon points="241,104 305,122 305,144 241,126" fill="rgba(255,107,53,0.18)" stroke="rgba(255,107,53,0.65)" stroke-width="1" />
+    <polygon points="305,122 369,104 369,126 305,144" fill="rgba(5,5,7,0.8)" stroke="rgba(255,107,53,0.5)" stroke-width="1" />
+    <text x="305" y="66" text-anchor="middle" class="vt-label-accent" fill="#ff8c5a">orca-server-data</text>
+    <text x="305" y="79" text-anchor="middle" class="vt-path">/home/node/.config/orca</text>
+
+    <text x="235" y="294" text-anchor="middle" class="vt-label-primary">orca-node-home  →  /home/node</text>
+
+    {/* RIGHT STACK: Workspaces Volume + Host Bind Overlay */}
+    <text x="645" y="28" text-anchor="middle" class="vt-stack-heading">
+      {isZh ? '02 // WORKSPACE 与宿主机挂载层' : '02 // WORKSPACE & HOST OVERLAY'}
+    </text>
+
+    {/* Parent slab: orca-workspaces (/workspaces) */}
+    <polygon points="645,172 805,212 645,252 485,212" fill="url(#vt-blue-top)" stroke="#4f8ff7" stroke-width="1.2" />
+    <polygon points="485,212 645,252 645,274 485,234" fill="rgba(79,143,247,0.12)" stroke="rgba(79,143,247,0.5)" stroke-width="1" />
+    <polygon points="645,252 805,212 805,234 645,274" fill="rgba(5,5,7,0.75)" stroke="rgba(79,143,247,0.38)" stroke-width="1" />
+
+    <line x1="645" y1="142" x2="645" y2="195" stroke="rgba(255,255,255,0.45)" stroke-width="1" stroke-dasharray="3 3" />
+
+    {/* Overlaid host bind mount: /workspaces/orca */}
+    <polygon points="645,86 735,108 645,130 555,108" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.75)" stroke-width="1.2" stroke-dasharray="4 3" />
+    <polygon points="555,108 645,130 645,148 555,126" fill="rgba(255,255,255,0.04)" stroke="rgba(255,255,255,0.45)" stroke-width="1" />
+    <polygon points="645,130 735,108 735,126 645,148" fill="rgba(5,5,7,0.8)" stroke="rgba(255,255,255,0.32)" stroke-width="1" />
+
+    <text x="645" y="66" text-anchor="middle" class="vt-label-accent" fill="#ffffff">
+      {isZh ? '宿主机代码仓库 (bind mount)' : 'Host Repo Bind Mount'}
+    </text>
+    <text x="645" y="79" text-anchor="middle" class="vt-path">/workspaces/orca</text>
+    <text x="645" y="294" text-anchor="middle" class="vt-label-primary">orca-workspaces  →  /workspaces</text>
+  </svg>
+
+  <ol class="vm-topology-ledger">
+    {VOLUMES.map((vol) => (
+      <li class="vm-topology-row">
+        <span class="vt-row-order">{String(vol.order).padStart(2, '0')}</span>
+        <code class="vt-row-name">{vol.name}</code>
+        <code class="vt-row-mount">{vol.mountPath}</code>
+        <span class="vt-row-desc">
+          {isZh ? vol.stateDirNote['zh-cn'] : vol.stateDirNote.en}
+        </span>
+      </li>
+    ))}
+  </ol>
+</figure>
+
+<style>
+  .vm-topology-figure {
+    margin: 1.75rem 0 2rem;
+    padding: 0;
+  }
+
+  .vm-topology-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    overflow: hidden;
+  }
+
+  .vt-stack-heading {
+    font-family: var(--vm-font-mono);
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    fill: #838998;
+  }
+
+  .vt-label-accent {
+    font-family: var(--vm-font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .vt-label-primary {
+    font-family: var(--vm-font-mono);
+    font-size: 11.5px;
+    fill: #d4d8e2;
+  }
+
+  .vt-path {
+    font-family: var(--vm-font-mono);
+    font-size: 10.5px;
+    fill: #838998;
+  }
+
+  .vm-topology-ledger {
+    list-style: none;
+    margin: 0.75rem 0 0;
+    padding: 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .vm-topology-row {
+    display: grid;
+    grid-template-columns: 2.2rem 11rem 12.5rem minmax(0, 1fr);
+    gap: 0.5rem 1rem;
+    align-items: baseline;
+    padding: 0.58rem 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 0.86rem;
+  }
+
+  .vt-row-order {
+    font-family: var(--vm-font-mono);
+    font-size: 0.75rem;
+    color: #717684;
+  }
+
+  .vt-row-name {
+    color: #38bdf8;
+    font-weight: 600;
+  }
+
+  .vt-row-mount {
+    color: #e4e7ef;
+  }
+
+  .vt-row-desc {
+    color: #a1a7b5;
+  }
+
+  @media (max-width: 48rem) {
+    .vm-topology-row {
+      grid-template-columns: 2rem minmax(0, 1fr);
+    }
+
+    .vt-row-mount,
+    .vt-row-desc {
+      grid-column: 2;
+    }
+  }
+</style>
