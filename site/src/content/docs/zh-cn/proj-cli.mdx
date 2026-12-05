@@ -4,40 +4,24 @@ description: 涵盖 6 大项目分类、无头 --json 自动化接口、Agent �
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import CategoriesTable from '../../../components/specs/CategoriesTable.astro';
+import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态及后台 Web 服务的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。
+`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态及后台 Web 服务的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`SKILL`、`SERVICE_NAME`、`PORT`、`YOUR_HOST_ADDRESS`）替换为真实值。
 
 ## 6 个项目分类目录
 
-所有项目默认保存在 `/workspaces/projects/<category>/<name>`（可通过 `$PROJ_ROOT` 自定义）。分类仅作为清晰的目录组织约定：
+所有项目默认保存在 `/workspaces/projects/CATEGORY/REPO_NAME`（可通过 `$PROJ_ROOT` 自定义）。分类仅作为清晰的目录组织约定：
 
-| 分类名 | 默认分类 | 说明（`proj project categories --json`） |
-| :--- | :---: | :--- |
-| `experiments` | 是 | 技术验证、原型与一次性实验代码 |
-| `learning` | — | 教程、课程练习、编码 Kata 与参考源码克隆 |
-| `oss` | — | 参与贡献的上游开源项目 |
-| `personal` | — | 个人主力独立项目（默认存放 `knowledge` 知识库） |
-| `tools` | — | 个人效率工具、自动化脚本与 dotfiles |
-| `work` | — | 工作或客户项目仓库 |
-| `root` | — | 虚拟分类，指直接克隆在 `/workspaces/projects/<name>` 顶层的仓库 |
+<CategoriesTable locale="zh-cn" />
 
 <Aside type="note" title="安全迁移项目分类">
-执行 `proj project move <category/name> <target|root>` 后，系统会移动仓库目录，在原路径保留兼容软链（compat symlink）以防止已打开终端或会话路径失效，并自动改写 `~/.config/proj/installed.tsv` 中的项目级技能路径。
+执行 `proj project move CATEGORY/REPO_NAME TARGET_CATEGORY` 后，系统会移动仓库目录，在原路径保留兼容软链（compat symlink）以防止已打开终端或会话路径失效，并自动改写 `~/.config/proj/installed.tsv` 中的项目级技能路径。
 </Aside>
 
 ## 项目管理命令
 
-```bash
-proj project list [--json]                  # name, category, branch, changes, sync, last, remote
-proj project categories [--json]            # 输出每个分类的名称与说明
-proj project clone <category> <owner/repo|url>   # GitHub 仓库自动走 gh repo clone
-proj project move <category/name> <target-category|root>
-proj project fetch-all                      # 使用 GIT_TERMINAL_PROMPT=0 timeout 30 静默抓取全部远端
-proj project delete <category/name> --yes   # 危险操作：必须显式传入 --yes
-```
-
-- `proj project clone` 对 `owner/repo` 简写及 `github.com` URL 自动调用 `gh repo clone` 复用 `$GH_TOKEN` 鉴权；其他 Git 地址则关闭交互提示（`GIT_TERMINAL_PROMPT=0`）快速失败。
-- `proj project delete` 严禁越出 `$PROJ_ROOT` 删除，且遇到兼容软链时仅移除软链而不删除真实目标目录。
+<CliReferenceTable locale="zh-cn" group="projProject" />
 
 ## Agent 技能源与清单生命周期
 
@@ -45,45 +29,24 @@ proj project delete <category/name> --yes   # 危险操作：必须显式传入 
 
 | 核心概念 | 路径 / 取值 | 语义说明 |
 | :--- | :--- | :--- |
-| **User 作用域** | `~/.agents/skills/<skill>` | 全局可见，容器内所有编码 Agent 均可调用。 |
-| **Project 作用域** | `<project>/.agents/skills/<skill>` | 随 `$PROJ_ROOT` 下的特定项目仓库一同存放。 |
-| **推荐预设集（Preset）** | `~/.config/proj/presets/<source>.txt` | 首次初始化按源生成，永不覆盖，可自由增删技能名称。 |
+| **User 作用域** | `~/.agents/skills/SKILL` | 全局可见，容器内所有编码 Agent 均可调用。 |
+| **Project 作用域** | `PROJECT_DIR/.agents/skills/SKILL` | 随 `$PROJ_ROOT` 下的特定项目仓库一同存放。 |
+| **推荐预设集（Preset）** | `~/.config/proj/presets/SOURCE.txt` | 首次初始化按源生成，永不覆盖，可自由增删技能名称。 |
 | **未追踪技能（Untracked）** | 存在于磁盘但不在 `installed.tsv` | 由 `proj skill doctor` 识别（例如 Orca 内置自更新存根技能）。 |
 
-```bash
-proj skill sources [--json]
-proj skill sync <source>
-proj skill list <source> [--json]           # path, category, skill, installed, description
-proj skill preset <source>                  # 输出 ~/.config/proj/presets/<source>.txt 列表
-proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
-proj skill installed [--json]               # skill, source, scope, status (current/outdated/unknown), sha
-proj skill upgrade                          # 重新安装过时或缺少 SHA 的技能
-proj skill doctor [--json]                  # 检查 missing-files、untracked（含 orca-bundled）、compat-link
-proj skill remove <skill> --yes             # 危险操作：必须传入 --yes
-proj skill source-remove <name> --yes       # 危险操作：移除源条目并清理本地缓存
-```
+<CliReferenceTable locale="zh-cn" group="projSkill" />
 
 安装或升级 user 级技能后，可在活跃的 `pi` 会话中运行 `/reload` 立即加载最新定义。
 
 ## Web 服务发现与持久化守护管理
 
-`proj web` 将被动 TCP 端口探测（`ss -tlnpH`）与持久化服务注册表（`~/.config/proj/web.tsv`：记录 `name`、`port`、`command`）结合在一起，日志保存在 `~/.config/proj/web-logs/<name>.log`。每次容器启动时，`postStartCommand` 会自动执行 `proj web autostart` 恢复全部已注册服务。
+`proj web` 将被动 TCP 端口探测（`ss -tlnpH`）与持久化服务注册表（`~/.config/proj/web.tsv`：记录 `name`、`port`、`command`）结合在一起，日志保存在 `~/.config/proj/web-logs/SERVICE_NAME.log`。每次容器启动时，`postStartCommand` 会自动执行 `proj web autostart` 重放已注册命令，但**不保留原工作目录（`cwd`）** — 运行静态文件服务时务必显式传入绝对目录路径。
 
-```bash
-# 服务探测、Tailnet URL 与移动端二维码
-proj web list [--json]                      # port, bind, process, pid, local_url, tailnet_url
-proj web url <port> [--local|--tailnet]     # 默认输出 --tailnet (http://orca-devcontainer.<tailnet>.ts.net:<port>)
-proj web qr <port> [--png <path>]           # 在终端绘制 ANSI 二维码或导出 PNG 图片
+<CliReferenceTable locale="zh-cn" group="projWebDiscovery" />
 
-# 持久化守护进程注册表
-proj web registered [--json]                # name, port, status (running|stopped), pid, command
-proj web start <name> <port> -- <command...>
-proj web stop <name>
-proj web restart <name>
-proj web logs <name>
-proj web rm <name> --yes
-proj web autostart                          # 由 postStartCommand 自动调用
-```
+### 持久化守护进程注册表
+
+<CliReferenceTable locale="zh-cn" group="projWebManaged" />
 
 <Aside type="tip" title="自动过滤系统内部套接字">
 `proj web list` 会自动屏蔽 `tailscaled`、`agy`、`agy remote-control serve` 与 `vscode-server` 占用的内部套接字，列表仅呈现开发者实际启动的 Web 服务。
@@ -91,13 +54,6 @@ proj web autostart                          # 由 postStartCommand 自动调用
 
 ## Orca 服务端与自更新命令
 
-```bash
-proj server status [--json]                 # 输出 running、endpoint 与 pairing_url
-proj server pair-url [address]              # 向运行中服务端请求新的 <YOUR_PAIRING_LINK>（免重启）
-proj server restart --yes                   # 重启服务端（已连接客户端会短暂重连）
-
-proj self install-skill                     # 将 tools/proj/proj-cli 安装到 ~/.agents/skills/proj-cli
-proj self update                            # 拉取仓库更新 (git pull --ff-only) 并刷新技能
-```
+<CliReferenceTable locale="zh-cn" group="projServer" />
 
 继续阅读 [`kb` 知识库与双传输 MCP](../kb-vault/)，深入了解 SQLite FTS5 全文检索与 `:6770` 端口服务。

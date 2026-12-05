@@ -1,0 +1,36 @@
+---
+import { POST_CREATE_STEPS, POST_START_STEPS } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+  phase: 'create' | 'start';
+}
+
+const { locale, phase } = Astro.props;
+const isZh = locale === 'zh-cn';
+const steps = phase === 'create' ? POST_CREATE_STEPS : POST_START_STEPS;
+---
+
+<div class="vm-spec-wrap">
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '步骤' : 'Step'}</th>
+        <th>{isZh ? '脚本 / 命令' : 'Script / Command'}</th>
+        <th>{isZh ? '端口 / 产物' : 'Port / State'}</th>
+        <th>{isZh ? '职责说明' : 'Behavior'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {steps.map((step) => (
+        <tr>
+          <td><code>{step.order}</code></td>
+          <td><code>{step.scriptOrCommand}</code></td>
+          <td><code>{step.logOrState}</code></td>
+          <td>{isZh ? step.description['zh-cn'] : step.description.en}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>

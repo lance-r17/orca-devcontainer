@@ -5,21 +5,18 @@ description: Parent-before-child Docker named volume topology, preinstalled runt
 
 import { Aside } from '@astrojs/starlight/components';
 import VolumeTopologyDiagram from '../../components/VolumeTopologyDiagram.astro';
+import ToolchainTable from '../../components/specs/ToolchainTable.astro';
+import VolumesTable from '../../components/specs/VolumesTable.astro';
+import LifecycleTable from '../../components/specs/LifecycleTable.astro';
+import PortsTable from '../../components/specs/PortsTable.astro';
 
 The devcontainer separates ephemeral OS image layers from persistent user, agent, server, and workspace state using four Docker named volumes mounted in parent-before-child order.
 
 ## Base Image & Preinstalled Toolchain
 
-`.devcontainer/Dockerfile` extends `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie` (`Debian Trixie`, `glibc 2.41`) and installs the full runtime once at image build time:
+`.devcontainer/Dockerfile` installs the runtime toolchain once at image build time:
 
-| Component | Location / Path | Source & Details |
-| :--- | :--- | :--- |
-| Devcontainer Features | Docker-in-Docker (`moby: false`), Go, Python | `docker-in-docker:4`, `go:1`, `python:1` in `devcontainer.json` |
-| `orca-ide` / `orcad` | `/opt/orca-server` → `/usr/local/bin/orca-ide` | `stablyai/orca` Linux server release (`SHA-256` verified, `ORCA_VERSION=latest`, auto-busting cache via `ADD`) |
-| Terminal & TUI deps | `gh`, `tmux`, `gum`, `glow`, `fzf`, `qrencode` | Official GitHub CLI + Charm Debian apt repositories |
-| Mesh networking | `tailscale`, `tailscaled` | Tailscale Debian Trixie apt repository (`userspace-networking` at runtime) |
-| Coding agents | `pi` (`/usr/local/bin/pi`), `agy` (`/usr/local/bin/agy`) | Installed as `node` (`~/.pi/agent/bin/pi`, `~/.local/bin/agy`) and symlinked to `/usr/local/bin` |
-| Repo CLIs | `proj`, `kb` (`/usr/local/bin/proj`, `/usr/local/bin/kb`) | Symlinked directly to `/workspaces/orca/tools/proj/proj` and `/workspaces/orca/tools/kb/kb` |
+<ToolchainTable locale="en" />
 
 ## 4 Persistent Named Volumes
 
@@ -27,12 +24,7 @@ Docker mounts parent targets before child targets. Consequently, `orca-node-home
 
 <VolumeTopologyDiagram locale="en" />
 
-| Order | Volume Name | Mount Target | Layering & Persisted Data |
-| :---: | :--- | :--- | :--- |
-| `01` | `orca-node-home` | `/home/node` | **Parent home volume**: `~/.claude`, `~/.codex`, `~/.ssh`, `~/.gitconfig`, `~/.gemini/antigravity-cli`, `~/.local/share/tailscale`, `~/.config/proj`, `~/.agents/skills`, dotfiles, and shell history. |
-| `02` | `orca-pi-home` | `/home/node/.pi` | **Nested child volume**: Pi binary, auth, settings, agent sessions, and Pi-local user skills. Fresh volume seeds from the image; existing volume preserves its own Pi across rebuilds. |
-| `03` | `orca-server-data` | `/home/node/.config/orca` | **Nested child volume**: Orca server identity, pairing keys, paired client list, and the single-instance lock file. Keeps client pairings valid across container rebuilds. |
-| `04` | `orca-workspaces` | `/workspaces` | **Parent workspace volume**: Stores `/workspaces/projects/<category>/<name>` clones and `/workspaces/projects/personal/knowledge` (`$KB_ROOT`). Host bind mount sits at `/workspaces/orca`. |
+<VolumesTable locale="en" />
 
 <Aside type="tip" title="Why separate .pi and .config/orca?">
 Keeping `orca-pi-home` and `orca-server-data` as dedicated child volumes protects critical runtime identity files and Pi binaries even if you selectively reset or inspect `/home/node`.
@@ -44,28 +36,14 @@ Keeping `orca-pi-home` and `orca-server-data` as dedicated child volumes protect
 
 ### `postCreateCommand` (Runs on Container Creation)
 
-1. **`sudo chown -R node:node /home/node && sudo chown node:node /workspaces`** — Fresh Docker named volumes initialize owned by `root`; recursive `chown` on `/home/node` also updates the nested `/home/node/.pi` and `/home/node/.config/orca` mounts.
-2. **`bash .devcontainer/../tools/proj/proj self install-skill`** — Installs `tools/proj/proj-cli` into `~/.agents/skills/proj-cli` and tracks its Git commit SHA in `~/.config/proj/installed.tsv`.
-3. **`bash .devcontainer/../tools/kb/kb setup --skip-web`** — Clones `$KB_REMOTE` if set on a fresh volume, initializes `$KB_ROOT` and `.kb/index.sqlite`, installs the `researcher` skill, and registers MCP configs while deferring HTTP daemon startup to `postStartCommand`.
+<LifecycleTable locale="en" phase="create" />
 
 ### `postStartCommand` (Runs Idempotently on Every Start)
 
-| Step | Script / Command | Log / Port | Behavior |
-| :---: | :--- | :--- | :--- |
-| `01` | `.devcontainer/start-orca-server.sh` | `:6768` (`~/.orca-server/orca-serve.log`) | Starts `orca-ide serve` with `$ORCA_PAIRING_ADDRESS`, retrying up to 10 times (`5s` interval) until rebuild lock contention clears. |
-| `02` | `.devcontainer/start-agy-remote-control.sh` | `~/.agy-remote-control.log` | Runs `agy remote-control serve` directly instead of `agy remote-control start`, because PID 1 is `docker-init` with no `systemd`. Uses persisted OAuth tokens in `~/.gemini/antigravity-cli/`. |
-| `03` | `.devcontainer/start-tailscaled.sh` | `~/.tailscaled.log` | Starts `tailscaled --tun=userspace-networking --statedir=$HOME/.local/share/tailscale` and brings up node `orca-devcontainer`. |
-| `04` | `.devcontainer/start-tailscale-healthcheck.sh` | `:16768` (`~/.tailscale-healthcheck.log`) | Starts `tailscale-healthcheck.py` serving container time, `tailscale ip -4`, and `tailscale status`. |
-| `05` | `tools/proj/proj web autostart` | `~/.config/proj/web.tsv` | Re-launches every registered web service in `web.tsv` whose TCP port is not already listening. |
-| `06` | `tools/proj/proj self install-skill` | `~/.agents/skills/proj-cli` | Keeps the user-scope `proj-cli` skill synchronized with the repo working copy. |
-| `07` | `tools/kb/kb setup` | `:6770` (`~/.config/proj/web-logs/kb-mcp.log`) | Refreshes `kb` links, `researcher` skill, Antigravity/Codex/Pi MCP entries, and ensures the `kb-mcp` web daemon is running on `:6770`. |
+<LifecycleTable locale="en" phase="start" />
 
 ## Exposed Port Surface
 
-| Port | Service | Exposure & Binding | Notes |
-| :---: | :--- | :--- | :--- |
-| `:6768` | `orca-ide serve` | `forwardPorts: [6768]` | Override with `ORCA_SERVE_PORT`. Advertises `ORCA_PAIRING_ADDRESS` in pairing links. |
-| `:6770` | `kb serve` (`kb-mcp`) | `0.0.0.0:6770` | Override with `KB_PORT`. Serves Streamable HTTP `POST /mcp`, `/health`, `/api/notes`, and Web Reader `/`. |
-| `:16768` | `tailscale-healthcheck.py` | `0.0.0.0:16768` | Tailnet verification endpoint (`6768 + 10000`). Reachable via `http://orca-devcontainer.<tailnet>.ts.net:16768`. |
+<PortsTable locale="en" />
 
 Next: Manage cloned repos, skills, and web daemons with [`proj` CLI](../proj-cli/).

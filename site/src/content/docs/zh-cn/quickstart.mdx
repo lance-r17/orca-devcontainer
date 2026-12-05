@@ -1,9 +1,10 @@
 ---
 title: 快速开始与 .env 配置
-description: 基于 .env.example 配置 .devcontainer/.env，启动基于 Debian Trixie 的持久化开发容器并在 6768 端口完成 Orca 配对。
+description: 基于 .env.example 配置 .devcontainer/.env，厘清 devcontainer.json remoteEnv 对 ORCA_PAIRING_ADDRESS 的覆盖优先级，启动持久化容器并完成 Orca 配对。
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import EnvVarsTable from '../../../components/specs/EnvVarsTable.astro';
 
 `orca-devcontainer` 基于 `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie`（`Debian Trixie`、`glibc 2.41`）构建可复现的持久化开发环境。完成首次配置后，家目录、Agent 鉴权凭据、Orca 配对状态以及所有克隆仓库均保存在四个 Docker 命名卷中，容器删除或重建也不会丢失工作现场。
 
@@ -17,61 +18,56 @@ import { Aside } from '@astrojs/starlight/components';
 ## 克隆仓库并创建 `.devcontainer/.env`
 
 <Aside type="caution" title="首次启动前必须完成">
-`.devcontainer/devcontainer.json` 通过 `--env-file` 加载 `${localWorkspaceFolder}/.devcontainer/.env`。如果缺少 `.devcontainer/.env` 文件，Docker 将拒绝启动容器；同时该文件已被根目录 `.gitignore` 忽略，避免密钥误提交。
+`.devcontainer/devcontainer.json` 通过 `--env-file` 加载 `${localWorkspaceFolder}/.devcontainer/.env`。如果缺少 `.devcontainer/.env` 文件，Docker 将拒绝启动容器；同时该文件已被根目录 `.gitignore` 忽略，避免密钥误提交。执行下方命令前，请先将大写占位符（`YOUR_GITHUB_USER`、`YOUR_GITHUB_TOKEN`、`YOUR_HOST_ADDRESS`）替换为你的实际值。
 </Aside>
 
 ```bash
-git clone https://github.com/<you>/orca-devcontainer.git
+git clone https://github.com/YOUR_GITHUB_USER/orca-devcontainer.git
 cd orca-devcontainer
 cp .devcontainer/.env.example .devcontainer/.env
 ```
 
-编辑 `.devcontainer/.env`，填入本地所需环境变量：
+编辑 `.devcontainer/.env`，填入本地所需凭据：
 
 ```dotenv
 # GitHub CLI token (https://github.com/settings/tokens)
-GH_TOKEN=<YOUR_GITHUB_TOKEN>
-
-# 写入 Orca 配对链接的宿主机地址：
-# 同机客户端填 127.0.0.1，跨设备访问填 Docker 宿主局域网或 Tailscale 100.x.y.z IP
-ORCA_PAIRING_ADDRESS=127.0.0.1
+GH_TOKEN=YOUR_GITHUB_TOKEN
 
 # 可选：空卷首次执行 `kb setup` 时先克隆该 Git 远端至 $KB_ROOT
-# KB_REMOTE=<you>/knowledge
+# KB_REMOTE=YOUR_GITHUB_USER/knowledge
 ```
+
+### `ORCA_PAIRING_ADDRESS` 与 `remoteEnv` 优先级说明
+
+`.devcontainer/devcontainer.json` 通过 `"remoteEnv": { "ORCA_PAIRING_ADDRESS": "127.0.0.1" }` 为 Dev Containers 生命周期钩子注入了默认地址。由于 `remoteEnv` 在容器生命周期中会覆盖 `--env-file`（`.devcontainer/.env`），因此 `.devcontainer/start-orca-server.sh` 启动时默认读取 `127.0.0.1`：
+
+- **按需签发跨设备配对链接（推荐）**：保留 `127.0.0.1` 供本机客户端连接，需要从手机或局域网/Tailnet 设备配对时，直接传入宿主机地址而不重启 `orcad`：
+
+```bash
+proj server status --json
+proj server pair-url YOUR_HOST_ADDRESS
+# 向运行中的服务端请求对应 YOUR_HOST_ADDRESS 的可撤销 YOUR_PAIRING_LINK（无需重启）
+```
+
+- **永久修改启动默认地址**：修改 `.devcontainer/devcontainer.json` 中 `remoteEnv.ORCA_PAIRING_ADDRESS`（或将该键从 `remoteEnv` 移除以改由 `.devcontainer/.env` 生效），随后执行 `proj server restart --yes` 或重建容器。
 
 ### 环境变量一览
 
-| 变量名 | 默认值 | 定义来源 | 作用说明 |
-| :--- | :--- | :--- | :--- |
-| `GH_TOKEN` | `.env.example` 中为空 | `.devcontainer/.env.example` | 为 `gh`、`proj project clone` 与私有 `KB_REMOTE` 克隆提供 GitHub 凭据。 |
-| `ORCA_PAIRING_ADDRESS` | `127.0.0.1`（`remoteEnv`） | `devcontainer.json` / `start-orca-server.sh` | 嵌入 `orca://` 配对链接的宿主机地址（容器内部 IP 无法从外部直接路由）。 |
-| `KB_REMOTE` | 未设置（可选） | `.env.example` / `tools/kb/lib/setup.mjs` | 在空卷首次初始化前，先克隆为 `$KB_ROOT`（支持 Git URL 或 `owner/repo`）。 |
-| `ORCA_SERVE_PORT` | `6768` | `.devcontainer/start-orca-server.sh` | `orca-ide serve` 监听端口，默认与 `forwardPorts: [6768]` 对应。 |
-| `KB_PORT` | `6770` | `tools/kb/lib/http.mjs` / `setup.mjs` | `kb serve`（`0.0.0.0:6770`）监听端口，提供 Streamable HTTP MCP 与阅读器。 |
-| `KB_ROOT` | `/workspaces/projects/personal/knowledge` | `tools/kb/lib/store.mjs` | 覆盖默认的 Knowledge Vault 根目录路径。 |
-| `KB_MCP_TOKEN` | 未设置（HTTP MCP 只读） | `tools/kb/lib/http.mjs` | 可选 Bearer Token，用于授权 `POST /mcp` 调用写入类 MCP 工具。 |
+<EnvVarsTable locale="zh-cn" />
 
 ## 首次启动与 Orca 配对
 
 使用 Dev Container 工具打开仓库。首次创建容器时，`postCreateCommand` 会修正命名卷权限（`sudo chown -R node:node /home/node` 与 `/workspaces`）并完成 `proj` 与 `kb` 初始化；每次容器启动时，`postStartCommand` 会幂等拉起所有后台服务。
 
-查看 `:6768` 上运行的 Orca Server 状态并生成新配对链接（无需重启守护进程）：
+查看 `:6768` 上运行的 Orca Server 状态或获取默认本地配对链接：
 
 ```bash
 proj server status --json
 proj server pair-url
 ```
 
-如需针对指定的 Docker 宿主机局域网 IP 或 Tailscale `100.x.y.z` 地址签发配对链接：
-
-```bash
-proj server pair-url 100.x.y.z
-# 直接向运行中的服务端请求新的 <YOUR_PAIRING_LINK>，不中断既有会话
-```
-
 <Aside type="note" title="配对链接等同于访问凭据">
-每次生成的 `<YOUR_PAIRING_LINK>` 均包含配对鉴权凭据，请妥善保管。服务端节点身份、配对密钥与客户端记录持久化保存在 `orca-server-data`（`/home/node/.config/orca`）卷中，重建容器后已配对设备依然有效。
+每次生成的 `YOUR_PAIRING_LINK` 均包含配对鉴权凭据，请妥善保管。服务端节点身份、配对密钥与客户端记录持久化保存在 `orca-server-data`（`/home/node/.config/orca`）卷中，重建容器后已配对设备依然有效。
 </Aside>
 
 ## 容器重建安全性

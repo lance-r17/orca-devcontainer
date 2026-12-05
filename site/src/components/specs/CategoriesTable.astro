@@ -1,0 +1,33 @@
+---
+import { PROJ_CATEGORIES, PROJ_ROOT_CATEGORY } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+const rows = [...PROJ_CATEGORIES, PROJ_ROOT_CATEGORY];
+---
+
+<div class="vm-spec-wrap">
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '分类名' : 'Category'}</th>
+        <th>{isZh ? '默认' : 'Default'}</th>
+        <th>{isZh ? '说明 (proj project categories --json)' : 'Description (proj project categories --json)'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {rows.map((cat) => (
+        <tr>
+          <td><code>{cat.name}</code></td>
+          <td>{cat.isDefault ? (isZh ? '是' : 'Yes') : '—'}</td>
+          <td>{isZh ? cat.description['zh-cn'] : cat.description.en}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>

@@ -1,0 +1,46 @@
+---
+import { BASE_IMAGE_SPEC } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  <p class="vm-toolchain-meta">
+    {isZh
+      ? `基础镜像：${BASE_IMAGE_SPEC.image}（${BASE_IMAGE_SPEC.distro}）`
+      : `Base image: ${BASE_IMAGE_SPEC.image} (${BASE_IMAGE_SPEC.distro})`}
+  </p>
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '组件' : 'Component'}</th>
+        <th>{isZh ? '安装路径 / 特性' : 'Location / Features'}</th>
+        <th>{isZh ? '来源与说明' : 'Source & Details'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {BASE_IMAGE_SPEC.components.map((row) => (
+        <tr>
+          <td><code>{row.component}</code></td>
+          <td><code>{row.location}</code></td>
+          <td>{isZh ? row.details['zh-cn'] : row.details.en}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>
+
+<style>
+  .vm-toolchain-meta {
+    margin: 0 0 0.75rem;
+    font-family: var(--vm-font-mono);
+    font-size: 0.82rem;
+    color: #a1a7b5;
+  }
+</style>

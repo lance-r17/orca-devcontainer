@@ -1,15 +1,16 @@
 ---
 title: Quickstart & .env Setup
-description: Configure .devcontainer/.env from .env.example, boot the persistent Debian Trixie container, and pair Orca clients on port 6768.
+description: Configure .devcontainer/.env from .env.example, understand remoteEnv precedence for ORCA_PAIRING_ADDRESS, boot the Debian Trixie container, and pair Orca clients on port 6768.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import EnvVarsTable from '../../components/specs/EnvVarsTable.astro';
 
 `orca-devcontainer` boots a reproducible **Debian Trixie** development environment built on `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie` (`glibc 2.41`). Once configured, your home directory, agent auth tokens, Orca pairing state, and cloned workspaces live in four persistent Docker named volumes across container rebuilds.
 
 ## Prerequisites
 
-- **Docker** with Dev Containers support (`devcontainer.json` uses `build.dockerfile` plus `docker-in-docker:4` with `moby: false`, `go:1`, and `python:1` features).
+- **Docker** with Dev Containers support (`.devcontainer/devcontainer.json` uses `build.dockerfile` plus `docker-in-docker:4` with `moby: false`, `go:1`, and `python:1` features).
 - **Orca Desktop / Mobile** (optional if pairing remotely against `orca-ide serve` on `:6768`).
 - **GitHub CLI token** (`GH_TOKEN`) for cloning private repositories via `gh` and `proj project clone`.
 - **Tailscale account** (optional, free tier) if you want zero-host-port mobile preview access over your tailnet.
@@ -17,61 +18,56 @@ import { Aside } from '@astrojs/starlight/components';
 ## Clone & Create `.devcontainer/.env`
 
 <Aside type="caution" title="Mandatory before first container start">
-`.devcontainer/devcontainer.json` passes `--env-file` pointing to `${localWorkspaceFolder}/.devcontainer/.env`. Docker refuses to start the container if `.devcontainer/.env` is missing, and `.env` is gitignored so secrets are never committed.
+`.devcontainer/devcontainer.json` passes `--env-file` pointing to `${localWorkspaceFolder}/.devcontainer/.env`. Docker refuses to start the container if `.devcontainer/.env` is missing, and `.env` is gitignored so secrets are never committed. Substitute uppercase placeholders (`YOUR_GITHUB_USER`, `YOUR_GITHUB_TOKEN`, `YOUR_HOST_ADDRESS`) with your own values before running commands.
 </Aside>
 
 ```bash
-git clone https://github.com/<you>/orca-devcontainer.git
+git clone https://github.com/YOUR_GITHUB_USER/orca-devcontainer.git
 cd orca-devcontainer
 cp .devcontainer/.env.example .devcontainer/.env
 ```
 
-Edit `.devcontainer/.env` with your local credentials and pairing targets:
+Edit `.devcontainer/.env` with your local credentials:
 
 ```dotenv
 # GitHub CLI token (https://github.com/settings/tokens)
-GH_TOKEN=<YOUR_GITHUB_TOKEN>
+GH_TOKEN=YOUR_GITHUB_TOKEN
 
-# Address embedded in Orca pairing links:
-# 127.0.0.1 for clients on the same machine, or your Docker host LAN / Tailscale 100.x.y.z IP
-ORCA_PAIRING_ADDRESS=127.0.0.1
-
-# Optional Git remote (URL or owner/repo) cloned into $KB_ROOT on a fresh volume by `kb setup`
-# KB_REMOTE=<you>/knowledge
+# Optional Git remote (URL or GitHub OWNER/REPO) cloned into $KB_ROOT on a fresh volume by `kb setup`
+# KB_REMOTE=YOUR_GITHUB_USER/knowledge
 ```
+
+### `ORCA_PAIRING_ADDRESS` & `remoteEnv` Precedence
+
+`.devcontainer/devcontainer.json` defines `"remoteEnv": { "ORCA_PAIRING_ADDRESS": "127.0.0.1" }` for Dev Containers lifecycle hooks. Because `remoteEnv` applies in the container lifecycle environment on top of `--env-file`, `.devcontainer/start-orca-server.sh` reads `127.0.0.1` by default even if you uncomment `ORCA_PAIRING_ADDRESS` inside `.devcontainer/.env`:
+
+- **One-off remote pairing link (recommended)**: keep `127.0.0.1` for local host clients and mint a link for a Tailnet or LAN host IP without restarting `orcad`:
+
+```bash
+proj server status --json
+proj server pair-url YOUR_HOST_ADDRESS
+# Outputs a fresh revocable YOUR_PAIRING_LINK for YOUR_HOST_ADDRESS without restarting orcad
+```
+
+- **Permanent startup override**: edit `"ORCA_PAIRING_ADDRESS"` inside `.devcontainer/devcontainer.json`'s `remoteEnv` (or remove that key from `remoteEnv` so `.devcontainer/.env` takes effect), then run `proj server restart --yes` or rebuild the container.
 
 ### Environment Variables Reference
 
-| Variable | Default | Source | Purpose |
-| :--- | :--- | :--- | :--- |
-| `GH_TOKEN` | Empty in `.env.example` | `.devcontainer/.env.example` | Authenticates `gh`, `proj project clone`, and private `KB_REMOTE` clones. |
-| `ORCA_PAIRING_ADDRESS` | `127.0.0.1` (`remoteEnv`) | `devcontainer.json` / `start-orca-server.sh` | Host IP advertised in `orca://` pairing URLs (container IP is unreachable externally). |
-| `KB_REMOTE` | Unset (optional) | `.env.example` / `tools/kb/lib/setup.mjs` | Git remote cloned into `$KB_ROOT` on a fresh volume before `initVault`. |
-| `ORCA_SERVE_PORT` | `6768` | `.devcontainer/start-orca-server.sh` | Listening port for `orca-ide serve`, matching `forwardPorts: [6768]`. |
-| `KB_PORT` | `6770` | `tools/kb/lib/http.mjs` / `setup.mjs` | Port bound by `kb serve` (`0.0.0.0:6770`) for Streamable HTTP MCP and Web Reader. |
-| `KB_ROOT` | `/workspaces/projects/personal/knowledge` | `tools/kb/lib/store.mjs` | Overrides the default Knowledge Vault directory path. |
-| `KB_MCP_TOKEN` | Unset (read-only HTTP) | `tools/kb/lib/http.mjs` | Optional Bearer token unlocking MCP write tools (`kb_save_draft`, `kb_promote`, `kb_delete_draft`) on `POST /mcp`. |
+<EnvVarsTable locale="en" />
 
 ## First Container Start & Orca Pairing
 
 Open the repository in your Dev Container runtime. On creation, `postCreateCommand` fixes volume ownership (`sudo chown -R node:node /home/node` and `/workspaces`) and initializes `proj` and `kb` tooling. Every container start runs `postStartCommand` to bring up all daemons idempotently.
 
-Verify the Orca server (`:6768`) and inspect its pairing link without restarting the daemon:
+Verify the running Orca server (`:6768`) or generate a fresh local pairing URL:
 
 ```bash
 proj server status --json
 proj server pair-url
 ```
 
-If you need a fresh pairing link targeting a specific Docker host LAN or Tailscale `100.x.y.z` IP:
-
-```bash
-proj server pair-url 100.x.y.z
-# Returns a revocable <YOUR_PAIRING_LINK> without restarting orcad
-```
-
 <Aside type="note" title="Pairing links are credentials">
-Treat every generated `<YOUR_PAIRING_LINK>` like a password. Server identity, pairing keys, and paired client records persist inside `orca-server-data` (`/home/node/.config/orca`), so existing devices stay paired across container rebuilds.
+Treat every generated `YOUR_PAIRING_LINK` like a password. Server identity, pairing keys, and paired client records persist inside `orca-server-data` (`/home/node/.config/orca`), so existing devices stay paired across container rebuilds.
 </Aside>
 
 ## Container Rebuild Safety

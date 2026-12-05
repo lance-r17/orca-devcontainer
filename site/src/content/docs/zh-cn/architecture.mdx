@@ -5,21 +5,18 @@ description: 父卷先于子卷挂载的 Docker 命名卷分层拓扑、镜像�
 
 import { Aside } from '@astrojs/starlight/components';
 import VolumeTopologyDiagram from '../../../components/VolumeTopologyDiagram.astro';
+import ToolchainTable from '../../../components/specs/ToolchainTable.astro';
+import VolumesTable from '../../../components/specs/VolumesTable.astro';
+import LifecycleTable from '../../../components/specs/LifecycleTable.astro';
+import PortsTable from '../../../components/specs/PortsTable.astro';
 
 `orca-devcontainer` 通过四个按父子顺序挂载的 Docker 命名卷，将无状态容器镜像层与用户家目录、Agent 运行时、Orca 服务端状态及代码工作区彻底解耦。
 
 ## 基础镜像与预装工具链
 
-`.devcontainer/Dockerfile` 基于 `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie`（`Debian Trixie`、`glibc 2.41`），在构建阶段一次性完成以下运行时的校验与安装：
+`.devcontainer/Dockerfile` 在构建阶段一次性完成以下运行时的校验与安装：
 
-| 组件 | 安装路径 | 来源与关键细节 |
-| :--- | :--- | :--- |
-| Devcontainer Features | Docker-in-Docker (`moby: false`), Go, Python | 在 `devcontainer.json` 中声明 `docker-in-docker:4`、`go:1`、`python:1` |
-| `orca-ide` / `orcad` | `/opt/orca-server` → `/usr/local/bin/orca-ide` | `stablyai/orca` Linux 服务端发行版（`SHA-256` 校验，通过 `ADD` 自动感知最新校验和失效缓存） |
-| 终端与 TUI 依赖 | `gh`, `tmux`, `gum`, `glow`, `fzf`, `qrencode` | GitHub CLI 官方 apt 源与 Charm Debian apt 源 |
-| 网格虚拟组网 | `tailscale`, `tailscaled` | Tailscale Debian Trixie 源（运行时采用 `--tun=userspace-networking`） |
-| 编码 Agent CLI | `pi` (`/usr/local/bin/pi`), `agy` (`/usr/local/bin/agy`) | 以 `node` 用户安装至 `~/.pi/agent/bin/pi` 与 `~/.local/bin/agy` 并软链至全局 PATH |
-| 仓库内置 CLI | `proj`, `kb` (`/usr/local/bin/proj`, `/usr/local/bin/kb`) | 软链指向 `/workspaces/orca/tools/proj/proj` 与 `/workspaces/orca/tools/kb/kb` |
+<ToolchainTable locale="zh-cn" />
 
 ## 4 个持久化命名卷分层
 
@@ -27,12 +24,7 @@ Docker 在挂载容器卷时会按先父目录后子目录的顺序依次挂载�
 
 <VolumeTopologyDiagram locale="zh-cn" />
 
-| 顺序 | 卷名称 | 容器挂载路径 | 分层关系与持久化内容 |
-| :---: | :--- | :--- | :--- |
-| `01` | `orca-node-home` | `/home/node` | **家目录父卷**：持久化 `~/.claude`、`~/.codex`、`~/.ssh`、`~/.gitconfig`、`~/.gemini/antigravity-cli`、`~/.local/share/tailscale`、`~/.config/proj`、`~/.agents/skills`、dotfiles 与 Shell 历史。 |
-| `02` | `orca-pi-home` | `/home/node/.pi` | **嵌套子卷**：保存 Pi 二进制、鉴权、配置、会话记录及用户级技能。空卷首次创建从镜像初始化，已有卷跨重建保留自身状态。 |
-| `03` | `orca-server-data` | `/home/node/.config/orca` | **嵌套子卷**：保存 Orca Server 身份、配对密钥、已配对客户端列表与单实例锁文件，确保重建后配对不失效。 |
-| `04` | `orca-workspaces` | `/workspaces` | **工作区父卷**：存放 `/workspaces/projects/<category>/<name>` 克隆仓库及 `/workspaces/projects/personal/knowledge`（`$KB_ROOT`）；`/workspaces/orca` 由宿主机直接挂载。 |
+<VolumesTable locale="zh-cn" />
 
 <Aside type="tip" title="为何拆分 .pi 与 .config/orca？">
 将 `orca-pi-home` 和 `orca-server-data` 独立挂载为子卷，可以确保即使需要单独清理或迁移 `/home/node` 下的其他目录，Orca 服务端配对状态与 Pi 运行时依然隔离受保护。
@@ -46,28 +38,14 @@ Docker 在挂载容器卷时会按先父目录后子目录的顺序依次挂载�
 
 ### `postCreateCommand`（仅容器首次创建时执行）
 
-1. **`sudo chown -R node:node /home/node && sudo chown node:node /workspaces`** — 首次创建的 Docker 命名卷默认属主为 `root`，对 `/home/node` 的递归 `chown` 会一并修复嵌套子卷 `/home/node/.pi` 与 `/home/node/.config/orca` 的权限。
-2. **`bash .devcontainer/../tools/proj/proj self install-skill`** — 将仓库内置的 `tools/proj/proj-cli` 安装至 `~/.agents/skills/proj-cli`，并在 `~/.config/proj/installed.tsv` 记录 Git 提交 SHA。
-3. **`bash .devcontainer/../tools/kb/kb setup --skip-web`** — 若配置 `KB_REMOTE` 则先行克隆，随后初始化 `$KB_ROOT` 与 `.kb/index.sqlite`、安装 `researcher` 技能并写入 MCP 客户端配置（此处跳过 Web 守护启动，交由 `postStartCommand` 统一拉起）。
+<LifecycleTable locale="zh-cn" phase="create" />
 
 ### `postStartCommand`（每次容器启动时幂等执行）
 
-| 步骤 | 脚本 / 命令 | 端口 / 日志 | 职责说明 |
-| :---: | :--- | :--- | :--- |
-| `01` | `.devcontainer/start-orca-server.sh` | `:6768`（`~/.orca-server/orca-serve.log`） | 以 `$ORCA_PAIRING_ADDRESS` 启动 `orca-ide serve`，重建切换期最多重试 10 次（间隔 `5s`）等待单实例锁释放。 |
-| `02` | `.devcontainer/start-agy-remote-control.sh` | `~/.agy-remote-control.log` | 由于容器 PID 1 为 `docker-init` 且无 `systemd`，脚本直接拉起 `agy remote-control serve`，复用 `~/.gemini/antigravity-cli/` 中的 OAuth 凭据。 |
-| `03` | `.devcontainer/start-tailscaled.sh` | `~/.tailscaled.log` | 以 `--tun=userspace-networking --statedir=$HOME/.local/share/tailscale` 启动 `tailscaled`，并执行 `tailscale up --hostname=orca-devcontainer`。 |
-| `04` | `.devcontainer/start-tailscale-healthcheck.sh` | `:16768`（`~/.tailscale-healthcheck.log`） | 启动 `tailscale-healthcheck.py`，输出容器时间、`tailscale ip -4` 与实时 `tailscale status`。 |
-| `05` | `tools/proj/proj web autostart` | `~/.config/proj/web.tsv` | 检查注册表中的持久化 Web 服务，若端口尚未监听则自动拉起。 |
-| `06` | `tools/proj/proj self install-skill` | `~/.agents/skills/proj-cli` | 每次启动同步刷新 `proj-cli` 技能定义，确保与仓库内最新版本一致。 |
-| `07` | `tools/kb/kb setup` | `:6770`（`~/.config/proj/web-logs/kb-mcp.log`） | 校验并刷新 `kb` 软链、`researcher` 技能、Antigravity/Codex/Pi MCP 配置，并确保 `:6770` 上的 `kb-mcp` Web 服务正常运行。 |
+<LifecycleTable locale="zh-cn" phase="start" />
 
 ## 容器端口分布
 
-| 端口 | 服务进程 | 暴露与绑定方式 | 说明 |
-| :---: | :--- | :--- | :--- |
-| `:6768` | `orca-ide serve` | `forwardPorts: [6768]` | 可通过 `ORCA_SERVE_PORT` 覆盖；配对链接中写入 `ORCA_PAIRING_ADDRESS`。 |
-| `:6770` | `kb serve`（`kb-mcp`） | `0.0.0.0:6770` | 可通过 `KB_PORT` 覆盖；提供 Streamable HTTP `POST /mcp`、`/health`、`/api/notes` 与 Web 阅读器 `/`。 |
-| `:16768` | `tailscale-healthcheck.py` | `0.0.0.0:16768` | Tailnet 健康检查端点（`6768 + 10000`），通过 `http://orca-devcontainer.<tailnet>.ts.net:16768` 访问。 |
+<PortsTable locale="zh-cn" />
 
 下一步：查看 [`proj` CLI 手册](../proj-cli/) 了解工作区分类、技能清单与持久化 Web 服务管理。

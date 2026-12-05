@@ -4,41 +4,23 @@ description: 基于 Git 与 SQLite FTS5 的 Markdown 知识库、stdio 与 :6770
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import KbSpecTable from '../../../components/specs/KbSpecTable.astro';
+import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`kb`（`tools/kb/kb` → `tools/kb/bin/kb.mjs`）将 `/workspaces/projects/personal/knowledge`（`$KB_ROOT`）管理为环境级共享知识库，底层使用 Node.js 原生 `node:sqlite` FTS5 进行全文索引，并同时向各类编码 Agent 提供本地 `stdio` MCP 与 `:6770` 端口上的 Streamable HTTP `/mcp` 及只读 Web 知识阅读器。
+`kb`（`tools/kb/kb` → `tools/kb/bin/kb.mjs`）将 `/workspaces/projects/personal/knowledge`（`$KB_ROOT`）管理为环境级共享知识库，底层使用 Node.js 原生 `node:sqlite` FTS5 进行全文索引，并同时向各类编码 Agent 提供本地 `stdio` MCP 与 `:6770` 端口上的 Streamable HTTP `/mcp` 及只读 Web 知识阅读器。运行命令时请将大写占位符（`NOTE_SLUG`、`DOMAIN`、`SEARCH_QUERY`、`REMOTE_URL`）替换为实际值。
 
 ## 知识库目录布局与索引引擎
 
-| `$KB_ROOT` 下路径 | Git 状态 | 用途说明 |
-| :--- | :--- | :--- |
-| `notes/<domain>/<slug>.md` | 纳入 Git 追踪 | 规范化的主题调研笔记，携带 `verified_at`、可选 `review_after`、`confidence` 与 `sources` 引用。 |
-| `INDEX.md` | 纳入 Git 追踪 | 自动生成的全库主题索引目录，每次 `kb promote` 或 `kb reindex` 自动刷新。 |
-| `drafts/<slug>.md` | `.gitignore` 忽略 | 多轮调研期间由 `kb save-draft` 暂存的草稿，在正式晋升前默认不进入搜索结果。 |
-| `.kb/index.sqlite` | `.gitignore` 忽略 | 可随时重建的 SQLite WAL 搜索库（含 `notes`、`porter unicode61` 分词 `notes_fts` 及预留 `note_embeddings` 表）。 |
+<KbSpecTable locale="zh-cn" kind="layout" />
 
 当空卷首次初始化且 `.devcontainer/.env` 中配置了 `KB_REMOTE` 时，`kb setup` 会优先克隆远端仓库（对已登录 `gh` 的 GitHub 地址调用 `gh repo clone`，其余走 `git clone`），再执行 `initVault` 与 `reindexVault`。
 
 ## `kb` CLI 完整命令集
 
-```bash
-kb init                                     # 初始化目录结构、.gitignore、INDEX.md、Git 与 SQLite
-kb status [--json]                          # 查看知识库路径、规范笔记数、过期数、草稿数与 Git 状态
-kb search <query> [--domain X] [--tag Y] [--drafts] [--stale] [--limit N] [--json]
-kb get <domain/slug|slug|draft:slug> [--json]
-kb topics [--domain X] [--tag Y] [--stale] [--json]
-kb drafts [--json]
-kb save-draft <slug> [--stdin | --title T --domain D --summary S --body B --source U ...] [--json]
-kb promote <slug> [--domain D] [--into <slug>] [--note "..."] [--json]
-kb delete-draft <slug> [--json]
-kb reindex [--json]                         # 从 Markdown 重新构建 INDEX.md 与 SQLite FTS5
-kb remote <set <url> | create-github [name] | push> [--json]
-kb setup [--skip-web] [--port 6770] [--json]
-kb mcp                                      # 启动 stdio JSON-RPC 2.0 MCP 服务（读写全开）
-kb serve [--port 6770] [--host 0.0.0.0]     # 启动 Streamable HTTP MCP (/mcp) 与 Web 阅读器 (/)
-```
+<CliReferenceTable locale="zh-cn" group="kb" />
 
 - `kb save-draft` 支持重复传入多个 `--tag`、`--source`、`--related` 与 `--question` 参数，并支持 `--confidence high|medium|low`、`--review-after YYYY-MM-DD` 与 `--target-slug`。
-- `kb promote` 会校验 Frontmatter 与一手来源引用，生成或更新 `notes/<domain>/<slug>.md`（使用 `--into` 或 `target_slug` 更新现有笔记时自动合并 `## Changelog`），删除 `drafts/<slug>.md`，刷新索引，并**严格按路径**仅提交 `[relPath, "INDEX.md"]` 两个文件。
+- `kb promote` 会校验 Frontmatter 与一手来源引用，生成或更新 `notes/DOMAIN/NOTE_SLUG.md`（使用 `--into` 或 `target_slug` 更新现有笔记时自动合并 `## Changelog`），删除 `drafts/NOTE_SLUG.md`，刷新索引，并**严格按路径**仅提交 `[relPath, "INDEX.md"]` 两个文件。
 
 ## 双传输 MCP 服务与 Web 阅读器（`:6770`）
 
@@ -50,14 +32,7 @@ kb serve [--port 6770] [--host 0.0.0.0]     # 启动 Streamable HTTP MCP (/mcp) 
 
 ### HTTP 端点（`kb serve`）
 
-| 端点 | 鉴权与访问控制 | 行为说明 |
-| :--- | :--- | :--- |
-| `POST /mcp` | 无鉴权 = 仅只读；携带 `Authorization: Bearer $KB_MCP_TOKEN` = 允许读写 | Streamable HTTP JSON-RPC 2.0 MCP（支持 `initialize`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`）。 |
-| `DELETE /mcp` | 开放 | 返回会话关闭确认（`{ ok: true }`）。 |
-| `GET /` | 只读（屏蔽 `drafts/`） | Web 知识阅读器界面，支持按领域/标签过滤、过期提醒标识与实时 FTS5 检索。 |
-| `GET /health` | 只读 | 返回 `{ ok: true, ...status }` 状态对象。 |
-| `GET /api/notes` | 只读（`includeDrafts: false`） | 支持 `q`、`domain`、`tag`、`stale`（`1`/`true`）与 `limit` 查询参数。 |
-| `GET /api/notes/<domain>/<slug>` | 只读 | 返回经过校验的规范笔记 JSON（非法 slug 返回 `400`，不存在返回 `404`）。 |
+<KbSpecTable locale="zh-cn" kind="endpoints" />
 
 <Aside type="caution" title="HTTP 草稿隔离与写入保护">
 未设置 `KB_MCP_TOKEN` 或请求头校验失败时，`POST /mcp` 不会暴露任何写入工具，调用写入工具将返回 JSON-RPC 错误 `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。
@@ -66,15 +41,15 @@ kb serve [--port 6770] [--host 0.0.0.0]     # 启动 Streamable HTTP MCP (/mcp) 
 ### MCP 工具与资源列表
 
 - **只读工具**（`stdio` 与 HTTP 默认开放）：`kb_search`、`kb_get`、`kb_list_topics`、`kb_status`。
-- **写入工具**（`stdio` 始终可用；HTTP 必须匹配 `Bearer $KB_MCP_TOKEN`）：`kb_save_draft`、`kb_promote`、`kb_delete_draft`。
-- **MCP 资源 URI**：`kb://index`（目录文件 `INDEX.md`）与 `kb://note/<domain>/<slug>`。
+- **写入工具**（`stdio` 始终可用；HTTP 必须匹配 `Bearer KB_MCP_TOKEN`）：`kb_save_draft`、`kb_promote`、`kb_delete_draft`。
+- **MCP 资源 URI**：`kb://index`（目录文件 `INDEX.md`）与 `kb://note/DOMAIN/NOTE_SLUG`。
 
 ## `researcher` 技能与过期时效控制
 
 `kb setup` 会将 `tools/kb/skills/researcher` 安装为 user 级技能（`~/.agents/skills/researcher`），强制执行四阶段调研门控：
 
 1. **先查后搜**：对外调研前必须先通过 `kb_search` / `kb_list_topics` 检索既有知识。
-2. **一手信源起草**：将验证结论写入 `drafts/<slug>.md`，标注权威来源与可选 `review_after`（`YYYY-MM-DD`）。
+2. **一手信源起草**：将验证结论写入 `drafts/NOTE_SLUG.md`，标注权威来源与可选 `review_after`（`YYYY-MM-DD`）。
 3. **多轮简报迭代**：向用户汇报简洁的轮次结论与缺口，按反馈就地更新草稿。
 4. **显式确认后入库**：仅在用户明确批准后调用 `kb_promote` 写入规范仓库；一旦超过 `review_after` 日期，CLI、MCP 与 Web 阅读器均会自动标注 `[STALE]` 提醒重验。
 

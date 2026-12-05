@@ -1,0 +1,38 @@
+---
+import { VOLUMES } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '顺序' : 'Order'}</th>
+        <th>{isZh ? '卷名称' : 'Volume Name'}</th>
+        <th>{isZh ? '容器挂载路径' : 'Mount Target'}</th>
+        <th>{isZh ? '分层关系与持久化内容' : 'Layering & Persisted Data'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {VOLUMES.map((vol) => (
+        <tr>
+          <td><code>{String(vol.order).padStart(2, '0')}</code></td>
+          <td><code>{vol.name}</code></td>
+          <td><code>{vol.mountPath}</code></td>
+          <td>
+            <strong>{isZh ? vol.stateDirNote['zh-cn'] : vol.stateDirNote.en}:</strong>{' '}
+            {isZh ? vol.persistedContents['zh-cn'] : vol.persistedContents.en}.{' '}
+            {isZh ? vol.rebuildNote['zh-cn'] : vol.rebuildNote.en}
+          </td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>

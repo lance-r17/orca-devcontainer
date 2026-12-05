@@ -130,9 +130,16 @@ function stripScriptAndStyle(html) {
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
 }
 
+const ANGLE_PLACEHOLDER_RE = /<[A-Za-z][A-Za-z0-9_./| -]*>/g;
+
 function checkDist() {
   if (!fs.existsSync(DIST_DIR)) {
     throw new Error(`Missing build output directory: ${DIST_DIR}`);
+  }
+
+  const top404Path = path.join(DIST_DIR, '404.html');
+  if (!fs.existsSync(top404Path)) {
+    throw new Error(`Missing top-level GitHub Pages fallback file: ${top404Path}`);
   }
 
   const allDistFiles = walkFiles(DIST_DIR);
@@ -148,6 +155,13 @@ function checkDist() {
   const builtRoutes = new Set(htmlFiles.map(distFileToSiteRelRoute));
   const errors = [];
 
+  if (!builtRoutes.has('/404.html')) {
+    errors.push('Missing top-level /404.html route');
+  }
+  if (!builtRoutes.has('/zh-cn/404/')) {
+    errors.push('Missing localized /zh-cn/404/ route');
+  }
+
   for (const sub of EXPECTED_SUBROUTES) {
     const enRoute = sub;
     const zhRoute = sub === '/' ? '/zh-cn/' : `/zh-cn${sub}`;
@@ -160,7 +174,7 @@ function checkDist() {
   }
 
   for (const route of builtRoutes) {
-    if (route === '/404.html' || route === '/404/') continue;
+    if (route === '/404.html' || route === '/zh-cn/404/') continue;
     if (route.startsWith('/zh-cn/')) {
       const enCounterpart = route === '/zh-cn/' ? '/' : `/${route.slice('/zh-cn/'.length)}`;
       if (!builtRoutes.has(enCounterpart)) {
@@ -174,11 +188,9 @@ function checkDist() {
     }
   }
 
-  // Crawl links, assets, anchors, and language switcher parity across every HTML file
+  // Crawl links, assets, anchors, language switcher parity, numerals, and rendered shell placeholders
   for (const htmlFile of htmlFiles) {
     const route = distFileToSiteRelRoute(htmlFile);
-    if (route === '/404.html' || route === '/404/') continue;
-
     const rawHtml = fs.readFileSync(htmlFile, 'utf8');
     const html = stripScriptAndStyle(rawHtml);
     const basePageUrl = `https://example.test${BASE_PREFIX}${route}`;
@@ -193,10 +205,22 @@ function checkDist() {
       const zhTag = switcherHtml.match(/<a\b[^>]*data-lang-target="zh-cn"[^>]*>/i)?.[0] || '';
       const enLink = enTag.match(/\bhref="([^"]+)"/i)?.[1];
       const zhLink = zhTag.match(/\bhref="([^"]+)"/i)?.[1];
-      const isZh = route === '/zh-cn/' || route.startsWith('/zh-cn/');
-      const sub = isZh ? (route === '/zh-cn/' ? '/' : `/${route.slice('/zh-cn/'.length)}`) : route;
-      const expectedEn = `${BASE_PREFIX}${sub}`;
-      const expectedZh = `${BASE_PREFIX}${sub === '/' ? '/zh-cn/' : `/zh-cn${sub}`}`;
+
+      let expectedEn;
+      let expectedZh;
+      if (route === '/404.html') {
+        expectedEn = `${BASE_PREFIX}/`;
+        expectedZh = `${BASE_PREFIX}/zh-cn/`;
+      } else if (route === '/zh-cn/404/') {
+        expectedEn = `${BASE_PREFIX}/404.html`;
+        expectedZh = `${BASE_PREFIX}/zh-cn/404/`;
+      } else {
+        const isZh = route === '/zh-cn/' || route.startsWith('/zh-cn/');
+        const sub = isZh ? (route === '/zh-cn/' ? '/' : `/${route.slice('/zh-cn/'.length)}`) : route;
+        expectedEn = `${BASE_PREFIX}${sub}`;
+        expectedZh = `${BASE_PREFIX}${sub === '/' ? '/zh-cn/' : `/zh-cn${sub}`}`;
+      }
+
       if (enLink !== expectedEn) {
         errors.push(`Invalid EN switcher link on ${route}: got "${enLink}", expected "${expectedEn}"`);
       }
@@ -205,11 +229,24 @@ function checkDist() {
       }
     }
 
-    // Prevent duplicated leading section numerals in page headers or hero kickers (e.g. "02 02 // ...")
+    // Prevent duplicated leading section numerals in page headers or hero kickers
     for (const blockMatch of html.matchAll(/<div\b[^>]*class="[^"]*\b(?:vm-page-index|vm-kicker-line)\b[^"]*"[^>]*>[\s\S]*?<\/div>/gi)) {
       const text = blockMatch[0].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
       if (/^(\d{2})\s+\1\b/.test(text)) {
         errors.push(`Duplicated leading numeral in header/kicker on ${route}: "${text}"`);
+      }
+    }
+
+    // Prevent unquoted angle-bracket placeholders inside rendered code blocks or copyable hero commands
+    for (const blockMatch of html.matchAll(/(?:<pre\b[^>]*>[\s\S]*?<\/pre>|<code\b[^>]*id="vm-[^"]+"[^>]*>[\s\S]*?<\/code>)/gi)) {
+      const text = blockMatch[0]
+        .replace(/<[^>]+>/g, '')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+      const hits = text.match(ANGLE_PLACEHOLDER_RE);
+      if (hits && hits.length > 0) {
+        errors.push(`Unsafe angle-bracket placeholder in rendered code on ${route}: ${hits.join(', ')}`);
       }
     }
 
@@ -275,6 +312,69 @@ function checkDist() {
   return { htmlCount: htmlFiles.length, cssCount: cssFiles.length, routesCount: builtRoutes.size };
 }
 
+function checkShellSafeSourceSpecs() {
+  const errors = [];
+  const mdTargets = [
+    ...walkFiles(path.join(SITE_DIR, 'src', 'content', 'docs')).filter((f) => /\.(md|mdx)$/.test(f)),
+    path.join(REPO_ROOT, 'README.md'),
+  ].filter((f) => fs.existsSync(f));
+
+  for (const file of mdTargets) {
+    const rel = toPosix(path.relative(REPO_ROOT, file));
+    const text = fs.readFileSync(file, 'utf8');
+    for (const fence of text.matchAll(/```(?:bash|sh|shell|zsh|dotenv|env)\b[^\n]*\n([\s\S]*?)```/gi)) {
+      const hits = fence[1].match(ANGLE_PLACEHOLDER_RE);
+      if (hits && hits.length > 0) {
+        errors.push(`${rel} fenced shell/env block contains angle-bracket placeholder: ${hits.join(', ')}`);
+      }
+    }
+  }
+
+  const archPath = path.join(SITE_DIR, 'src', 'data', 'architecture.ts');
+  const archText = fs.readFileSync(archPath, 'utf8');
+  for (const strMatch of archText.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\r\n])*)\1/g)) {
+    const val = strMatch[2];
+    const hits = val.match(ANGLE_PLACEHOLDER_RE);
+    if (hits && hits.length > 0) {
+      errors.push(`site/src/data/architecture.ts contains angle-bracket placeholder: ${hits.join(', ')}`);
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Shell-safe placeholder check failed:\n- ${errors.join('\n- ')}`);
+  }
+}
+
+function checkArchitectureExportsConsumed() {
+  const archPath = path.join(SITE_DIR, 'src', 'data', 'architecture.ts');
+  const archText = fs.readFileSync(archPath, 'utf8');
+  const exportedConsts = [...archText.matchAll(/^export\s+const\s+([A-Z0-9_]+)\b/gm)].map((m) => m[1]);
+
+  if (exportedConsts.length === 0) {
+    throw new Error('No export const declarations found in site/src/data/architecture.ts');
+  }
+
+  const consumerDirs = [
+    path.join(SITE_DIR, 'src', 'components'),
+    path.join(SITE_DIR, 'src', 'pages'),
+    path.join(SITE_DIR, 'src', 'content', 'docs'),
+  ];
+  const consumerFiles = consumerDirs.flatMap((d) => walkFiles(d));
+  const combinedSource = consumerFiles
+    .filter((f) => /\.(astro|ts|tsx|js|mjs|mdx|md)$/.test(f))
+    .map((f) => fs.readFileSync(f, 'utf8'))
+    .join('\n');
+
+  const unconsumed = exportedConsts.filter((name) => !new RegExp(`\\b${name}\\b`).test(combinedSource));
+  if (unconsumed.length > 0) {
+    throw new Error(
+      `Orphaned canonical exports in site/src/data/architecture.ts not consumed by components/pages/docs: ${unconsumed.join(', ')}`,
+    );
+  }
+
+  return exportedConsts.length;
+}
+
 function checkAntiAiSlop() {
   const srcDir = path.join(SITE_DIR, 'src');
   const srcFiles = walkFiles(srcDir);
@@ -323,9 +423,11 @@ function checkPublicSafety() {
     {
       label: 'Real *.ts.net tailnet domain',
       test: (text) => {
-        const matches = text.match(/[a-z0-9.<>*-]+\.ts\.net\b/gi) || [];
+        const matches = text.match(/[a-z0-9_.<>*-]+\.ts\.net\b/gi) || [];
         return matches.filter(
           (m) =>
+            !/^orca-devcontainer\.YOUR_TAILNET\.ts\.net$/i.test(m) &&
+            !/^YOUR_TAILNET\.ts\.net$/i.test(m) &&
             !/^orca-devcontainer\.<tailnet>\.ts\.net$/i.test(m) &&
             !/^<tailnet>\.ts\.net$/i.test(m) &&
             !/^\*\.ts\.net$/i.test(m),
@@ -387,6 +489,12 @@ const distStats = checkDist();
 console.log(
   `==> Dist check passed: ${distStats.routesCount} routes, ${distStats.htmlCount} HTML pages, ${distStats.cssCount} CSS assets (BASE_PATH=${BASE_PATH})`,
 );
+
+checkShellSafeSourceSpecs();
+console.log('==> Shell-safe placeholder check passed');
+
+const exportedCount = checkArchitectureExportsConsumed();
+console.log(`==> Single-source-of-truth export check passed (${exportedCount} exports consumed)`);
 
 checkAntiAiSlop();
 console.log('==> Anti-AI-Slop CSS & layout check passed');

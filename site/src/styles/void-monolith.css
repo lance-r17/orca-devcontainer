@@ -352,7 +352,13 @@ html[lang='zh-CN'] .sl-markdown-content h3:not(:where(.not-content *)) {
 }
 
 /* Frameless Swiss horizontal-rule-only tables */
-.sl-markdown-content table:not(:where(.not-content *)) {
+.vm-spec-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.sl-markdown-content table:not(:where(.not-content *)),
+.sl-markdown-content .vm-spec-table {
   display: block;
   width: 100%;
   max-width: 100%;

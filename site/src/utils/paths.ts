@@ -27,6 +27,15 @@ export function withBase(routePath: string, rawBase: string = import.meta.env.BA
 }
 
 /**
+ * Prefix a static asset path (e.g. '/favicon.svg') with BASE_URL without adding a trailing slash.
+ */
+export function withBaseAsset(assetPath: string, rawBase: string = import.meta.env.BASE_URL): string {
+  const base = getNormalizedBase(rawBase);
+  const cleanAsset = assetPath.startsWith('/') ? assetPath : `/${assetPath}`;
+  return `${base}${cleanAsset}`;
+}
+
+/**
  * Strip the configured BASE_URL prefix from a request pathname so route matching is base-agnostic.
  */
 export function stripBase(pathname: string, rawBase: string = import.meta.env.BASE_URL): string {
@@ -71,8 +80,15 @@ export function getAlternateLocalePath(
   }
 
   if (targetLocale === 'zh-cn') {
+    if (routeWithoutLocale === '/404/' || routeWithoutLocale === '/404.html/') {
+      return withBase('/zh-cn/404/', rawBase);
+    }
     const zhRoute = routeWithoutLocale === '/' ? '/zh-cn/' : `/zh-cn${routeWithoutLocale}`;
     return withBase(zhRoute, rawBase);
+  }
+
+  if (routeWithoutLocale === '/404/' || routeWithoutLocale === '/404.html/') {
+    return withBaseAsset('/404.html', rawBase);
   }
 
   return withBase(routeWithoutLocale, rawBase);

@@ -4,40 +4,24 @@ description: Interactive TUI and headless --json CLI for /workspaces/projects ca
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import CategoriesTable from '../../components/specs/CategoriesTable.astro';
+import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
 
-`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, and background web daemons. Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents.
+`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, and background web daemons. Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `SKILL`, `SERVICE_NAME`, `PORT`, `YOUR_HOST_ADDRESS`) with your real values.
 
 ## Project Categories
 
-Cloned repositories live under `/workspaces/projects/<category>/<name>` (configurable via `$PROJ_ROOT`). Category directories organize workspaces without forcing tooling lock-in:
+Cloned repositories live under `/workspaces/projects/CATEGORY/REPO_NAME` (configurable via `$PROJ_ROOT`). Category directories organize workspaces without forcing tooling lock-in:
 
-| Category | Default | Description (`proj project categories --json`) |
-| :--- | :---: | :--- |
-| `experiments` | Yes | Spikes, prototypes, throwaway code |
-| `learning` | — | Tutorials, courses, katas, reference clones |
-| `oss` | — | Open-source projects you contribute to |
-| `personal` | — | Your own serious side projects (hosts default `knowledge` vault) |
-| `tools` | — | Personal tooling, scripts, dotfiles |
-| `work` | — | Professional or client repositories |
-| `root` | — | Virtual category for repos cloned directly at `/workspaces/projects/<name>` |
+<CategoriesTable locale="en" />
 
 <Aside type="note" title="Moving projects safely">
-`proj project move <category/name> <target|root>` moves the repository, leaves a compatibility symlink at the old path so open terminals and sessions do not break, and rewrites matching project-scope paths in `~/.config/proj/installed.tsv`.
+`proj project move CATEGORY/REPO_NAME TARGET_CATEGORY` moves the repository, leaves a compatibility symlink at the old path so open terminals and sessions do not break, and rewrites matching project-scope paths in `~/.config/proj/installed.tsv`.
 </Aside>
 
 ## Project Management Commands
 
-```bash
-proj project list [--json]                  # name, category, branch, changes, sync, last, remote
-proj project categories [--json]            # name + description of each category
-proj project clone <category> <owner/repo|url>   # routes GitHub clones through `gh`
-proj project move <category/name> <target-category|root>
-proj project fetch-all                      # GIT_TERMINAL_PROMPT=0 timeout 30 across all repos
-proj project delete <category/name> --yes   # DESTRUCTIVE: requires --yes
-```
-
-- `proj project clone` automatically routes GitHub shorthand (`owner/repo`) and `github.com` URLs through `gh repo clone` using `$GH_TOKEN`, while other remotes clone with `GIT_TERMINAL_PROMPT=0` so unreachable remotes fail fast instead of hanging.
-- `proj project delete` refuses paths escaping `$PROJ_ROOT` and removes compatibility symlinks cleanly without deleting the target repo.
+<CliReferenceTable locale="en" group="projProject" />
 
 ## Agent Skills Lifecycle
 
@@ -45,45 +29,24 @@ proj project delete <category/name> --yes   # DESTRUCTIVE: requires --yes
 
 | Concept | Path / Value | Semantics |
 | :--- | :--- | :--- |
-| **User scope** | `~/.agents/skills/<skill>` | Available to all coding agents across the container. |
-| **Project scope** | `<project>/.agents/skills/<skill>` | Travels inside a specific repository under `$PROJ_ROOT`. |
-| **Presets** | `~/.config/proj/presets/<source>.txt` | Seeded once per source, never overwritten; stores recommended starter skills. |
+| **User scope** | `~/.agents/skills/SKILL` | Available to all coding agents across the container. |
+| **Project scope** | `PROJECT_DIR/.agents/skills/SKILL` | Travels inside a specific repository under `$PROJ_ROOT`. |
+| **Presets** | `~/.config/proj/presets/SOURCE.txt` | Seeded once per source, never overwritten; stores recommended starter skills. |
 | **Untracked skills** | Absent from `installed.tsv` | Flagged by `proj skill doctor`, e.g. Orca-bundled stubs or repo-local skills. |
 
-```bash
-proj skill sources [--json]
-proj skill sync <source>
-proj skill list <source> [--json]           # path, category, skill, installed, description
-proj skill preset <source>                  # starter skill list from ~/.config/proj/presets/
-proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
-proj skill installed [--json]               # skill, source, scope, status (current/outdated/unknown), sha
-proj skill upgrade                          # reinstalls outdated or SHA-less skills
-proj skill doctor [--json]                  # missing-files, untracked (incl. orca-bundled), compat-link
-proj skill remove <skill> --yes             # DESTRUCTIVE: requires --yes
-proj skill source-remove <name> --yes       # DESTRUCTIVE: removes source row + cache
-```
+<CliReferenceTable locale="en" group="projSkill" />
 
 After installing or upgrading user-scope skills, run `/reload` inside active `pi` sessions to load the updated `SKILL.md` definitions.
 
 ## Web Runner: Discovery & Persistent Daemons
 
-`proj web` pairs passive TCP socket inspection (`ss -tlnpH`) with a persistent daemon registry in `~/.config/proj/web.tsv` (`name`, `port`, `command`) and logs in `~/.config/proj/web-logs/<name>.log`. Every container restart automatically replays `web.tsv` via `proj web autostart` in `postStartCommand`.
+`proj web` pairs passive TCP socket inspection (`ss -tlnpH`) with a persistent daemon registry in `~/.config/proj/web.tsv` (`name`, `port`, `command`) and logs in `~/.config/proj/web-logs/SERVICE_NAME.log`. Every container restart automatically replays `web.tsv` via `proj web autostart` in `postStartCommand` without preserving the original `cwd` — always pass absolute document roots for static file servers.
 
-```bash
-# Discovery & Tailnet URLs / QR codes
-proj web list [--json]                      # port, bind, process, pid, local_url, tailnet_url
-proj web url <port> [--local|--tailnet]     # defaults to --tailnet (http://orca-devcontainer.<tailnet>.ts.net:<port>)
-proj web qr <port> [--png <path>]           # terminal ANSI QR or PNG file for mobile preview
+<CliReferenceTable locale="en" group="projWebDiscovery" />
 
-# Persistent daemon registry
-proj web registered [--json]                # name, port, status (running|stopped), pid, command
-proj web start <name> <port> -- <command...>
-proj web stop <name>
-proj web restart <name>
-proj web logs <name>
-proj web rm <name> --yes
-proj web autostart                          # called by postStartCommand
-```
+### Persistent Daemon Registry
+
+<CliReferenceTable locale="en" group="projWebManaged" />
 
 <Aside type="tip" title="Internal daemon filtering">
 `proj web list` automatically filters internal sockets owned by `tailscaled`, `agy`, `agy remote-control serve`, and `vscode-server` so only developer and container services appear.
@@ -91,13 +54,6 @@ proj web autostart                          # called by postStartCommand
 
 ## Orca Server & Self Commands
 
-```bash
-proj server status [--json]                 # running, endpoint, pairing_url
-proj server pair-url [address]              # requests a fresh <YOUR_PAIRING_LINK> without restart
-proj server restart --yes                   # briefly disconnects paired clients
-
-proj self install-skill                     # installs tools/proj/proj-cli into ~/.agents/skills/proj-cli
-proj self update                            # git pull --ff-only + reinstalls proj-cli skill
-```
+<CliReferenceTable locale="en" group="projServer" />
 
 Continue to [`kb` Knowledge Vault](../kb-vault/) to explore the FTS5 index, dual MCP server, and `kb-mcp` web daemon registered on `:6770`.

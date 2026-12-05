@@ -1,0 +1,54 @@
+---
+import { KB_HTTP_ENDPOINTS, KB_VAULT_PATHS } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+  kind: 'layout' | 'endpoints';
+}
+
+const { locale, kind } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  {kind === 'layout' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? '$KB_ROOT 下路径' : 'Path inside $KB_ROOT'}</th>
+          <th>{isZh ? 'Git 状态' : 'Git Status'}</th>
+          <th>{isZh ? '用途说明' : 'Purpose'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {KB_VAULT_PATHS.map((row) => (
+          <tr>
+            <td><code>{row.pathPattern}</code></td>
+            <td>{isZh ? row.gitStatus['zh-cn'] : row.gitStatus.en}</td>
+            <td>{isZh ? row.purpose['zh-cn'] : row.purpose.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? 'HTTP 端点' : 'Endpoint'}</th>
+          <th>{isZh ? '鉴权与访问控制' : 'Auth & Access'}</th>
+          <th>{isZh ? '行为说明' : 'Behavior'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {KB_HTTP_ENDPOINTS.map((row) => (
+          <tr>
+            <td><code>{row.endpoint}</code></td>
+            <td>{isZh ? row.access['zh-cn'] : row.access.en}</td>
+            <td>{isZh ? row.behavior['zh-cn'] : row.behavior.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )}
+</div>

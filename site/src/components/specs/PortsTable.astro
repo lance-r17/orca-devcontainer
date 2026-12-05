@@ -1,0 +1,43 @@
+---
+import { PORTS, PLACEHOLDERS } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '端口' : 'Port'}</th>
+        <th>{isZh ? '服务进程' : 'Service'}</th>
+        <th>{isZh ? '暴露与绑定' : 'Exposure & Binding'}</th>
+        <th>{isZh ? '环境变量 / 日志与说明' : 'Env Var / Log & Notes'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {PORTS.map((port) => (
+        <tr>
+          <td><code>:{port.port}</code></td>
+          <td><code>{port.service}</code></td>
+          <td><code>{port.bind}</code></td>
+          <td>
+            <code>{port.envVar}</code> · <code>{port.logPath}</code> —{' '}
+            {isZh ? port.summary['zh-cn'] : port.summary.en}
+            {port.id === 'tailnet-health' && (
+              <>
+                {' '}
+                (<code>http://{PLACEHOLDERS.tailnetHost}:{port.port}</code>)
+              </>
+            )}
+          </td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>
