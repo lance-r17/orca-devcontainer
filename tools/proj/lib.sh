@@ -615,6 +615,50 @@ _web_remove_meta_safe() {
 	fi
 }
 
+_web_preflight_pidfd() {
+	python3 -c '
+import os, signal, sys
+
+def fail(msg):
+    sys.stderr.write(f"error: kernel pidfd and /proc ownership verification unavailable ({msg}); refusing unverified operation\n")
+    sys.exit(3)
+
+if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+    fail("os.pidfd_open or signal.pidfd_send_signal missing")
+
+self_pid = os.getpid()
+pfd = None
+try:
+    pfd = os.pidfd_open(self_pid, 0)
+    fd_pid = None
+    with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith("Pid:"):
+                val = line.split(":", 1)[1].strip()
+                if val.isdigit():
+                    fd_pid = int(val)
+                break
+    if fd_pid != self_pid:
+        fail(f"/proc/self/fdinfo/{pfd} Pid={fd_pid!r} != self {self_pid}")
+    with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+        raw = fh.read().strip()
+    rparen = raw.rfind(")")
+    if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+        fail("unable to parse /proc/self/stat")
+    with open("/proc/self/environ", "rb") as fh:
+        fh.read(1)
+    signal.pidfd_send_signal(pfd, 0)
+except OSError as exc:
+    fail(f"{exc.strerror or exc} (errno {exc.errno})")
+finally:
+    if pfd is not None:
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+'
+}
+
 _web_launch_daemon() {
 	local name="${1:-}" port="${2:-}" cmd="${3:-}"
 	_web_validate_service_paths "$name" || return 1
@@ -622,7 +666,45 @@ _web_launch_daemon() {
 	_web_validate_command "$cmd" || return 1
 	mkdir -p "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" || return 1
 	python3 -c '
-import errno, json, os, secrets, stat, subprocess, sys, tempfile, time
+import errno, json, os, secrets, signal, stat, subprocess, sys, tempfile, time
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable (missing pidfd APIs); refusing to launch daemon\n")
+        sys.exit(3)
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise OSError(errno.EINVAL, f"/proc/self/fdinfo/{pfd} Pid mismatch")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise OSError(errno.EINVAL, "malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        sys.stderr.write(f"error: kernel pidfd and /proc ownership verification unavailable ({exc.strerror or exc}); refusing to launch daemon\n")
+        sys.exit(3)
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+preflight_pidfd()
 
 state_dir, logs_dir, run_dir, name, port_str, cmd = sys.argv[1:7]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
@@ -746,16 +828,51 @@ import errno, json, os, signal, stat, sys
 
 state_dir, meta_path, name = sys.argv[1:4]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
+my_uid = os.getuid()
 
-if not (
-    hasattr(os, "pidfd_open")
-    and hasattr(signal, "pidfd_send_signal")
-    and os.path.exists("/proc/self/stat")
-    and os.path.exists("/proc/self/environ")
-    and os.path.exists("/proc/self/fdinfo")
-):
-    sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable; refusing unverified inspection\n")
-    sys.exit(3)
+class UnverifiableError(Exception):
+    pass
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise UnverifiableError("os.pidfd_open or signal.pidfd_send_signal unavailable")
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise UnverifiableError(f"/proc/self/fdinfo/{pfd} Pid mismatch ({fd_pid!r} != {self_pid})")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise UnverifiableError("malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        raise UnverifiableError(f"{exc.strerror or exc} (errno {exc.errno})")
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+try:
+    preflight_pidfd()
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 via kernel pidfd//proc ({exc}); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
 
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 try:
@@ -785,48 +902,76 @@ if not isinstance(meta, dict) or meta.get("name") != name:
     print("stopped\t0\t\t1")
     sys.exit(0)
 
+raw_pid = meta.get("pid")
+recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
+raw_pgid = meta.get("pgid")
+meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
+meta_start = str(meta.get("starttime") or "")
+instance_id = str(meta.get("instance_id") or "")
+
 def fdinfo_pid(pfd):
     try:
         with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
                 if line.startswith("Pid:"):
                     val = line.split(":", 1)[1].strip()
-                    return int(val) if val.isdigit() else None
-    except (OSError, ValueError):
-        return None
-    return None
+                    if val == "-1":
+                        return -1
+                    if val.isdigit():
+                        return int(val)
+                    raise UnverifiableError(f"unexpected fdinfo Pid value {val!r}")
+    except UnverifiableError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise UnverifiableError(f"unable to read /proc/self/fdinfo/{pfd}: {exc}")
+    raise UnverifiableError(f"missing Pid field in /proc/self/fdinfo/{pfd}")
 
 def read_proc_stat(pid):
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
             raw = fh.read().strip()
-        rparen = raw.rfind(")")
-        if rparen == -1:
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
             return None
-        fields = raw[rparen + 2:].split()
-        if len(fields) <= 19:
-            return None
-        state = fields[0]
-        if state in ("Z", "X", "x"):
-            return None
-        pgid = int(fields[2])
-        starttime = fields[19]
-        return (state, pgid, starttime)
-    except (OSError, ValueError):
+        raise UnverifiableError(f"unable to read /proc/{pid}/stat: {exc.strerror or exc}")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        raise UnverifiableError(f"malformed /proc/{pid}/stat")
+    fields = raw[rparen + 2:].split()
+    if len(fields) <= 19:
+        raise UnverifiableError(f"truncated /proc/{pid}/stat")
+    state = fields[0]
+    if state in ("Z", "X", "x"):
         return None
+    try:
+        pgid = int(fields[2])
+    except ValueError:
+        raise UnverifiableError(f"invalid pgid in /proc/{pid}/stat")
+    starttime = fields[19]
+    return (state, pgid, starttime)
 
-def env_matches(pid):
+def env_matches(pid, require_primary_stat=False, live_pgid=None):
+    if not require_primary_stat:
+        try:
+            est = os.stat(f"/proc/{pid}/environ")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
+        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+            return False
     try:
         with open(f"/proc/{pid}/environ", "rb") as fh:
             data = fh.read()
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return False
+        raise UnverifiableError(f"unable to read /proc/{pid}/environ: {exc.strerror or exc}")
     env = {}
     for entry in data.split(b"\0"):
         if b"=" in entry:
             k, v = entry.split(b"=", 1)
             env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
-    instance_id = str(meta.get("instance_id") or "")
     return (
         bool(instance_id)
         and env.get("PROJ_WEB_MANAGED") == "1"
@@ -836,20 +981,15 @@ def env_matches(pid):
         and env.get("PROJ_WEB_STATE_DIR") == canon_state
     )
 
-meta_pid = meta.get("pid")
-meta_pgid = meta.get("pgid")
-meta_start = str(meta.get("starttime") or "")
-
 def open_verified_pidfd(pid, require_primary_stat=False):
-    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
         return None
     try:
         pfd = os.pidfd_open(pid, 0)
     except OSError as exc:
-        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
-            sys.stderr.write("error: pidfd_open unsupported by kernel; refusing unverified inspection\n")
-            sys.exit(3)
-        return None
+        if exc.errno == errno.ESRCH:
+            return None
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc.strerror or exc}")
     try:
         if fdinfo_pid(pfd) != pid:
             os.close(pfd)
@@ -863,10 +1003,10 @@ def open_verified_pidfd(pid, require_primary_stat=False):
             if not meta_start or live_start != meta_start:
                 os.close(pfd)
                 return None
-            if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
+            if meta_pgid is None or live_pgid != meta_pgid:
                 os.close(pfd)
                 return None
-        if not env_matches(pid) or fdinfo_pid(pfd) != pid:
+        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
             os.close(pfd)
             return None
         return pfd
@@ -876,21 +1016,39 @@ def open_verified_pidfd(pid, require_primary_stat=False):
 
 handles = {}
 try:
-    if isinstance(meta_pid, int):
-        pfd = open_verified_pidfd(meta_pid, require_primary_stat=True)
+    if recorded_pid is not None:
+        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
         if pfd is not None:
-            handles[meta_pid] = pfd
+            handles[recorded_pid] = pfd
 
-    if meta.get("instance_id"):
-        for entry in os.listdir("/proc"):
+    if instance_id:
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError as exc:
+            raise UnverifiableError(f"unable to list /proc: {exc.strerror or exc}")
+        for entry in proc_entries:
             if not entry.isdigit():
                 continue
             p = int(entry)
-            if p in handles:
+            if p <= 1 or p == os.getpid() or p in handles:
+                continue
+            if recorded_pid is not None and p == recorded_pid:
+                continue
+            try:
+                pst = os.stat(f"/proc/{p}")
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
+            if pst.st_uid != my_uid:
                 continue
             pfd = open_verified_pidfd(p, require_primary_stat=False)
             if pfd is not None:
                 handles[p] = pfd
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 ({exc}); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
 finally:
     for pfd in handles.values():
         try:
@@ -909,6 +1067,10 @@ else:
 
 	local status primary_pid pids_csv stale_meta busy_pid
 	IFS=$'\t' read -r status primary_pid pids_csv stale_meta <<< "$inspect_res"
+	if [ "$status" = "unverifiable" ]; then
+		printf 'unverifiable\t0\t\t0\n'
+		return 0
+	fi
 	if [ "$status" = "running" ]; then
 		printf 'running\t%s\t%s\t%s\n' "$primary_pid" "$pids_csv" "${stale_meta:-0}"
 		return 0
@@ -924,7 +1086,7 @@ else:
 # Exit codes:
 #   0  = verified managed process(es) stopped via pidfd_send_signal
 #   10 = not running / stale or missing metadata (never signaled)
-#   1/2/3 = fail closed (unsafe meta or pidfd/proc ownership verification unavailable)
+#   1/2/3 = fail closed (unsafe meta or pidfd/proc ownership verification unavailable; preserve metadata)
 _web_stop_verified_service() {
 	local name="${1:-}"
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
@@ -933,15 +1095,49 @@ import errno, json, os, select, signal, stat, sys, time
 
 state_dir, meta_path, name = sys.argv[1:4]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
+my_uid = os.getuid()
 
-if not (
-    hasattr(os, "pidfd_open")
-    and hasattr(signal, "pidfd_send_signal")
-    and os.path.exists("/proc/self/stat")
-    and os.path.exists("/proc/self/environ")
-    and os.path.exists("/proc/self/fdinfo")
-):
-    sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable; refusing to signal any process\n")
+class UnverifiableError(Exception):
+    pass
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise UnverifiableError("os.pidfd_open or signal.pidfd_send_signal unavailable")
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise UnverifiableError(f"/proc/self/fdinfo/{pfd} Pid mismatch ({fd_pid!r} != {self_pid})")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise UnverifiableError("malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        raise UnverifiableError(f"{exc.strerror or exc} (errno {exc.errno})")
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+try:
+    preflight_pidfd()
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 via kernel pidfd//proc ({exc}); refusing to signal any process and preserving metadata\n")
     sys.exit(3)
 
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -970,8 +1166,10 @@ except Exception:
 if not isinstance(meta, dict) or meta.get("name") != name:
     sys.exit(10)
 
-meta_pid = meta.get("pid")
-meta_pgid = meta.get("pgid")
+raw_pid = meta.get("pid")
+recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
+raw_pgid = meta.get("pgid")
+meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
 meta_start = str(meta.get("starttime") or "")
 instance_id = str(meta.get("instance_id") or "")
 
@@ -981,31 +1179,57 @@ def fdinfo_pid(pfd):
             for line in fh:
                 if line.startswith("Pid:"):
                     val = line.split(":", 1)[1].strip()
-                    return int(val) if val.isdigit() else None
-    except (OSError, ValueError):
-        return None
-    return None
+                    if val == "-1":
+                        return -1
+                    if val.isdigit():
+                        return int(val)
+                    raise UnverifiableError(f"unexpected fdinfo Pid value {val!r}")
+    except UnverifiableError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise UnverifiableError(f"unable to read /proc/self/fdinfo/{pfd}: {exc}")
+    raise UnverifiableError(f"missing Pid field in /proc/self/fdinfo/{pfd}")
 
 def read_proc_stat(pid):
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
             raw = fh.read().strip()
-        rparen = raw.rfind(")")
-        if rparen == -1:
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
             return None
-        fields = raw[rparen + 2:].split()
-        if len(fields) <= 19 or fields[0] in ("Z", "X", "x"):
-            return None
-        return (fields[0], int(fields[2]), fields[19])
-    except (OSError, ValueError):
+        raise UnverifiableError(f"unable to read /proc/{pid}/stat: {exc.strerror or exc}")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        raise UnverifiableError(f"malformed /proc/{pid}/stat")
+    fields = raw[rparen + 2:].split()
+    if len(fields) <= 19:
+        raise UnverifiableError(f"truncated /proc/{pid}/stat")
+    state = fields[0]
+    if state in ("Z", "X", "x"):
         return None
+    try:
+        pgid = int(fields[2])
+    except ValueError:
+        raise UnverifiableError(f"invalid pgid in /proc/{pid}/stat")
+    return (state, pgid, fields[19])
 
-def env_matches(pid):
+def env_matches(pid, require_primary_stat=False, live_pgid=None):
+    if not require_primary_stat:
+        try:
+            est = os.stat(f"/proc/{pid}/environ")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
+        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+            return False
     try:
         with open(f"/proc/{pid}/environ", "rb") as fh:
             data = fh.read()
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return False
+        raise UnverifiableError(f"unable to read /proc/{pid}/environ: {exc.strerror or exc}")
     env = {}
     for entry in data.split(b"\0"):
         if b"=" in entry:
@@ -1021,15 +1245,14 @@ def env_matches(pid):
     )
 
 def open_verified_pidfd(pid, require_primary_stat=False):
-    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
         return None
     try:
         pfd = os.pidfd_open(pid, 0)
     except OSError as exc:
-        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
-            sys.stderr.write("error: pidfd_open unsupported by kernel; refusing to signal any process\n")
-            sys.exit(3)
-        return None
+        if exc.errno == errno.ESRCH:
+            return None
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc.strerror or exc}")
     try:
         if fdinfo_pid(pfd) != pid:
             os.close(pfd)
@@ -1043,10 +1266,10 @@ def open_verified_pidfd(pid, require_primary_stat=False):
             if not meta_start or live_start != meta_start:
                 os.close(pfd)
                 return None
-            if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
+            if meta_pgid is None or live_pgid != meta_pgid:
                 os.close(pfd)
                 return None
-        if not env_matches(pid) or fdinfo_pid(pfd) != pid:
+        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
             os.close(pfd)
             return None
         return pfd
@@ -1058,11 +1281,25 @@ def collect_descendants(handles):
     added = []
     if not instance_id:
         return added
-    for entry in os.listdir("/proc"):
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError as exc:
+        raise UnverifiableError(f"unable to list /proc: {exc.strerror or exc}")
+    for entry in proc_entries:
         if not entry.isdigit():
             continue
         p = int(entry)
-        if p in handles:
+        if p <= 1 or p == os.getpid() or p in handles:
+            continue
+        if recorded_pid is not None and p == recorded_pid:
+            continue
+        try:
+            pst = os.stat(f"/proc/{p}")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
+        if pst.st_uid != my_uid:
             continue
         pfd = open_verified_pidfd(p, require_primary_stat=False)
         if pfd is not None:
@@ -1074,13 +1311,10 @@ def send_sig_fd(pfd, sig):
     try:
         signal.pidfd_send_signal(pfd, sig)
         return True
-    except ProcessLookupError:
-        return False
     except OSError as exc:
-        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
-            sys.stderr.write("error: pidfd_send_signal unsupported by kernel; refusing unverified signal delivery\n")
-            sys.exit(3)
-        raise
+        if exc.errno == errno.ESRCH:
+            return False
+        raise UnverifiableError(f"pidfd_send_signal({sig}) failed: {exc.strerror or exc}")
 
 def wait_handles(handles, timeout_sec):
     deadline = time.monotonic() + timeout_sec
@@ -1101,15 +1335,18 @@ def wait_handles(handles, timeout_sec):
         for pid, pfd in list(handles.items()):
             try:
                 signal.pidfd_send_signal(pfd, 0)
-            except ProcessLookupError:
-                os.close(handles.pop(pid))
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    os.close(handles.pop(pid))
+                else:
+                    raise UnverifiableError(f"pidfd_send_signal(0) failed: {exc.strerror or exc}")
 
 handles = {}
 try:
-    if isinstance(meta_pid, int):
-        pfd = open_verified_pidfd(meta_pid, require_primary_stat=True)
+    if recorded_pid is not None:
+        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
         if pfd is not None:
-            handles[meta_pid] = pfd
+            handles[recorded_pid] = pfd
     collect_descendants(handles)
     if not handles:
         sys.exit(10)
@@ -1134,6 +1371,9 @@ try:
 
     if handles:
         wait_handles(handles, 1.0)
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify or signal service \x27{name}\x27 ({exc}); preserving metadata\n")
+    sys.exit(3)
 finally:
     for pfd in list(handles.values()):
         try:
@@ -1239,6 +1479,7 @@ _web_start_locked() {
 	_web_validate_service_paths "$name" || return 1
 	_web_validate_port "$port" || return 1
 	_web_validate_command "$cmd" || return 1
+	_web_preflight_pidfd || return 1
 	_web_registry_touch || return 1
 	if awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_WEB_REGISTRY"; then
 		echo "name already registered: $name" >&2
@@ -1250,6 +1491,10 @@ _web_start_locked() {
 	fi
 	inspect_out=$(_web_inspect_service "$name" "$port") || return 1
 	IFS=$'\t' read -r st old_pid old_pids _stale <<< "$inspect_out"
+	if [ "$st" = "unverifiable" ]; then
+		echo "refusing to start '$name': process ownership unverifiable; preserving metadata" >&2
+		return 1
+	fi
 	if [ "$st" = "running" ]; then
 		echo "service '$name' already has an active managed process (pid $old_pid)" >&2
 		return 1
@@ -1392,33 +1637,52 @@ _web_autostart_locked() {
 	_validate_live_state_paths || return 1
 	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
 	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv" || return 1
-	local name port cmd inspect_out status pid detail _stale had_err=0
+	local name port cmd inspect_out status pid detail _stale had_conflict=0 had_hard_err=0
 	while IFS=$'\t' read -r name port cmd || [ -n "${name:-}" ]; do
 		case "$name" in ""|\#*) continue ;; esac
-		_web_validate_service_paths "$name" || return 1
-		_web_validate_port "$port" || return 1
-		_web_validate_command "$cmd" || return 1
-		inspect_out=$(_web_inspect_service "$name" "$port") || return 1
+		if ! _web_validate_service_paths "$name" || ! _web_validate_port "$port" || ! _web_validate_command "$cmd"; then
+			had_hard_err=1
+			continue
+		fi
+		if ! inspect_out=$(_web_inspect_service "$name" "$port"); then
+			had_hard_err=1
+			continue
+		fi
 		IFS=$'\t' read -r status pid detail _stale <<< "$inspect_out"
 		case "$status" in
 			running) ;;
 			port-conflict)
-				_web_remove_meta_safe "$name" || return 1
+				if ! _web_remove_meta_safe "$name"; then
+					had_hard_err=1
+					continue
+				fi
 				echo "web autostart conflict: $name (port $port is held by unmanaged pid ${detail:-unknown})" >&2
-				had_err=1 ;;
+				had_conflict=1 ;;
+			unverifiable)
+				echo "web autostart error: $name (process ownership unverifiable; preserving metadata)" >&2
+				had_hard_err=1 ;;
 			stopped)
-				_web_remove_meta_safe "$name" || return 1
+				if ! _web_remove_meta_safe "$name"; then
+					had_hard_err=1
+					continue
+				fi
 				if _web_launch_daemon "$name" "$port" "$cmd" >/dev/null; then
 					echo "web autostart: $name (port $port)"
 				else
-					had_err=1
+					had_hard_err=1
 				fi ;;
+			*)
+				echo "web autostart error: $name (unexpected status '$status')" >&2
+				had_hard_err=1 ;;
 		esac
 	done < "$PROJ_WEB_REGISTRY"
-	return "$had_err"
+	[ "$had_hard_err" -eq 0 ] || return 1
+	[ "$had_conflict" -eq 0 ] || return 2
+	return 0
 }
 
-# web_autostart — replay the registry at container start (idempotent & locked)
+# web_autostart — replay the registry at container start (idempotent & locked;
+# exit 0 = ok, exit 2 = port-conflict only, exit 1 = hard verification/launch/registry error)
 web_autostart() {
 	_web_with_lock _web_autostart_locked "$@"
 }

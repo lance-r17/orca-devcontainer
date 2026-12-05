@@ -64,13 +64,13 @@ try:
         p = int(entry)
         if p in ancestors:
             continue
-        if not has_run_id(p):
-            continue
         try:
+            if os.stat(f"/proc/{p}").st_uid != my_uid:
+                continue
             pfd = os.pidfd_open(p, 0)
         except OSError:
             continue
-        if fdinfo_pid(pfd) == p and has_run_id(p):
+        if fdinfo_pid(pfd) == p and has_run_id(p) and fdinfo_pid(pfd) == p:
             handles[p] = pfd
         else:
             os.close(pfd)
@@ -2003,20 +2003,33 @@ exit 2
 STUB_KB
 	chmod +x "$fake_repo/tools/kb/kb"
 
-	# 1. Nonzero proj web autostart (port-conflict) warns without skipping proj self install-skill or kb setup
-	out=$(STUB_AUTOSTART_RC=1 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
-	assert_eq "$rc" "0" "post-start.sh must exit 0 when only non-fatal web autostart reports a conflict"
-	assert_contains "$out" "post-start warning: proj web autostart exited 1" "post-start.sh should warn on autostart failure"
+	# 1. proj web autostart exit 2 (port-conflict) warns without failing startup and still runs remaining steps
+	out=$(STUB_AUTOSTART_RC=2 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	assert_eq "$rc" "0" "post-start.sh must exit 0 when web autostart exits 2 (port-conflict only)"
+	assert_contains "$out" "post-start warning: proj web autostart exited 2" "post-start.sh should warn on autostart exit 2"
 	assert_eq "$(paste -sd ',' "$trace")" \
 		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
-		"all 7 post-start steps must execute sequentially"
+		"all 7 post-start steps must execute sequentially on exit 2"
 
-	# 2. Failure in kb setup propagates non-zero exit while still running all steps
+	# 2. Hard failure in proj web autostart (exit 1) logs error, still runs remaining steps, and exits non-zero
+	: > "$trace"
+	rc=0
+	out=$(STUB_AUTOSTART_RC=1 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when web autostart exits 1 (hard failure)"
+	assert_contains "$out" "post-start error: proj web autostart exited 1" "post-start.sh should report error on autostart hard failure"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must still execute sequentially when autostart fails hard"
+
+	# 3. Failure in kb setup propagates non-zero exit while still running all steps
 	: > "$trace"
 	rc=0
 	out=$(STUB_AUTOSTART_RC=0 STUB_KB_RC=1 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when kb setup fails"
 	assert_contains "$out" "post-start error: kb setup exited 1" "post-start.sh should report fatal step error"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must execute sequentially even when kb setup fails"
 }
 
 # ----------------------------------------------------------------------------
@@ -2187,88 +2200,157 @@ SHIM_NOPIDFD
 	run_proj "$sb" web rm pidfd-req --yes
 	! kill -0 "$nop_pid" 2>/dev/null || fail "web rm with real pidfd should stop pidfd-req"
 
-	# Mid-run abort teardown test: exiting non-zero cleans up spawned daemon + sandbox without reading .meta
-	local abort_run_id abort_sb
-	abort_run_id="proj-abort-$$-$("$REAL_PYTHON3" -c 'import secrets; print(secrets.token_hex(8))')"
-	abort_sb="$sb/abort-sb"
-	mkdir -p "$abort_sb/home" "$abort_sb/projects" "$abort_sb/state" "$abort_sb/cache"
-	set +e
-	PROJ_TEST_RUN_ID="$abort_run_id" bash -c '
-		set -euo pipefail
-		abort_sb="$1"
-		port="$2"
-		proj_bin="$3"
-		list_file="$abort_sb/.sandboxes.list"
-		printf "%s\n" "$abort_sb" > "$list_file"
-		cleanup_abort() {
-			local sb_line
-			"'"$REAL_PYTHON3"'" -c '\''
-import os, select, signal, sys, time
-run_id = sys.argv[1]
-my_uid = os.getuid()
-ancestors = {1, os.getpid()}
-cur = os.getpid()
-for _ in range(32):
-    try:
-        raw = open(f"/proc/{cur}/stat").read().strip()
-        ppid = int(raw[raw.rfind(")") + 2:].split()[1])
-        if ppid <= 1 or ppid in ancestors: break
-        ancestors.add(ppid); cur = ppid
-    except Exception: break
-handles = {}
-for entry in os.listdir("/proc"):
-    if not entry.isdigit(): continue
-    p = int(entry)
-    if p in ancestors: continue
-    try:
-        if os.stat(f"/proc/{p}").st_uid != my_uid: continue
-        if (b"PROJ_TEST_RUN_ID=" + run_id.encode()) not in open(f"/proc/{p}/environ", "rb").read().split(b"\0"): continue
-        pfd = os.pidfd_open(p, 0)
-        handles[p] = pfd
-    except OSError: continue
-for p, pfd in list(handles.items()):
-    try: signal.pidfd_send_signal(pfd, signal.SIGTERM)
-    except ProcessLookupError: os.close(handles.pop(p))
-deadline = time.monotonic() + 2.0
-while handles and time.monotonic() < deadline:
-    poller = select.poll()
-    fmap = {}
-    for p, pfd in list(handles.items()): fmap[pfd] = p; poller.register(pfd, select.POLLIN)
-    for ev_fd, _ in poller.poll(100):
-        p = fmap.get(ev_fd)
-        if p in handles: os.close(handles.pop(p))
-for p, pfd in list(handles.items()):
-    try: signal.pidfd_send_signal(pfd, signal.SIGKILL)
-    except ProcessLookupError: pass
-    os.close(pfd)
-'\'' "$PROJ_TEST_RUN_ID"
-			while IFS= read -r sb_line; do [ -n "$sb_line" ] && rm -rf -- "$sb_line"; done < "$list_file"
-		}
-		trap cleanup_abort EXIT
-		env HOME="$abort_sb/home" PROJ_ROOT="$abort_sb/projects" PROJ_STATE="$abort_sb/state" \
-			PROJ_CACHE="$abort_sb/cache" PROJ_SOURCES_FILE="$abort_sb/state/sources.tsv" \
-			PROJ_MANIFEST="$abort_sb/state/installed.tsv" PROJ_WEB_REGISTRY="$abort_sb/state/web.tsv" \
-			PROJ_WEB_LOGS="$abort_sb/state/web-logs" PROJ_WEB_RUN="$abort_sb/state/web-run" \
-			PROJ_WEB_LOCK="$abort_sb/state/web.lock" PROJ_WEB_START_WAIT_MS=0 \
-			"$proj_bin" web start abort-svc "$port" -- sleep 60 >/dev/null
-		exit 1
-	' _ "$abort_sb" "$mp_port" "$PROJ_BIN"
-	rc=$?
-	set -e
-	[ "$rc" -ne 0 ] || fail "abort test script should exit non-zero"
-	[ ! -e "$abort_sb" ] || fail "abort EXIT trap must remove sandbox directory"
+	# EPERM on os.pidfd_open (kernel preflight + live target inspection/stop):
+	# fails closed without spawning/signaling, reports unverifiable, and preserves .meta
+	local shim_eperm_all="$sb/shim-eperm-all" shim_eperm_target="$sb/shim-eperm-target"
+	local sb_eperm eperm_port rc_ep out_ep eperm_pid meta_before
+	mkdir -p "$shim_eperm_all" "$shim_eperm_target"
+	cat > "$shim_eperm_all/python3" <<SHIM_EPERM_ALL
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import errno, os, sys
+def _deny_pidfd(pid, flags=0):
+    raise PermissionError(errno.EPERM, "Operation not permitted")
+os.pidfd_open = _deny_pidfd
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<eperm-all-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_EPERM_ALL
+	chmod +x "$shim_eperm_all/python3"
+
+	cat > "$shim_eperm_target/python3" <<SHIM_EPERM_TARGET
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import errno, os, sys
+_orig_pidfd_open = os.pidfd_open
+def _deny_target_pidfd(pid, flags=0):
+    if pid == os.getpid():
+        return _orig_pidfd_open(pid, flags)
+    raise PermissionError(errno.EPERM, "Operation not permitted")
+os.pidfd_open = _deny_target_pidfd
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<eperm-target-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_EPERM_TARGET
+	chmod +x "$shim_eperm_target/python3"
+
+	sb_eperm=$(make_sandbox)
+	eperm_port=$(alloc_free_port)
+	rc_ep=0
+	out_ep=$(PATH="$shim_eperm_all:$PATH" PROJ_WEB_START_WAIT_MS=0 run_proj "$sb_eperm" web start eperm-new "$eperm_port" -- sleep 60 2>&1) || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web start must fail closed during kernel preflight on pidfd_open EPERM"
+	assert_contains "$out_ep" "pidfd" "pidfd_open EPERM on web start should emit clear diagnostic"
+	[ ! -e "$sb_eperm/state/web.tsv" ] || fail "failed preflight web start must not create web.tsv"
+	[ ! -e "$sb_eperm/state/web-run/eperm-new.meta" ] || fail "failed preflight web start must not create .meta"
 	"$REAL_PYTHON3" -c '
 import os, sys
-run_id = sys.argv[1].encode()
+canon_state = os.path.realpath(sys.argv[1]).encode("utf-8")
 for entry in os.listdir("/proc"):
-    if not entry.isdigit(): continue
+    if not entry.isdigit():
+        continue
     try:
         env = open(f"/proc/{entry}/environ", "rb").read().split(b"\0")
-        if b"PROJ_TEST_RUN_ID=" + run_id in env:
-            sys.exit(1)
     except OSError:
         continue
-' "$abort_run_id" || fail "abort EXIT trap left behind a PROJ_TEST_RUN_ID process"
+    if b"PROJ_WEB_NAME=eperm-new" in env and b"PROJ_WEB_STATE_DIR=" + canon_state in env:
+        sys.exit(1)
+' "$sb_eperm/state" || fail "failed preflight web start must not spawn any daemon process"
+
+	# Live managed daemon: verify EPERM (both preflight and target-level) preserves .meta, never signals, and reports unverifiable
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start eperm-live "$eperm_port" -- sleep 60 >/dev/null
+	eperm_pid=$(run_proj "$sb" web status eperm-live --json | jq -r '.pid')
+	[ -n "$eperm_pid" ] && [ "$eperm_pid" != "0" ] || fail "missing eperm-live pid"
+	meta_before=$(cat "$sb/state/web-run/eperm-live.meta")
+
+	local shim_dir
+	for shim_dir in "$shim_eperm_all" "$shim_eperm_target"; do
+		out_ep=$(PATH="$shim_dir:$PATH" run_proj "$sb" web status eperm-live --json 2>"$sb/eperm-status.err")
+		printf '%s' "$out_ep" | jq -e '.name == "eperm-live" and .status == "unverifiable" and .pid == "0"' >/dev/null || fail "web status must report unverifiable under pidfd EPERM"
+		[ -s "$sb/eperm-status.err" ] || fail "web status unverifiable must emit clear stderr diagnostic"
+		[ -f "$sb/state/web-run/eperm-live.meta" ] || fail "unverifiable status must preserve .meta"
+		assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "unverifiable status must preserve .meta intact"
+
+		rc_ep=0
+		out_ep=$(PATH="$shim_dir:$PATH" run_proj "$sb" web stop eperm-live 2>&1) || rc_ep=$?
+		[ "$rc_ep" -ne 0 ] || fail "web stop must fail closed on pidfd EPERM"
+		assert_contains "$out_ep" "preserving metadata" "web stop EPERM failure must report preserved metadata"
+		kill -0 "$eperm_pid" 2>/dev/null || fail "web stop EPERM failure must leave live daemon running"
+		[ -f "$sb/state/web-run/eperm-live.meta" ] || fail "web stop EPERM failure must preserve .meta"
+		assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web stop EPERM must preserve .meta byte-for-byte"
+	done
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web restart eperm-live >/dev/null 2>&1 || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web restart must fail closed on pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web restart EPERM must leave live daemon running"
+	assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web restart EPERM must preserve .meta"
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web rm eperm-live --yes >/dev/null 2>&1 || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web rm must fail closed on pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web rm EPERM must leave live daemon running"
+	grep -q '^eperm-live	' "$sb/state/web.tsv" || fail "web rm EPERM must preserve registry entry"
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web autostart >/dev/null 2>&1 || rc_ep=$?
+	assert_eq "$rc_ep" "1" "web autostart must return hard error exit 1 (not 2) on unverifiable pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web autostart EPERM must leave live daemon running"
+	assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web autostart EPERM must preserve .meta"
+
+	run_proj "$sb" web stop eperm-live
+	! kill -0 "$eperm_pid" 2>/dev/null || fail "normal web stop after removing EPERM shim should stop eperm-live"
+	[ ! -e "$sb/state/web-run/eperm-live.meta" ] || fail "normal web stop should clean up eperm-live.meta"
+	run_proj "$sb" web rm eperm-live --yes
+
+	# Mid-run abort teardown test: invokes real tools/proj/test.sh EXIT trap path (zero duplicated cleanup)
+	local abort_report="$sb/abort-report.tsv" abort_rc=0
+	local child_run_id child_daemon_pid child_sb child_tmp_root
+	set +e
+	bash "$PROJ_DIR/test.sh" --self-test-abort-teardown "$abort_report" "$mp_port" >/dev/null 2>&1
+	abort_rc=$?
+	set -e
+	[ "$abort_rc" -ne 0 ] || fail "abort self-test script must exit non-zero"
+	[ -f "$abort_report" ] || fail "abort self-test must write report file"
+	IFS=$'\t' read -r child_run_id child_daemon_pid child_sb child_tmp_root < "$abort_report"
+	[ -n "$child_run_id" ] && [ "$child_run_id" != "$PROJ_TEST_RUN_ID" ] || fail "abort self-test must run under a fresh PROJ_TEST_RUN_ID"
+	[ -n "$child_daemon_pid" ] && [ -n "$child_sb" ] && [ -n "$child_tmp_root" ] || fail "incomplete abort self-test report"
+	[ ! -e "$child_sb" ] || fail "real EXIT trap must remove aborted child sandbox directory ($child_sb)"
+	[ ! -e "$child_tmp_root" ] || fail "real EXIT trap must remove aborted child TEST_TMP_ROOT ($child_tmp_root)"
+	"$REAL_PYTHON3" -c '
+import os, sys
+
+run_id = sys.argv[1].encode("utf-8")
+daemon_pid = int(sys.argv[2])
+try:
+    raw = open(f"/proc/{daemon_pid}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+    state = raw[raw.rfind(")") + 2:].split()[0]
+    if state not in ("Z", "X", "x"):
+        sys.exit(1)
+except OSError:
+    pass
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    try:
+        env = open(f"/proc/{entry}/environ", "rb").read().split(b"\0")
+    except OSError:
+        continue
+    if b"PROJ_TEST_RUN_ID=" + run_id in env:
+        sys.exit(1)
+' "$child_run_id" "$child_daemon_pid" || fail "real EXIT trap left behind aborted daemon or PROJ_TEST_RUN_ID process"
 
 	run_proj "$sb" web stop demo
 	! kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should have exited after stop"
@@ -2329,6 +2411,45 @@ print(fields[2], fields[19])
 	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process when starttime is empty"
 	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "empty-starttime metadata should be cleaned up on stop"
 
+	# Primary PID carrying exact PROJ_WEB_* env markers MUST still be rejected if starttime or pgid mismatches
+	# (never rescued by descendant scan)
+	local canon_state spoof_inst spoof_pid spoof_pgid spoof_start
+	canon_state=$(readlink -f "$sb/state")
+	spoof_inst="spoof-instance-abcdef0123456789"
+	env PROJ_WEB_MANAGED=1 \
+		PROJ_WEB_NAME=spoof-primary \
+		PROJ_WEB_SERVICE=spoof-primary \
+		PROJ_WEB_INSTANCE_ID="$spoof_inst" \
+		PROJ_WEB_STATE_DIR="$canon_state" \
+		sleep 60 &
+	spoof_pid=$!
+	read -r spoof_pgid spoof_start < <(python3 -c '
+import sys
+raw = open(f"/proc/{sys.argv[1]}/stat").read().strip()
+fields = raw[raw.rfind(")") + 2:].split()
+print(fields[2], fields[19])
+' "$spoof_pid")
+	printf 'spoof-primary\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+
+	# (a) Mismatched starttime with matching PROJ_WEB_* markers & matching pgid
+	printf '{"version":1,"name":"spoof-primary","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"%s","state_dir":"%s"}\n' \
+		"$port" "$spoof_pid" "$spoof_pgid" "${spoof_start}99" "$spoof_inst" "$canon_state" > "$sb/state/web-run/spoof-primary.meta"
+	status_json=$(run_proj "$sb" web status spoof-primary --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null || fail "recorded_pid with mismatched starttime must never be accepted via descendant scan"
+	run_proj "$sb" web stop spoof-primary
+	kill -0 "$spoof_pid" 2>/dev/null || fail "web stop must NEVER signal recorded_pid on starttime mismatch even with PROJ_WEB_* env"
+
+	# (b) Mismatched pgid with matching PROJ_WEB_* markers & matching starttime
+	printf '{"version":1,"name":"spoof-primary","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"%s","state_dir":"%s"}\n' \
+		"$port" "$spoof_pid" "$((spoof_pgid + 12345))" "$spoof_start" "$spoof_inst" "$canon_state" > "$sb/state/web-run/spoof-primary.meta"
+	status_json=$(run_proj "$sb" web status spoof-primary --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null || fail "recorded_pid with mismatched pgid must never be accepted via descendant scan"
+	run_proj "$sb" web stop spoof-primary
+	kill -0 "$spoof_pid" 2>/dev/null || fail "web stop must NEVER signal recorded_pid on pgid mismatch even with PROJ_WEB_* env"
+
+	kill "$spoof_pid" 2>/dev/null || true
+	wait "$spoof_pid" 2>/dev/null || true
+
 	# 3. Port occupied by unrelated listener
 	python3 -c '
 import socket, time, sys
@@ -2369,10 +2490,18 @@ while True:
 	[ "$rc" -ne 0 ] || fail "web restart must fail on port-conflict"
 	kill -0 "$busy_pid" 2>/dev/null || fail "web restart killed unrelated listener!"
 
+	local ok_auto_port
+	ok_auto_port=$(alloc_free_port)
+	printf 'busy-svc\t%s\tsleep 60\nok-auto\t%s\tsleep 60\n' "$port" "$ok_auto_port" > "$sb/state/web.tsv"
 	rc=0
-	run_proj "$sb" web autostart >/dev/null 2>&1 || rc=$?
-	[ "$rc" -ne 0 ] || fail "web autostart must fail on port-conflict"
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web autostart >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "2" "web autostart must return exit 2 when only port-conflict occurs"
 	kill -0 "$busy_pid" 2>/dev/null || fail "web autostart killed unrelated listener!"
+	run_proj "$sb" web status ok-auto --json | jq -e '.status == "running"' >/dev/null || fail "web autostart should still start non-conflicting services"
+	run_proj "$sb" web rm ok-auto --yes
+
+	kill "$busy_pid" "$unrelated_pid" 2>/dev/null || true
+	wait "$busy_pid" "$unrelated_pid" 2>/dev/null || true
 }
 
 # ----------------------------------------------------------------------------
@@ -2499,6 +2628,17 @@ test_proj_web_concurrency_and_symlink_fences() {
 
 	assert_eq "$(cat "$outside/canary.txt")" "OUTSIDE_WEB_CANARY" "outside canary must remain untouched after all symlink fences"
 }
+
+if [ "${1:-}" = "--self-test-abort-teardown" ]; then
+	abort_report="${2:?missing report path}"
+	abort_port="${3:?missing port}"
+	abort_sb=$(make_sandbox)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$abort_sb" web start abort-svc "$abort_port" -- sleep 60 >/dev/null
+	daemon_pid=$(run_proj "$abort_sb" web status abort-svc --json | jq -r '.pid')
+	[ -n "$daemon_pid" ] && [ "$daemon_pid" != "0" ] || fail "abort self-test failed to launch daemon"
+	printf '%s\t%s\t%s\t%s\n' "$PROJ_TEST_RUN_ID" "$daemon_pid" "$abort_sb" "$TEST_TMP_ROOT" > "$abort_report"
+	exit 1
+fi
 
 # ----------------------------------------------------------------------------
 run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
