@@ -5,7 +5,8 @@ import '@fontsource-variable/jetbrains-mono';
 import '@fontsource-variable/noto-sans-sc';
 import '../styles/void-monolith.css';
 
-import { REPO_SLUG } from '../data/architecture';
+import { MONOLITH_PILLARS, REPO_SLUG } from '../data/architecture';
+import BrandMark from '../components/BrandMark.astro';
 import { withBase, withBaseAsset } from '../utils/paths';
 
 const enHomeHref = withBase('/');
@@ -27,12 +28,8 @@ const faviconHref = withBaseAsset('/favicon.svg');
   </head>
   <body class="vm-404-body">
     <header class="vm-404-header">
-      <a href={enHomeHref} class="vm-404-brand" translate="no">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <polygon points="12,2 21,7 12,12 3,7" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" fill="rgba(56,189,248,0.18)" />
-          <polygon points="3,7 12,12 12,22 3,17" stroke="rgba(255,255,255,0.45)" stroke-width="1.1" fill="rgba(99,102,241,0.12)" />
-          <polygon points="12,12 21,7 21,17 12,22" stroke="rgba(56,189,248,0.75)" stroke-width="1.1" fill="rgba(56,189,248,0.08)" />
-        </svg>
+      <a href={enHomeHref} class="vm-404-brand vm-brand-link" translate="no">
+        <BrandMark pillars={MONOLITH_PILLARS} width={26} height={30} />
         <span>ORCA DEVCONTAINER</span>
       </a>
       <nav class="vm-lang-switcher" data-vm-lang-switcher aria-label="Language switcher">
@@ -125,13 +122,20 @@ const faviconHref = withBaseAsset('/favicon.svg');
       .vm-404-brand {
         display: inline-flex;
         align-items: center;
-        gap: 0.6rem;
+        gap: 0.55rem;
         text-decoration: none;
         color: #ffffff;
         font-family: var(--vm-font-display);
         font-size: 0.9rem;
         font-weight: 700;
         letter-spacing: 0.08em;
+        white-space: nowrap;
+      }
+
+      .vm-404-brand:focus-visible {
+        outline: 1px solid #38bdf8;
+        outline-offset: 3px;
+        border-radius: 2px;
       }
 
       .vm-lang-switcher {

@@ -312,6 +312,167 @@ function checkDist() {
   return { htmlCount: htmlFiles.length, cssCount: cssFiles.length, routesCount: builtRoutes.size };
 }
 
+function getMonolithPillarPainterColors() {
+  const archPath = path.join(SITE_DIR, 'src', 'data', 'architecture.ts');
+  const archText = fs.readFileSync(archPath, 'utf8');
+  const pillarsBlock = archText.match(/export\s+const\s+MONOLITH_PILLARS\b[\s\S]*?\n\];/);
+  if (!pillarsBlock) {
+    throw new Error('Could not locate MONOLITH_PILLARS declaration in site/src/data/architecture.ts');
+  }
+  const topToBottom = [...pillarsBlock[0].matchAll(/accent:\s*'(#[\da-fA-F]{6})'/g)].map((m) =>
+    m[1].toLowerCase(),
+  );
+  if (topToBottom.length !== 5) {
+    throw new Error(`Expected 5 MONOLITH_PILLARS accent colors, found ${topToBottom.length}`);
+  }
+  return [...topToBottom].reverse();
+}
+
+function assertPainterOrderHexColors(sourceLower, painterOrderHex, contextLabel, errors) {
+  let prevIdx = -1;
+  for (const hex of painterOrderHex) {
+    const idx = sourceLower.indexOf(hex);
+    if (idx === -1) {
+      errors.push(`${contextLabel} missing MONOLITH_PILLARS color ${hex}`);
+      return;
+    }
+    if (idx <= prevIdx) {
+      errors.push(`${contextLabel} color ${hex} is out of bottom-to-top painter order`);
+    }
+    prevIdx = idx;
+  }
+  if (!sourceLower.includes('#ffffff')) {
+    errors.push(`${contextLabel} missing crisp white (#ffffff) top-slab highlight rim`);
+  }
+}
+
+function extractReducedMotionCssBlocks(css) {
+  const blocks = [];
+  const re = /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/gi;
+  let match;
+  while ((match = re.exec(css)) !== null) {
+    let depth = 1;
+    let i = match.index + match[0].length;
+    const bodyStart = i;
+    while (i < css.length && depth > 0) {
+      if (css[i] === '{') depth++;
+      else if (css[i] === '}') depth--;
+      i++;
+    }
+    if (depth === 0) {
+      blocks.push(css.slice(bodyStart, i - 1));
+    }
+  }
+  return blocks;
+}
+
+function checkBrandMarkAndFavicon() {
+  const errors = [];
+  const painterOrderHex = getMonolithPillarPainterColors();
+
+  // 1. Verify dist/favicon.svg is static, VOID MONOLITH obsidian (#050507), and 5-layer ordered
+  const distFaviconPath = path.join(DIST_DIR, 'favicon.svg');
+  if (!fs.existsSync(distFaviconPath)) {
+    errors.push(`Missing built favicon: ${distFaviconPath}`);
+  } else {
+    const faviconSvg = fs.readFileSync(distFaviconPath, 'utf8');
+    const faviconLower = faviconSvg.toLowerCase();
+
+    if (/<script\b|<animate(?:transform|motion|color)?\b|<set\b|@keyframes\b|\banimation(?:-name|-duration)?\s*:/i.test(faviconSvg)) {
+      errors.push('dist/favicon.svg must be strictly static (found script or animation directive)');
+    }
+    if (!faviconLower.includes('#050507')) {
+      errors.push('dist/favicon.svg missing VOID MONOLITH #050507 background');
+    }
+    if (/<rect\b[^>]*\brx\s*=\s*["']?[1-9]/i.test(faviconSvg)) {
+      errors.push('dist/favicon.svg must not wrap the brand mark in a rounded <rect rx=...>');
+    }
+    assertPainterOrderHexColors(faviconLower, painterOrderHex, 'dist/favicon.svg', errors);
+  }
+
+  // 2. Verify favicon link resolution, upgraded BrandMark SVG, and no legacy single-cube SVG
+  const allHtmlFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.html'));
+  for (const htmlFile of allHtmlFiles) {
+    const rel = toPosix(path.relative(DIST_DIR, htmlFile));
+    const html = fs.readFileSync(htmlFile, 'utf8');
+    if (html.includes('points="12,2 21,7 12,12 3,7"')) {
+      errors.push(`Legacy single-cube SVG polygon still present in dist/${rel}`);
+    }
+  }
+
+  const keyHtmlRelPaths = ['index.html', 'zh-cn/index.html', '404.html'];
+  const expectedFaviconHref = `${BASE_PREFIX}/favicon.svg`;
+  const inlineCssParts = [];
+
+  for (const rel of keyHtmlRelPaths) {
+    const fullPath = path.join(DIST_DIR, rel);
+    if (!fs.existsSync(fullPath)) {
+      errors.push(`Missing built HTML page for brand check: dist/${rel}`);
+      continue;
+    }
+    const html = fs.readFileSync(fullPath, 'utf8');
+
+    // Favicon <link> check
+    const iconLinks = [...html.matchAll(/<link\b[^>]*\brel\s*=\s*["'][^"']*\bicon\b[^"']*["'][^>]*>/gi)].map(
+      (m) => m[0],
+    );
+    const hasExpectedIconHref = iconLinks.some((tag) => {
+      const href = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+      return href === expectedFaviconHref;
+    });
+    if (!hasExpectedIconHref) {
+      errors.push(`dist/${rel} missing <link rel="...icon..."> with href="${expectedFaviconHref}"`);
+    }
+
+    // Inline brand mark SVG check
+    const markMatch = html.match(/<svg\b[^>]*\bclass\s*=\s*["'][^"']*\bvm-site-mark\b[^"']*["'][^>]*>[\s\S]*?<\/svg>/i);
+    if (!markMatch) {
+      errors.push(`dist/${rel} missing .vm-site-mark inline SVG`);
+    } else {
+      const markSvg = markMatch[0];
+      if (!/\baria-hidden\s*=\s*["']true["']/i.test(markSvg)) {
+        errors.push(`dist/${rel} .vm-site-mark missing aria-hidden="true"`);
+      }
+      if (!/\bfocusable\s*=\s*["']false["']/i.test(markSvg)) {
+        errors.push(`dist/${rel} .vm-site-mark missing focusable="false"`);
+      }
+      if (/<script\b/i.test(markSvg)) {
+        errors.push(`dist/${rel} .vm-site-mark must not contain <script>`);
+      }
+      assertPainterOrderHexColors(markSvg.toLowerCase(), painterOrderHex, `dist/${rel} .vm-site-mark`, errors);
+    }
+
+    for (const styleMatch of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
+      inlineCssParts.push(styleMatch[1]);
+    }
+  }
+
+  // 3. Verify ambient breathing keyframes and prefers-reduced-motion fallback in built CSS
+  const distCssFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.css'));
+  const combinedCss = [
+    ...distCssFiles.map((f) => fs.readFileSync(f, 'utf8')),
+    ...inlineCssParts,
+  ].join('\n');
+
+  if (!/@keyframes\s+vm-slab-breathe\b/i.test(combinedCss)) {
+    errors.push('Built CSS missing @keyframes vm-slab-breathe ambient animation');
+  }
+
+  const reducedMotionBlocks = extractReducedMotionCssBlocks(combinedCss);
+  const hasReducedAnimationNone = reducedMotionBlocks.some(
+    (block) => /\.vm-slab-breathe\b[\s\S]*?animation\s*:\s*none\b/i.test(block),
+  );
+  if (!hasReducedAnimationNone) {
+    errors.push('Built CSS missing @media (prefers-reduced-motion: reduce) animation: none fallback for .vm-slab-breathe');
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Brand mark & favicon verification failed (${errors.length} issue(s)):\n- ${errors.join('\n- ')}`);
+  }
+
+  return painterOrderHex.length;
+}
+
 function checkShellSafeSourceSpecs() {
   const errors = [];
   const mdTargets = [
@@ -488,6 +649,11 @@ if (!NO_BUILD) {
 const distStats = checkDist();
 console.log(
   `==> Dist check passed: ${distStats.routesCount} routes, ${distStats.htmlCount} HTML pages, ${distStats.cssCount} CSS assets (BASE_PATH=${BASE_PATH})`,
+);
+
+const brandLayerCount = checkBrandMarkAndFavicon();
+console.log(
+  `==> Brand mark & static favicon check passed (${brandLayerCount} MONOLITH_PILLARS layers, BASE_PATH=${BASE_PATH})`,
 );
 
 checkShellSafeSourceSpecs();
