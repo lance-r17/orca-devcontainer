@@ -1,6 +1,6 @@
 ---
 name: proj-cli
-description: Manage projects, agent skills, recovery snapshots, environment bot charters, and the Orca server in this devcontainer through the `proj` CLI. Use when cloning GitHub repos into /workspaces/projects (categories work/personal/oss/experiments/learning/tools), listing or installing agent skills from configured sources (mattpocock, pstack), exporting or applying recovery snapshots, syncing declared environment bot SOUL.md and skills/, auditing skill hygiene with doctor, or checking the Orca server or creating a pairing link. For machine parsing pass --json to read, manifest, and bot-sync commands.
+description: Manage projects, agent skills, recovery snapshots, environment bot charters, unified LLM quota visibility, and the Orca server in this devcontainer through the `proj` CLI. Use when cloning GitHub repos into /workspaces/projects (categories work/personal/oss/experiments/learning/tools), listing or installing agent skills from configured sources (mattpocock, pstack), exporting or applying recovery snapshots, syncing declared environment bot SOUL.md and skills/, auditing skill hygiene with doctor, inspecting LLM quota pools with quota, or checking the Orca server or creating a pairing link. For machine parsing pass --json to read, manifest, bot-sync, and quota commands.
 ---
 
 # proj CLI
@@ -106,6 +106,20 @@ proj server pair-url [address]         # fresh link from the running server, no 
 proj server restart --yes              # disconnects clients briefly
 ```
 
+## Quota
+
+Inspect container-local LLM subscription and API **Quota pools** and sync local JSONL session telemetry into the SQLite **Quota ledger** via `tools/quota/quota`:
+
+```bash
+proj quota status [--fresh] [--provider <p>] [--json]
+proj quota sync-logs [--json]
+```
+
+- `proj quota ...` delegates directly to the sibling `tools/quota/quota` executable, preserving arguments and exit codes without mutating `$PROJ_STATE`.
+- `status` queries `antigravity`, `codex`, `copilot`, and opt-in `deepseek` / `openrouter` (only when `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` is set) using an atomic single-flight lock (`${QUOTA_STATE:-$HOME/.config/quota}/collect.lock`), a 60s TTL cache in `${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`, and strict `Retry-After` cooldown windows (`--fresh` never bypasses an active `retry_at_ms` cooldown).
+- `sync-logs` incrementally scans `~/.pi/agent/sessions/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`, and `~/.claude/projects/**/*.jsonl` using byte offsets in `log_cursors`, discarding prompts/contents/tool calls immediately and storing strictly numeric telemetry (`session_telemetry`).
+- Never reads or prints agent credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.env`, or `~/.config/orca`).
+
 ## Interactive TUI
 
 Running `proj` with no arguments launches the interactive TUI (humans only; requires a TTY). On startup it renders the `24×11` **5-Layer Translucent Stack** launch banner with a ~0.6s bottom-to-top ignition intro animation when the selected layout fits vertically (otherwise rendering the settled final frame statically) before handing control to `gum choose`, summarizing **Orca server**, Tailnet, **Manifest** skills, and **Category** project counts. Non-interactive CLI subcommands remain completely untouched and zero-delay.
@@ -116,7 +130,7 @@ Running `proj` with no arguments launches the interactive TUI (humans only; requ
 
 ## Rules for agents
 
-- Parse output with `--json` on read commands, `manifest`, `bot-sync`, and `skill doctor`.
+- Parse output with `--json` on read commands, `manifest`, `bot-sync`, `quota`, and `skill doctor`.
 - Preview `manifest apply` and `bot-sync` with `--dry-run --json` before applying changes; inspect `web.tsv` before passing `--include-web --trust-web-commands`, remember `bot-sync --adopt` (without `--dry-run`) stamps `.env-bot-managed` on both the live and backup bot directories (including the backup source during `apply --adopt` and the live source during `export --adopt`), and only pass `--force` or `--adopt` when explicitly intended.
 - Never bypass `bot-sync` **Repo-managed bot** exclusions or sync unverified bots without explicit adoption.
 - Never run `project delete`, `skill remove`, or `server restart` unless the user
