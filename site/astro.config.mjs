@@ -1,5 +1,10 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import markdownExportIntegration from './src/integrations/markdown-export.mjs';
+
+const SITE_TITLE = 'ORCA DEVCONTAINER';
+const SITE_DESCRIPTION =
+  'Open-source persistent devcontainer for Orca, proj workspace/skill/web runner CLI, kb FTS5/MCP Knowledge Vault, and userspace Tailscale mesh.';
 
 function normalizeBasePath(raw) {
   if (raw === undefined) return '/orca-devcontainer';
@@ -19,11 +24,10 @@ export default defineConfig({
   integrations: [
     starlight({
       title: {
-        en: 'ORCA DEVCONTAINER',
-        'zh-CN': 'ORCA DEVCONTAINER',
+        en: SITE_TITLE,
+        'zh-CN': SITE_TITLE,
       },
-      description:
-        'Open-source persistent devcontainer for Orca, proj workspace/skill/web runner CLI, kb FTS5/MCP Knowledge Vault, and userspace Tailscale mesh.',
+      description: SITE_DESCRIPTION,
       defaultLocale: 'root',
       locales: {
         root: {
@@ -137,6 +141,11 @@ export default defineConfig({
           ],
         },
       ],
+    }),
+    markdownExportIntegration({
+      siteTitle: SITE_TITLE,
+      siteDescription: SITE_DESCRIPTION,
+      routeOrder: ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/remote-access/'],
     }),
   ],
 });
