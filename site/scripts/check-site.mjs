@@ -346,31 +346,64 @@ function assertPainterOrderHexColors(sourceLower, painterOrderHex, contextLabel,
   }
 }
 
-function extractReducedMotionCssBlocks(css) {
+function findMatchingBrace(text, openBraceIndex) {
+  let depth = 0;
+  for (let i = openBraceIndex; i < text.length; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractBalancedBlocks(css, headerRe) {
   const blocks = [];
-  const re = /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/gi;
+  const flags = headerRe.flags.includes('g') ? headerRe.flags : `${headerRe.flags}g`;
+  const re = new RegExp(headerRe.source, flags);
   let match;
   while ((match = re.exec(css)) !== null) {
-    let depth = 1;
-    let i = match.index + match[0].length;
-    const bodyStart = i;
-    while (i < css.length && depth > 0) {
-      if (css[i] === '{') depth++;
-      else if (css[i] === '}') depth--;
-      i++;
-    }
-    if (depth === 0) {
-      blocks.push(css.slice(bodyStart, i - 1));
+    const openIdx = match.index + match[0].length - 1;
+    if (css[openIdx] !== '{') continue;
+    const closeIdx = findMatchingBrace(css, openIdx);
+    if (closeIdx !== -1) {
+      blocks.push(css.slice(openIdx + 1, closeIdx));
     }
   }
   return blocks;
+}
+
+function parseFlatCssRules(cssText) {
+  const clean = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [];
+  let i = 0;
+  while (i < clean.length) {
+    const openIdx = clean.indexOf('{', i);
+    if (openIdx === -1) break;
+    const lastSemi = clean.lastIndexOf(';', openIdx);
+    const selectorStart = lastSemi >= i ? lastSemi + 1 : i;
+    const selector = clean.slice(selectorStart, openIdx).trim();
+    const closeIdx = findMatchingBrace(clean, openIdx);
+    if (closeIdx === -1) break;
+    const body = clean.slice(openIdx + 1, closeIdx);
+    if (selector.startsWith('@')) {
+      if (/^@layer\b/i.test(selector)) {
+        rules.push(...parseFlatCssRules(body));
+      }
+    } else {
+      rules.push({ selector, body });
+    }
+    i = closeIdx + 1;
+  }
+  return rules;
 }
 
 function checkBrandMarkAndFavicon() {
   const errors = [];
   const painterOrderHex = getMonolithPillarPainterColors();
 
-  // 1. Verify dist/favicon.svg is static, VOID MONOLITH obsidian (#050507), and 5-layer ordered
+  // 1. Verify dist/favicon.svg matches Concept B 64x64 static 5-layer isometric stack
   const distFaviconPath = path.join(DIST_DIR, 'favicon.svg');
   if (!fs.existsSync(distFaviconPath)) {
     errors.push(`Missing built favicon: ${distFaviconPath}`);
@@ -381,16 +414,35 @@ function checkBrandMarkAndFavicon() {
     if (/<script\b|<animate(?:transform|motion|color)?\b|<set\b|@keyframes\b|\banimation(?:-name|-duration)?\s*:/i.test(faviconSvg)) {
       errors.push('dist/favicon.svg must be strictly static (found script or animation directive)');
     }
-    if (!faviconLower.includes('#050507')) {
-      errors.push('dist/favicon.svg missing VOID MONOLITH #050507 background');
+    if (!/\bviewBox\s*=\s*["']0 0 64 64["']/i.test(faviconSvg)) {
+      errors.push('dist/favicon.svg missing viewBox="0 0 64 64"');
     }
-    if (/<rect\b[^>]*\brx\s*=\s*["']?[1-9]/i.test(faviconSvg)) {
-      errors.push('dist/favicon.svg must not wrap the brand mark in a rounded <rect rx=...>');
+    const rectMatch = faviconSvg.match(/<rect\b[^>]*>/i);
+    if (
+      !rectMatch ||
+      !/\bwidth\s*=\s*["']64["']/i.test(rectMatch[0]) ||
+      !/\bheight\s*=\s*["']64["']/i.test(rectMatch[0]) ||
+      !/\brx\s*=\s*["']8["']/i.test(rectMatch[0]) ||
+      !/\bfill\s*=\s*["']#050507["']/i.test(rectMatch[0])
+    ) {
+      errors.push('dist/favicon.svg missing <rect width="64" height="64" rx="8" fill="#050507" />');
+    }
+    const faviconPolygons = faviconSvg.match(/<polygon\b/gi) || [];
+    if (faviconPolygons.length !== 5) {
+      errors.push(`dist/favicon.svg expected exactly 5 <polygon> layers, found ${faviconPolygons.length}`);
+    }
+    if (/<polyline\b/i.test(faviconSvg)) {
+      errors.push('dist/favicon.svg must not contain stray <polyline> elements');
     }
     assertPainterOrderHexColors(faviconLower, painterOrderHex, 'dist/favicon.svg', errors);
+    for (const strokeHex of ['#60a5fa', '#818cf8']) {
+      if (!faviconLower.includes(strokeHex)) {
+        errors.push(`dist/favicon.svg missing highlight stroke ${strokeHex}`);
+      }
+    }
   }
 
-  // 2. Verify favicon link resolution, upgraded BrandMark SVG, and no legacy single-cube SVG
+  // 2. Verify favicon link resolution, Concept B BrandMark SVG, and no legacy single-cube SVG
   const allHtmlFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.html'));
   for (const htmlFile of allHtmlFiles) {
     const rel = toPosix(path.relative(DIST_DIR, htmlFile));
@@ -430,16 +482,78 @@ function checkBrandMarkAndFavicon() {
       errors.push(`dist/${rel} missing .vm-site-mark inline SVG`);
     } else {
       const markSvg = markMatch[0];
-      if (!/\baria-hidden\s*=\s*["']true["']/i.test(markSvg)) {
+      const openSvgTag = markSvg.match(/^<svg\b[^>]*>/i)?.[0] || '';
+      if (!/\bviewBox\s*=\s*["']0 0 64 64["']/i.test(openSvgTag)) {
+        errors.push(`dist/${rel} .vm-site-mark missing viewBox="0 0 64 64"`);
+      }
+      if (!/\bshape-rendering\s*=\s*["']geometricPrecision["']/i.test(openSvgTag)) {
+        errors.push(`dist/${rel} .vm-site-mark missing shape-rendering="geometricPrecision"`);
+      }
+      if (!/\bfill\s*=\s*["']none["']/i.test(openSvgTag)) {
+        errors.push(`dist/${rel} .vm-site-mark missing fill="none"`);
+      }
+      if (!/\bwidth\s*=\s*["']36["']/i.test(openSvgTag) || !/\bheight\s*=\s*["']36["']/i.test(openSvgTag)) {
+        errors.push(`dist/${rel} .vm-site-mark expected desktop 36x36 width/height attributes`);
+      }
+      if (!/\baria-hidden\s*=\s*["']true["']/i.test(openSvgTag)) {
         errors.push(`dist/${rel} .vm-site-mark missing aria-hidden="true"`);
       }
-      if (!/\bfocusable\s*=\s*["']false["']/i.test(markSvg)) {
+      if (!/\bfocusable\s*=\s*["']false["']/i.test(openSvgTag)) {
         errors.push(`dist/${rel} .vm-site-mark missing focusable="false"`);
       }
       if (/<script\b/i.test(markSvg)) {
         errors.push(`dist/${rel} .vm-site-mark must not contain <script>`);
       }
-      assertPainterOrderHexColors(markSvg.toLowerCase(), painterOrderHex, `dist/${rel} .vm-site-mark`, errors);
+
+      const fanGroups = markSvg.match(/<g\b[^>]*\bvm-slab-fan\b[^>]*>/gi) || [];
+      const breatheGroups = markSvg.match(/<g\b[^>]*\bvm-slab-breathe\b[^>]*>/gi) || [];
+      const polygons = markSvg.match(/<polygon\b/gi) || [];
+      const leftBevels = markSvg.match(/\bvm-slab-bevel-left\b/gi) || [];
+      const rightBevels = markSvg.match(/\bvm-slab-bevel-right\b/gi) || [];
+      const topFaces = markSvg.match(/\bvm-slab-face\b/gi) || [];
+
+      if (fanGroups.length !== 5) {
+        errors.push(`dist/${rel} .vm-site-mark expected 5 .vm-slab-fan groups, found ${fanGroups.length}`);
+      }
+      if (breatheGroups.length !== 5) {
+        errors.push(`dist/${rel} .vm-site-mark expected 5 .vm-slab-breathe groups, found ${breatheGroups.length}`);
+      }
+      if (polygons.length !== 15 || leftBevels.length !== 5 || rightBevels.length !== 5 || topFaces.length !== 5) {
+        errors.push(
+          `dist/${rel} .vm-site-mark expected 15 polygons (5 faces + 5 left bevels + 5 right bevels), found ${polygons.length} polygons`,
+        );
+      }
+      if (/<polyline\b/i.test(markSvg)) {
+        errors.push(`dist/${rel} .vm-site-mark must not contain <polyline>`);
+      }
+
+      const actualDelays = breatheGroups.map(
+        (tag) => tag.match(/--slab-delay\s*:\s*([^;"']+)/i)?.[1]?.trim() || '',
+      );
+      const expectedDelays = ['0s', '-0.6s', '-1.2s', '-1.8s', '-2.4s'];
+      if (actualDelays.join(',') !== expectedDelays.join(',')) {
+        errors.push(
+          `dist/${rel} .vm-site-mark delays [${actualDelays.join(', ')}] do not match [${expectedDelays.join(', ')}]`,
+        );
+      }
+
+      const actualFans = fanGroups.map(
+        (tag) => tag.match(/--slab-fan-y\s*:\s*([^;"']+)/i)?.[1]?.trim() || '',
+      );
+      const expectedFans = ['4.5px', '2.2px', '0px', '-2.2px', '-4.5px'];
+      if (actualFans.join(',') !== expectedFans.join(',')) {
+        errors.push(
+          `dist/${rel} .vm-site-mark fan offsets [${actualFans.join(', ')}] do not match [${expectedFans.join(', ')}]`,
+        );
+      }
+
+      const markLower = markSvg.toLowerCase();
+      assertPainterOrderHexColors(markLower, painterOrderHex, `dist/${rel} .vm-site-mark`, errors);
+      for (const strokeHex of ['#60a5fa', '#818cf8']) {
+        if (!markLower.includes(strokeHex)) {
+          errors.push(`dist/${rel} .vm-site-mark missing highlight stroke ${strokeHex}`);
+        }
+      }
     }
 
     for (const styleMatch of html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)) {
@@ -447,23 +561,192 @@ function checkBrandMarkAndFavicon() {
     }
   }
 
-  // 3. Verify ambient breathing keyframes and prefers-reduced-motion fallback in built CSS
+  // 3. Verify Concept B pulse keyframes, hover fan-out, responsive 28x28 sizing, and scoped reduced-motion rules in built CSS
   const distCssFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.css'));
   const combinedCss = [
     ...distCssFiles.map((f) => fs.readFileSync(f, 'utf8')),
     ...inlineCssParts,
   ].join('\n');
 
-  if (!/@keyframes\s+vm-slab-breathe\b/i.test(combinedCss)) {
-    errors.push('Built CSS missing @keyframes vm-slab-breathe ambient animation');
+  const topRules = parseFlatCssRules(combinedCss);
+
+  const hasMarkOverflowVisible = topRules.some(
+    (r) => /\.vm-site-mark\b/i.test(r.selector) && /\boverflow\s*:\s*visible\b/i.test(r.body),
+  );
+  if (!hasMarkOverflowVisible) {
+    errors.push('Built CSS missing overflow: visible on .vm-site-mark');
   }
 
-  const reducedMotionBlocks = extractReducedMotionCssBlocks(combinedCss);
-  const hasReducedAnimationNone = reducedMotionBlocks.some(
-    (block) => /\.vm-slab-breathe\b[\s\S]*?animation\s*:\s*none\b/i.test(block),
+  const requiredProperties = [
+    {
+      name: '--vm-breathe-y',
+      syntaxRe: /\bsyntax\s*:\s*["']<length>["']/i,
+      initialRe: /\binitial-value\s*:\s*0(?:px)?\b/i,
+    },
+    {
+      name: '--vm-breathe-opacity',
+      syntaxRe: /\bsyntax\s*:\s*["']<number>["']/i,
+      initialRe: /\binitial-value\s*:\s*0?\.54\b/i,
+    },
+    {
+      name: '--vm-pulse-mix',
+      syntaxRe: /\bsyntax\s*:\s*["']<number>["']/i,
+      initialRe: /\binitial-value\s*:\s*1(?:\.0+)?\b/i,
+    },
+  ];
+
+  for (const prop of requiredProperties) {
+    const propBlocks = extractBalancedBlocks(combinedCss, new RegExp(`@property\\s+${prop.name}\\s*\\{`, 'gi'));
+    const valid = propBlocks.some(
+      (b) => prop.syntaxRe.test(b) && /\binherits\s*:\s*false\b/i.test(b) && prop.initialRe.test(b),
+    );
+    if (!valid) {
+      errors.push(`Built CSS missing valid @property ${prop.name} declaration`);
+    }
+  }
+
+  const hasPulseBaseRule = topRules.some(
+    (r) =>
+      /\.vm-slab-breathe\b/i.test(r.selector) &&
+      !/hover|focus-visible/i.test(r.selector) &&
+      /\banimation(?:-name|-duration)?\s*:[^;]*(?:4\.5s[^;]*vm-slab-breathe|vm-slab-breathe[^;]*4\.5s)/i.test(r.body) &&
+      /--vm-pulse-mix\s*:\s*1\b/i.test(r.body) &&
+      /\btransform\s*:\s*translateY\(\s*calc\(\s*var\(\s*--vm-breathe-y\s*\)\s*\*\s*var\(\s*--vm-pulse-mix\s*\)\s*\)\s*\)/i.test(
+        r.body,
+      ) &&
+      /\bopacity\s*:\s*calc\([^;]*--vm-breathe-opacity[^;]*--vm-pulse-mix/i.test(r.body) &&
+      /\btransition\s*:[^;]*--vm-pulse-mix\s+(?:300ms|0?\.3s)\s+cubic-bezier\(\s*0?\.22\s*,\s*1\s*,\s*0?\.36\s*,\s*1\s*\)/i.test(
+        r.body,
+      ),
   );
-  if (!hasReducedAnimationNone) {
-    errors.push('Built CSS missing @media (prefers-reduced-motion: reduce) animation: none fallback for .vm-slab-breathe');
+  if (!hasPulseBaseRule) {
+    errors.push(
+      'Built CSS missing .vm-slab-breathe base pulse + --vm-pulse-mix calc/transition rules (4.5s + 300ms cubic-bezier(0.22, 1, 0.36, 1))',
+    );
+  }
+
+  const keyframeBlocks = extractBalancedBlocks(combinedCss, /@keyframes\s+vm-slab-breathe\s*\{/gi);
+  if (keyframeBlocks.length === 0) {
+    errors.push('Built CSS missing @keyframes vm-slab-breathe asymmetric pulse animation');
+  } else {
+    const kfRules = keyframeBlocks.flatMap(parseFlatCssRules);
+    const hasStartRest = kfRules.some(
+      (r) =>
+        /(?:^|,)\s*(?:0%|from)\s*(?:,|$)/i.test(r.selector) &&
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.54\b/i.test(r.body),
+    );
+    const hasEndRest = kfRules.some(
+      (r) =>
+        /(?:^|,)\s*(?:100%|to)\s*(?:,|$)/i.test(r.selector) &&
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.54\b/i.test(r.body),
+    );
+    const hasPeak26 = kfRules.some(
+      (r) =>
+        /(?:^|,)\s*26%\s*(?:,|$)/i.test(r.selector) &&
+        /--vm-breathe-y\s*:\s*-2\.4px\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*1(?:\.0+)?\b/i.test(r.body),
+    );
+    const hasReturn52 = kfRules.some(
+      (r) =>
+        /(?:^|,)\s*52%\s*(?:,|$)/i.test(r.selector) &&
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.62\b/i.test(r.body),
+    );
+    if (!hasStartRest || !hasEndRest || !hasPeak26 || !hasReturn52) {
+      errors.push(
+        'Built @keyframes vm-slab-breathe missing asymmetric custom-property pulse stops (0%/100% 0px/0.54, 26% -2.4px/1, 52% 0px/0.62)',
+      );
+    }
+  }
+
+  const hasFanTransition = topRules.some(
+    (r) =>
+      /\.vm-slab-fan\b/i.test(r.selector) &&
+      !/hover|focus-visible/i.test(r.selector) &&
+      /\btransition\s*:[^;]*(?:300ms|0?\.3s)[^;]*cubic-bezier\(\s*0?\.22\s*,\s*1\s*,\s*0?\.36\s*,\s*1\s*\)/i.test(
+        r.body,
+      ),
+  );
+  if (!hasFanTransition) {
+    errors.push('Built CSS missing 300ms cubic-bezier(0.22, 1, 0.36, 1) fan transition on .vm-slab-fan');
+  }
+
+  const hasHoverFanRule = topRules.some(
+    (r) =>
+      /:hover[^,]*\.vm-slab-fan\b/i.test(r.selector) &&
+      /:focus-visible[^,]*\.vm-slab-fan\b/i.test(r.selector) &&
+      /translateY\(\s*var\(\s*--slab-fan-y/i.test(r.body),
+  );
+  if (!hasHoverFanRule) {
+    errors.push('Built CSS missing :hover/:focus-visible --slab-fan-y fan transform rule');
+  }
+
+  const hasHoverSettleRule = topRules.some(
+    (r) =>
+      /:hover[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
+      /:focus-visible[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
+      /\banimation-play-state\s*:\s*paused\b/i.test(r.body) &&
+      /--vm-pulse-mix\s*:\s*0\b/i.test(r.body),
+  );
+  if (!hasHoverSettleRule) {
+    errors.push(
+      'Built CSS missing :hover/:focus-visible animation-play-state: paused + --vm-pulse-mix: 0 settle rule on .vm-slab-breathe',
+    );
+  }
+
+  const hasSnapAnimationNoneOnHover = topRules.some(
+    (r) =>
+      /(?:hover|focus-visible)[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
+      /\banimation(?:-name)?\s*:\s*none\b/i.test(r.body),
+  );
+  if (hasSnapAnimationNoneOnHover) {
+    errors.push('Built CSS must not snap .vm-slab-breathe with animation: none on :hover/:focus-visible outside reduced motion');
+  }
+
+  const reducedMotionBlocks = extractBalancedBlocks(
+    combinedCss,
+    /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{/gi,
+  );
+  const reducedRules = reducedMotionBlocks.flatMap(parseFlatCssRules);
+  const hasScopedReducedBreathe = reducedRules.some(
+    (r) =>
+      /\.vm-slab-breathe\b/i.test(r.selector) &&
+      /:hover/i.test(r.selector) &&
+      /:focus-visible/i.test(r.selector) &&
+      /\banimation\s*:\s*none\b/i.test(r.body) &&
+      /\btransition\s*:\s*none\b/i.test(r.body) &&
+      /\btransform\s*:\s*none\b/i.test(r.body) &&
+      /\bopacity\s*:\s*0?\.92\b/i.test(r.body),
+  );
+  const hasScopedReducedFan = reducedRules.some(
+    (r) =>
+      /\.vm-slab-fan\b/i.test(r.selector) &&
+      /:hover/i.test(r.selector) &&
+      /:focus-visible/i.test(r.selector) &&
+      /\btransition\s*:\s*none\b/i.test(r.body) &&
+      /\btransform\s*:\s*none\b/i.test(r.body),
+  );
+  if (!hasScopedReducedBreathe || !hasScopedReducedFan) {
+    errors.push(
+      'Built CSS missing strictly scoped @media (prefers-reduced-motion: reduce) rules (animation: none, transition: none, transform: none, opacity: 0.92 even on hover/focus-visible)',
+    );
+  }
+
+  const mobileBlocks = extractBalancedBlocks(
+    combinedCss,
+    /@media\s*\(\s*(?:max-width\s*:\s*28rem|width\s*<=\s*28rem)\s*\)\s*\{/gi,
+  );
+  const mobileRules = mobileBlocks.flatMap(parseFlatCssRules);
+  const hasMobile28Size = mobileRules.some(
+    (r) =>
+      /\.vm-site-mark\b/i.test(r.selector) &&
+      /\bwidth\s*:\s*28px\b/i.test(r.body) &&
+      /\bheight\s*:\s*28px\b/i.test(r.body),
+  );
+  if (!hasMobile28Size) {
+    errors.push('Built CSS missing 28x28 mobile sizing for .vm-site-mark under @media (max-width: 28rem)');
   }
 
   if (errors.length > 0) {
