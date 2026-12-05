@@ -6,7 +6,6 @@ set -uo pipefail
 PROJ_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib.sh
 source "$PROJ_DIR/lib.sh"
-proj_init
 
 # ------------------------------------------------------------------- cli ---
 # Non-interactive command surface for agents and automation. Runs before the
@@ -37,6 +36,13 @@ Skills:
   proj skill source-remove <name> --yes
   proj skill upgrade
   proj skill doctor [--json]
+
+Manifests:
+  proj manifest export <dir> [--include-web] [--json]
+  proj manifest apply <dir> [--dry-run] [--include-web] [--force] [--json]
+
+Bot sync:
+  proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--dry-run] [--json]
 
 Orca server:
   proj server status [--json]
@@ -69,9 +75,119 @@ require_yes() { # destructive non-interactive ops must pass --yes
 	return 1
 }
 
+cli_manifest() {
+	local verb="${1:-}" dir="" include_web=0 dry_run=0 force=0 json=0
+	shift || true
+	case "$verb" in
+		export)
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--include-web) include_web=1; shift ;;
+					--json) json=1; shift ;;
+					-h|--help) cli_usage; return 0 ;;
+					--) shift; break ;;
+					-*) echo "unknown flag: $1" >&2; return 2 ;;
+					*)
+						if [ -z "$dir" ]; then dir="$1"; shift
+						else echo "unexpected argument: $1" >&2; return 2; fi ;;
+				esac
+			done
+			while [ $# -gt 0 ]; do
+				if [ -z "$dir" ]; then dir="$1"; shift
+				else echo "unexpected argument: $1" >&2; return 2; fi
+			done
+			[ -n "$dir" ] || { echo "usage: proj manifest export <dir> [--include-web] [--json]" >&2; return 2; }
+			proj_init >/dev/null
+			manifest_export "$dir" "$include_web" "$json" ;;
+		apply)
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--dry-run) dry_run=1; shift ;;
+					--include-web) include_web=1; shift ;;
+					--force) force=1; shift ;;
+					--json) json=1; shift ;;
+					-h|--help) cli_usage; return 0 ;;
+					--) shift; break ;;
+					-*) echo "unknown flag: $1" >&2; return 2 ;;
+					*)
+						if [ -z "$dir" ]; then dir="$1"; shift
+						else echo "unexpected argument: $1" >&2; return 2; fi ;;
+				esac
+			done
+			while [ $# -gt 0 ]; do
+				if [ -z "$dir" ]; then dir="$1"; shift
+				else echo "unexpected argument: $1" >&2; return 2; fi
+			done
+			[ -n "$dir" ] || { echo "usage: proj manifest apply <dir> [--dry-run] [--include-web] [--force] [--json]" >&2; return 2; }
+			manifest_apply "$dir" "$dry_run" "$include_web" "$force" "$json" ;;
+		*)
+			echo "usage: proj manifest <export|apply> <dir> ..." >&2
+			return 2 ;;
+	esac
+}
+
+cli_bot_sync() {
+	local subcmd_mode="" flag_mode="" dir="" bots_csv="" exclude_csv="" dry_run=0 json=0
+	if [ "${1:-}" = "apply" ] || [ "${1:-}" = "export" ]; then
+		subcmd_mode="$1"
+		shift
+	fi
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--bots)
+				[ $# -ge 2 ] || { echo "--bots needs a value" >&2; return 2; }
+				[ -n "$2" ] || { echo "--bots requires a non-empty bot list" >&2; return 2; }
+				bots_csv="$2"; shift 2 ;;
+			--exclude)
+				[ $# -ge 2 ] || { echo "--exclude needs a value" >&2; return 2; }
+				exclude_csv="$2"; shift 2 ;;
+			--mode)
+				[ $# -ge 2 ] || { echo "--mode needs a value" >&2; return 2; }
+				if [ "$2" != "apply" ] && [ "$2" != "export" ]; then
+					echo "invalid --mode '$2' (expected apply or export)" >&2
+					return 2
+				fi
+				flag_mode="$2"; shift 2 ;;
+			--dry-run) dry_run=1; shift ;;
+			--json) json=1; shift ;;
+			-h|--help) cli_usage; return 0 ;;
+			--) shift; break ;;
+			-*) echo "unknown flag: $1" >&2; return 2 ;;
+			*)
+				if [ -z "$dir" ]; then dir="$1"; shift
+				else echo "unexpected argument: $1" >&2; return 2; fi ;;
+		esac
+	done
+	while [ $# -gt 0 ]; do
+		if [ -z "$dir" ]; then dir="$1"; shift
+		else echo "unexpected argument: $1" >&2; return 2; fi
+	done
+	if [ -n "$subcmd_mode" ] && [ -n "$flag_mode" ] && [ "$subcmd_mode" != "$flag_mode" ]; then
+		echo "conflicting bot-sync mode: $subcmd_mode vs --mode $flag_mode" >&2
+		return 2
+	fi
+	[ -n "$dir" ] || { echo "usage: proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--dry-run] [--json]" >&2; return 2; }
+	local mode="${subcmd_mode:-${flag_mode:-apply}}"
+	bot_sync "$mode" "$dir" "$bots_csv" "$exclude_csv" "$dry_run" "$json"
+}
+
 cli_main() {
+	case "${1:-}" in
+		-h|--help|help)
+			cli_usage
+			return 0 ;;
+		bot-sync)
+			shift
+			cli_bot_sync "$@"
+			return $? ;;
+		manifest)
+			shift
+			cli_manifest "$@"
+			return $? ;;
+	esac
 	local area="${1:-}" verb="${2:-}"
 	[ $# -ge 2 ] && shift 2 || { cli_usage; return 2; }
+	proj_init >/dev/null
 	case "$area $verb" in
 		"project list")
 			if [ "${1:-}" = "--json" ]; then proj_list | tsv_to_json name category branch changes sync last remote
@@ -197,6 +313,8 @@ if [ $# -gt 0 ]; then
 	cli_main "$@"
 	exit $?
 fi
+
+proj_init
 
 if ! command -v gum >/dev/null 2>&1; then
 	echo "proj requires gum (https://github.com/charmbracelet/gum)." >&2
@@ -493,6 +611,7 @@ screen_skills() {
 					echo "$findings" | tsv_to_table "KIND,SKILL,DETAIL"
 					gum style --faint "untracked: present in ~/.agents/skills but not installed via proj"
 					gum style --faint "missing-files: manifest entry whose files were deleted; Remove it to clean up"
+					gum style --faint "category-skill-warning: untracked .agents/skills/* directly in a category folder"
 				fi
 				;;
 			Back | "") return ;;
