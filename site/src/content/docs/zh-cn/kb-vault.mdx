@@ -1,0 +1,56 @@
+---
+title: kb 知识库与双传输 MCP 参考
+description: 基于 Git 与 SQLite FTS5 的 Markdown 知识库、stdio 与 :6770 Streamable HTTP /mcp 双传输服务、Web 阅读器与 researcher 闭环工作流。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import KbSpecTable from '../../../components/specs/KbSpecTable.astro';
+import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
+
+`kb`（`tools/kb/kb` → `tools/kb/bin/kb.mjs`）将 `/workspaces/projects/personal/knowledge`（`$KB_ROOT`）管理为环境级共享知识库，底层使用 Node.js 原生 `node:sqlite` FTS5 进行全文索引，并同时向各类编码 Agent 提供本地 `stdio` MCP 与 `:6770` 端口上的 Streamable HTTP `/mcp` 及只读 Web 知识阅读器。运行命令时请将大写占位符（`NOTE_SLUG`、`DOMAIN`、`SEARCH_QUERY`、`REMOTE_URL`）替换为实际值。
+
+## 知识库目录布局与索引引擎
+
+<KbSpecTable locale="zh-cn" kind="layout" />
+
+当空卷首次初始化且 `.devcontainer/.env` 中配置了 `KB_REMOTE` 时，`kb setup` 会优先克隆远端仓库（对已登录 `gh` 的 GitHub 地址调用 `gh repo clone`，其余走 `git clone`），再执行 `initVault` 与 `reindexVault`。
+
+## `kb` CLI 完整命令集
+
+<CliReferenceTable locale="zh-cn" group="kb" />
+
+- `kb save-draft` 支持重复传入多个 `--tag`、`--source`、`--related` 与 `--question` 参数，并支持 `--confidence high|medium|low`、`--review-after YYYY-MM-DD` 与 `--target-slug`。
+- `kb promote` 会校验 Frontmatter 与一手来源引用，生成或更新 `notes/DOMAIN/NOTE_SLUG.md`（使用 `--into` 或 `target_slug` 更新现有笔记时自动合并 `## Changelog`），删除 `drafts/NOTE_SLUG.md`，刷新索引，并**严格按路径**仅提交 `[relPath, "INDEX.md"]` 两个文件。
+
+## 双传输 MCP 服务与 Web 阅读器（`:6770`）
+
+执行 `kb setup` 会自动将 `kb` 注册至容器内所有主流 Agent 客户端，并通过 `proj web` 在 `6770` 端口托管 `kb-mcp` 服务：
+
+- **Antigravity**：写入 `~/.gemini/config/mcp_config.json`（`mcpServers.kb` → `kb mcp`）
+- **Codex CLI**：执行 `codex mcp add kb -- /usr/local/bin/kb mcp`
+- **Pi**：执行 `pi mcp add kb --exposure deferred -- /usr/local/bin/kb mcp`
+
+### HTTP 端点（`kb serve`）
+
+<KbSpecTable locale="zh-cn" kind="endpoints" />
+
+<Aside type="caution" title="HTTP 草稿隔离与写入保护">
+未设置 `KB_MCP_TOKEN` 或请求头校验失败时，`POST /mcp` 不会暴露任何写入工具，调用写入工具将返回 JSON-RPC 错误 `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。
+</Aside>
+
+### MCP 工具与资源列表
+
+- **只读工具**（`stdio` 与 HTTP 默认开放）：`kb_search`、`kb_get`、`kb_list_topics`、`kb_status`。
+- **写入工具**（`stdio` 始终可用；HTTP 必须匹配 `Bearer KB_MCP_TOKEN`）：`kb_save_draft`、`kb_promote`、`kb_delete_draft`。
+- **MCP 资源 URI**：`kb://index`（目录文件 `INDEX.md`）与 `kb://note/DOMAIN/NOTE_SLUG`。
+
+## `researcher` 技能与过期时效控制
+
+`kb setup` 会将 `tools/kb/skills/researcher` 安装为 user 级技能（`~/.agents/skills/researcher`），强制执行四阶段调研门控：
+
+1. **先查后搜**：对外调研前必须先通过 `kb_search` / `kb_list_topics` 检索既有知识。
+2. **一手信源起草**：将验证结论写入 `drafts/NOTE_SLUG.md`，标注权威来源与可选 `review_after`（`YYYY-MM-DD`）。
+3. **多轮简报迭代**：向用户汇报简洁的轮次结论与缺口，按反馈就地更新草稿。
+4. **显式确认后入库**：仅在用户明确批准后调用 `kb_promote` 写入规范仓库；一旦超过 `review_after` 日期，CLI、MCP 与 Web 阅读器均会自动标注 `[STALE]` 提醒重验。
+
+下一步：查阅 [Tailscale 用户态网格与远程访问](../remote-access/)，实现零端口暴露的跨设备预览。

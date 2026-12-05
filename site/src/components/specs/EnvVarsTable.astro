@@ -1,0 +1,47 @@
+---
+import { ENV_VARS, PLACEHOLDERS } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+}
+
+const { locale } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '变量名' : 'Variable'}</th>
+        <th>{isZh ? '默认值' : 'Default'}</th>
+        <th>{isZh ? '定义来源' : 'Source'}</th>
+        <th>{isZh ? '作用说明' : 'Purpose'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {ENV_VARS.map((item) => (
+        <tr>
+          <td><code>{item.name}</code></td>
+          <td><code>{item.defaultValue}</code></td>
+          <td><code>{item.sourceFile}</code></td>
+          <td>{isZh ? item.description['zh-cn'] : item.description.en}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+  <p class="vm-spec-footnote">
+    {isZh
+      ? `占位符替换提示：文档与命令中的大写占位符（如 ${PLACEHOLDERS.githubUser}、${PLACEHOLDERS.githubToken}、${PLACEHOLDERS.hostAddress}、${PLACEHOLDERS.tailnetHost}）请按需替换为你的实际值，且切勿提交真实的 .devcontainer/.env 文件。`
+      : `Placeholder guide: substitute uppercase tokens (${PLACEHOLDERS.githubUser}, ${PLACEHOLDERS.githubToken}, ${PLACEHOLDERS.hostAddress}, ${PLACEHOLDERS.tailnetHost}) with your own values before running commands.`}
+  </p>
+</div>
+
+<style>
+  .vm-spec-footnote {
+    margin: 0.65rem 0 0;
+    font-size: 0.85rem;
+    color: #838998;
+  }
+</style>

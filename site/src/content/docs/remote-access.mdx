@@ -1,0 +1,49 @@
+---
+title: Tailscale Userspace Mesh & Mobile Access
+description: Reach devcontainer web services from remote devices over Tailscale userspace-networking with zero open host ports and live :16768 healthchecks.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
+
+Web services started inside the devcontainer are reachable from any device on your tailnet (including an iPhone on cellular) via an in-container Tailscale mesh node. **No ports are opened on the Docker host**, nothing is exposed to the public internet, and no paid relay infrastructure is required.
+
+## Scope & Architecture
+
+- **Additional web services only**: Tailscale exposes container `localhost` web listeners (`:6770`, `:16768`, or your app's dev server) to your tailnet. Orca pairing and control traffic remains unchanged via `forwardPorts: [6768]` or the Orca Cloud relay.
+- **Userspace networking**: The container has `/dev/net/tun` without `CAP_NET_ADMIN`, so `.devcontainer/start-tailscaled.sh` launches `tailscaled --tun=userspace-networking --statedir="$HOME/.local/share/tailscale"` (and creates `/run/tailscale` owned by the `node` user).
+- **Outbound-only NAT traversal**: Because `tailscaled` dials outbound only, CGNAT on the host network does not block connectivity. Traffic is WireGuard-encrypted end to end, with Tailscale DERP relays automatically carrying encrypted packets when carrier NAT prevents direct P2P.
+- **Hostname**: `start-tailscaled.sh` runs `tailscale up --hostname=orca-devcontainer --timeout=10s`, so any localhost service on `PORT` resolves over MagicDNS at `http://orca-devcontainer.YOUR_TAILNET.ts.net:PORT` (or the node's `100.x.y.z` IP if MagicDNS is disabled — substitute `YOUR_TAILNET` with your tailnet suffix).
+
+## One-Time Tailnet Enrollment
+
+1. Sign up for a free Tailscale account, install the Tailscale client on your phone or laptop, and keep **MagicDNS** enabled.
+2. On first container start, `postStartCommand` executes `bash .devcontainer/start-tailscaled.sh` (you can also run it manually if needed). Open the printed `https://login.tailscale.com/a/...` authentication URL in a browser and approve the `orca-devcontainer` machine.
+3. Done. Node state persists inside `orca-node-home` at `~/.local/share/tailscale`, so you will not be prompted again across container rebuilds.
+
+<Aside type="note" title="Built-in :16768 health check">
+`postStartCommand` starts `.devcontainer/tailscale-healthcheck.py` on port `16768` (`6768 + 10000`) automatically. Open `http://orca-devcontainer.YOUR_TAILNET.ts.net:16768` from your phone to verify live `tailscale ip -4` and `tailscale status` output without running any separate app server.
+</Aside>
+
+## Mobile Preview & QR Code Workflow
+
+<Aside type="caution" title="Always specify a public --directory & verify Tailnet ACLs">
+`proj web start` saves only the command string in `~/.config/proj/web.tsv` without preserving your shell working directory (`tools/proj/lib.sh`), and `proj web autostart` replays registered commands on every container boot from `/workspaces/orca`. Running `python3 -m http.server` without `--directory` can therefore expose `.devcontainer/.env` and workspace secrets across your tailnet. Always pass an explicit absolute `--directory` targeting ONLY generated public static output (such as `/workspaces/orca/site/dist`), and note that even with zero Docker host ports exposed, any peer on your tailnet whose Tailscale ACLs allow access to `orca-devcontainer` and that port can reach the preview.
+</Aside>
+
+Before serving `/workspaces/orca/site/dist` at `/` via `python3 -m http.server`, run `cd /workspaces/orca/site && npm ci && BASE_PATH=/ npm run check` so generated assets and navigation links target `/`. The default `npm run check` builds with `BASE_PATH=/orca-devcontainer` for GitHub Pages subpath hosting, which causes `/orca-devcontainer/...` stylesheets and links to return HTTP 404 when served at `/`.
+
+<CliReferenceTable locale="en" group="remotePreview" />
+
+You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader.
+
+## Operational Constraints
+
+- **Host sleep behavior**: The container's Tailnet node stays online only while the host machine is awake. When running Orca on macOS, Orca Desktop's keep-awake assertion (`caffeinate`) keeps the devcontainer alive while Orca runs; sleeping the host takes both this node and Orca access offline together.
+- **iOS single-VPN limit**: iOS permits only one active system VPN profile at a time — active third-party VPN apps conflict with Tailscale on mobile.
+
+## Troubleshooting
+
+<CliReferenceTable locale="en" group="tailscale" />
+
+You can also check the `:16768` healthcheck process directly with `pgrep -f 'tailscale-healthcheck\.py'` and inspect `~/.tailscale-healthcheck.log`.

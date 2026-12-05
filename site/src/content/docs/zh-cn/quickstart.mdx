@@ -1,0 +1,87 @@
+---
+title: 快速开始与 .env 配置
+description: 基于 .env.example 配置 .devcontainer/.env，厘清 devcontainer.json remoteEnv 对 ORCA_PAIRING_ADDRESS 的覆盖优先级，启动持久化容器并完成 Orca 配对。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import EnvVarsTable from '../../../components/specs/EnvVarsTable.astro';
+
+`orca-devcontainer` 基于 `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie`（`Debian Trixie`、`glibc 2.41`）构建可复现的持久化开发环境。完成首次配置后，家目录、Agent 鉴权凭据、Orca 配对状态以及所有克隆仓库均保存在四个 Docker 命名卷中，容器删除或重建也不会丢失工作现场。
+
+## 环境前置条件
+
+- 支持 Dev Containers 的 **Docker** 运行时（`.devcontainer/devcontainer.json` 通过 `build.dockerfile` 构建，并启用 `docker-in-docker:4`（`moby: false`）、`go:1` 与 `python:1`）。
+- **Orca 桌面端或移动端**（可选，用于连接容器内 `:6768` 端口上的 `orca-ide serve`）。
+- **GitHub CLI 令牌**（`GH_TOKEN`），供 `gh`、`proj project clone` 及私有 `KB_REMOTE` 仓库克隆鉴权。
+- **Tailscale 账号**（可选，免费版即可），用于跨网络零端口暴露地在手机端预览容器 Web 服务。
+
+## 克隆仓库并创建 `.devcontainer/.env`
+
+<Aside type="caution" title="首次启动前必须完成">
+`.devcontainer/devcontainer.json` 通过 `--env-file` 加载 `${localWorkspaceFolder}/.devcontainer/.env`。如果缺少 `.devcontainer/.env` 文件，Docker 将拒绝启动容器；同时该文件已被根目录 `.gitignore` 忽略，避免密钥误提交。执行下方命令前，请先将大写占位符（`YOUR_GITHUB_USER`、`YOUR_GITHUB_TOKEN`、`YOUR_HOST_ADDRESS`）替换为你的实际值。
+</Aside>
+
+```bash
+git clone https://github.com/YOUR_GITHUB_USER/orca-devcontainer.git
+cd orca-devcontainer
+cp .devcontainer/.env.example .devcontainer/.env
+```
+
+编辑 `.devcontainer/.env`，填入本地所需凭据：
+
+```dotenv
+# GitHub CLI token (https://github.com/settings/tokens)
+GH_TOKEN=YOUR_GITHUB_TOKEN
+
+# 可选：空卷首次执行 `kb setup` 时先克隆该 Git 远端至 $KB_ROOT
+# KB_REMOTE=YOUR_GITHUB_USER/knowledge
+```
+
+### `ORCA_PAIRING_ADDRESS` 与 `remoteEnv` 优先级说明
+
+`.devcontainer/devcontainer.json` 通过 `"remoteEnv": { "ORCA_PAIRING_ADDRESS": "127.0.0.1" }` 为 Dev Containers 生命周期钩子注入了默认地址。由于 `remoteEnv` 在容器生命周期中会覆盖 `--env-file`（`.devcontainer/.env`），因此 `.devcontainer/start-orca-server.sh` 启动时默认读取 `127.0.0.1`：
+
+- **按需签发跨设备配对链接（推荐）**：保留 `127.0.0.1` 供本机客户端连接，需要从手机或局域网/Tailnet 设备配对时，直接传入宿主机地址而不重启 `orcad`：
+
+```bash
+proj server status --json
+proj server pair-url YOUR_HOST_ADDRESS
+# 向运行中的服务端请求对应 YOUR_HOST_ADDRESS 的可撤销 YOUR_PAIRING_LINK（无需重启）
+```
+
+- **永久修改启动默认地址（需重建或重新打开容器）**：修改 `.devcontainer/devcontainer.json` 中 `remoteEnv.ORCA_PAIRING_ADDRESS`（或将该键从 `remoteEnv` 移除并在 `.devcontainer/.env` 中设置 `ORCA_PAIRING_ADDRESS`），随后**重建或重新打开 Dev Container**，让 Dev Containers 运行时重新注入 `remoteEnv` 与 Docker `--env-file`。
+- **临时进程重启（仅读取当前 Shell 环境）**：`proj server restart --yes`（见 `tools/proj/proj`）直接在当前调用终端的环境变量中执行 `.devcontainer/start-orca-server.sh`，既不会重新加载 `.devcontainer/devcontainer.json`，也不会重新读取 `.devcontainer/.env`，因此在已有终端直接执行仍会沿用旧的 `127.0.0.1`。仅当你已在当前 Shell 显式覆盖有效值时才需手动重启服务端（注意在持久化配置并重建容器前，该方式仅对本次运行临时生效）：
+
+```bash
+ORCA_PAIRING_ADDRESS=YOUR_HOST_ADDRESS proj server restart --yes
+```
+
+### 环境变量一览
+
+<EnvVarsTable locale="zh-cn" />
+
+## 首次启动与 Orca 配对
+
+使用 Dev Container 工具打开仓库。首次创建容器时，`postCreateCommand` 会修正命名卷权限（`sudo chown -R node:node /home/node` 与 `/workspaces`）并完成 `proj` 与 `kb` 初始化；每次容器启动时，`postStartCommand` 会幂等拉起所有后台服务。
+
+查看 `:6768` 上运行的 Orca Server 状态或获取默认本地配对链接：
+
+```bash
+proj server status --json
+proj server pair-url
+```
+
+<Aside type="note" title="配对链接等同于访问凭据">
+每次生成的 `YOUR_PAIRING_LINK` 均包含配对鉴权凭据，请妥善保管。服务端节点身份、配对密钥与客户端记录持久化保存在 `orca-server-data`（`/home/node/.config/orca`）卷中，重建容器后已配对设备依然有效。
+</Aside>
+
+## 容器重建安全性
+
+重新构建 devcontainer 镜像或切换容器时，系统具备以下保障：
+
+1. **零配对丢失**：`orca-server-data`（`/home/node/.config/orca`）在容器替换期间保持完整。
+2. **单实例锁自动重试**：重建切换的数秒内，旧容器的 `orcad` 可能仍短暂持有 `~/.config/orca` 实例锁。`.devcontainer/start-orca-server.sh` 会自动检查进程存活并最多重试 `10` 次（每次间隔 `5s`），等待旧进程退出后无缝接管。
+3. **Tailscale 节点免重登**：`tailscaled` 将节点状态存入 `orca-node-home` 下的 `~/.local/share/tailscale`，重建后无需重新在网页端审批设备。
+4. **Pi 卷增量更新特性**：`orca-pi-home`（`/home/node/.pi`）仅在首次创建空卷时从 Dockerfile 镜像填充内容；已有卷在重建后会保留自身版本，升级 Pi 时可在容器内重新执行安装脚本。
+
+继续阅读 [系统架构与 4 个命名卷](../architecture/)，了解完整分层挂载顺序与 `postStartCommand` 启动链路。

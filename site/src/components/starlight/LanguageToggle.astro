@@ -1,0 +1,80 @@
+---
+import { getAlternateLocalePath, getLocaleFromPathname } from '../../utils/paths';
+
+const pathname = Astro.url.pathname;
+const activeLocale = getLocaleFromPathname(pathname);
+const enHref = getAlternateLocalePath(pathname, 'en');
+const zhHref = getAlternateLocalePath(pathname, 'zh-cn');
+---
+
+<nav
+	class="vm-lang-switcher"
+	data-vm-lang-switcher
+	aria-label={activeLocale === 'zh-cn' ? '语言切换' : 'Language switcher'}
+>
+	<a
+		href={enHref}
+		data-lang-target="en"
+		hreflang="en"
+		aria-current={activeLocale === 'en' ? 'true' : undefined}
+		class:list={['vm-lang-link', { 'is-active': activeLocale === 'en' }]}
+	>
+		EN
+	</a>
+	<span class="vm-lang-sep" aria-hidden="true">/</span>
+	<a
+		href={zhHref}
+		data-lang-target="zh-cn"
+		hreflang="zh-CN"
+		aria-current={activeLocale === 'zh-cn' ? 'true' : undefined}
+		class:list={['vm-lang-link', { 'is-active': activeLocale === 'zh-cn' }]}
+	>
+		中文
+	</a>
+</nav>
+
+<style>
+	.vm-lang-switcher {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		font-family: var(--sl-font-mono);
+		font-size: 0.78rem;
+		letter-spacing: 0.06em;
+		white-space: nowrap;
+		flex-shrink: 0;
+	}
+
+	.vm-lang-link {
+		position: relative;
+		color: #717684;
+		text-decoration: none;
+		padding: 0.2rem 0.15rem;
+		transition: color 150ms ease;
+	}
+
+	.vm-lang-link:hover,
+	.vm-lang-link:focus-visible {
+		color: #ffffff;
+	}
+
+	.vm-lang-link.is-active {
+		color: #ffffff;
+		font-weight: 600;
+	}
+
+	.vm-lang-link.is-active::after {
+		content: '';
+		position: absolute;
+		left: 0.15rem;
+		right: 0.15rem;
+		bottom: -1px;
+		height: 1px;
+		background: #38bdf8;
+	}
+
+	.vm-lang-sep {
+		color: rgba(255, 255, 255, 0.22);
+		user-select: none;
+	}
+</style>

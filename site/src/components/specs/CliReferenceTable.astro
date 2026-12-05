@@ -1,0 +1,32 @@
+---
+import { CLI_CONTRACTS, REPO_SLUG } from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+  group: keyof typeof CLI_CONTRACTS;
+}
+
+const { locale, group } = Astro.props;
+const isZh = locale === 'zh-cn';
+const commands = CLI_CONTRACTS[group];
+---
+
+<div class="vm-spec-wrap" data-repo-slug={REPO_SLUG}>
+  <table class="vm-spec-table">
+    <thead>
+      <tr>
+        <th>{isZh ? '命令语法' : 'Command'}</th>
+        <th>{isZh ? '行为说明' : 'Behavior'}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {commands.map((item) => (
+        <tr>
+          <td><code>{item.command}</code></td>
+          <td>{isZh ? item.description['zh-cn'] : item.description.en}</td>
+        </tr>
+      ))}
+    </tbody>
+  </table>
+</div>

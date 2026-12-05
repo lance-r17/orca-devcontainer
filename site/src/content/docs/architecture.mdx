@@ -1,0 +1,49 @@
+---
+title: Architecture & 4 Persistent Named Volumes
+description: Parent-before-child Docker named volume topology, preinstalled runtime binaries, lifecycle hooks, and exposed container ports.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import VolumeTopologyDiagram from '../../components/VolumeTopologyDiagram.astro';
+import ToolchainTable from '../../components/specs/ToolchainTable.astro';
+import VolumesTable from '../../components/specs/VolumesTable.astro';
+import LifecycleTable from '../../components/specs/LifecycleTable.astro';
+import PortsTable from '../../components/specs/PortsTable.astro';
+
+The devcontainer separates ephemeral OS image layers from persistent user, agent, server, and workspace state using four Docker named volumes mounted in parent-before-child order.
+
+## Base Image & Preinstalled Toolchain
+
+`.devcontainer/Dockerfile` installs the runtime toolchain once at image build time:
+
+<ToolchainTable locale="en" />
+
+## 4 Persistent Named Volumes
+
+Docker mounts parent targets before child targets. Consequently, `orca-node-home` initializes `/home/node` first, and then `orca-pi-home` and `orca-server-data` mount cleanly on top without losing independent lifecycle isolation. Similarly, `/workspaces` hosts `orca-workspaces`, with your host repository bind-mounted on top at `/workspaces/orca`.
+
+<VolumeTopologyDiagram locale="en" />
+
+<VolumesTable locale="en" />
+
+<Aside type="tip" title="Why separate .pi and .config/orca?">
+Keeping `orca-pi-home` and `orca-server-data` as dedicated child volumes protects critical runtime identity files and Pi binaries even if you selectively reset or inspect `/home/node`.
+</Aside>
+
+## Lifecycle Hooks
+
+`.devcontainer/devcontainer.json` splits one-time ownership initialization (`postCreateCommand`) from idempotent background service startup (`postStartCommand`).
+
+### `postCreateCommand` (Runs on Container Creation)
+
+<LifecycleTable locale="en" phase="create" />
+
+### `postStartCommand` (Runs Idempotently on Every Start)
+
+<LifecycleTable locale="en" phase="start" />
+
+## Exposed Port Surface
+
+<PortsTable locale="en" />
+
+Next: Manage cloned repos, skills, and web daemons with [`proj` CLI](../proj-cli/).

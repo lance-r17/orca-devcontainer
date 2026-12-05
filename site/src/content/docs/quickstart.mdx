@@ -1,0 +1,87 @@
+---
+title: Quickstart & .env Setup
+description: Configure .devcontainer/.env from .env.example, understand remoteEnv precedence for ORCA_PAIRING_ADDRESS, boot the Debian Trixie container, and pair Orca clients on port 6768.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import EnvVarsTable from '../../components/specs/EnvVarsTable.astro';
+
+`orca-devcontainer` boots a reproducible **Debian Trixie** development environment built on `mcr.microsoft.com/devcontainers/javascript-node:5-26-trixie` (`glibc 2.41`). Once configured, your home directory, agent auth tokens, Orca pairing state, and cloned workspaces live in four persistent Docker named volumes across container rebuilds.
+
+## Prerequisites
+
+- **Docker** with Dev Containers support (`.devcontainer/devcontainer.json` uses `build.dockerfile` plus `docker-in-docker:4` with `moby: false`, `go:1`, and `python:1` features).
+- **Orca Desktop / Mobile** (optional if pairing remotely against `orca-ide serve` on `:6768`).
+- **GitHub CLI token** (`GH_TOKEN`) for cloning private repositories via `gh` and `proj project clone`.
+- **Tailscale account** (optional, free tier) if you want zero-host-port mobile preview access over your tailnet.
+
+## Clone & Create `.devcontainer/.env`
+
+<Aside type="caution" title="Mandatory before first container start">
+`.devcontainer/devcontainer.json` passes `--env-file` pointing to `${localWorkspaceFolder}/.devcontainer/.env`. Docker refuses to start the container if `.devcontainer/.env` is missing, and `.env` is gitignored so secrets are never committed. Substitute uppercase placeholders (`YOUR_GITHUB_USER`, `YOUR_GITHUB_TOKEN`, `YOUR_HOST_ADDRESS`) with your own values before running commands.
+</Aside>
+
+```bash
+git clone https://github.com/YOUR_GITHUB_USER/orca-devcontainer.git
+cd orca-devcontainer
+cp .devcontainer/.env.example .devcontainer/.env
+```
+
+Edit `.devcontainer/.env` with your local credentials:
+
+```dotenv
+# GitHub CLI token (https://github.com/settings/tokens)
+GH_TOKEN=YOUR_GITHUB_TOKEN
+
+# Optional Git remote (URL or GitHub OWNER/REPO) cloned into $KB_ROOT on a fresh volume by `kb setup`
+# KB_REMOTE=YOUR_GITHUB_USER/knowledge
+```
+
+### `ORCA_PAIRING_ADDRESS` & `remoteEnv` Precedence
+
+`.devcontainer/devcontainer.json` defines `"remoteEnv": { "ORCA_PAIRING_ADDRESS": "127.0.0.1" }` for Dev Containers lifecycle hooks. Because `remoteEnv` applies in the container lifecycle environment on top of `--env-file`, `.devcontainer/start-orca-server.sh` reads `127.0.0.1` by default even if you uncomment `ORCA_PAIRING_ADDRESS` inside `.devcontainer/.env`:
+
+- **One-off remote pairing link (recommended)**: keep `127.0.0.1` for local host clients and mint a link for a Tailnet or LAN host IP without restarting `orcad`:
+
+```bash
+proj server status --json
+proj server pair-url YOUR_HOST_ADDRESS
+# Outputs a fresh revocable YOUR_PAIRING_LINK for YOUR_HOST_ADDRESS without restarting orcad
+```
+
+- **Permanent startup override (rebuild/reopen required)**: edit `"ORCA_PAIRING_ADDRESS"` inside `.devcontainer/devcontainer.json`'s `remoteEnv` (or remove that key from `remoteEnv` and set `ORCA_PAIRING_ADDRESS` in `.devcontainer/.env`), then **rebuild or reopen the Dev Container** so Dev Containers reapplies `remoteEnv` and Docker's `--env-file`.
+- **Transient runtime restart (manual shell override only)**: `proj server restart --yes` (`tools/proj/proj`) executes `.devcontainer/start-orca-server.sh` inside the invoking shell's existing environment—it neither reloads `.devcontainer/devcontainer.json` nor reapplies `.devcontainer/.env`, so an existing terminal still passes the stale `127.0.0.1` value. Use a manual restart only if you pass the new effective value in that shell (this remains transient until persisted and rebuilt):
+
+```bash
+ORCA_PAIRING_ADDRESS=YOUR_HOST_ADDRESS proj server restart --yes
+```
+
+### Environment Variables Reference
+
+<EnvVarsTable locale="en" />
+
+## First Container Start & Orca Pairing
+
+Open the repository in your Dev Container runtime. On creation, `postCreateCommand` fixes volume ownership (`sudo chown -R node:node /home/node` and `/workspaces`) and initializes `proj` and `kb` tooling. Every container start runs `postStartCommand` to bring up all daemons idempotently.
+
+Verify the running Orca server (`:6768`) or generate a fresh local pairing URL:
+
+```bash
+proj server status --json
+proj server pair-url
+```
+
+<Aside type="note" title="Pairing links are credentials">
+Treat every generated `YOUR_PAIRING_LINK` like a password. Server identity, pairing keys, and paired client records persist inside `orca-server-data` (`/home/node/.config/orca`), so existing devices stay paired across container rebuilds.
+</Aside>
+
+## Container Rebuild Safety
+
+When rebuilding the devcontainer image:
+
+1. **Zero pairing loss**: `orca-server-data` (`/home/node/.config/orca`) survives the container swap intact.
+2. **Single-instance lock retry**: During a rebuild swap, the previous container's `orcad` process may still hold the lock on `~/.config/orca` for a few seconds. `.devcontainer/start-orca-server.sh` automatically verifies survival and retries up to `10` attempts (`5s` interval) so the new container reclaims the lock cleanly.
+3. **Tailnet identity survives**: `tailscaled` stores state in `~/.local/share/tailscale` inside `orca-node-home`, so you do not have to re-approve the node after rebuilds.
+4. **Pi volume nuance**: `orca-pi-home` (`/home/node/.pi`) seeds from the Dockerfile image on first creation; subsequent rebuilds keep your existing volume copy of Pi. Re-run the installer inside the container when upgrading Pi.
+
+Continue to [Architecture & 4 Volumes](../architecture/) to inspect the full volume layering model and `postStartCommand` boot sequence.

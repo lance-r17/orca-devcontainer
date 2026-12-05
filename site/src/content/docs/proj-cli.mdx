@@ -1,0 +1,59 @@
+---
+title: proj CLI & Web Runner Reference
+description: Interactive TUI and headless --json CLI for /workspaces/projects categories, Agent Skills lifecycle, Orca server control, and Tailnet-ready web daemons.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import CategoriesTable from '../../components/specs/CategoriesTable.astro';
+import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
+
+`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, and background web daemons. Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `SKILL`, `SERVICE_NAME`, `PORT`, `YOUR_HOST_ADDRESS`) with your real values.
+
+## Project Categories
+
+Cloned repositories live under `/workspaces/projects/CATEGORY/REPO_NAME` (configurable via `$PROJ_ROOT`). Category directories organize workspaces without forcing tooling lock-in:
+
+<CategoriesTable locale="en" />
+
+<Aside type="note" title="Moving projects safely">
+`proj project move CATEGORY/REPO_NAME TARGET_CATEGORY` moves the repository, leaves a compatibility symlink at the old path so open terminals and sessions do not break, and rewrites matching project-scope paths in `~/.config/proj/installed.tsv`.
+</Aside>
+
+## Project Management Commands
+
+<CliReferenceTable locale="en" group="projProject" />
+
+## Agent Skills Lifecycle
+
+`proj` tracks skill sources in `~/.config/proj/sources.tsv` (pre-seeded with `mattpocock` and `pstack`), caches source repos under `~/.cache/proj/sources/`, and records every install in `~/.config/proj/installed.tsv` alongside the last Git commit SHA touching that skill directory.
+
+| Concept | Path / Value | Semantics |
+| :--- | :--- | :--- |
+| **User scope** | `~/.agents/skills/SKILL` | Available to all coding agents across the container. |
+| **Project scope** | `PROJECT_DIR/.agents/skills/SKILL` | Travels inside a specific repository under `$PROJ_ROOT`. |
+| **Presets** | `~/.config/proj/presets/SOURCE.txt` | Seeded once per source, never overwritten; stores recommended starter skills. |
+| **Untracked skills** | Absent from `installed.tsv` | Flagged by `proj skill doctor`, e.g. Orca-bundled stubs or repo-local skills. |
+
+<CliReferenceTable locale="en" group="projSkill" />
+
+After installing or upgrading user-scope skills, run `/reload` inside active `pi` sessions to load the updated `SKILL.md` definitions.
+
+## Web Runner: Discovery & Persistent Daemons
+
+`proj web` pairs passive TCP socket inspection (`ss -tlnpH`) with a persistent daemon registry in `~/.config/proj/web.tsv` (`name`, `port`, `command`) and logs in `~/.config/proj/web-logs/SERVICE_NAME.log`. Every container restart automatically replays `web.tsv` via `proj web autostart` in `postStartCommand` without preserving the original `cwd` — always pass absolute document roots for static file servers.
+
+<CliReferenceTable locale="en" group="projWebDiscovery" />
+
+### Persistent Daemon Registry
+
+<CliReferenceTable locale="en" group="projWebManaged" />
+
+<Aside type="tip" title="Internal daemon filtering">
+`proj web list` automatically filters internal sockets owned by `tailscaled`, `agy`, `agy remote-control serve`, and `vscode-server` so only developer and container services appear.
+</Aside>
+
+## Orca Server & Self Commands
+
+<CliReferenceTable locale="en" group="projServer" />
+
+Continue to [`kb` Knowledge Vault](../kb-vault/) to explore the FTS5 index, dual MCP server, and `kb-mcp` web daemon registered on `:6770`.

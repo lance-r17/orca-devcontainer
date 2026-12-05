@@ -1,0 +1,59 @@
+---
+title: proj CLI 与 Web 守护管理参考
+description: 涵盖 6 大项目分类、无头 --json 自动化接口、Agent 技能清单生命周期以及跨重建自启的 Web 服务守护管理。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import CategoriesTable from '../../../components/specs/CategoriesTable.astro';
+import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
+
+`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态及后台 Web 服务的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`SKILL`、`SERVICE_NAME`、`PORT`、`YOUR_HOST_ADDRESS`）替换为真实值。
+
+## 6 个项目分类目录
+
+所有项目默认保存在 `/workspaces/projects/CATEGORY/REPO_NAME`（可通过 `$PROJ_ROOT` 自定义）。分类仅作为清晰的目录组织约定：
+
+<CategoriesTable locale="zh-cn" />
+
+<Aside type="note" title="安全迁移项目分类">
+执行 `proj project move CATEGORY/REPO_NAME TARGET_CATEGORY` 后，系统会移动仓库目录，在原路径保留兼容软链（compat symlink）以防止已打开终端或会话路径失效，并自动改写 `~/.config/proj/installed.tsv` 中的项目级技能路径。
+</Aside>
+
+## 项目管理命令
+
+<CliReferenceTable locale="zh-cn" group="projProject" />
+
+## Agent 技能源与清单生命周期
+
+`proj` 在 `~/.config/proj/sources.tsv` 中维护技能源（默认预置 `mattpocock` 与 `pstack`），将源仓库缓存于 `~/.cache/proj/sources/`，并在 `~/.config/proj/installed.tsv` 中记录每次安装对应的目录与最后修改该技能的 Git 提交 SHA。
+
+| 核心概念 | 路径 / 取值 | 语义说明 |
+| :--- | :--- | :--- |
+| **User 作用域** | `~/.agents/skills/SKILL` | 全局可见，容器内所有编码 Agent 均可调用。 |
+| **Project 作用域** | `PROJECT_DIR/.agents/skills/SKILL` | 随 `$PROJ_ROOT` 下的特定项目仓库一同存放。 |
+| **推荐预设集（Preset）** | `~/.config/proj/presets/SOURCE.txt` | 首次初始化按源生成，永不覆盖，可自由增删技能名称。 |
+| **未追踪技能（Untracked）** | 存在于磁盘但不在 `installed.tsv` | 由 `proj skill doctor` 识别（例如 Orca 内置自更新存根技能）。 |
+
+<CliReferenceTable locale="zh-cn" group="projSkill" />
+
+安装或升级 user 级技能后，可在活跃的 `pi` 会话中运行 `/reload` 立即加载最新定义。
+
+## Web 服务发现与持久化守护管理
+
+`proj web` 将被动 TCP 端口探测（`ss -tlnpH`）与持久化服务注册表（`~/.config/proj/web.tsv`：记录 `name`、`port`、`command`）结合在一起，日志保存在 `~/.config/proj/web-logs/SERVICE_NAME.log`。每次容器启动时，`postStartCommand` 会自动执行 `proj web autostart` 重放已注册命令，但**不保留原工作目录（`cwd`）** — 运行静态文件服务时务必显式传入绝对目录路径。
+
+<CliReferenceTable locale="zh-cn" group="projWebDiscovery" />
+
+### 持久化守护进程注册表
+
+<CliReferenceTable locale="zh-cn" group="projWebManaged" />
+
+<Aside type="tip" title="自动过滤系统内部套接字">
+`proj web list` 会自动屏蔽 `tailscaled`、`agy`、`agy remote-control serve` 与 `vscode-server` 占用的内部套接字，列表仅呈现开发者实际启动的 Web 服务。
+</Aside>
+
+## Orca 服务端与自更新命令
+
+<CliReferenceTable locale="zh-cn" group="projServer" />
+
+继续阅读 [`kb` 知识库与双传输 MCP](../kb-vault/)，深入了解 SQLite FTS5 全文检索与 `:6770` 端口服务。

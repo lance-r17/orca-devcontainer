@@ -1,0 +1,267 @@
+---
+import '@fontsource-variable/space-grotesk';
+import '@fontsource-variable/inter';
+import '@fontsource-variable/jetbrains-mono';
+import '@fontsource-variable/noto-sans-sc';
+import '../styles/void-monolith.css';
+
+import { REPO_SLUG } from '../data/architecture';
+import { withBase, withBaseAsset } from '../utils/paths';
+
+const enHomeHref = withBase('/');
+const zhHomeHref = withBase('/zh-cn/');
+const quickstartHref = withBase('/quickstart/');
+const zhQuickstartHref = withBase('/zh-cn/quickstart/');
+const faviconHref = withBaseAsset('/favicon.svg');
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#050507" />
+    <title>404 // ORCA DEVCONTAINER</title>
+    <link rel="shortcut icon" href={faviconHref} type="image/svg+xml" />
+  </head>
+  <body class="vm-404-body">
+    <header class="vm-404-header">
+      <a href={enHomeHref} class="vm-404-brand" translate="no">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="12,2 21,7 12,12 3,7" stroke="rgba(255,255,255,0.85)" stroke-width="1.2" fill="rgba(56,189,248,0.18)" />
+          <polygon points="3,7 12,12 12,22 3,17" stroke="rgba(255,255,255,0.45)" stroke-width="1.1" fill="rgba(99,102,241,0.12)" />
+          <polygon points="12,12 21,7 21,17 12,22" stroke="rgba(56,189,248,0.75)" stroke-width="1.1" fill="rgba(56,189,248,0.08)" />
+        </svg>
+        <span>ORCA DEVCONTAINER</span>
+      </a>
+      <nav class="vm-lang-switcher" data-vm-lang-switcher aria-label="Language switcher">
+        <a href={enHomeHref} data-lang-target="en" hreflang="en" class="vm-lang-link is-active">EN</a>
+        <span class="vm-lang-sep" aria-hidden="true">/</span>
+        <a href={zhHomeHref} data-lang-target="zh-cn" hreflang="zh-CN" class="vm-lang-link">中文</a>
+      </nav>
+    </header>
+
+    <main class="vm-404-main" data-repo={REPO_SLUG}>
+      <div class="vm-404-kicker">
+        <span class="vm-404-num">404</span>
+        <span class="vm-404-code" data-404-code>NOT FOUND // VOID MONOLITH</span>
+      </div>
+
+      <h1 class="vm-404-title" data-404-title>
+        <span>Route Not Found.</span>
+        <span class="vm-404-title-muted">Node Offline or Moved.</span>
+      </h1>
+
+      <p class="vm-404-desc" data-404-desc>
+        The requested path does not exist in the bilingual documentation index. Jump back to the English or Simplified Chinese root monolith below.
+      </p>
+
+      <div class="vm-404-ledger">
+        <a href={enHomeHref} class="vm-404-row">
+          <span class="vm-404-row-num">01</span>
+          <span class="vm-404-row-label">ENGLISH INDEX</span>
+          <span class="vm-404-row-path" data-404-en-label>Return to English Docs Home →</span>
+        </a>
+        <a href={zhHomeHref} class="vm-404-row">
+          <span class="vm-404-row-num">02</span>
+          <span class="vm-404-row-label">简体中文索引</span>
+          <span class="vm-404-row-path">返回简体中文文档首页 →</span>
+        </a>
+        <a href={quickstartHref} class="vm-404-row" data-404-quickstart>
+          <span class="vm-404-row-num">03</span>
+          <span class="vm-404-row-label">QUICKSTART</span>
+          <span class="vm-404-row-path" data-404-qs-label>Quickstart &amp; .env Setup →</span>
+        </a>
+      </div>
+    </main>
+
+    <script is:inline define:vars={{ zhHomeHref, zhQuickstartHref }}>
+      (() => {
+        if (!window.location.pathname.includes('/zh-cn')) return;
+        document.documentElement.lang = 'zh-CN';
+        const codeEl = document.querySelector('[data-404-code]');
+        const titleEl = document.querySelector('[data-404-title]');
+        const descEl = document.querySelector('[data-404-desc]');
+        const qsEl = document.querySelector('[data-404-quickstart]');
+        const qsLabelEl = document.querySelector('[data-404-qs-label]');
+        const enBtn = document.querySelector('[data-lang-target="en"]');
+        const zhBtn = document.querySelector('[data-lang-target="zh-cn"]');
+        if (codeEl) codeEl.textContent = '页面未找到 // VOID MONOLITH';
+        if (titleEl) {
+          titleEl.innerHTML = '<span>路径不存在。</span><span class="vm-404-title-muted">节点已迁移或未部署。</span>';
+        }
+        if (descEl) {
+          descEl.textContent = '当前请求的文档路径不存在于双语站点索引中，请通过下方入口返回简体中文或英文首页。';
+        }
+        if (qsEl) qsEl.setAttribute('href', zhQuickstartHref);
+        if (qsLabelEl) qsLabelEl.textContent = '快速开始与 .env 配置 →';
+        if (enBtn) enBtn.classList.remove('is-active');
+        if (zhBtn) {
+          zhBtn.classList.add('is-active');
+          zhBtn.setAttribute('href', zhHomeHref);
+        }
+      })();
+    </script>
+
+    <style>
+      .vm-404-body {
+        margin: 0;
+        min-height: 100vh;
+        background: #050507;
+        color: #d4d8e2;
+        font-family: var(--vm-font-sans);
+      }
+
+      .vm-404-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 1rem;
+        padding: 1rem 1.5rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+      }
+
+      .vm-404-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        text-decoration: none;
+        color: #ffffff;
+        font-family: var(--vm-font-display);
+        font-size: 0.9rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+      }
+
+      .vm-lang-switcher {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        font-family: var(--vm-font-mono);
+        font-size: 0.78rem;
+        letter-spacing: 0.06em;
+      }
+
+      .vm-lang-link {
+        position: relative;
+        color: #717684;
+        text-decoration: none;
+        padding: 0.2rem 0.15rem;
+      }
+
+      .vm-lang-link:hover,
+      .vm-lang-link.is-active {
+        color: #ffffff;
+      }
+
+      .vm-lang-link.is-active::after {
+        content: '';
+        position: absolute;
+        left: 0.15rem;
+        right: 0.15rem;
+        bottom: -1px;
+        height: 1px;
+        background: #38bdf8;
+      }
+
+      .vm-lang-sep {
+        color: rgba(255, 255, 255, 0.22);
+      }
+
+      .vm-404-main {
+        max-width: 56rem;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 5rem;
+      }
+
+      .vm-404-kicker {
+        display: flex;
+        align-items: baseline;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+        font-family: var(--vm-font-mono);
+      }
+
+      .vm-404-num {
+        font-size: 1.5rem;
+        font-weight: 700;
+        color: #38bdf8;
+      }
+
+      .vm-404-code {
+        font-size: 0.75rem;
+        letter-spacing: 0.12em;
+        color: #717684;
+      }
+
+      .vm-404-title {
+        margin: 0;
+        font-family: var(--vm-font-display);
+        font-size: clamp(2.1rem, 4.5vw, 3.5rem);
+        line-height: 1.05;
+        letter-spacing: -0.045em;
+        color: #ffffff;
+      }
+
+      .vm-404-title-muted {
+        display: block;
+        color: rgba(255, 255, 255, 0.36);
+      }
+
+      .vm-404-desc {
+        margin: 1rem 0 2.5rem;
+        max-width: 56ch;
+        color: #a1a7b5;
+        line-height: 1.65;
+      }
+
+      .vm-404-ledger {
+        border-top: 1px solid rgba(255, 255, 255, 0.16);
+      }
+
+      .vm-404-row {
+        display: grid;
+        grid-template-columns: 3rem 10rem minmax(0, 1fr);
+        gap: 0.5rem 1.25rem;
+        align-items: baseline;
+        padding: 1rem 0.25rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+        text-decoration: none;
+      }
+
+      .vm-404-row-num {
+        font-family: var(--vm-font-mono);
+        font-size: 1rem;
+        color: rgba(255, 255, 255, 0.28);
+      }
+
+      .vm-404-row-label {
+        font-family: var(--vm-font-mono);
+        font-size: 0.74rem;
+        letter-spacing: 0.1em;
+        color: #717684;
+      }
+
+      .vm-404-row-path {
+        color: #ffffff;
+        font-weight: 500;
+      }
+
+      .vm-404-row:hover .vm-404-row-num,
+      .vm-404-row:hover .vm-404-row-path {
+        color: #38bdf8;
+      }
+
+      @media (max-width: 42rem) {
+        .vm-404-row {
+          grid-template-columns: 2.4rem minmax(0, 1fr);
+        }
+
+        .vm-404-row-path {
+          grid-column: 2;
+        }
+      }
+    </style>
+  </body>
+</html>
