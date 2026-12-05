@@ -7,7 +7,10 @@ import {
   parseRetryAfterMs,
   sanitizeErrorMessage,
 } from "../normalize.mjs";
-import { getMonthlySpendUsd } from "../store.mjs";
+import {
+  getMonthlySpendUsd,
+  resolveEffectiveMonthlyCapUsd,
+} from "../store.mjs";
 
 export const DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
 export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits";
@@ -362,10 +365,11 @@ export async function collectApiBalanceProvider(
     });
   }
 
-  const monthlyCapUsd =
-    config?.providers?.[provider]?.monthly_budget_usd ??
-    config?.monthly_budget_usd ??
-    DEFAULT_MONTHLY_BUDGET_USD;
+  const monthlyCapUsd = resolveEffectiveMonthlyCapUsd(
+    config,
+    provider,
+    DEFAULT_MONTHLY_BUDGET_USD
+  );
   const monthlySpendUsd = db ? getMonthlySpendUsd(db, provider, completedAtMs) : 0;
   const projection = projectMonthlyCapWindow({
     balanceAmount: parsed.balanceAmount,

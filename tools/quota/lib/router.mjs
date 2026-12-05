@@ -1,12 +1,13 @@
 // Phase 2 task tier calibration (P75 shrinkage), Two-Gate pre-flight router,
 // 3-level degradation, run lifecycle recording, and history aggregation.
 
+import { projectMonthlyCapWindow } from "./adapters/api-balance.mjs";
 import { ALL_PROVIDERS, collectQuota } from "./cache.mjs";
 import { WINDOW_MINUTES } from "./normalize.mjs";
 import {
   defaultQuotaConfig,
   defaultQuotaStateDir,
-  getCalibrationSamples,
+  getCalibrationWindowDeltas,
   getLatestSnapshots,
   getMonthlySpendUsd,
   getTaskRun,
@@ -14,6 +15,7 @@ import {
   listTaskRunsSince,
   listTelemetrySince,
   readQuotaConfig,
+  resolveEffectiveMonthlyCapUsd,
   updateTaskRunFinish,
   withQuotaStore,
 } from "./store.mjs";
@@ -354,7 +356,7 @@ export function matchesPreferredAgent(pool, preferredAgent) {
 
 /**
  * Calibrate expected quota deltas using cold-start priors + k=5 empirical P75 shrinkage
- * over the last 30 days (up to 30 non-crossed runs for `(pool_id, task_size)`).
+ * over the last 30 days (up to 30 completed non-crossed runs per `(pool_id, task_size)`).
  */
 export function calibratePoolTaskDelta(
   db,
@@ -365,18 +367,20 @@ export function calibratePoolTaskDelta(
 ) {
   const size = validateTaskSize(taskSize);
   const priors = COLD_START_PRIORS[size];
-  const samples = db
-    ? getCalibrationSamples(db, poolId, size, {
-        nowMs,
-        days: CALIBRATION_LOOKBACK_DAYS,
-        limit: CALIBRATION_MAX_SAMPLES,
-      })
+  const sampleOpts = {
+    nowMs,
+    days: CALIBRATION_LOOKBACK_DAYS,
+    limit: CALIBRATION_MAX_SAMPLES,
+  };
+  const deltas5 = db
+    ? getCalibrationWindowDeltas(db, poolId, size, "delta_5h_pct", sampleOpts)
     : [];
-
-  const nonCrossed = samples.filter((r) => Number(r.window_crossed || 0) === 0);
-  const deltas5 = nonCrossed.map((r) => r.delta_5h_pct).filter((v) => typeof v === "number");
-  const deltas7 = nonCrossed.map((r) => r.delta_7d_pct).filter((v) => typeof v === "number");
-  const deltas30 = nonCrossed.map((r) => r.delta_30d_pct).filter((v) => typeof v === "number");
+  const deltas7 = db
+    ? getCalibrationWindowDeltas(db, poolId, size, "delta_7d_pct", sampleOpts)
+    : [];
+  const deltas30 = db
+    ? getCalibrationWindowDeltas(db, poolId, size, "delta_30d_pct", sampleOpts)
+    : [];
 
   const blend = (priorVal, arr) => {
     const n = arr.length;
@@ -396,7 +400,7 @@ export function calibratePoolTaskDelta(
     pool_id: poolId,
     task_size: size,
     k,
-    samples_total: nonCrossed.length,
+    samples_total: Math.max(b5.n, b7.n, b30.n),
     priors: { ...priors },
     p75: { w5: b5.p75, w7: b7.p75, w30: b30.p75 },
     sample_counts: { w5: b5.n, w7: b7.n, w30: b30.n },
@@ -716,11 +720,7 @@ function resolveOverflowPolicy(pool, config, monthlySpendByProvider = {}) {
   const providerOptIn = config?.providers?.[provider]?.overflow_enabled === true;
   const optedIn = globalOptIn || providerOptIn;
 
-  const monthlyCapUsd =
-    config?.providers?.[provider]?.monthly_budget_usd ??
-    config?.overflow_api?.monthly_budget_usd ??
-    config?.monthly_budget_usd ??
-    30;
+  const monthlyCapUsd = resolveEffectiveMonthlyCapUsd(config, provider, 30);
 
   const monthlySpendUsd = Number(monthlySpendByProvider[provider] ?? 0);
   const capRemainingUsd = Math.max(0, monthlyCapUsd - monthlySpendUsd);
@@ -735,37 +735,131 @@ function resolveOverflowPolicy(pool, config, monthlySpendByProvider = {}) {
   };
 }
 
-function computeNextSafeAt(subscriptionPools, rejections, collectors, nowMs) {
-  const safePoolTimes = [];
+function projectOverflowEffectiveRemPct(pool, policy, nowMs) {
+  if (typeof pool?.balance_amount === "number" && Number.isFinite(pool.balance_amount)) {
+    return projectMonthlyCapWindow({
+      balanceAmount: pool.balance_amount,
+      balanceCurrency: pool.balance_currency || "USD",
+      monthlyCapUsd: policy.monthly_cap_usd,
+      monthlySpendUsd: policy.monthly_spend_usd,
+      nowMs,
+    }).rem_pct;
+  }
+  if (pool?.w30 && typeof pool.w30.rem_pct === "number") {
+    const snapCap = pool.extra?.monthly_cap_usd;
+    if (typeof snapCap === "number" && snapCap !== policy.monthly_cap_usd) {
+      return policy.cap_remaining_pct;
+    }
+    return Math.min(pool.w30.rem_pct, policy.cap_remaining_pct);
+  }
+  return null;
+}
 
-  for (const rej of rejections) {
-    const pool = subscriptionPools.find((p) => p.pool_id === rej.pool_id);
-    if (!pool || pool.raw_status !== "ok" || !Array.isArray(rej.failing_windows)) {
-      continue;
-    }
-    if (rej.failing_windows.length === 0) continue;
-    const windowResetTimes = [];
-    let allHaveFutureReset = true;
-    for (const w of rej.failing_windows) {
-      const resetMs = pool[w]?.reset_at_ms ?? null;
-      if (typeof resetMs === "number" && resetMs > nowMs) {
-        windowResetTimes.push(resetMs);
-      } else {
-        allHaveFutureReset = false;
-        break;
-      }
-    }
-    if (allHaveFutureReset && windowResetTimes.length > 0) {
-      safePoolTimes.push(Math.max(...windowResetTimes));
+function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
+  if (!pool || pool.raw_status !== "ok") return null;
+  if (!pool.w5 && !pool.w7 && !pool.w30) return null;
+
+  const gate1 = evaluateGate1(pool, estDelta, size, nowMs, {
+    allowNearReset: false,
+  });
+
+  // Impossible even after a full 100% reset if any required headroom exceeds 100%.
+  for (const w of ["w5", "w7", "w30"]) {
+    if (gate1.required[w] !== null && gate1.required[w] > 100) {
+      return null;
     }
   }
 
-  if (safePoolTimes.length > 0) {
-    return Math.min(...safePoolTimes);
+  if (gate1.failing_windows.length === 0) {
+    return null;
+  }
+
+  const windowResetTimes = [];
+  for (const w of gate1.failing_windows) {
+    const resetMs = pool[w]?.reset_at_ms ?? null;
+    if (typeof resetMs === "number" && resetMs > nowMs) {
+      windowResetTimes.push(resetMs);
+    } else {
+      return null;
+    }
+  }
+  return windowResetTimes.length > 0 ? Math.max(...windowResetTimes) : null;
+}
+
+function computeNextSafeAt({
+  subscriptionPools,
+  overflowPools,
+  calibrations,
+  size,
+  effectiveAllowDegrade,
+  effectiveConfig,
+  monthlySpendByProvider,
+  collectors,
+  nowMs,
+}) {
+  const safeCandidateTimes = [];
+
+  for (const pool of subscriptionPools) {
+    const profile = getPoolProfile(pool);
+    const cal = calibrations.get(pool.pool_id);
+
+    // Path A: full-effort subscription recovery
+    const fullSafe = computePoolSafeResetMs(pool, cal.est_delta, size, nowMs);
+    if (fullSafe !== null) {
+      safeCandidateTimes.push(fullSafe);
+    }
+
+    // Path B: eligible downgrade subscription recovery when allow_degrade is enabled
+    if (effectiveAllowDegrade) {
+      const factor = profile.downgradeFactor ?? 0.55;
+      const reducedDelta = {
+        w5: roundN(cal.est_delta.w5 * factor, 4),
+        w7: roundN(cal.est_delta.w7 * factor, 4),
+        w30: roundN(cal.est_delta.w30 * factor, 4),
+      };
+      const degradeSafe = computePoolSafeResetMs(pool, reducedDelta, size, nowMs);
+      if (degradeSafe !== null) {
+        safeCandidateTimes.push(degradeSafe);
+      }
+    }
+  }
+
+  // Path C: eligible opt-in overflow_api monthly reset paths
+  const optedInOverflowPools = [];
+  for (const pool of overflowPools) {
+    const policy = resolveOverflowPolicy(pool, effectiveConfig, monthlySpendByProvider);
+    if (!policy.opted_in) continue;
+    optedInOverflowPools.push(pool);
+    if (pool.raw_status !== "ok") continue;
+
+    const resetMs = pool.w30?.reset_at_ms ?? null;
+    if (typeof resetMs !== "number" || resetMs <= nowMs) continue;
+
+    let postResetRemPct = 100;
+    if (typeof pool.balance_amount === "number" && Number.isFinite(pool.balance_amount)) {
+      if (pool.balance_amount <= 0) continue;
+      postResetRemPct = projectMonthlyCapWindow({
+        balanceAmount: pool.balance_amount,
+        balanceCurrency: pool.balance_currency || "USD",
+        monthlyCapUsd: policy.monthly_cap_usd,
+        monthlySpendUsd: 0,
+        nowMs: resetMs,
+      }).rem_pct;
+    }
+
+    const cal = calibrations.get(pool.pool_id);
+    const required30d = roundN(cal.est_delta.w30 * 1.15, 4);
+    if (required30d <= 100 && postResetRemPct >= required30d) {
+      safeCandidateTimes.push(resetMs);
+    }
+  }
+
+  if (safeCandidateTimes.length > 0) {
+    return Math.min(...safeCandidateTimes);
   }
 
   const retryTimes = [];
-  for (const p of subscriptionPools) {
+  for (const p of [...subscriptionPools, ...optedInOverflowPools]) {
     if (typeof p.retry_at_ms === "number" && p.retry_at_ms > nowMs) {
       retryTimes.push(p.retry_at_ms);
     }
@@ -1007,10 +1101,7 @@ export function evaluateRecommendation({
       continue;
     }
 
-    const effectiveW30Rem =
-      pool.w30 && typeof pool.w30.rem_pct === "number"
-        ? Math.min(pool.w30.rem_pct, policy.cap_remaining_pct)
-        : null;
+    const effectiveW30Rem = projectOverflowEffectiveRemPct(pool, policy, nowMs);
 
     const gate1 = evaluateGate1(pool, cal.est_delta, size, nowMs, {
       allowNearReset: false,
@@ -1082,12 +1173,17 @@ export function evaluateRecommendation({
   }
 
   // Level 3: Defer cleanly with earliest safe reset timestamp & delay minutes
-  const nextSafeAtMs = computeNextSafeAt(
+  const nextSafeAtMs = computeNextSafeAt({
     subscriptionPools,
-    level0Rejected,
+    overflowPools,
+    calibrations,
+    size,
+    effectiveAllowDegrade,
+    effectiveConfig,
+    monthlySpendByProvider,
     collectors,
-    nowMs
-  );
+    nowMs,
+  });
   const delayMinutes =
     typeof nextSafeAtMs === "number" && nextSafeAtMs > nowMs
       ? Math.max(1, Math.ceil((nextSafeAtMs - nowMs) / 60_000))

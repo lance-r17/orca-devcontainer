@@ -22,6 +22,9 @@ export const SUPPORTED_PROTOCOLS = new Set([
 ]);
 
 export const MAX_MCP_LINE_BYTES = 1024 * 1024; // 1 MiB bounded line limit
+export const MAX_MCP_BATCH_SIZE = 32;
+export const MAX_MCP_PENDING_REQUESTS = 32;
+export const MAX_MCP_QUEUED_BYTES = 2 * 1024 * 1024;
 
 export const TOOL_DEFS = [
   {
@@ -358,8 +361,10 @@ export async function handleMcpMessage(msg, ctx = {}) {
 }
 
 /**
- * Start a bounded newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
- * Resolves once input closes and all in-flight RPC messages have been answered.
+ * Start a bounded newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout
+ * with bounded input queuing, batch size limit, stdin pause/resume flow control,
+ * and stdout backpressure handling. Resolves once input closes and all queued
+ * requests and pending writes have drained cleanly.
  */
 export function runStdioServer({
   stateDir = null,
@@ -369,6 +374,9 @@ export function runStdioServer({
   input = process.stdin,
   output = process.stdout,
   maxLineBytes = MAX_MCP_LINE_BYTES,
+  maxBatchSize = MAX_MCP_BATCH_SIZE,
+  maxPendingRequests = MAX_MCP_PENDING_REQUESTS,
+  maxQueuedBytes = MAX_MCP_QUEUED_BYTES,
 } = {}) {
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
   // Ensure SQLite ledger exists cleanly before serving requests.
@@ -382,123 +390,287 @@ export function runStdioServer({
     adapters,
   };
 
+  const unreadChunks = [];
   let pending = Buffer.alloc(0);
   let discardingOversize = false;
-  let chain = Promise.resolve();
+  const queue = [];
+  let queuedBytes = 0;
+  let inFlight = false;
+  let inputPaused = false;
+  let writingBackpressure = false;
+  let inputEnded = false;
+  let flushedEof = false;
+  let pumping = false;
+  let needsRepump = false;
+  let settled = false;
 
-  const writeResponse = (payload) => {
-    if (!payload) return;
-    output.write(`${JSON.stringify(payload)}\n`);
+  const updateInputFlow = () => {
+    if (settled || inputEnded) return;
+    const saturated =
+      writingBackpressure ||
+      queue.length + (inFlight ? 1 : 0) >= maxPendingRequests ||
+      queuedBytes + pending.length >= maxQueuedBytes ||
+      unreadChunks.length > 0;
+    if (saturated && !inputPaused) {
+      inputPaused = true;
+      input.pause?.();
+    } else if (!saturated && inputPaused) {
+      inputPaused = false;
+      input.resume?.();
+    }
   };
 
-  const enqueueLine = (lineText) => {
-    const trimmed = lineText.trim();
-    if (!trimmed) return;
-    chain = chain.then(async () => {
+  const extractIntoQueue = () => {
+    while (
+      unreadChunks.length > 0 &&
+      queue.length + (inFlight ? 1 : 0) < maxPendingRequests &&
+      queuedBytes < maxQueuedBytes
+    ) {
+      const buf = unreadChunks[0];
+      const nlIdx = buf.indexOf(0x0a);
+      if (nlIdx === -1) {
+        unreadChunks.shift();
+        if (!discardingOversize) {
+          if (pending.length + buf.length > maxLineBytes) {
+            pending = Buffer.alloc(0);
+            discardingOversize = true;
+          } else {
+            pending = pending.length > 0 ? Buffer.concat([pending, buf]) : buf;
+          }
+        }
+        continue;
+      }
+
+      const slice = buf.subarray(0, nlIdx);
+      const rest = buf.subarray(nlIdx + 1);
+      if (rest.length > 0) {
+        unreadChunks[0] = rest;
+      } else {
+        unreadChunks.shift();
+      }
+
+      if (discardingOversize) {
+        discardingOversize = false;
+        pending = Buffer.alloc(0);
+        queue.push({ kind: "oversize", bytes: 0 });
+        continue;
+      }
+
+      if (pending.length + slice.length > maxLineBytes) {
+        pending = Buffer.alloc(0);
+        queue.push({ kind: "oversize", bytes: 0 });
+        continue;
+      }
+
+      const fullBuf = pending.length > 0 ? Buffer.concat([pending, slice]) : slice;
+      pending = Buffer.alloc(0);
+      const lineText = fullBuf.toString("utf8");
+      if (lineText.trim().length > 0) {
+        queue.push({ kind: "line", text: lineText, bytes: fullBuf.length });
+        queuedBytes += fullBuf.length;
+      }
+    }
+
+    if (unreadChunks.length === 0 && inputEnded && !flushedEof) {
+      flushedEof = true;
+      if (discardingOversize) {
+        discardingOversize = false;
+        pending = Buffer.alloc(0);
+        queue.push({ kind: "oversize", bytes: 0 });
+      } else if (pending.length > 0) {
+        const fullBuf = pending;
+        pending = Buffer.alloc(0);
+        const tailText = fullBuf.toString("utf8");
+        if (tailText.trim().length > 0) {
+          queue.push({ kind: "line", text: tailText, bytes: fullBuf.length });
+          queuedBytes += fullBuf.length;
+        }
+      }
+    }
+  };
+
+  const writeResponseAsync = async (payload) => {
+    if (!payload) return;
+    const data = `${JSON.stringify(payload)}\n`;
+    const ok = output.write(data);
+    if (ok) return;
+
+    writingBackpressure = true;
+    updateInputFlow();
+    try {
+      await new Promise((resWrite, rejWrite) => {
+        const cleanupWrite = () => {
+          output.off?.("drain", onDrain);
+          output.off?.("close", onClose);
+          output.off?.("error", onWriteErr);
+        };
+        const onDrain = () => {
+          cleanupWrite();
+          resWrite();
+        };
+        const onClose = () => {
+          cleanupWrite();
+          resWrite();
+        };
+        const onWriteErr = (err) => {
+          cleanupWrite();
+          rejWrite(err);
+        };
+        output.once?.("drain", onDrain);
+        output.once?.("close", onClose);
+        output.once?.("error", onWriteErr);
+      });
+    } finally {
+      writingBackpressure = false;
+      updateInputFlow();
+    }
+  };
+
+  return new Promise((resolve, reject) => {
+    const cleanupListeners = () => {
+      input.off?.("data", onData);
+      input.off?.("end", onEnd);
+      input.off?.("error", onInputError);
+      output.off?.("error", onOutputError);
+    };
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve();
+    };
+
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      reject(err);
+    };
+
+    const processQueueItem = async (item) => {
+      if (item.kind === "oversize") {
+        await writeResponseAsync(
+          jsonRpcError(null, -32600, `Request line exceeds ${maxLineBytes} byte limit`)
+        );
+        return;
+      }
+
       let parsed;
       try {
-        parsed = JSON.parse(trimmed);
+        parsed = JSON.parse(item.text.trim());
       } catch {
-        writeResponse(jsonRpcError(null, -32700, "Parse error"));
+        await writeResponseAsync(jsonRpcError(null, -32700, "Parse error"));
         return;
       }
 
       if (Array.isArray(parsed)) {
         if (parsed.length === 0) {
-          writeResponse(jsonRpcError(null, -32600, "Invalid empty JSON-RPC batch"));
+          await writeResponseAsync(
+            jsonRpcError(null, -32600, "Invalid empty JSON-RPC batch")
+          );
+          return;
+        }
+        if (parsed.length > maxBatchSize) {
+          await writeResponseAsync(
+            jsonRpcError(
+              null,
+              -32600,
+              `Batch size exceeds maximum of ${maxBatchSize} requests`
+            )
+          );
           return;
         }
         const responses = [];
-        for (const item of parsed) {
-          const res = await handleMcpMessage(item, ctx);
+        for (const el of parsed) {
+          const res = await handleMcpMessage(el, ctx);
           if (res) responses.push(res);
         }
         if (responses.length > 0) {
-          writeResponse(responses);
+          await writeResponseAsync(responses);
         }
         return;
       }
 
       const res = await handleMcpMessage(parsed, ctx);
       if (res) {
-        writeResponse(res);
+        await writeResponseAsync(res);
       }
-    });
-  };
+    };
 
-  const enqueueOversizeError = () => {
-    chain = chain.then(() => {
-      writeResponse(
-        jsonRpcError(null, -32600, `Request line exceeds ${maxLineBytes} byte limit`)
-      );
-    });
-  };
-
-  return new Promise((resolve, reject) => {
-    const onData = (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-      let pos = 0;
-
-      while (pos < buf.length) {
-        const nlIdx = buf.indexOf(0x0a, pos);
-        if (nlIdx === -1) {
-          const tail = buf.subarray(pos);
-          if (!discardingOversize) {
-            if (pending.length + tail.length > maxLineBytes) {
-              pending = Buffer.alloc(0);
-              discardingOversize = true;
-            } else {
-              pending = pending.length > 0 ? Buffer.concat([pending, tail]) : tail;
+    const schedulePump = () => {
+      if (settled) return;
+      if (pumping) {
+        needsRepump = true;
+        return;
+      }
+      pumping = true;
+      void (async () => {
+        try {
+          do {
+            needsRepump = false;
+            while (!settled) {
+              extractIntoQueue();
+              updateInputFlow();
+              if (queue.length === 0) {
+                if (inputEnded && unreadChunks.length === 0 && flushedEof) {
+                  finishResolve();
+                }
+                break;
+              }
+              const item = queue.shift();
+              if (item.bytes > 0) {
+                queuedBytes = Math.max(0, queuedBytes - item.bytes);
+              }
+              inFlight = true;
+              extractIntoQueue();
+              updateInputFlow();
+              try {
+                await processQueueItem(item);
+              } finally {
+                inFlight = false;
+              }
+              extractIntoQueue();
+              updateInputFlow();
             }
-          }
-          break;
+          } while (needsRepump && !settled);
+        } catch (err) {
+          finishReject(err);
+        } finally {
+          pumping = false;
         }
+      })();
+    };
 
-        const slice = buf.subarray(pos, nlIdx);
-        pos = nlIdx + 1;
-
-        if (discardingOversize) {
-          discardingOversize = false;
-          pending = Buffer.alloc(0);
-          enqueueOversizeError();
-          continue;
-        }
-
-        if (pending.length + slice.length > maxLineBytes) {
-          pending = Buffer.alloc(0);
-          enqueueOversizeError();
-          continue;
-        }
-
-        const fullBuf = pending.length > 0 ? Buffer.concat([pending, slice]) : slice;
-        pending = Buffer.alloc(0);
-        enqueueLine(fullBuf.toString("utf8"));
-      }
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (buf.length === 0) return;
+      unreadChunks.push(buf);
+      extractIntoQueue();
+      updateInputFlow();
+      schedulePump();
     };
 
     const onEnd = () => {
-      if (discardingOversize) {
-        discardingOversize = false;
-        pending = Buffer.alloc(0);
-        enqueueOversizeError();
-      } else if (pending.length > 0) {
-        const tailText = pending.toString("utf8");
-        pending = Buffer.alloc(0);
-        enqueueLine(tailText);
-      }
-
-      chain.then(
-        () => resolve(),
-        (err) => reject(err)
-      );
+      inputEnded = true;
+      extractIntoQueue();
+      schedulePump();
     };
 
-    const onError = (err) => {
-      reject(err);
+    const onInputError = (err) => {
+      finishReject(err);
+    };
+
+    const onOutputError = (err) => {
+      if (!writingBackpressure) {
+        finishReject(err);
+      }
     };
 
     input.on("data", onData);
     input.once("end", onEnd);
-    input.once("error", onError);
+    input.once("error", onInputError);
+    output.on?.("error", onOutputError);
   });
 }

@@ -32,6 +32,35 @@ export const OVERFLOW_API_PROVIDERS = Object.freeze([
   "openrouter",
 ]);
 
+export const ALLOWED_PREFERRED_AGENTS = Object.freeze([
+  "antigravity",
+  "codex",
+  "copilot",
+  "claude",
+  "deepseek",
+  "openrouter",
+  "antigravity:gemini",
+  "antigravity:claude_gpt",
+  "codex:default",
+  "copilot:premium",
+  "claude:default",
+  "deepseek:api",
+  "openrouter:api",
+  "agy",
+  "gemini",
+  "claude-gpt",
+  "claude_gpt",
+  "openai",
+  "github-copilot",
+  "gh",
+]);
+
+const CALIBRATION_DELTA_COLUMNS = new Set([
+  "delta_5h_pct",
+  "delta_7d_pct",
+  "delta_30d_pct",
+]);
+
 const TASK_RUNS_PHASE2_COLUMNS = Object.freeze([
   { name: "effort", ddl: "TEXT" },
   { name: "caller", ddl: "TEXT" },
@@ -711,7 +740,10 @@ function parsePositiveBudget(value, label) {
 
 function parseBooleanValue(value, label) {
   if (typeof value === "boolean") return value;
-  const text = String(value ?? "").trim().toLowerCase();
+  if (typeof value !== "string") {
+    throw usageError(`Invalid ${label}: expected boolean (true|false)`);
+  }
+  const text = value.trim().toLowerCase();
   if (text === "true" || text === "1") return true;
   if (text === "false" || text === "0") return false;
   throw usageError(`Invalid ${label}: expected boolean (true|false)`);
@@ -720,17 +752,29 @@ function parseBooleanValue(value, label) {
 function parseOverflowProvidersValue(value) {
   const rawList = Array.isArray(value)
     ? value
-    : String(value ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+    : typeof value === "string"
+      ? value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+  if (rawList === null) {
+    throw usageError(
+      `Invalid overflow_api.providers: expected comma-separated list or array of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+    );
+  }
   const out = [];
   const seen = new Set();
   for (const item of rawList) {
-    const norm = String(item ?? "").trim().toLowerCase();
+    if (typeof item !== "string") {
+      throw usageError(
+        `Invalid overflow_api.providers entry. Expected subset of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+      );
+    }
+    const norm = item.trim().toLowerCase();
     if (!OVERFLOW_API_PROVIDERS.includes(norm)) {
       throw usageError(
-        `Invalid overflow_api provider '${item}'. Expected subset of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+        `Invalid overflow_api.providers entry. Expected subset of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
       );
     }
     if (!seen.has(norm)) {
@@ -790,11 +834,13 @@ function normalizeQuotaConfig(parsed) {
       ? Math.round(rawOverflow.monthly_budget_usd * 10000) / 10000
       : null;
 
-  const preferredAgent =
-    typeof parsed?.preferred_agent === "string" &&
-    /^[a-z0-9_:-]{1,64}$/i.test(parsed.preferred_agent.trim())
-      ? parsed.preferred_agent.trim()
-      : null;
+  let preferredAgent = null;
+  if (typeof parsed?.preferred_agent === "string") {
+    const candidate = parsed.preferred_agent.trim().toLowerCase();
+    if (ALLOWED_PREFERRED_AGENTS.includes(candidate)) {
+      preferredAgent = candidate;
+    }
+  }
 
   const cacheTtlMs =
     typeof parsed?.cache_ttl_ms === "number" &&
@@ -882,12 +928,41 @@ export function readQuotaConfig(stateDir = defaultQuotaStateDir()) {
 }
 
 /**
- * Atomically write sanitized quota configuration to $QUOTA_STATE/config.json (mode 0600).
+ * Resolve the single unified effective monthly budget cap in USD for a provider.
+ * Priority: per-provider override > overflow_api override (for overflow providers) > global > default.
+ */
+export function resolveEffectiveMonthlyCapUsd(
+  config,
+  provider,
+  defaultCapUsd = DEFAULT_MONTHLY_BUDGET_USD
+) {
+  const normProvider = String(provider || "").trim().toLowerCase();
+  const providerCap = config?.providers?.[normProvider]?.monthly_budget_usd;
+  if (typeof providerCap === "number" && Number.isFinite(providerCap) && providerCap > 0) {
+    return providerCap;
+  }
+  if (OVERFLOW_API_PROVIDERS.includes(normProvider)) {
+    const overflowCap = config?.overflow_api?.monthly_budget_usd;
+    if (typeof overflowCap === "number" && Number.isFinite(overflowCap) && overflowCap > 0) {
+      return overflowCap;
+    }
+  }
+  const globalCap = config?.monthly_budget_usd;
+  if (typeof globalCap === "number" && Number.isFinite(globalCap) && globalCap > 0) {
+    return globalCap;
+  }
+  return defaultCapUsd;
+}
+
+/**
+ * Atomically write sanitized quota configuration to $QUOTA_STATE/config.json,
+ * preserving existing restrictive file permissions or defaulting to 0600 for new files.
  */
 export function writeQuotaConfig(stateDir = defaultQuotaStateDir(), config) {
   const dir = ensureSafeStateDir(stateDir);
   const configPath = path.join(dir, "config.json");
-  assertSafeRegularPath(configPath, "quota config.json");
+  const exists = assertSafeRegularPath(configPath, "quota config.json");
+  const targetMode = exists ? (fs.statSync(configPath).mode & 0o777) : 0o600;
 
   const clean = normalizeQuotaConfig(config || {});
   const body = JSON.stringify(clean, null, 2) + "\n";
@@ -909,6 +984,7 @@ export function writeQuotaConfig(stateDir = defaultQuotaStateDir(), config) {
   try {
     fd = fs.openSync(tmpPath, flags, 0o600);
     fs.writeFileSync(fd, body, "utf8");
+    fs.fchmodSync(fd, targetMode);
     fs.closeSync(fd);
     fd = null;
     fs.renameSync(tmpPath, configPath);
@@ -938,7 +1014,7 @@ function validateAndParseConfigKey(key) {
   const normKey = key.trim();
   if (SECRET_KEY_RE.test(normKey)) {
     throw usageError(
-      `Refusing secret-named config key '${normKey}': API keys and tokens must be passed via environment or official provider CLIs, never stored in config.json`
+      "Refusing secret-named config key: API keys and tokens must be passed via environment or official provider CLIs, never stored in config.json"
     );
   }
 
@@ -961,7 +1037,7 @@ function validateAndParseConfigKey(key) {
     const provider = providerBudgetMatch[1].toLowerCase();
     if (!ALLOWED_CONFIG_PROVIDERS.includes(provider)) {
       throw usageError(
-        `Unknown config provider '${provider}'. Allowed: ${ALLOWED_CONFIG_PROVIDERS.join(", ")}`
+        `Unknown config provider. Allowed: ${ALLOWED_CONFIG_PROVIDERS.join(", ")}`
       );
     }
     return {
@@ -979,7 +1055,7 @@ function validateAndParseConfigKey(key) {
     const provider = providerOverflowMatch[1].toLowerCase();
     if (!OVERFLOW_API_PROVIDERS.includes(provider)) {
       throw usageError(
-        `Provider '${provider}' does not support overflow_enabled (allowed: ${OVERFLOW_API_PROVIDERS.join(", ")})`
+        `Provider does not support overflow_enabled (allowed: ${OVERFLOW_API_PROVIDERS.join(", ")})`
       );
     }
     return {
@@ -991,7 +1067,7 @@ function validateAndParseConfigKey(key) {
   }
 
   throw usageError(
-    `Unknown config key '${normKey}'. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled`
+    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
   );
 }
 
@@ -1083,14 +1159,22 @@ export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawV
     next.default_allow_degrade = parseBooleanValue(rawVal, spec.key);
     assignedValue = next.default_allow_degrade;
   } else if (spec.key === "preferred_agent") {
-    if (rawVal === null || rawVal === "" || rawVal === "null") {
+    if (
+      rawVal === null ||
+      rawVal === "" ||
+      (typeof rawVal === "string" && ["", "null"].includes(rawVal.trim().toLowerCase()))
+    ) {
       next.preferred_agent = null;
       assignedValue = null;
+    } else if (typeof rawVal !== "string") {
+      throw usageError(
+        `Invalid preferred_agent: expected null or one of: ${ALLOWED_PREFERRED_AGENTS.join(", ")}`
+      );
     } else {
-      const cleaned = String(rawVal).trim();
-      if (!/^[a-z0-9_:-]{1,64}$/i.test(cleaned)) {
+      const cleaned = rawVal.trim().toLowerCase();
+      if (!ALLOWED_PREFERRED_AGENTS.includes(cleaned)) {
         throw usageError(
-          `Invalid preferred_agent '${cleaned}': expected alphanumeric/:-_ identifier (1-64 chars)`
+          `Invalid preferred_agent: expected null or one of: ${ALLOWED_PREFERRED_AGENTS.join(", ")}`
         );
       }
       next.preferred_agent = cleaned;
@@ -1126,7 +1210,7 @@ export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawV
 
 /**
  * Fetch up to `limit` completed non-crossed calibration runs for `(pool_id, size_class)`
- * within the last `days` days.
+ * within the last `days` days (including success, usage_limited, and failed outcomes).
  */
 export function getCalibrationSamples(
   db,
@@ -1146,12 +1230,51 @@ export function getCalibrationSamples(
         AND finished_at_ms IS NOT NULL
         AND finished_at_ms >= ?
         AND COALESCE(window_crossed, 0) = 0
-        AND (outcome IS NULL OR outcome = 'success')
+        AND (outcome IS NULL OR outcome IN ('success', 'usage_limited', 'failed'))
       ORDER BY finished_at_ms DESC, id DESC
       LIMIT ?
     `
     )
     .all(String(poolId), String(sizeClass), cutoffMs, maxRows);
+}
+
+/**
+ * Fetch up to `limit` non-null measured delta percentages for a specific window column
+ * from completed, non-crossed runs over the last `days` days.
+ */
+export function getCalibrationWindowDeltas(
+  db,
+  poolId,
+  sizeClass,
+  windowCol,
+  { nowMs = Date.now(), days = 30, limit = 30 } = {}
+) {
+  if (!CALIBRATION_DELTA_COLUMNS.has(windowCol)) {
+    throw new Error(`Invalid calibration delta column: ${windowCol}`);
+  }
+  const cutoffMs = Math.trunc(nowMs) - Math.max(1, Math.trunc(days)) * MS_PER_DAY;
+  const maxRows = Math.max(1, Math.trunc(limit));
+  const rows = db
+    .prepare(
+      `
+      SELECT ${windowCol} AS delta_val
+      FROM task_runs
+      WHERE pool_id = ?
+        AND size_class = ?
+        AND finished_at_ms IS NOT NULL
+        AND finished_at_ms >= ?
+        AND COALESCE(window_crossed, 0) = 0
+        AND (outcome IS NULL OR outcome IN ('success', 'usage_limited', 'failed'))
+        AND ${windowCol} IS NOT NULL
+        AND ${windowCol} >= 0
+      ORDER BY finished_at_ms DESC, id DESC
+      LIMIT ?
+    `
+    )
+    .all(String(poolId), String(sizeClass), cutoffMs, maxRows);
+  return rows
+    .map((r) => r.delta_val)
+    .filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
 }
 
 /**

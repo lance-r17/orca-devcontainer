@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sanitizeErrorMessage } from "./normalize.mjs";
 import {
   assertSafeRegularPath,
   defaultQuotaStateDir,
@@ -66,9 +67,17 @@ function symlinkForce(target, linkPath, { allowSudo = false, env = process.env }
   }
 }
 
-function atomicWriteTextFile(filePath, content, mode = 0o644) {
+function atomicWriteTextFile(
+  filePath,
+  content,
+  { defaultMode = 0o600, preserveMode = true } = {}
+) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
+  const exists = assertSafeRegularPath(filePath, path.basename(filePath));
+  const targetMode =
+    exists && preserveMode ? fs.statSync(filePath).mode & 0o777 : defaultMode;
+
   const tmpPath = path.join(
     dir,
     `.${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
@@ -81,8 +90,9 @@ function atomicWriteTextFile(filePath, content, mode = 0o644) {
 
   let fd = null;
   try {
-    fd = fs.openSync(tmpPath, flags, mode);
+    fd = fs.openSync(tmpPath, flags, 0o600);
     fs.writeFileSync(fd, content, "utf8");
+    fs.fchmodSync(fd, targetMode);
     fs.closeSync(fd);
     fd = null;
     fs.renameSync(tmpPath, filePath);
@@ -100,6 +110,32 @@ function atomicWriteTextFile(filePath, content, mode = 0o644) {
       // Ignore temp file cleanup error.
     }
     throw err;
+  }
+}
+
+function inspectOptionalFileMode(filePath, defaultMode = 0o600) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Refusing unsafe or symlinked config file: ${filePath}`);
+    }
+    return st.mode & 0o777;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return defaultMode;
+    }
+    throw err;
+  }
+}
+
+function enforceRegularFileMode(filePath, mode) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      fs.chmodSync(filePath, mode);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
   }
 }
 
@@ -152,7 +188,10 @@ function installQuotaBrokerSkill(homeDir, toolDir, childEnv) {
     return !(cols[0] === "quota-broker" && cols[2] === "user");
   });
   kept.push(`quota-broker\tself\tuser\t${destDir}\t${sha}`);
-  atomicWriteTextFile(manifestPath, kept.join("\n") + "\n", 0o644);
+  atomicWriteTextFile(manifestPath, kept.join("\n") + "\n", {
+    defaultMode: 0o644,
+    preserveMode: true,
+  });
 
   return { destDir, sha, manifestPath };
 }
@@ -187,7 +226,10 @@ function configureAntigravityMcp(homeDir, quotaCmd) {
     args: ["mcp"],
   };
 
-  atomicWriteTextFile(cfgPath, JSON.stringify(cfg, null, 2) + "\n", 0o644);
+  atomicWriteTextFile(cfgPath, JSON.stringify(cfg, null, 2) + "\n", {
+    defaultMode: 0o600,
+    preserveMode: true,
+  });
   return cfgPath;
 }
 
@@ -195,67 +237,99 @@ function configureCodexMcp(quotaCmd, childEnv) {
   if (!commandExists("codex", childEnv)) {
     return { status: "skipped (codex not found)" };
   }
-  let existing = null;
   try {
-    const raw = execFileSync("codex", ["mcp", "get", "quota", "--json"], {
+    const codexHome = childEnv.CODEX_HOME || path.join(childEnv.HOME, ".codex");
+    assertNoSymlinkDirs([path.dirname(codexHome), codexHome]);
+    fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+
+    const codexCfgPath = path.join(codexHome, "config.toml");
+    const targetMode = inspectOptionalFileMode(codexCfgPath, 0o600);
+
+    let existing = null;
+    try {
+      const raw = execFileSync("codex", ["mcp", "get", "quota", "--json"], {
+        env: childEnv,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      existing = JSON.parse(raw);
+    } catch {
+      existing = null;
+    }
+
+    const sameCmd =
+      existing?.transport?.command === quotaCmd &&
+      Array.isArray(existing?.transport?.args) &&
+      existing.transport.args.length === 1 &&
+      existing.transport.args[0] === "mcp";
+    if (sameCmd) {
+      enforceRegularFileMode(codexCfgPath, targetMode);
+      return { status: "already configured" };
+    }
+
+    if (existing) {
+      try {
+        execFileSync("codex", ["mcp", "remove", "quota"], {
+          env: childEnv,
+          stdio: "ignore",
+        });
+      } catch {
+        // Ignore removal error and let add surface any real issue.
+      }
+    }
+
+    execFileSync("codex", ["mcp", "add", "quota", "--", quotaCmd, "mcp"], {
       env: childEnv,
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    existing = JSON.parse(raw);
-  } catch {
-    existing = null;
+    enforceRegularFileMode(codexCfgPath, targetMode);
+    return { status: "configured" };
+  } catch (err) {
+    const msg =
+      sanitizeErrorMessage(err?.message || String(err), 120) ||
+      "codex mcp configuration failed";
+    return { status: `error (${msg})` };
   }
-
-  const sameCmd =
-    existing?.transport?.command === quotaCmd &&
-    Array.isArray(existing?.transport?.args) &&
-    existing.transport.args.length === 1 &&
-    existing.transport.args[0] === "mcp";
-  if (sameCmd) {
-    return { status: "already configured" };
-  }
-
-  if (existing) {
-    try {
-      execFileSync("codex", ["mcp", "remove", "quota"], {
-        env: childEnv,
-        stdio: "ignore",
-      });
-    } catch {
-      // Ignore removal error and let add surface any real issue.
-    }
-  }
-
-  execFileSync("codex", ["mcp", "add", "quota", "--", quotaCmd, "mcp"], {
-    env: childEnv,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return { status: "configured" };
 }
 
 function configurePiMcp(quotaCmd, childEnv) {
   if (!commandExists("pi", childEnv)) {
     return { status: "skipped (pi not found)" };
   }
-  execFileSync(
-    "pi",
-    [
-      "mcp",
-      "add",
-      "quota",
-      "--exposure",
-      "deferred",
-      "--description",
-      "Inspect multi-provider LLM quota pools, calibrate S/M/L/XL burn, and route tasks safely",
-      "--",
-      quotaCmd,
-      "mcp",
-    ],
-    { env: childEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-  );
-  return { status: "configured" };
+  try {
+    const piAgentDir =
+      childEnv.PI_CODING_AGENT_DIR || path.join(childEnv.HOME, ".pi", "agent");
+    assertNoSymlinkDirs([path.dirname(piAgentDir), piAgentDir]);
+    fs.mkdirSync(piAgentDir, { recursive: true, mode: 0o700 });
+
+    const piMcpPath = path.join(piAgentDir, "mcp.json");
+    const targetMode = inspectOptionalFileMode(piMcpPath, 0o600);
+
+    execFileSync(
+      "pi",
+      [
+        "mcp",
+        "add",
+        "quota",
+        "--exposure",
+        "deferred",
+        "--description",
+        "Inspect multi-provider LLM quota pools, calibrate S/M/L/XL burn, and route tasks safely",
+        "--",
+        quotaCmd,
+        "mcp",
+      ],
+      { env: childEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    );
+    enforceRegularFileMode(piMcpPath, targetMode);
+    return { status: "configured" };
+  } catch (err) {
+    const msg =
+      sanitizeErrorMessage(err?.message || String(err), 120) ||
+      "pi mcp configuration failed";
+    return { status: `error (${msg})` };
+  }
 }
 
 /**

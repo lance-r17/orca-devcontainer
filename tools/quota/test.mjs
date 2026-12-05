@@ -3,9 +3,11 @@
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -28,6 +30,7 @@ import {
 } from "./lib/adapters/copilot-gh.mjs";
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
+import { runStdioServer } from "./lib/mcp.mjs";
 import {
   COLD_START_PRIORS,
   SHRINKAGE_K,
@@ -48,6 +51,7 @@ import {
   getQuotaConfigValue,
   insertTelemetryRows,
   openQuotaStore,
+  readQuotaConfig,
   setQuotaConfigValue,
   withQuotaStore,
 } from "./lib/store.mjs";
@@ -1816,6 +1820,31 @@ exit 1
         // Shrinkage: (5 * 8 + 5 * 16) / 10 = 12; (5 * 2 + 5 * 5) / 10 = 3.5
         assert.equal(cal.est_delta.w5, 12);
         assert.equal(cal.est_delta.w7, 3.5);
+
+        // Fix #6 regression: completed non-crossed usage_limited and failed runs ARE included in P75,
+        // while unfinished runs (finished_at_ms IS NULL) and window_crossed=1 runs remain excluded.
+        db.prepare(`
+          INSERT INTO task_runs (
+            task_id, size_class, role, provider, pool_id, model,
+            started_at_ms, finished_at_ms, delta_5h_pct, delta_7d_pct, window_crossed, outcome
+          ) VALUES
+            ('calib-ul-1', 'L', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', ?, ?, 2.0, 0.5, 0, 'success'),
+            ('calib-ul-2', 'L', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', ?, ?, 4.0, 1.0, 0, 'usage_limited'),
+            ('calib-fail-1', 'L', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', ?, ?, 6.0, 1.5, 0, 'failed'),
+            ('calib-unfin', 'L', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', ?, NULL, 99.0, 99.0, 0, NULL),
+            ('calib-cross-ul', 'L', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', ?, ?, 99.0, 99.0, 1, 'usage_limited')
+        `).run(
+          nowMs - 5000, nowMs - 4000,
+          nowMs - 4000, nowMs - 3000,
+          nowMs - 3000, nowMs - 2000,
+          nowMs - 2000,
+          nowMs - 1500, nowMs - 1000
+        );
+        const calMixed = calibratePoolTaskDelta(db, "codex:default", "L", nowMs);
+        assert.equal(calMixed.samples_total, 3);
+        // [2, 4, 6] => P75 = 4 + 0.5*(6-4) = 5.0; shrinkage (5*20 + 3*5)/8 = 115/8 = 14.375
+        assert.equal(calMixed.p75.w5, 5);
+        assert.equal(calMixed.est_delta.w5, 14.375);
       });
 
       // 9b. recordRunStart / recordRunFinish window_crossed detection (after > before AND reset advance AND idle activation)
@@ -2356,6 +2385,185 @@ exit 1
       assert.equal(deferred.next_safe_at_ms, nowMs + 90 * MIN);
       assert.equal(deferred.delay_minutes, 90);
       assert.equal(deferred.next_safe_at_iso, new Date(nowMs + 90 * MIN).toISOString());
+
+      // Fix #5a: Unified effective monthly cap ($30 default, $100 overflow override, $40 spend => $60 / 60% remaining)
+      await withSandbox(async ({ stateDir, env }) => {
+        const overflowCfg = {
+          monthly_budget_usd: 30,
+          overflow_api: {
+            enabled: true,
+            providers: ["deepseek"],
+            monthly_budget_usd: 100,
+          },
+          providers: {},
+        };
+        await withQuotaStore(stateDir, async (db) => {
+          insertTelemetryRows(db, [
+            {
+              source: "pi",
+              file_hash: "cap-override-h1",
+              line_offset: 0,
+              timestamp_ms: nowMs - 1000,
+              provider: "deepseek",
+              model: "deepseek-chat",
+              pool_id: "deepseek:api",
+              turns: 1,
+              input_tokens: 1000,
+              output_tokens: 500,
+              cache_read_tokens: 0,
+              cache_write_tokens: 0,
+              estimated_usd: 40,
+            },
+          ]);
+          const dsSnapRes = await collectApiBalanceProvider("deepseek", {
+            env: { ...env, DEEPSEEK_API_KEY: "sk-deepseek-override-test" },
+            config: overflowCfg,
+            db,
+            now: () => nowMs,
+            fetchFn: async () =>
+              new Response(
+                JSON.stringify({
+                  is_available: true,
+                  balance_infos: [{ currency: "USD", total_balance: "100.00" }],
+                }),
+                { status: 200 }
+              ),
+          });
+          assert.equal(dsSnapRes.snapshots[0].w30.rem_pct, 60);
+          assert.equal(dsSnapRes.snapshots[0].extra.monthly_cap_usd, 100);
+
+          const recUnified = evaluateRecommendation({
+            pools: [
+              {
+                provider: "codex",
+                pool_id: "codex:default",
+                pool_label: "Codex (pro)",
+                precision: "exact",
+                source_tier: "tier1_native",
+                raw_status: "ok",
+                win_5h_inactive: 0,
+                w5: { rem_pct: 1, reset_at_ms: nowMs + 2 * H, window_mins: 300, inactive: 0 },
+                w7: { rem_pct: 1, reset_at_ms: nowMs + 48 * H, window_mins: 10080, inactive: 0 },
+              },
+              {
+                ...dsSnapRes.snapshots[0],
+                // Even if a stale cached projection showed 0% from $30 default, balance + cap agrees on 60%
+                w30: { rem_pct: 0, reset_at_ms: nowMs + 20 * D, window_mins: 43200, inactive: 0 },
+              },
+            ],
+            config: overflowCfg,
+            monthlySpendByProvider: { deepseek: 40 },
+            task_size: "M",
+            task_role: "coding",
+            nowMs,
+          });
+          assert.equal(recUnified.action, "overflow_api");
+          assert.equal(recUnified.selected.pool_id, "deepseek:api");
+          assert.equal(recUnified.selected.monthly_cap_usd, 100);
+          assert.equal(recUnified.selected.cap_remaining_pct, 60);
+        });
+      });
+
+      // Fix #5b: defer considers eligible downgrade reset path (+1h) over full-effort (+24h)
+      {
+        const degradeDeferPools = [
+          {
+            provider: "codex",
+            pool_id: "codex:default",
+            pool_label: "Codex (pro)",
+            precision: "exact",
+            source_tier: "tier1_native",
+            raw_status: "ok",
+            win_5h_inactive: 0,
+            // M full: w5 req=10%, w7 req=2.5% (both fail -> +24h).
+            // M downgrade (0.55x): w5 req=5.5% (fails -> +1h), w7 req=1.375% (2.0% PASSES!) -> safe at +1h!
+            w5: { rem_pct: 1.0, reset_at_ms: nowMs + 60 * MIN, window_mins: 300, inactive: 0 },
+            w7: { rem_pct: 2.0, reset_at_ms: nowMs + 24 * H, window_mins: 10080, inactive: 0 },
+            w30: null,
+          },
+        ];
+        const withDegrade = evaluateRecommendation({
+          pools: degradeDeferPools,
+          task_size: "M",
+          task_role: "coding",
+          allow_degrade: true,
+          nowMs,
+        });
+        assert.equal(withDegrade.action, "defer");
+        assert.equal(withDegrade.next_safe_at_ms, nowMs + 60 * MIN);
+        assert.equal(withDegrade.delay_minutes, 60);
+
+        const withoutDegrade = evaluateRecommendation({
+          pools: degradeDeferPools,
+          task_size: "M",
+          task_role: "coding",
+          allow_degrade: false,
+          nowMs,
+        });
+        assert.equal(withoutDegrade.action, "defer");
+        assert.equal(withoutDegrade.next_safe_at_ms, nowMs + 24 * H);
+      }
+
+      // Fix #5c: defer considers earlier opt-in overflow_api monthly reset (+6h) vs subscription (+48h)
+      {
+        const overflowDeferPools = [
+          {
+            provider: "codex",
+            pool_id: "codex:default",
+            pool_label: "Codex (pro)",
+            precision: "exact",
+            source_tier: "tier1_native",
+            raw_status: "ok",
+            win_5h_inactive: 0,
+            w5: { rem_pct: 1, reset_at_ms: nowMs + 2 * H, window_mins: 300, inactive: 0 },
+            w7: { rem_pct: 1, reset_at_ms: nowMs + 48 * H, window_mins: 10080, inactive: 0 },
+            w30: null,
+          },
+          {
+            provider: "deepseek",
+            pool_id: "deepseek:api",
+            pool_label: "DeepSeek API",
+            precision: "estimated",
+            source_tier: "manual_budget",
+            raw_status: "ok",
+            balance_amount: 25.0,
+            balance_currency: "USD",
+            w5: null,
+            w7: null,
+            w30: { rem_pct: 0, reset_at_ms: nowMs + 6 * H, window_mins: 43200, inactive: 0 },
+          },
+        ];
+        const optInDefer = evaluateRecommendation({
+          pools: overflowDeferPools,
+          task_size: "M",
+          task_role: "coding",
+          config: {
+            monthly_budget_usd: 30,
+            overflow_api: { enabled: true, providers: ["deepseek"], monthly_budget_usd: null },
+            providers: {},
+          },
+          monthlySpendByProvider: { deepseek: 30 },
+          nowMs,
+        });
+        assert.equal(optInDefer.action, "defer");
+        assert.equal(optInDefer.next_safe_at_ms, nowMs + 6 * H);
+        assert.equal(optInDefer.delay_minutes, 360);
+
+        const optOutDefer = evaluateRecommendation({
+          pools: overflowDeferPools,
+          task_size: "M",
+          task_role: "coding",
+          config: {
+            monthly_budget_usd: 30,
+            overflow_api: { enabled: false, providers: ["deepseek"], monthly_budget_usd: null },
+            providers: {},
+          },
+          monthlySpendByProvider: { deepseek: 30 },
+          nowMs,
+        });
+        assert.equal(optOutDefer.action, "defer");
+        assert.equal(optOutDefer.next_safe_at_ms, nowMs + 48 * H);
+      }
     }
   });
 
@@ -2612,6 +2820,106 @@ console.log(JSON.stringify({
 
       assertDbFreeOfStrings(stateDir, DECOY_SECRETS);
     });
+
+    // Fix #4 regression: bounded queue, stdin pause/resume flow control, batch cap, and stdout drain backpressure
+    await withSandbox(async ({ stateDir, env }) => {
+      const mockInput = new PassThrough();
+      let pauseCount = 0;
+      let resumeCount = 0;
+      const origPause = mockInput.pause.bind(mockInput);
+      const origResume = mockInput.resume.bind(mockInput);
+      mockInput.pause = () => {
+        pauseCount++;
+        return origPause();
+      };
+      mockInput.resume = () => {
+        resumeCount++;
+        return origResume();
+      };
+
+      const writtenLines = [];
+      let applyBackpressureOnNextWrite = false;
+      const mockOutput = new EventEmitter();
+      mockOutput.write = (chunk) => {
+        writtenLines.push(JSON.parse(String(chunk).trim()));
+        if (applyBackpressureOnNextWrite) {
+          applyBackpressureOnNextWrite = false;
+          return false;
+        }
+        return true;
+      };
+
+      let releaseSlowHandler = null;
+      const slowAdapters = {
+        antigravity: async () => {
+          await new Promise((resolve) => {
+            releaseSlowHandler = resolve;
+          });
+          return { skipped: true, status: "skipped", snapshots: [] };
+        },
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      const serverDone = runStdioServer({
+        stateDir,
+        env,
+        adapters: slowAdapters,
+        input: mockInput,
+        output: mockOutput,
+        maxPendingRequests: 2,
+        maxBatchSize: 2,
+      });
+
+      // Trigger slow handler with req 1, then queue 4 additional pings while req 1 is blocked
+      mockInput.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "quota_unused" }) + "\n");
+      mockInput.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "quota_status", arguments: { fresh: true } },
+        }) + "\n"
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(releaseSlowHandler, "slow adapter should be in-flight");
+
+      for (const id of [3, 4, 5, 6]) {
+        mockInput.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }) + "\n");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(pauseCount >= 1, "input.pause() must engage when queue hits maxPendingRequests");
+
+      // Trigger stdout backpressure on the next response written after req 2 completes
+      applyBackpressureOnNextWrite = true;
+      releaseSlowHandler();
+      await new Promise((r) => setTimeout(r, 30));
+      // Response for id 2 triggers backpressure; subsequent pings wait for drain
+      assert.ok(writtenLines.some((m) => m.id === 2));
+      const countBeforeDrain = writtenLines.length;
+      mockOutput.emit("drain");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(writtenLines.length > countBeforeDrain, "drain must unblock pending responses");
+      assert.ok(resumeCount >= 1, "input.resume() must be called once queue & drain clear");
+
+      // Oversized JSON-RPC batch (> maxBatchSize=2) returns -32600 error
+      mockInput.write(
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "ping" },
+          { jsonrpc: "2.0", id: 11, method: "ping" },
+          { jsonrpc: "2.0", id: 12, method: "ping" },
+        ]) + "\n"
+      );
+      mockInput.end();
+      await serverDone;
+
+      const batchErr = writtenLines.find((m) => m.error && /Batch size exceeds/.test(m.error.message));
+      assert.ok(batchErr);
+      assert.equal(batchErr.error.code, -32600);
+      assert.ok(writtenLines.some((m) => m.id === 6));
+    });
   });
 
   // 12. Idempotent setup.mjs (--skip-web and plain setup) preserving kb & manifest entries
@@ -2625,7 +2933,7 @@ console.log(JSON.stringify({
         fs.symlinkSync(real, path.join(setupBinDir, cmd));
       }
 
-      // Pre-seed unrelated mcp_config.json (kb) and installed.tsv (researcher)
+      // Pre-seed unrelated mcp_config.json (kb) with restrictive 0600 mode and installed.tsv (researcher)
       const mcpCfgPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
       fs.mkdirSync(path.dirname(mcpCfgPath), { recursive: true });
       fs.writeFileSync(
@@ -2640,8 +2948,9 @@ console.log(JSON.stringify({
           null,
           2
         ) + "\n",
-        "utf8"
+        { encoding: "utf8", mode: 0o600 }
       );
+      fs.chmodSync(mcpCfgPath, 0o600);
 
       fs.mkdirSync(projState, { recursive: true });
       const manifestPath = path.join(projState, "installed.tsv");
@@ -2673,6 +2982,7 @@ console.log(JSON.stringify({
       assert.equal(cfg1.otherSetting, true);
       assert.deepEqual(cfg1.mcpServers.kb, { command: "/usr/local/bin/kb", args: ["mcp"] });
       assert.deepEqual(cfg1.mcpServers.quota, { command: sysBin, args: ["mcp"] });
+      assert.equal(fs.statSync(mcpCfgPath).mode & 0o777, 0o600, "pre-existing 0600 mcp_config.json mode must be preserved");
 
       // Run 2 with mock codex and pi shims in setupBinDir
       const codexStateFile = path.join(sandbox, "codex-mcp.json");
@@ -2761,6 +3071,81 @@ exit 0
         /symlinked/i
       );
     });
+
+    // Fix #1b & #2 regression: newly created mcp_config.json receives 0600; fresh home without CODEX_HOME
+    // gets CODEX_HOME created before codex mcp add; optional host failure does not block subsequent hosts.
+    await withSandbox(async ({ sandbox, homeDir, stateDir, sysBin, env }) => {
+      const freshBin = path.join(sandbox, "fresh-bin");
+      fs.mkdirSync(freshBin, { recursive: true });
+      fs.symlinkSync(process.execPath, path.join(freshBin, "node"));
+      for (const cmd of ["bash", "git", "ln", "which"]) {
+        const real = execFileSync("which", [cmd], { encoding: "utf8" }).trim();
+        fs.symlinkSync(real, path.join(freshBin, cmd));
+      }
+
+      // Remove .codex and .pi/agent completely to simulate a brand-new home without CODEX_HOME
+      fs.rmSync(path.join(homeDir, ".codex"), { recursive: true, force: true });
+      fs.rmSync(path.join(homeDir, ".pi"), { recursive: true, force: true });
+
+      const codexStore = path.join(homeDir, ".codex", "config.toml");
+      writeExecutable(
+        path.join(freshBin, "codex"),
+        `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const ch = process.env.CODEX_HOME;
+if (!ch || !fs.existsSync(ch)) {
+  console.error("CODEX_HOME missing");
+  process.exit(1);
+}
+const f = path.join(ch, "config.toml");
+const args = process.argv.slice(2);
+if (args[0] === "mcp" && args[1] === "get") {
+  if (!fs.existsSync(f)) process.exit(1);
+  const txt = fs.readFileSync(f, "utf8");
+  const m = txt.match(/command = "([^"]+)"/);
+  if (!m) process.exit(1);
+  console.log(JSON.stringify({ name: args[2], transport: { command: m[1], args: ["mcp"] } }));
+  process.exit(0);
+}
+if (args[0] === "mcp" && args[1] === "add") {
+  const sep = args.indexOf("--");
+  fs.writeFileSync(f, 'command = "' + args[sep + 1] + '"\\n', { encoding: "utf8", mode: 0o644 });
+  process.exit(0);
+}
+process.exit(1);
+`
+      );
+      writeExecutable(
+        path.join(freshBin, "pi"),
+        `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const f = path.join(process.env.PI_CODING_AGENT_DIR, "mcp.json");
+fs.writeFileSync(f, JSON.stringify({ mcpServers: { quota: { command: "quota", args: ["mcp"] } } }), { encoding: "utf8", mode: 0o644 });
+`
+      );
+
+      const freshEnv = { ...env, PATH: freshBin };
+      const rFresh1 = runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: freshEnv });
+      assert.equal(rFresh1.mcp.codex, "configured");
+      assert.equal(rFresh1.mcp.pi, "configured");
+      assert.ok(fs.existsSync(path.join(homeDir, ".codex")));
+      assert.equal(fs.statSync(rFresh1.mcp.antigravity).mode & 0o777, 0o600, "new mcp_config.json must be 0600");
+      assert.equal(fs.statSync(codexStore).mode & 0o777, 0o600, "new codex config.toml must be 0600");
+      assert.equal(fs.statSync(path.join(homeDir, ".pi", "agent", "mcp.json")).mode & 0o777, 0o600, "new pi mcp.json must be 0600");
+
+      const rFresh2 = runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: freshEnv });
+      assert.equal(rFresh2.mcp.codex, "already configured");
+      assert.equal(rFresh2.mcp.pi, "configured");
+
+      // Failing codex host must be isolated so pi and Antigravity still succeed
+      writeExecutable(path.join(freshBin, "codex"), "#!/bin/sh\necho 'codex boom' >&2\nexit 9\n");
+      const rIsolated = runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: freshEnv });
+      assert.match(rIsolated.mcp.codex, /^error \(/);
+      assert.equal(rIsolated.mcp.pi, "configured");
+      assert.ok(fs.existsSync(rIsolated.mcp.antigravity));
+    });
   });
 
   // 13. Phase 2 CLI end-to-end (recommend, record start/finish, history, config, setup)
@@ -2810,6 +3195,7 @@ console.log(JSON.stringify({
         execFileSync(QUOTA_BIN, ["config", "get", "--json"], { env, encoding: "utf8" })
       );
       assert.equal(getAll.monthly_budget_usd, 45);
+      assert.equal(fs.statSync(path.join(stateDir, "config.json")).mode & 0o777, 0o600);
 
       assert.throws(() => setQuotaConfigValue(stateDir, "deepseek_api_key", "abc"), /Refusing secret-named/);
       assert.throws(() => setQuotaConfigValue(stateDir, "preferred_agent", "sk-secret1234567890"), /secret-like/);
@@ -2818,6 +3204,46 @@ console.log(JSON.stringify({
         () => execFileAsync(QUOTA_BIN, ["config", "set", "api_key", "nope"], { env }),
         (err) => err.code === 2
       );
+
+      // Fix #3 regression: preferred_agent allowlist, redacted diagnostics (never echoes rejected values),
+      // and sanitization of unrecognized on-disk preferred_agent values to null.
+      const opaqueToken = "opaque_canary_token_991234";
+      assert.throws(
+        () => setQuotaConfigValue(stateDir, "preferred_agent", opaqueToken),
+        (err) => err.isUsageError && !err.message.includes(opaqueToken)
+      );
+      assert.throws(
+        () => setQuotaConfigValue(stateDir, "opaque_bad_key_777", "123"),
+        (err) => err.isUsageError && !err.message.includes("opaque_bad_key_777")
+      );
+      assert.throws(
+        () => setQuotaConfigValue(stateDir, "overflow_api.providers", "opaque_provider_888"),
+        (err) => err.isUsageError && !err.message.includes("opaque_provider_888")
+      );
+      await assert.rejects(
+        () => execFileAsync(QUOTA_BIN, ["config", "set", "preferred_agent", opaqueToken], { env }),
+        (err) => err.code === 2 && !String(err.stderr || "").includes(opaqueToken)
+      );
+
+      const okPref = setQuotaConfigValue(stateDir, "preferred_agent", "codex");
+      assert.equal(okPref.value, "codex");
+      const clearedPref = setQuotaConfigValue(stateDir, "preferred_agent", "");
+      assert.equal(clearedPref.value, null);
+
+      const cfgFile = path.join(stateDir, "config.json");
+      fs.writeFileSync(
+        cfgFile,
+        JSON.stringify({ monthly_budget_usd: 45, preferred_agent: "opaque_disk_canary_555" }),
+        { encoding: "utf8", mode: 0o600 }
+      );
+      const sanitizedDisk = readQuotaConfig(stateDir);
+      assert.equal(sanitizedDisk.preferred_agent, null);
+      const cliGetSanitized = execFileSync(QUOTA_BIN, ["config", "get", "--json"], {
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(cliGetSanitized.includes("opaque_disk_canary_555"), false);
+      assert.equal(JSON.parse(cliGetSanitized).preferred_agent, null);
 
       // recommend JSON + human
       const rec = JSON.parse(
@@ -2927,6 +3353,106 @@ console.log(JSON.stringify({
       assert.ok(fs.existsSync(path.join(homeDir, ".agents", "skills", "quota-broker", "SKILL.md")));
 
       assertDbFreeOfStrings(stateDir, DECOY_SECRETS);
+    });
+
+    // Fix #4 regression: bounded queue, stdin pause/resume flow control, batch cap, and stdout drain backpressure
+    await withSandbox(async ({ stateDir, env }) => {
+      const mockInput = new PassThrough();
+      let pauseCount = 0;
+      let resumeCount = 0;
+      const origPause = mockInput.pause.bind(mockInput);
+      const origResume = mockInput.resume.bind(mockInput);
+      mockInput.pause = () => {
+        pauseCount++;
+        return origPause();
+      };
+      mockInput.resume = () => {
+        resumeCount++;
+        return origResume();
+      };
+
+      const writtenLines = [];
+      let applyBackpressureOnNextWrite = false;
+      const mockOutput = new EventEmitter();
+      mockOutput.write = (chunk) => {
+        writtenLines.push(JSON.parse(String(chunk).trim()));
+        if (applyBackpressureOnNextWrite) {
+          applyBackpressureOnNextWrite = false;
+          return false;
+        }
+        return true;
+      };
+
+      let releaseSlowHandler = null;
+      const slowAdapters = {
+        antigravity: async () => {
+          await new Promise((resolve) => {
+            releaseSlowHandler = resolve;
+          });
+          return { skipped: true, status: "skipped", snapshots: [] };
+        },
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      const serverDone = runStdioServer({
+        stateDir,
+        env,
+        adapters: slowAdapters,
+        input: mockInput,
+        output: mockOutput,
+        maxPendingRequests: 2,
+        maxBatchSize: 2,
+      });
+
+      // Trigger slow handler with req 1, then queue 4 additional pings while req 1 is blocked
+      mockInput.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "quota_unused" }) + "\n");
+      mockInput.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "quota_status", arguments: { fresh: true } },
+        }) + "\n"
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(releaseSlowHandler, "slow adapter should be in-flight");
+
+      for (const id of [3, 4, 5, 6]) {
+        mockInput.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }) + "\n");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(pauseCount >= 1, "input.pause() must engage when queue hits maxPendingRequests");
+
+      // Trigger stdout backpressure on the next response written after req 2 completes
+      applyBackpressureOnNextWrite = true;
+      releaseSlowHandler();
+      await new Promise((r) => setTimeout(r, 30));
+      // Response for id 2 triggers backpressure; subsequent pings wait for drain
+      assert.ok(writtenLines.some((m) => m.id === 2));
+      const countBeforeDrain = writtenLines.length;
+      mockOutput.emit("drain");
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(writtenLines.length > countBeforeDrain, "drain must unblock pending responses");
+      assert.ok(resumeCount >= 1, "input.resume() must be called once queue & drain clear");
+
+      // Oversized JSON-RPC batch (> maxBatchSize=2) returns -32600 error
+      mockInput.write(
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "ping" },
+          { jsonrpc: "2.0", id: 11, method: "ping" },
+          { jsonrpc: "2.0", id: 12, method: "ping" },
+        ]) + "\n"
+      );
+      mockInput.end();
+      await serverDone;
+
+      const batchErr = writtenLines.find((m) => m.error && /Batch size exceeds/.test(m.error.message));
+      assert.ok(batchErr);
+      assert.equal(batchErr.error.code, -32600);
+      assert.ok(writtenLines.some((m) => m.id === 6));
     });
   });
 
