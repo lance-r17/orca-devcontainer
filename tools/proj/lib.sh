@@ -535,14 +535,16 @@ skill_sync() {
 		return 1
 	fi
 	dir="$PROJ_CACHE/sources/$name"
+	_manifest_validate_url "$url" "source/$name" --reject-userinfo >/dev/null || return 1
 	if ! _validate_cache_git_dir "$dir"; then
-		echo "refusing unsafe source cache or git metadata path: $dir" >&2
+		echo "refusing unsafe source cache or git metadata path (source/$name)" >&2
 		return 1
 	fi
 	if [ -d "$dir/.git" ]; then
-		GIT_TERMINAL_PROMPT=0 git -C "$dir" pull --ff-only --quiet
+		_validate_cache_origin_url "$dir" "$name" || return 1
+		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C "$dir" pull --ff-only --quiet
 	else
-		GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "$url" "$dir"
+		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "$url" "$dir"
 	fi
 }
 
@@ -1013,11 +1015,65 @@ _has_control_chars() {
 	[ "$orig_len" != "$clean_len" ]
 }
 
-_file_has_control_or_nul() {
-	local f="$1" orig_len clean_len
-	orig_len=$(LC_ALL=C wc -c < "$f" | tr -d ' ')
-	clean_len=$(LC_ALL=C tr -d '\000-\010\013-\037\177' < "$f" | wc -c | tr -d ' ')
-	[ "$orig_len" != "$clean_len" ]
+_validate_regular_text_file() {
+	python3 -c '
+import errno, os, stat, sys
+
+path = sys.argv[1]
+label = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else os.path.basename(path)
+try:
+    st = os.lstat(path)
+except OSError as exc:
+    sys.stderr.write(f"cannot stat {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+mode = st.st_mode
+if stat.S_ISLNK(mode):
+    sys.stderr.write(f"refusing symlinked file (non-regular): {label}\n")
+    sys.exit(1)
+if not stat.S_ISREG(mode):
+    if stat.S_ISFIFO(mode):
+        kind = "fifo"
+    elif stat.S_ISDIR(mode):
+        kind = "directory"
+    elif stat.S_ISSOCK(mode):
+        kind = "socket"
+    elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        kind = "device"
+    else:
+        kind = "non-regular"
+    sys.stderr.write(f"refusing non-regular file ({kind}): {label}\n")
+    sys.exit(1)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked file (non-regular): {label}\n")
+    else:
+        sys.stderr.write(f"failed to read {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.stderr.write(f"refusing non-regular file after open: {label}\n")
+        sys.exit(1)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        for b in chunk:
+            if b == 0x7F or (b < 0x20 and b not in (0x09, 0x0A)):
+                sys.stderr.write(f"unsafe control or NUL byte in {label}\n")
+                sys.exit(1)
+except OSError as exc:
+    sys.stderr.write(f"failed to read {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+finally:
+    os.close(fd)
+' "$1" "${2:-}"
 }
 
 _is_safe_name() {
@@ -1231,7 +1287,7 @@ if not check_dir_target(cache_dir, os.path.join(cache_dir, "sources")):
 
 _validate_cache_git_dir() {
 	python3 -c '
-import os, stat, sys
+import os, stat, subprocess, sys
 
 cache_root, cache_dir = sys.argv[1], sys.argv[2]
 abs_root = os.path.abspath(cache_root)
@@ -1264,6 +1320,9 @@ if os.path.lexists(abs_target):
         gst = os.lstat(git_path)
         if stat.S_ISLNK(gst.st_mode) or not stat.S_ISDIR(gst.st_mode):
             sys.exit(1)
+        for meta_name in ("commondir", "gitdir"):
+            if os.path.lexists(os.path.join(git_path, meta_name)):
+                sys.exit(1)
         for dirpath, dirnames, filenames in os.walk(git_path, followlinks=False):
             for name in dirnames + filenames:
                 p = os.path.join(dirpath, name)
@@ -1272,7 +1331,95 @@ if os.path.lexists(abs_target):
                     sys.exit(1)
                 if not (stat.S_ISREG(pst.st_mode) or stat.S_ISDIR(pst.st_mode)):
                     sys.exit(1)
+        cfg_path = os.path.join(git_path, "config")
+        if not os.path.isfile(cfg_path):
+            sys.exit(1)
+        clean_env = dict(os.environ)
+        for ev in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+        ):
+            clean_env.pop(ev, None)
+        cfg_env = dict(clean_env)
+        cfg_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        cfg_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        cfg_res = subprocess.run(
+            ["git", "config", "--file", cfg_path, "--no-includes", "--list", "--name-only"],
+            env=cfg_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        if cfg_res.returncode != 0:
+            sys.exit(1)
+        banned_keys = {
+            "core.worktree",
+            "core.hookspath",
+            "core.fsmonitor",
+            "core.sshcommand",
+            "core.gitproxy",
+            "core.askpass",
+            "include.path",
+        }
+        for line in cfg_res.stdout.splitlines():
+            kl = line.strip().lower()
+            if not kl:
+                continue
+            if kl in banned_keys or kl.startswith("include.") or kl.startswith("includeif."):
+                sys.exit(1)
+        rp_res = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                abs_target,
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+                "--show-toplevel",
+                "--is-inside-work-tree",
+                "--is-bare-repository",
+            ],
+            env=clean_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        if rp_res.returncode != 0:
+            sys.exit(1)
+        lines = [ln.rstrip("\r\n") for ln in rp_res.stdout.splitlines()]
+        if len(lines) != 5:
+            sys.exit(1)
+        git_dir_out, common_dir_out, toplevel_out, inside_wt, is_bare = lines
+        canon_git_path = os.path.realpath(git_path)
+        if os.path.realpath(git_dir_out) != canon_git_path:
+            sys.exit(1)
+        if os.path.realpath(common_dir_out) != canon_git_path:
+            sys.exit(1)
+        if os.path.realpath(toplevel_out) != canon_target:
+            sys.exit(1)
+        if inside_wt != "true" or is_bare != "false":
+            sys.exit(1)
 ' "$PROJ_CACHE" "$1"
+}
+
+_validate_cache_origin_url() {
+	local cache_dir="$1" name="$2" live_origin
+	[ -d "$cache_dir/.git" ] || return 0
+	live_origin=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$cache_dir" remote get-url origin 2>/dev/null || true)
+	if [ -z "$live_origin" ]; then
+		echo "missing origin remote in cached source (source/$name)" >&2
+		return 1
+	fi
+	_manifest_validate_url "$live_origin" "source/$name" --reject-userinfo >/dev/null || return 1
 }
 
 _manifest_validate_url() {
@@ -1281,6 +1428,7 @@ import re, sys, urllib.parse
 
 raw = sys.argv[1] if len(sys.argv) > 1 else ""
 label = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "entry"
+reject_userinfo = len(sys.argv) > 3 and sys.argv[3] == "--reject-userinfo"
 if not raw:
     sys.stderr.write(f"empty URL ({label})\n")
     sys.exit(1)
@@ -1351,6 +1499,9 @@ if scheme == "ssh":
 warn = ""
 clean = raw
 if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+    if reject_userinfo:
+        sys.stderr.write(f"embedded credentials or userinfo not allowed in URL ({label})\n")
+        sys.exit(1)
     host = parsed.hostname
     if ":" in host:
         host = f"[{host}]"
@@ -1358,7 +1509,7 @@ if parsed.username is not None or parsed.password is not None or "@" in parsed.n
     clean = urllib.parse.urlunsplit((scheme, netloc, parsed.path, "", ""))
     warn = f"stripped http(s) userinfo ({label})"
 print(f"{clean}\t{warn}")
-' "$1" "${2:-entry}"
+' "$1" "${2:-entry}" "${3:-}"
 }
 
 _manifest_validate_web_cmd() {
@@ -1418,14 +1569,14 @@ _atomic_write_file() {
 _manifest_git_clone() {
 	local url="$1" dest="$2"
 	if ! _assert_path_contained "$PROJ_ROOT" "$dest" --no-symlinks; then
-		echo "refusing clone outside canonical PROJ_ROOT or through symlink: $dest" >&2
+		echo "refusing clone outside canonical PROJ_ROOT or through symlink" >&2
 		return 1
 	fi
 	mkdir -p "$(dirname "$dest")"
 	if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$url"; then
-		GIT_TERMINAL_PROMPT=0 gh repo clone "$url" "$dest"
+		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 gh repo clone "$url" "$dest"
 	else
-		GIT_TERMINAL_PROMPT=0 git clone --quiet "$url" "$dest"
+		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git clone --quiet "$url" "$dest"
 	fi
 }
 
@@ -1695,24 +1846,18 @@ _manifest_validate_files() {
 
 	for f in "$abs_dir/skills-sources.tsv" "$abs_dir/projects.tsv" "$abs_dir/skills-installed.tsv"; do
 		[ -e "$f" ] || [ -L "$f" ] || continue
-		if ! _assert_path_contained "$abs_dir" "$f"; then
+		if ! _assert_path_contained "$abs_dir" "$f" --no-symlinks; then
 			echo "unsafe manifest file escaping snapshot directory: $(basename "$f")" >&2
 			return 1
 		fi
-		if _file_has_control_or_nul "$f"; then
-			echo "unsafe control or NUL byte in $(basename "$f")" >&2
-			return 1
-		fi
+		_validate_regular_text_file "$f" "$(basename "$f")" || return 1
 	done
 	if [ "$include_web" = "1" ] && { [ -e "$abs_dir/web.tsv" ] || [ -L "$abs_dir/web.tsv" ]; }; then
-		if ! _assert_path_contained "$abs_dir" "$abs_dir/web.tsv"; then
+		if ! _assert_path_contained "$abs_dir" "$abs_dir/web.tsv" --no-symlinks; then
 			echo "unsafe web.tsv escaping snapshot directory" >&2
 			return 1
 		fi
-		if _file_has_control_or_nul "$abs_dir/web.tsv"; then
-			echo "unsafe control or NUL byte in web.tsv" >&2
-			return 1
-		fi
+		_validate_regular_text_file "$abs_dir/web.tsv" "web.tsv" || return 1
 	fi
 
 	if [ -f "$abs_dir/skills-sources.tsv" ]; then
@@ -1731,8 +1876,11 @@ _manifest_validate_files() {
 			fi
 			val_res=$(_manifest_validate_url "${surl:-}" "skills-sources.tsv:$row_num") || return 1
 			if ! _validate_cache_git_dir "$PROJ_CACHE/sources/$sname"; then
-				echo "unsafe or symlinked source cache/git path for source $sname" >&2
+				echo "unsafe or symlinked source cache/git path (source/$sname)" >&2
 				return 1
+			fi
+			if [ -d "$PROJ_CACHE/sources/$sname/.git" ]; then
+				_validate_cache_origin_url "$PROJ_CACHE/sources/$sname" "$sname" || return 1
 			fi
 		done < "$abs_dir/skills-sources.tsv"
 	fi
@@ -1895,7 +2043,7 @@ manifest_apply() {
 
 	# 1. Skill sources
 	if [ -f "$abs_dir/skills-sources.tsv" ]; then
-		local sname surl val_res existing_url action detail sync_err before_sha after_sha
+		local sname surl val_res existing_url action detail sync_rc before_sha after_sha
 		while IFS=$'\t' read -r sname surl || [ -n "${sname:-}" ]; do
 			[ -n "${sname:-}" ] || continue
 			val_res=$(_manifest_validate_url "$surl" "source/$sname") || return 1
@@ -1916,13 +2064,15 @@ manifest_apply() {
 				if [ "$dry_run" = "0" ]; then
 					_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
 					rm -rf "${PROJ_CACHE:?}/sources/$sname"
-					if sync_err=$(GIT_TERMINAL_PROMPT=0 skill_sync "$sname" 2>&1); then
+					sync_rc=0
+					(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+					if [ "$sync_rc" -eq 0 ]; then
 						detail="added and synced"
 						applied_changes=$((applied_changes + 1))
 					else
 						action="failed"
 						detail="sync-failed"
-						errors+=("source sync failed ($sname): $sync_err")
+						errors+=("source add failed (source $sname): git clone exited $sync_rc")
 					fi
 				fi
 			elif [ "$existing_url" != "$surl" ]; then
@@ -1933,13 +2083,15 @@ manifest_apply() {
 					if [ "$dry_run" = "0" ]; then
 						_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
 						rm -rf "${PROJ_CACHE:?}/sources/$sname"
-						if sync_err=$(GIT_TERMINAL_PROMPT=0 skill_sync "$sname" 2>&1); then
+						sync_rc=0
+						(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -eq 0 ]; then
 							detail="updated and synced"
 							applied_changes=$((applied_changes + 1))
 						else
 							action="failed"
 							detail="sync-failed"
-							errors+=("source sync failed ($sname): $sync_err")
+							errors+=("source update failed (source $sname): git clone exited $sync_rc")
 						fi
 					fi
 				else
@@ -1952,28 +2104,36 @@ manifest_apply() {
 					detail="cache-missing"
 					planned_changes=$((planned_changes + 1))
 					if [ "$dry_run" = "0" ]; then
-						if sync_err=$(GIT_TERMINAL_PROMPT=0 skill_sync "$sname" 2>&1); then
+						sync_rc=0
+						(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -eq 0 ]; then
 							detail="synced"
 							applied_changes=$((applied_changes + 1))
 						else
 							action="failed"
 							detail="sync-failed"
-							errors+=("source sync failed ($sname): $sync_err")
+							errors+=("source sync failed (source $sname): git clone exited $sync_rc")
 						fi
 					fi
 				else
 					if ! _validate_cache_git_dir "$PROJ_CACHE/sources/$sname"; then
 						action="failed"
 						detail="unsafe-cache-git"
-						errors+=("unsafe source cache git directory for $sname")
+						errors+=("source refresh failed (source $sname): unsafe cache git directory")
+					elif ! _validate_cache_origin_url "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1; then
+						action="failed"
+						detail="unsafe-origin-url"
+						errors+=("source refresh failed (source $sname): invalid or credentialed origin remote")
 					elif [ "$dry_run" = "0" ]; then
-						before_sha=$(git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
-						if ! sync_err=$(GIT_TERMINAL_PROMPT=0 skill_sync "$sname" 2>&1); then
+						before_sha=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+						sync_rc=0
+						env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C "$PROJ_CACHE/sources/$sname" pull --ff-only --quiet >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -ne 0 ]; then
 							action="failed"
-							detail="sync-failed"
-							errors+=("source sync failed ($sname): $sync_err")
+							detail="refresh-failed"
+							errors+=("source refresh failed (source $sname): git pull exited $sync_rc")
 						else
-							after_sha=$(git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+							after_sha=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
 							if [ "$before_sha" != "$after_sha" ]; then
 								action="updated"
 								detail="refreshed (${before_sha:0:7}..${after_sha:0:7})"
@@ -1990,13 +2150,17 @@ manifest_apply() {
 					fi
 				fi
 			fi
-			src_items+=("$(jq -cn --arg name "$sname" --arg url "$surl" --arg action "$action" --arg detail "$detail" '{name:$name, url:$url, action:$action, detail:$detail}')")
+			if [ "$action" = "failed" ]; then
+				src_items+=("$(jq -cn --arg name "$sname" --arg action "$action" --arg detail "$detail" '{name:$name, action:$action, detail:$detail}')")
+			else
+				src_items+=("$(jq -cn --arg name "$sname" --arg url "$surl" --arg action "$action" --arg detail "$detail" '{name:$name, url:$url, action:$action, detail:$detail}')")
+			fi
 		done < "$abs_dir/skills-sources.tsv"
 	fi
 
 	# 2. Projects
 	if [ -f "$abs_dir/projects.tsv" ]; then
-		local cat url clean_url val_res repo_name rel dest clone_err
+		local cat url clean_url val_res repo_name rel dest clone_tool clone_rc
 		while IFS=$'\t' read -r cat url || [ -n "${cat:-}" ]; do
 			[ -n "${cat:-}" ] || continue
 			val_res=$(_manifest_validate_url "$url" "project/$cat") || return 1
@@ -2018,24 +2182,34 @@ manifest_apply() {
 				planned_changes=$((planned_changes + 1))
 				planned_project_rels+=("$rel")
 				if [ "$dry_run" = "0" ]; then
-					if clone_err=$(_manifest_git_clone "$clean_url" "$dest" 2>&1); then
+					clone_tool="git clone"
+					if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$clean_url"; then
+						clone_tool="gh repo clone"
+					fi
+					clone_rc=0
+					_manifest_git_clone "$clean_url" "$dest" >/dev/null 2>&1 || clone_rc=$?
+					if [ "$clone_rc" -eq 0 ]; then
 						detail="cloned"
 						applied_changes=$((applied_changes + 1))
 					else
 						action="failed"
 						detail="clone-failed"
-						errors+=("clone failed ($rel): $clone_err")
+						errors+=("project clone failed ($rel): $clone_tool exited $clone_rc")
 					fi
 				fi
 			fi
-			proj_items+=("$(jq -cn --arg category "$cat" --arg repo "$repo_name" --arg rel "$rel" --arg url "$clean_url" --arg action "$action" --arg detail "$detail" '{category:$category, repo:$repo, path:$rel, url:$url, action:$action, detail:$detail}')")
+			if [ "$action" = "failed" ]; then
+				proj_items+=("$(jq -cn --arg category "$cat" --arg repo "$repo_name" --arg rel "$rel" --arg action "$action" --arg detail "$detail" '{category:$category, repo:$repo, path:$rel, action:$action, detail:$detail}')")
+			else
+				proj_items+=("$(jq -cn --arg category "$cat" --arg repo "$repo_name" --arg rel "$rel" --arg url "$clean_url" --arg action "$action" --arg detail "$detail" '{category:$category, repo:$repo, path:$rel, url:$url, action:$action, detail:$detail}')")
+			fi
 		done < "$abs_dir/projects.tsv"
 	fi
 
 	# 3. Installed skills
 	if [ -f "$abs_dir/skills-installed.tsv" ]; then
 		local skill src scope dest sha projrel target_dir live_row live_src live_sha
-		local status src_repo sdir rel_in_src head_sha inst_err proj_planned p
+		local status src_repo sdir rel_in_src head_sha inst_rc proj_planned p
 		while IFS=$'\t' read -r skill src scope dest sha || [ -n "${skill:-}" ]; do
 			[ -n "${skill:-}" ] || continue
 			if [ "$scope" = "user" ]; then
@@ -2167,12 +2341,14 @@ manifest_apply() {
 			if [ "$action" = "install" ] || [ "$action" = "upgrade" ] || [ "$action" = "reinstall" ]; then
 				planned_changes=$((planned_changes + 1))
 				if [ "$dry_run" = "0" ]; then
-					if inst_err=$(skill_install "$src" "$skill" "$scope" "$projrel" 2>&1); then
+					inst_rc=0
+					skill_install "$src" "$skill" "$scope" "$projrel" >/dev/null 2>&1 || inst_rc=$?
+					if [ "$inst_rc" -eq 0 ]; then
 						applied_changes=$((applied_changes + 1))
 					else
 						action="failed"
 						detail="install-failed"
-						errors+=("skill install failed ($skill/$scope): $inst_err")
+						errors+=("skill install failed (skill $src/$skill [$scope]): skill_install exited $inst_rc")
 					fi
 				fi
 			fi
@@ -2183,7 +2359,7 @@ manifest_apply() {
 
 	# 4. Web registry (ONLY when --include-web is passed; never starts daemons)
 	if [ "$include_web" = "1" ] && [ -f "$abs_dir/web.tsv" ]; then
-		local wname wport wcmd existing_web existing_port existing_cmd
+		local wname wport wcmd existing_web existing_port existing_cmd web_rc
 		while IFS=$'\t' read -r wname wport wcmd || [ -n "${wname:-}" ]; do
 			case "$wname" in ""|\#*) continue ;; esac
 			existing_web=""
@@ -2195,9 +2371,16 @@ manifest_apply() {
 				detail="missing"
 				planned_changes=$((planned_changes + 1))
 				if [ "$dry_run" = "0" ]; then
-					_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd"
-					detail="registered"
-					applied_changes=$((applied_changes + 1))
+					web_rc=0
+					_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+					if [ "$web_rc" -eq 0 ]; then
+						detail="registered"
+						applied_changes=$((applied_changes + 1))
+					else
+						action="failed"
+						detail="register-failed"
+						errors+=("web register failed (web $wname): registry update exited $web_rc")
+					fi
 				fi
 			else
 				existing_port=$(printf '%s' "$existing_web" | cut -f2)
@@ -2210,9 +2393,16 @@ manifest_apply() {
 					detail="config-differs-force"
 					planned_changes=$((planned_changes + 1))
 					if [ "$dry_run" = "0" ]; then
-						_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd"
-						detail="updated"
-						applied_changes=$((applied_changes + 1))
+						web_rc=0
+						_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+						if [ "$web_rc" -eq 0 ]; then
+							detail="updated"
+							applied_changes=$((applied_changes + 1))
+						else
+							action="failed"
+							detail="register-failed"
+							errors+=("web register failed (web $wname): registry update exited $web_rc")
+						fi
 					fi
 				else
 					action="skip"
@@ -2458,32 +2648,30 @@ bot_sync() {
 		return 1
 	fi
 
-	# Validate metadata files before reading
+	# Validate metadata files before reading (must be regular non-symlink text files)
 	local meta_f
 	for meta_f in "$abs_dir/bots.tsv" "$backup_root/bots.txt" "$backup_root/exclude.txt"; do
 		if [ -e "$meta_f" ] || [ -L "$meta_f" ]; then
 			if ! _assert_path_contained "$abs_dir" "$meta_f" --no-symlinks; then
-				echo "refusing symlinked or uncontained bot-sync metadata file: $meta_f" >&2
+				echo "refusing symlinked or uncontained bot-sync metadata file: $(basename "$meta_f")" >&2
 				return 1
 			fi
+			_validate_regular_text_file "$meta_f" "$(basename "$meta_f")" || return 1
 		fi
 	done
 	local state_exclude="$PROJ_STATE/bot-sync-exclude.txt"
 	if [ -e "$state_exclude" ] || [ -L "$state_exclude" ]; then
 		if ! _assert_path_contained "$PROJ_STATE" "$state_exclude" --no-symlinks; then
-			echo "refusing symlinked or uncontained state exclude file: $state_exclude" >&2
+			echo "refusing symlinked or uncontained state exclude file: $(basename "$state_exclude")" >&2
 			return 1
 		fi
+		_validate_regular_text_file "$state_exclude" "$(basename "$state_exclude")" || return 1
 	fi
 
 	# Parse per-bot explicit ownership metadata from <dir>/bots.tsv if present
 	local -A tsv_owners=()
 	local token line trimmed rest
 	if [ -f "$abs_dir/bots.tsv" ]; then
-		if _file_has_control_or_nul "$abs_dir/bots.tsv"; then
-			echo "unsafe control or NUL byte in $abs_dir/bots.tsv" >&2
-			return 1
-		fi
 		local col1 col2
 		while IFS=$'\t' read -r col1 col2 _rest || [ -n "${col1:-}" ]; do
 			trimmed=$(_trim_ws "${col1:-}")
@@ -2518,10 +2706,6 @@ bot_sync() {
 			list_file="$backup_root/bots.txt"
 		fi
 		if [ -n "$list_file" ]; then
-			if _file_has_control_or_nul "$list_file"; then
-				echo "unsafe control or NUL byte in $list_file" >&2
-				return 1
-			fi
 			while IFS= read -r line || [ -n "${line:-}" ]; do
 				trimmed=$(_trim_ws "$line")
 				[ -n "$trimmed" ] || continue
@@ -2571,10 +2755,6 @@ bot_sync() {
 	done
 	for ex_file in "$backup_root/exclude.txt" "$state_exclude"; do
 		[ -f "$ex_file" ] || continue
-		if _file_has_control_or_nul "$ex_file"; then
-			echo "unsafe control or NUL byte in $ex_file" >&2
-			return 1
-		fi
 		while IFS= read -r line || [ -n "${line:-}" ]; do
 			trimmed=$(_trim_ws "$line")
 			[ -n "$trimmed" ] || continue

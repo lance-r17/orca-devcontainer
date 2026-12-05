@@ -43,7 +43,7 @@ Recovery snapshots:
 
 Bot sync:
   proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--adopt] [--dry-run] [--json]
-    note: --adopt writes .env-bot-managed onto the live bot directory (so export --adopt mutates source); --dry-run is always read-only.
+    note: --adopt stamps .env-bot-managed on both live and backup bot directories (mutating the backup source on apply --adopt and live source on export --adopt); --dry-run is always read-only on both sides.
 
 Orca server:
   proj server status [--json]
@@ -155,7 +155,7 @@ cli_bot_sync() {
 			--json) json=1; shift ;;
 			-h|--help)
 				cli_usage
-				printf '\nbot-sync notes:\n  --adopt writes .env-bot-managed onto the live bot directory (so export --adopt is NOT read-only).\n  --dry-run performs zero writes on both live and backup directories, even with --adopt.\n'
+				printf '\nbot-sync notes:\n  --adopt can stamp .env-bot-managed on both the live bot directory and the backup bot directory (mutating the backup source during apply --adopt and the live source during export --adopt; neither is read-only).\n  --dry-run performs zero writes on both live and backup directories, even with --adopt.\n'
 				return 0 ;;
 			--) shift; break ;;
 			-*) echo "unknown flag: $1" >&2; return 2 ;;

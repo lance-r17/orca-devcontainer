@@ -84,7 +84,28 @@ run_proj() {
 		GIT_ALLOW_PROTOCOL=file \
 		GIT_TERMINAL_PROMPT=0 \
 		GIT_CONFIG_NOSYSTEM=1 \
-		GIT_CONFIG_GLOBAL="$TEST_GITCONFIG" \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
+		"$PROJ_BIN" "$@"
+}
+
+run_proj_timeout() {
+	local secs="$1" sb="$2"
+	shift 2
+	timeout "$secs" env \
+		HOME="$sb/home" \
+		PROJ_ROOT="$sb/projects" \
+		PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" \
+		PROJ_MANIFEST="$sb/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
+		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		ORCA_BOTS_DIR="$sb/orca-bots" \
+		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
+		GIT_TERMINAL_PROMPT=0 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
 		"$PROJ_BIN" "$@"
 }
 
@@ -888,10 +909,10 @@ from source")
 	assert_contains "$out" "--trust-web-commands" "help lists --trust-web-commands"
 	assert_contains "$out" "proj bot-sync" "help lists bot-sync"
 	assert_contains "$out" "--adopt" "help lists --adopt"
-	assert_contains "$out" "--adopt writes .env-bot-managed onto the live bot directory" "usage documents --adopt live-bot mutation"
+	assert_contains "$out" "mutating the backup source on apply --adopt and live source on export --adopt" "usage documents --adopt mutating both sources"
 
 	out=$(run_proj "$sb2" bot-sync --help)
-	assert_contains "$out" "--adopt writes .env-bot-managed onto the live bot directory" "bot-sync --help documents live mutation of --adopt"
+	assert_contains "$out" "mutating the backup source during apply --adopt and the live source during export --adopt" "bot-sync --help documents live and backup mutation of --adopt"
 	assert_contains "$out" "--dry-run performs zero writes" "bot-sync --help documents read-only --dry-run"
 }
 
@@ -1239,12 +1260,283 @@ v1")
 }
 
 # ----------------------------------------------------------------------------
+test_manifest_apply_redacted_subprocess_diagnostics() {
+	local sb bare_matt bare_src args out rc
+	sb=$(make_sandbox)
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_src=$(make_bare_repo "$sb" "diag-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+
+	mkdir -p "$sb/state" "$sb/snap" "$sb/snap-clone" "$sb/snap-insteadof"
+	printf 'mattpocock\t%s\ndiag-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync diag-src >/dev/null
+
+	printf 'mattpocock\t%s\ndiag-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/snap/skills-sources.tsv"
+
+	# 1a: Live cached repo origin containing credentials fails closed before git pull and redacts secret
+	git -C "$sb/cache/sources/diag-src" remote set-url origin "https://user:CANARY_LIVE_CRED_701@github.com/example/diag-src.git"
+	for args in \
+		"skill sync diag-src" \
+		"manifest apply $sb/snap --dry-run --json" \
+		"manifest apply $sb/snap --json" \
+		"manifest apply $sb/snap"; do
+		rc=0
+		# shellcheck disable=SC2086
+		out=$(run_proj "$sb" $args 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "expected failure on credentialed cache origin for: $args"
+		assert_not_contains "$out" "CANARY_LIVE_CRED_701" "leaked live cache credential for: $args"
+		assert_contains "$out" "source/diag-src" "missing safe identifier for: $args"
+	done
+
+	# 1b: Failed git pull refresh redacts canary path while reporting operation, source id, and exit code
+	git -C "$sb/cache/sources/diag-src" remote set-url origin "$sb/CANARY_REFRESH_PATH_702/missing-src.git"
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$sb/snap" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected human manifest apply to fail on broken refresh remote"
+	assert_not_contains "$out" "CANARY_REFRESH_PATH_702" "human refresh error leaked git remote path"
+	assert_contains "$out" "source refresh failed (source diag-src): git pull exited" "human refresh error missing safe diagnostic"
+
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$sb/snap" --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected json manifest apply to fail on broken refresh remote"
+	assert_not_contains "$out" "CANARY_REFRESH_PATH_702" "json refresh error leaked git remote path"
+	printf '%s' "$out" | jq -e '
+		(.sources[] | select(.name == "diag-src") | .action == "failed" and (.url? | not)) and
+		(.errors | length == 1) and
+		(.errors[0] | contains("source refresh failed (source diag-src): git pull exited"))
+	' >/dev/null || fail "json refresh error schema mismatch: $out"
+
+	# Restore valid cache origin before clone diagnostic tests
+	git -C "$sb/cache/sources/diag-src" remote set-url origin "$bare_src"
+
+	# 1c: Failed git clone redacts failing path AND insteadOf-rewritten secret URLs
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/snap-clone/skills-sources.tsv"
+	printf 'work\t%s/CANARY_CLONE_PATH_703/missing-app.git\n' "$sb" > "$sb/snap-clone/projects.tsv"
+
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$sb/snap-clone" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected human clone failure"
+	assert_not_contains "$out" "CANARY_CLONE_PATH_703" "human clone error leaked failing URL path"
+	assert_contains "$out" "project clone failed (work/missing-app): git clone exited" "human clone error missing safe diagnostic"
+
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$sb/snap-clone" --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected json clone failure"
+	assert_not_contains "$out" "CANARY_CLONE_PATH_703" "json clone error leaked failing URL path"
+	printf '%s' "$out" | jq -e '
+		(.projects[] | select(.path == "work/missing-app") | .action == "failed" and (.url? | not)) and
+		(.errors | length == 1) and
+		(.errors[0] | contains("project clone failed (work/missing-app): git clone exited"))
+	' >/dev/null || fail "json clone error schema mismatch: $out"
+
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/snap-insteadof/skills-sources.tsv"
+	printf 'work\t%s/clean-alias/missing-alias.git\n' "$sb" > "$sb/snap-insteadof/projects.tsv"
+	cp "$TEST_GITCONFIG" "$sb/gitconfig-insteadof"
+	printf '[url "%s/CANARY_INSTEADOF_704/"]\n\tinsteadOf = %s/clean-alias/\n' "$sb" "$sb" >> "$sb/gitconfig-insteadof"
+
+	rc=0
+	out=$(TEST_GITCONFIG_OVERRIDE="$sb/gitconfig-insteadof" run_proj "$sb" manifest apply "$sb/snap-insteadof" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected human insteadOf clone failure"
+	assert_not_contains "$out" "CANARY_INSTEADOF_704" "human clone error leaked insteadOf target"
+	assert_contains "$out" "project clone failed (work/missing-alias): git clone exited" "human insteadOf error missing safe diagnostic"
+
+	rc=0
+	out=$(TEST_GITCONFIG_OVERRIDE="$sb/gitconfig-insteadof" run_proj "$sb" manifest apply "$sb/snap-insteadof" --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected json insteadOf clone failure"
+	assert_not_contains "$out" "CANARY_INSTEADOF_704" "json clone error leaked insteadOf target"
+	printf '%s' "$out" | jq -e '.errors[0] | contains("project clone failed (work/missing-alias): git clone exited")' >/dev/null
+}
+
+# ----------------------------------------------------------------------------
+test_cache_git_worktree_commondir_and_config_guards() {
+	local sb outside outside_wt outside_common outside_hooks bare_matt bare_guard cache_dir cfg case_kind
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	outside_wt="$outside/outside_wt"
+	outside_common="$outside/outside_common.git"
+	outside_hooks="$outside/outside_hooks"
+	mkdir -p "$outside_wt" "$outside_common" "$outside_hooks" "$sb/state" "$sb/snap"
+	printf 'UNTOUCHED\n' > "$outside_wt/sentinel.txt"
+	printf '#!/usr/bin/env bash\necho PWNED > %s/hook-ran\n' "$outside_hooks" > "$outside_hooks/post-merge"
+	chmod +x "$outside_hooks/post-merge"
+	git init --bare -b main "$outside_common" >/dev/null 2>&1
+
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_guard=$(make_bare_repo "$sb" "guard-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+
+	printf 'mattpocock\t%s\nguard-src\t%s\n' "$bare_matt" "$bare_guard" > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\nguard-src\t%s\n' "$bare_matt" "$bare_guard" > "$sb/snap/skills-sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync guard-src >/dev/null
+
+	# Advance bare_guard so any unblocked pull would mutate working tree/refs
+	add_skill_commit "$sb" "$bare_guard" "skills/s2/SKILL.md" "---
+name: s2
+description: s2
+---
+v2" "add s2"
+
+	cache_dir="$sb/cache/sources/guard-src"
+	cfg="$cache_dir/.git/config"
+	cp "$cfg" "$sb/clean-guard-config"
+
+	# 2a: core.worktree redirecting outside cache dir
+	git config --file "$cfg" core.worktree "$outside_wt"
+	if run_proj "$sb" skill sync guard-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject core.worktree redirect"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject core.worktree redirect"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --json >/dev/null 2>&1; then
+		fail "expected apply to reject core.worktree redirect"
+	fi
+	assert_eq "$(ls -A "$outside_wt")" "sentinel.txt" "core.worktree target must stay clean"
+	assert_eq "$(cat "$outside_wt/sentinel.txt")" "UNTOUCHED" "core.worktree sentinel must stay UNTOUCHED"
+
+	# 2b: .git/commondir redirecting to outside bare git dir
+	cp "$sb/clean-guard-config" "$cfg"
+	printf '%s\n' "$outside_common" > "$cache_dir/.git/commondir"
+	if run_proj "$sb" skill sync guard-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject .git/commondir redirect"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject .git/commondir redirect"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --json >/dev/null 2>&1; then
+		fail "expected apply to reject .git/commondir redirect"
+	fi
+	assert_eq "$(git -C "$outside_common" rev-list --all --count)" "0" "outside_common repo must stay empty"
+	rm -f "$cache_dir/.git/commondir"
+
+	# 2c: Dangerous config exec/include directives
+	printf '[core]\n\tfilemode = true\n' > "$sb/inc.gitconfig"
+	for case_kind in hooksPath fsmonitor sshCommand gitproxy include includeIf; do
+		cp "$sb/clean-guard-config" "$cfg"
+		case "$case_kind" in
+			hooksPath) git config --file "$cfg" core.hooksPath "$outside_hooks" ;;
+			fsmonitor) git config --file "$cfg" core.fsmonitor /bin/true ;;
+			sshCommand) git config --file "$cfg" core.sshCommand /bin/true ;;
+			gitproxy) git config --file "$cfg" core.gitproxy /bin/true ;;
+			include) printf '[include]\n\tpath = %s/inc.gitconfig\n' "$sb" >> "$cfg" ;;
+			includeIf) printf '[includeIf "gitdir:/"]\n\tpath = %s/inc.gitconfig\n' "$sb" >> "$cfg" ;;
+		esac
+		if run_proj "$sb" skill sync guard-src >/dev/null 2>&1; then
+			fail "expected skill sync to reject dangerous config ($case_kind)"
+		fi
+		if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+			fail "expected dry-run apply to reject dangerous config ($case_kind)"
+		fi
+	done
+	[ ! -e "$outside_hooks/hook-ran" ] || fail "hooksPath must never execute"
+}
+
+# ----------------------------------------------------------------------------
+test_snapshot_and_bot_metadata_regular_file_checks() {
+	local sb bare_matt mdir backup out out_real rc rc2
+	sb=$(make_sandbox)
+	mdir="$sb/mdir"
+	backup="$sb/backup"
+	mkdir -p "$mdir" "$backup/bots/env-bot" "$sb/orca-bots/env-bot" "$sb/state"
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/state/sources.tsv"
+	printf '<!-- env-bot-managed -->\n# Env Bot\n' > "$backup/bots/env-bot/SOUL.md"
+	printf '<!-- env-bot-managed -->\n# Env Bot\n' > "$sb/orca-bots/env-bot/SOUL.md"
+
+	# 3a: FIFO (named pipe) fails closed immediately without blocking (timeout rc != 124)
+	mkfifo "$mdir/projects.tsv"
+	rc=0
+	out=$(run_proj_timeout 10 "$sb" manifest apply "$mdir" --dry-run --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "FIFO dry-run apply either succeeded or timed out (rc=$rc)"
+	assert_contains "$out" "non-regular file (fifo): projects.tsv" "FIFO dry-run error message mismatch"
+
+	rc2=0
+	out_real=$(run_proj_timeout 10 "$sb" manifest apply "$mdir" 2>&1) || rc2=$?
+	[ "$rc2" -ne 0 ] && [ "$rc2" -ne 124 ] || fail "FIFO normal apply either succeeded or timed out (rc=$rc2)"
+	assert_contains "$out_real" "non-regular file (fifo): projects.tsv" "FIFO normal apply error message mismatch"
+	rm -f "$mdir/projects.tsv"
+
+	mkfifo "$backup/bots.tsv"
+	rc=0
+	out=$(run_proj_timeout 10 "$sb" bot-sync apply "$backup" --bots env-bot --dry-run --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "FIFO bot-sync either succeeded or timed out (rc=$rc)"
+	assert_contains "$out" "non-regular file (fifo): bots.tsv" "FIFO bot-sync error message mismatch"
+	rm -f "$backup/bots.tsv"
+
+	# 3b: Directory at projects.tsv / exclude.txt fails closed cleanly as non-regular file
+	mkdir -p "$mdir/projects.tsv"
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$mdir" --dry-run --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "directory at projects.tsv should fail dry-run apply"
+	assert_contains "$out" "non-regular file (directory): projects.tsv" "dir dry-run error mismatch"
+
+	rc2=0
+	out_real=$(run_proj "$sb" manifest apply "$mdir" 2>&1) || rc2=$?
+	[ "$rc2" -ne 0 ] || fail "directory at projects.tsv should fail normal apply"
+	assert_contains "$out_real" "non-regular file (directory): projects.tsv" "dir apply error mismatch"
+	rmdir "$mdir/projects.tsv"
+
+	mkdir -p "$backup/bots/exclude.txt"
+	rc=0
+	out=$(run_proj "$sb" bot-sync apply "$backup" --bots env-bot --dry-run --json 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "directory at exclude.txt should fail bot-sync"
+	assert_contains "$out" "non-regular file (directory): exclude.txt" "dir bot-sync error mismatch"
+	rmdir "$backup/bots/exclude.txt"
+
+	# 3c: Unreadable regular file (chmod 000) fails closed with distinct OS read error (not NUL/control)
+	printf 'work\thttps://github.com/example/app.git\n' > "$mdir/projects.tsv"
+	chmod 000 "$mdir/projects.tsv"
+	rc=0
+	out=$(run_proj "$sb" manifest apply "$mdir" --dry-run --json 2>&1) || rc=$?
+	rc2=0
+	out_real=$(run_proj "$sb" manifest apply "$mdir" 2>&1) || rc2=$?
+	chmod 600 "$mdir/projects.tsv"
+	[ "$rc" -ne 0 ] || fail "unreadable projects.tsv must fail dry-run apply"
+	[ "$rc2" -ne 0 ] || fail "unreadable projects.tsv must fail normal apply"
+	assert_contains "$out" "failed to read projects.tsv" "dry-run missing OS read error"
+	assert_not_contains "$out" "unsafe control or NUL byte" "dry-run confused read error with control/NUL check"
+	assert_contains "$out_real" "failed to read projects.tsv" "apply missing OS read error"
+	assert_not_contains "$out_real" "unsafe control or NUL byte" "apply confused read error with control/NUL check"
+
+	printf 'env-bot\tenvironment\n' > "$backup/bots.tsv"
+	chmod 000 "$backup/bots.tsv"
+	rc=0
+	out=$(run_proj "$sb" bot-sync apply "$backup" --bots env-bot --dry-run --json 2>&1) || rc=$?
+	chmod 600 "$backup/bots.tsv"
+	[ "$rc" -ne 0 ] || fail "unreadable bots.tsv must fail bot-sync"
+	assert_contains "$out" "failed to read bots.tsv" "bot-sync missing OS read error"
+}
+
+# ----------------------------------------------------------------------------
 run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
 run_test "manifest apply dry-run zero-mutation, --trust-web-commands, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
 run_test "manifest apply preservation, upgrades, and --force semantics" test_manifest_apply_preservation_and_force
 run_test "manifest apply reports updated vs noop on source cache refresh" test_manifest_apply_source_refresh_tracking
 run_test "manifest apply/export reject unsafe paths, control/NUL bytes, and invalid URLs/web secrets" test_manifest_apply_unsafe_paths_and_urls_rejected
+run_test "manifest apply redacts raw git diagnostics and rejects credentialed cache origins" test_manifest_apply_redacted_subprocess_diagnostics
 run_test "containment checks reject symlinked categories, skill dirs, caches, and snapshot TSVs" test_containment_symlink_escapes
+run_test "cache git validation blocks core.worktree, commondir, and dangerous config directives" test_cache_git_worktree_commondir_and_config_guards
+run_test "snapshot and bot metadata validation rejects FIFOs, directories, and unreadable files" test_snapshot_and_bot_metadata_regular_file_checks
 run_test "bot-sync export/apply allowlist, positive ownership, --adopt, and declaration sources" test_bot_sync_allowlist_and_modes
 run_test "bot-sync safety fences against unmarked/repo-owned bots and cross-bot symlinks" test_bot_sync_safety_fences
 run_test "bot-sync propagates rsync skill scan failures in --dry-run and real mode" test_bot_sync_scan_error_propagation
