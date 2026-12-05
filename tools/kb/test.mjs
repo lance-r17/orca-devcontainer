@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -111,38 +112,71 @@ function gitCommitSubjects(dir) {
     .filter(Boolean);
 }
 
+async function allocFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
 async function withIsolatedSetupEnv(fn) {
   const sandbox = makeTempVault();
   const binDir = path.join(sandbox, "bin");
   const tmpHome = path.join(sandbox, "home");
   const tmpSysBin = path.join(sandbox, "sys-bin", "kb");
+  const tmpProjRoot = path.join(sandbox, "projects");
+  const tmpProjState = path.join(tmpHome, ".config", "proj");
+  const tmpProjCache = path.join(tmpHome, ".cache", "proj");
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(tmpHome, { recursive: true });
+  fs.mkdirSync(tmpProjRoot, { recursive: true });
 
   fs.symlinkSync(REAL_BIN_PATHS.git, path.join(binDir, "git"));
   fs.symlinkSync(REAL_BIN_PATHS.ln, path.join(binDir, "ln"));
   fs.symlinkSync(REAL_BIN_PATHS.which, path.join(binDir, "which"));
 
-  const prevPath = process.env.PATH;
-  const prevHome = process.env.HOME;
-  const prevProjState = process.env.PROJ_STATE;
-  const prevKbRemote = process.env.KB_REMOTE;
+  const keys = [
+    "PATH",
+    "HOME",
+    "PROJ_ROOT",
+    "PROJ_STATE",
+    "PROJ_CACHE",
+    "PROJ_SOURCES_FILE",
+    "PROJ_MANIFEST",
+    "PROJ_WEB_REGISTRY",
+    "PROJ_WEB_LOGS",
+    "PROJ_WEB_RUN",
+    "PROJ_WEB_LOCK",
+    "KB_REMOTE",
+  ];
+  const prevEnv = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 
   process.env.PATH = binDir;
   process.env.HOME = tmpHome;
-  process.env.PROJ_STATE = path.join(tmpHome, ".config", "proj");
+  process.env.PROJ_ROOT = tmpProjRoot;
+  process.env.PROJ_STATE = tmpProjState;
+  process.env.PROJ_CACHE = tmpProjCache;
+  process.env.PROJ_SOURCES_FILE = path.join(tmpProjState, "sources.tsv");
+  process.env.PROJ_MANIFEST = path.join(tmpProjState, "installed.tsv");
+  process.env.PROJ_WEB_REGISTRY = path.join(tmpProjState, "web.tsv");
+  process.env.PROJ_WEB_LOGS = path.join(tmpProjState, "web-logs");
+  process.env.PROJ_WEB_RUN = path.join(tmpProjState, "web-run");
+  process.env.PROJ_WEB_LOCK = path.join(tmpProjState, "web.lock");
   delete process.env.KB_REMOTE;
 
   try {
-    return await fn({ sandbox, tmpHome, tmpSysBin });
+    return await fn({ sandbox, binDir, tmpHome, tmpSysBin, tmpProjState });
   } finally {
-    process.env.PATH = prevPath;
-    if (prevHome === undefined) delete process.env.HOME;
-    else process.env.HOME = prevHome;
-    if (prevProjState === undefined) delete process.env.PROJ_STATE;
-    else process.env.PROJ_STATE = prevProjState;
-    if (prevKbRemote === undefined) delete process.env.KB_REMOTE;
-    else process.env.KB_REMOTE = prevKbRemote;
+    for (const k of keys) {
+      if (prevEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevEnv[k];
+    }
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 }
@@ -912,6 +946,160 @@ async function run() {
           )
         );
         assert.deepEqual(gitCommitSubjects(gitTarget), ["seed home repo vault"]);
+      });
+    });
+
+    await test("runSetup skips redundant chmod when tracked kb launcher is already 0o755 on read-only checkout", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const roToolDir = path.join(sandbox, "ro-tools-kb");
+        const roSkillDir = path.join(roToolDir, "skills", "researcher");
+        fs.mkdirSync(roSkillDir, { recursive: true });
+        fs.copyFileSync(KB_BIN, path.join(roToolDir, "kb"));
+        fs.chmodSync(path.join(roToolDir, "kb"), 0o755);
+        fs.copyFileSync(
+          path.join(KB_DIR, "skills", "researcher", "SKILL.md"),
+          path.join(roSkillDir, "SKILL.md")
+        );
+
+        const targetDir = path.join(sandbox, "ro-vault");
+        const origChmodSync = fs.chmodSync;
+        let chmodCalledOnRo = false;
+
+        fs.chmodSync(roToolDir, 0o555);
+        fs.chmodSync = (p, mode) => {
+          const resolved = path.resolve(String(p));
+          if (resolved.startsWith(roToolDir)) {
+            chmodCalledOnRo = true;
+            const err = new Error(`EROFS: read-only file system, chmod '${resolved}'`);
+            err.code = "EROFS";
+            throw err;
+          }
+          return origChmodSync(p, mode);
+        };
+
+        try {
+          const res = runSetup({
+            kbRoot: targetDir,
+            skipWeb: true,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            toolDir: roToolDir,
+          });
+          assert.equal(chmodCalledOnRo, false);
+          assert.equal(fs.readlinkSync(tmpSysBin), path.join(roToolDir, "kb"));
+          assert.ok(fs.existsSync(res.skill.destDir));
+          assert.ok(fs.existsSync(path.join(targetDir, ".kb", "index.sqlite")));
+        } finally {
+          fs.chmodSync = origChmodSync;
+          fs.chmodSync(roToolDir, 0o755);
+        }
+
+        // Verify chmod still repairs a writable non-0755 launcher.
+        const rwToolDir = path.join(sandbox, "rw-tools-kb");
+        const rwSkillDir = path.join(rwToolDir, "skills", "researcher");
+        fs.mkdirSync(rwSkillDir, { recursive: true });
+        fs.copyFileSync(KB_BIN, path.join(rwToolDir, "kb"));
+        fs.chmodSync(path.join(rwToolDir, "kb"), 0o644);
+        fs.copyFileSync(
+          path.join(KB_DIR, "skills", "researcher", "SKILL.md"),
+          path.join(rwSkillDir, "SKILL.md")
+        );
+        runSetup({
+          kbRoot: path.join(sandbox, "rw-vault"),
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: path.join(sandbox, "rw-sys-bin", "kb"),
+          toolDir: rwToolDir,
+        });
+        assert.equal(fs.statSync(path.join(rwToolDir, "kb")).mode & 0o777, 0o755);
+      });
+    });
+
+    await test("runSetup configureProjWeb verifies healthy kb-mcp readiness and idempotent re-run", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome, tmpSysBin }) => {
+        const projBin = path.resolve(KB_DIR, "..", "proj", "proj");
+        fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+        process.env.PATH = `${binDir}:/usr/bin:/bin`;
+
+        const port = await allocFreePort();
+        const targetDir = path.join(sandbox, "web-vault");
+        try {
+          const res1 = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.equal(res1.web.status, "started");
+          assert.equal(res1.web.port, port);
+
+          const healthRes = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+          assert.equal(healthRes.ok, true);
+
+          const st = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.equal(st.status, "running");
+          const managedPid = Number(st.pid);
+          assert.ok(managedPid > 1);
+
+          const res2 = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.equal(res2.web.status, "running");
+          assert.equal(res2.web.port, port);
+        } finally {
+          try {
+            execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
+          } catch {}
+        }
+      });
+    });
+
+    await test("runSetup configureProjWeb fails closed when kb-mcp crashes or never becomes ready", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome, tmpSysBin }) => {
+        const repoProjBin = path.resolve(KB_DIR, "..", "proj", "proj");
+        fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+        fs.symlinkSync(repoProjBin, path.join(binDir, "proj"));
+        process.env.PATH = `${binDir}:/usr/bin:/bin`;
+
+        const badToolDir = path.join(sandbox, "bad-kb-tool");
+        fs.mkdirSync(path.join(badToolDir, "skills", "researcher"), { recursive: true });
+        fs.copyFileSync(
+          path.join(KB_DIR, "skills", "researcher", "SKILL.md"),
+          path.join(badToolDir, "skills", "researcher", "SKILL.md")
+        );
+        fs.writeFileSync(
+          path.join(badToolDir, "kb"),
+          '#!/bin/sh\nif [ "$1" = "serve" ]; then\n  echo "simulated crash" >&2\n  exit 1\nfi\nexit 0\n',
+          { mode: 0o755 }
+        );
+
+        const port = await allocFreePort();
+        const targetDir = path.join(sandbox, "bad-web-vault");
+        try {
+          assert.throws(
+            () =>
+              runSetup({
+                kbRoot: targetDir,
+                skipWeb: false,
+                port,
+                homeDir: tmpHome,
+                sysBin: tmpSysBin,
+                toolDir: badToolDir,
+              }),
+            /failed to stay running|did not become ready/
+          );
+        } finally {
+          try {
+            execFileSync(repoProjBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
+          } catch {}
+        }
       });
     });
 

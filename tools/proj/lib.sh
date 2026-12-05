@@ -290,16 +290,28 @@ proj_move() {
 # A symlink (compat link left by proj_move) is removed as a link: the real
 # repo at its target is never touched.
 proj_delete() {
-	local dest
-	if [ -L "$PROJ_ROOT/$1" ]; then
-		rm -f "$PROJ_ROOT/$1"
+	local rel="${1:-}" target parent canon_dest
+	if [ -z "$rel" ] || _has_control_chars "$rel" || _path_has_unsafe_segments "$rel"; then
+		echo "invalid project path: $rel" >&2
+		return 1
+	fi
+	target="$PROJ_ROOT/$rel"
+	if [ -L "$target" ]; then
+		parent=$(dirname "$target")
+		if ! _assert_path_contained "$PROJ_ROOT" "$parent" --allow-root --no-symlinks; then
+			echo "refusing to delete symlink outside canonical PROJ_ROOT: $rel" >&2
+			return 1
+		fi
+		rm -f -- "$target"
 		return 0
 	fi
-	dest=$(realpath -m "$PROJ_ROOT/$1")
-	case "$dest" in
-		"$PROJ_ROOT"/*) rm -rf "$dest" ;;
-		*) echo "refusing to delete outside $PROJ_ROOT: $dest" >&2; return 1 ;;
-	esac
+	if ! _assert_path_contained "$PROJ_ROOT" "$target" --no-symlinks; then
+		echo "refusing to delete outside $PROJ_ROOT: $target" >&2
+		return 1
+	fi
+	canon_dest=$(_canonical_path "$target") || return 1
+	[ -n "$canon_dest" ] && [ "$canon_dest" != "/" ] || return 1
+	rm -rf -- "$canon_dest"
 }
 
 # -------------------------------------------------------------- web services ---
@@ -379,156 +391,1486 @@ web_qr() {
 
 export PROJ_WEB_REGISTRY="${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}"   # name <TAB> port <TAB> command
 export PROJ_WEB_LOGS="${PROJ_WEB_LOGS:-$PROJ_STATE/web-logs}"
+export PROJ_WEB_RUN="${PROJ_WEB_RUN:-$PROJ_STATE/web-run}"
+export PROJ_WEB_LOCK="${PROJ_WEB_LOCK:-$PROJ_STATE/web.lock}"
 
-# web_port_pid <port> → pid of the process listening on that port, or empty
+_web_validate_service_name() {
+	local name="${1:-}"
+	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
+		echo "invalid web service name '$name' (must match ^[A-Za-z0-9][A-Za-z0-9._-]*$)" >&2
+		return 1
+	fi
+}
+
+_web_validate_port() {
+	local port="${1:-}"
+	if ! [[ "$port" =~ ^[1-9][0-9]*$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+		echo "invalid web port '$port' (expected 1..65535)" >&2
+		return 1
+	fi
+}
+
+_web_validate_command() {
+	local cmd="${1:-}"
+	if [ -z "$cmd" ] || _has_control_chars "$cmd"; then
+		echo "invalid or empty web command (tabs/newlines/control characters not allowed)" >&2
+		return 1
+	fi
+}
+
+_web_validate_service_paths() {
+	local name="${1:-}"
+	_web_validate_service_name "$name" || return 1
+	_validate_live_state_paths || return 1
+	python3 -c '
+import os, stat, sys
+
+state_dir, logs_dir, run_dir, name = sys.argv[1:5]
+canon_state = os.path.realpath(os.path.abspath(state_dir))
+
+def check_path(dir_path, filename):
+    abs_dir = os.path.abspath(dir_path)
+    abs_file = os.path.join(abs_dir, filename)
+    canon_dir = os.path.realpath(abs_dir)
+    canon_file = os.path.realpath(abs_file)
+    try:
+        if os.path.commonpath([canon_state, canon_dir]) != canon_state or canon_dir == canon_state:
+            sys.exit(1)
+        if os.path.commonpath([canon_dir, canon_file]) != canon_dir or canon_file == canon_dir:
+            sys.exit(1)
+    except ValueError:
+        sys.exit(1)
+    if os.path.lexists(abs_dir):
+        dst = os.lstat(abs_dir)
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            sys.exit(1)
+    if os.path.lexists(abs_file):
+        fst = os.lstat(abs_file)
+        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            sys.exit(1)
+
+check_path(logs_dir, f"{name}.log")
+check_path(run_dir, f"{name}.meta")
+' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$name" || {
+		echo "unsafe or symlinked web runtime/log path for service '$name'" >&2
+		return 1
+	}
+}
+
+_web_ensure_lockfile() {
+	local lock_path="${1:-}"
+	python3 -c '
+import errno, os, stat, sys
+
+path = sys.argv[1]
+flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(path, flags, 0o600)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked web lockfile: {path}\n")
+    else:
+        sys.stderr.write(f"failed to open web lockfile {path}: {exc.strerror or exc}\n")
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"refusing non-regular web lockfile: {path}\n")
+        sys.exit(1)
+finally:
+    os.close(fd)
+' "$lock_path"
+}
+
+_web_verify_lock_fd() {
+	local lock_path="${1:-}"
+	python3 -c '
+import os, stat, sys
+
+path = sys.argv[1]
+try:
+    lst = os.lstat(path)
+    fst = os.fstat(3)
+except OSError as exc:
+    sys.stderr.write(f"failed verifying web lockfile {path}: {exc.strerror or exc}\n")
+    sys.exit(1)
+if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or not stat.S_ISREG(fst.st_mode):
+    sys.stderr.write(f"refusing unsafe web lockfile: {path}\n")
+    sys.exit(1)
+if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+    sys.stderr.write(f"web lockfile replaced during lock acquisition: {path}\n")
+    sys.exit(1)
+' "$lock_path"
+}
+
+_web_with_lock() {
+	local fn="$1"
+	shift
+	_validate_live_state_paths || return 1
+	if [ "${_PROJ_WEB_LOCK_BASHPID:-}" = "$BASHPID" ]; then
+		"$fn" "$@"
+		return $?
+	fi
+	mkdir -p "$PROJ_STATE" || return 1
+	_web_ensure_lockfile "$PROJ_WEB_LOCK" || return 1
+	local timeout_secs="${PROJ_WEB_LOCK_TIMEOUT:-30}" rc=0
+	if command -v flock >/dev/null 2>&1; then
+		local lock_fd=""
+		exec {lock_fd}<>"$PROJ_WEB_LOCK" || return 1
+		if ! flock -x -w "$timeout_secs" "$lock_fd"; then
+			exec {lock_fd}>&-
+			echo "timed out waiting for web lock: $PROJ_WEB_LOCK" >&2
+			return 1
+		fi
+		if ! _web_verify_lock_fd "$PROJ_WEB_LOCK" 3<&"$lock_fd"; then
+			exec {lock_fd}>&-
+			return 1
+		fi
+		_PROJ_WEB_LOCK_BASHPID="$BASHPID"
+		"$fn" "$@" || rc=$?
+		unset _PROJ_WEB_LOCK_BASHPID
+		exec {lock_fd}>&-
+		return "$rc"
+	fi
+	local lock_dir="${PROJ_WEB_LOCK}.d" waited=0 max_ticks=$((timeout_secs * 20))
+	while ! mkdir "$lock_dir" 2>/dev/null; do
+		waited=$((waited + 1))
+		if [ "$waited" -ge "$max_ticks" ]; then
+			echo "timed out waiting for web lock: $lock_dir" >&2
+			return 1
+		fi
+		sleep 0.05
+	done
+	_PROJ_WEB_LOCK_BASHPID="$BASHPID"
+	"$fn" "$@" || rc=$?
+	unset _PROJ_WEB_LOCK_BASHPID
+	rmdir "$lock_dir" 2>/dev/null || true
+	return "$rc"
+}
+
+# _web_port_in_use <port> → prints listener pid (or "unknown") and returns 0 if bound, else 1
+_web_port_in_use() {
+	local port="${1:-}"
+	_web_validate_port "$port" || return 1
+	python3 -c '
+import os, re, subprocess, sys
+
+target_port = int(sys.argv[1])
+
+def port_from_endpoint(endpoint):
+    if ":" not in endpoint:
+        return None
+    tail = endpoint.rsplit(":", 1)[-1].split("%", 1)[0]
+    return int(tail) if tail.isdigit() else None
+
+try:
+    proc = subprocess.run(["ss", "-tlnpH"], capture_output=True, text=True, timeout=5)
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            parts = line.split(None, 5)
+            if len(parts) < 4:
+                continue
+            if port_from_endpoint(parts[3]) == target_port:
+                m = re.search(r"pid=(\d+)", line)
+                print(m.group(1) if m else "unknown")
+                sys.exit(0)
+        sys.exit(1)
+except (OSError, subprocess.SubprocessError):
+    pass
+
+for proc_net in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.path.exists(proc_net):
+        continue
+    try:
+        with open(proc_net, "r", encoding="utf-8", errors="ignore") as fh:
+            next(fh, None)
+            for line in fh:
+                cols = line.split()
+                if len(cols) < 4 or cols[3] != "0A":
+                    continue
+                if ":" in cols[1]:
+                    hex_port = cols[1].rsplit(":", 1)[1]
+                    if int(hex_port, 16) == target_port:
+                        print("unknown")
+                        sys.exit(0)
+    except OSError:
+        continue
+sys.exit(1)
+' "$port"
+}
+
+# web_port_pid <port> → numeric pid of the process listening on that port, or empty
 web_port_pid() {
-	ss -tlnpH 2>/dev/null | awk -v port="$1" '$4 ~ (":" port "$") {print $6}' \
-		| sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1
+	local res
+	res=$(_web_port_in_use "$1" 2>/dev/null) || return 0
+	[[ "$res" =~ ^[0-9]+$ ]] && printf '%s\n' "$res"
+}
+
+_web_remove_meta_safe() {
+	local name="${1:-}" meta_path
+	_web_validate_service_paths "$name" || return 1
+	meta_path="$PROJ_WEB_RUN/$name.meta"
+	if [ -f "$meta_path" ] && [ ! -L "$meta_path" ]; then
+		rm -f -- "$meta_path"
+	fi
+}
+
+_web_preflight_pidfd() {
+	python3 -c '
+import os, signal, sys
+
+def fail(msg):
+    sys.stderr.write(f"error: kernel pidfd and /proc ownership verification unavailable ({msg}); refusing unverified operation\n")
+    sys.exit(3)
+
+if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+    fail("os.pidfd_open or signal.pidfd_send_signal missing")
+
+self_pid = os.getpid()
+pfd = None
+try:
+    pfd = os.pidfd_open(self_pid, 0)
+    fd_pid = None
+    with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if line.startswith("Pid:"):
+                val = line.split(":", 1)[1].strip()
+                if val.isdigit():
+                    fd_pid = int(val)
+                break
+    if fd_pid != self_pid:
+        fail(f"/proc/self/fdinfo/{pfd} Pid={fd_pid!r} != self {self_pid}")
+    with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+        raw = fh.read().strip()
+    rparen = raw.rfind(")")
+    if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+        fail("unable to parse /proc/self/stat")
+    with open("/proc/self/environ", "rb") as fh:
+        fh.read(1)
+    signal.pidfd_send_signal(pfd, 0)
+except OSError as exc:
+    fail(f"{exc.strerror or exc} (errno {exc.errno})")
+finally:
+    if pfd is not None:
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+'
+}
+
+_web_launch_daemon() {
+	local name="${1:-}" port="${2:-}" cmd="${3:-}"
+	_web_validate_service_paths "$name" || return 1
+	_web_validate_port "$port" || return 1
+	_web_validate_command "$cmd" || return 1
+	mkdir -p "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" || return 1
+	python3 -c '
+import errno, json, os, secrets, signal, stat, subprocess, sys, tempfile, time
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable (missing pidfd APIs); refusing to launch daemon\n")
+        sys.exit(3)
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise OSError(errno.EINVAL, f"/proc/self/fdinfo/{pfd} Pid mismatch")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise OSError(errno.EINVAL, "malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        sys.stderr.write(f"error: kernel pidfd and /proc ownership verification unavailable ({exc.strerror or exc}); refusing to launch daemon\n")
+        sys.exit(3)
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+preflight_pidfd()
+
+state_dir, logs_dir, run_dir, name, port_str, cmd = sys.argv[1:7]
+canon_state = os.path.realpath(os.path.abspath(state_dir))
+abs_logs = os.path.abspath(logs_dir)
+abs_run = os.path.abspath(run_dir)
+log_path = os.path.join(abs_logs, f"{name}.log")
+meta_path = os.path.join(abs_run, f"{name}.meta")
+
+for d in (abs_logs, abs_run):
+    st = os.lstat(d)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"refusing unsafe web runtime directory: {d}\n")
+        sys.exit(1)
+    if os.path.commonpath([canon_state, os.path.realpath(d)]) != canon_state:
+        sys.stderr.write(f"web runtime directory outside PROJ_STATE: {d}\n")
+        sys.exit(1)
+
+if os.path.lexists(meta_path):
+    mst = os.lstat(meta_path)
+    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+        sys.stderr.write(f"refusing unsafe web metadata path: {meta_path}\n")
+        sys.exit(1)
+
+flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+try:
+    log_fd = os.open(log_path, flags, 0o600)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked web log file: {log_path}\n")
+    else:
+        sys.stderr.write(f"failed to open web log {log_path}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+try:
+    lst = os.fstat(log_fd)
+    if not stat.S_ISREG(lst.st_mode):
+        sys.stderr.write(f"refusing non-regular web log file: {log_path}\n")
+        sys.exit(1)
+    instance_id = secrets.token_hex(16)
+    child_env = os.environ.copy()
+    child_env.update({
+        "PROJ_WEB_MANAGED": "1",
+        "PROJ_WEB_NAME": name,
+        "PROJ_WEB_SERVICE": name,
+        "PROJ_WEB_PORT": port_str,
+        "PROJ_WEB_INSTANCE_ID": instance_id,
+        "PROJ_WEB_STATE_DIR": canon_state,
+    })
+    proc = subprocess.Popen(
+        ["bash", "-c", cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fd,
+        stderr=log_fd,
+        env=child_env,
+        start_new_session=True,
+        close_fds=True,
+    )
+finally:
+    os.close(log_fd)
+
+pid = proc.pid
+try:
+    pgid = os.getpgid(pid)
+except OSError:
+    pgid = pid
+
+starttime = ""
+stat_path = f"/proc/{pid}/stat"
+try:
+    with open(stat_path, "r", encoding="utf-8", errors="ignore") as fh:
+        raw = fh.read().strip()
+    rparen = raw.rfind(")")
+    if rparen != -1:
+        fields = raw[rparen + 2:].split()
+        if len(fields) > 19:
+            starttime = fields[19]
+            if fields[2].lstrip("-").isdigit():
+                pgid = int(fields[2])
+except OSError:
+    pass
+
+meta = {
+    "version": 1,
+    "name": name,
+    "port": int(port_str),
+    "command": cmd,
+    "cwd": os.getcwd(),
+    "pid": pid,
+    "pgid": pgid,
+    "starttime": starttime,
+    "instance_id": instance_id,
+    "state_dir": canon_state,
+    "started_at": int(time.time()),
+}
+fd, tmp_meta = tempfile.mkstemp(prefix=f".{name}.meta.tmp.", dir=abs_run)
+try:
+    os.chmod(tmp_meta, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, separators=(",", ":"))
+        fh.write("\n")
+    os.replace(tmp_meta, meta_path)
+except Exception:
+    try:
+        os.unlink(tmp_meta)
+    except OSError:
+        pass
+    raise
+
+print(pid)
+' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$name" "$port" "$cmd"
+}
+
+_web_inspect_service() {
+	local name="${1:-}" port="${2:-}"
+	_web_validate_service_paths "$name" || return 1
+	_web_validate_port "$port" || return 1
+	local meta_path="$PROJ_WEB_RUN/$name.meta"
+	local inspect_res
+	inspect_res=$(python3 -c '
+import errno, json, os, signal, stat, sys
+
+state_dir, meta_path, name = sys.argv[1:4]
+canon_state = os.path.realpath(os.path.abspath(state_dir))
+my_uid = os.getuid()
+
+class UnverifiableError(Exception):
+    pass
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise UnverifiableError("os.pidfd_open or signal.pidfd_send_signal unavailable")
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise UnverifiableError(f"/proc/self/fdinfo/{pfd} Pid mismatch ({fd_pid!r} != {self_pid})")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise UnverifiableError("malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        raise UnverifiableError(f"{exc.strerror or exc} (errno {exc.errno})")
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+try:
+    preflight_pidfd()
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 via kernel pidfd//proc ({exc}); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(meta_path, flags)
+except OSError as exc:
+    if exc.errno == errno.ENOENT:
+        print("stopped\t0\t\t0")
+        sys.exit(0)
+    sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+    sys.exit(2)
+
+try:
+    mst = os.fstat(fd)
+    if not stat.S_ISREG(mst.st_mode):
+        sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+        sys.exit(2)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = None
+        meta = json.load(fh)
+except Exception:
+    if fd is not None:
+        os.close(fd)
+    print("stopped\t0\t\t1")
+    sys.exit(0)
+
+if not isinstance(meta, dict) or meta.get("name") != name:
+    print("stopped\t0\t\t1")
+    sys.exit(0)
+
+raw_pid = meta.get("pid")
+recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
+raw_pgid = meta.get("pgid")
+meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
+meta_start = str(meta.get("starttime") or "")
+instance_id = str(meta.get("instance_id") or "")
+
+def fdinfo_pid(pfd):
+    try:
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val == "-1":
+                        return -1
+                    if val.isdigit():
+                        return int(val)
+                    raise UnverifiableError(f"unexpected fdinfo Pid value {val!r}")
+    except UnverifiableError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise UnverifiableError(f"unable to read /proc/self/fdinfo/{pfd}: {exc}")
+    raise UnverifiableError(f"missing Pid field in /proc/self/fdinfo/{pfd}")
+
+def read_proc_stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise UnverifiableError(f"unable to read /proc/{pid}/stat: {exc.strerror or exc}")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        raise UnverifiableError(f"malformed /proc/{pid}/stat")
+    fields = raw[rparen + 2:].split()
+    if len(fields) <= 19:
+        raise UnverifiableError(f"truncated /proc/{pid}/stat")
+    state = fields[0]
+    if state in ("Z", "X", "x"):
+        return None
+    try:
+        pgid = int(fields[2])
+    except ValueError:
+        raise UnverifiableError(f"invalid pgid in /proc/{pid}/stat")
+    starttime = fields[19]
+    return (state, pgid, starttime)
+
+def env_matches(pid, require_primary_stat=False, live_pgid=None):
+    if not require_primary_stat:
+        try:
+            est = os.stat(f"/proc/{pid}/environ")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
+        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+            return False
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return False
+        raise UnverifiableError(f"unable to read /proc/{pid}/environ: {exc.strerror or exc}")
+    env = {}
+    for entry in data.split(b"\0"):
+        if b"=" in entry:
+            k, v = entry.split(b"=", 1)
+            env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
+    return (
+        bool(instance_id)
+        and env.get("PROJ_WEB_MANAGED") == "1"
+        and env.get("PROJ_WEB_NAME") == name
+        and env.get("PROJ_WEB_SERVICE") == name
+        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
+        and env.get("PROJ_WEB_STATE_DIR") == canon_state
+    )
+
+def open_verified_pidfd(pid, require_primary_stat=False):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        pfd = os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return None
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc.strerror or exc}")
+    try:
+        if fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        st = read_proc_stat(pid)
+        if st is None:
+            os.close(pfd)
+            return None
+        _, live_pgid, live_start = st
+        if require_primary_stat:
+            if not meta_start or live_start != meta_start:
+                os.close(pfd)
+                return None
+            if meta_pgid is None or live_pgid != meta_pgid:
+                os.close(pfd)
+                return None
+        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        return pfd
+    except Exception:
+        os.close(pfd)
+        raise
+
+handles = {}
+try:
+    if recorded_pid is not None:
+        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
+        if pfd is not None:
+            handles[recorded_pid] = pfd
+
+    if instance_id:
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError as exc:
+            raise UnverifiableError(f"unable to list /proc: {exc.strerror or exc}")
+        for entry in proc_entries:
+            if not entry.isdigit():
+                continue
+            p = int(entry)
+            if p <= 1 or p == os.getpid() or p in handles:
+                continue
+            if recorded_pid is not None and p == recorded_pid:
+                continue
+            try:
+                pst = os.stat(f"/proc/{p}")
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
+            if pst.st_uid != my_uid:
+                continue
+            pfd = open_verified_pidfd(p, require_primary_stat=False)
+            if pfd is not None:
+                handles[p] = pfd
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 ({exc}); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
+finally:
+    for pfd in handles.values():
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+
+if handles:
+    verified_pids = list(handles.keys())
+    primary = verified_pids[0]
+    pids_csv = ",".join(str(p) for p in verified_pids)
+    print(f"running\t{primary}\t{pids_csv}\t0")
+else:
+    print("stopped\t0\t\t1")
+' "$PROJ_STATE" "$meta_path" "$name") || return $?
+
+	local status primary_pid pids_csv stale_meta busy_pid
+	IFS=$'\t' read -r status primary_pid pids_csv stale_meta <<< "$inspect_res"
+	if [ "$status" = "unverifiable" ]; then
+		printf 'unverifiable\t0\t\t0\n'
+		return 0
+	fi
+	if [ "$status" = "running" ]; then
+		printf 'running\t%s\t%s\t%s\n' "$primary_pid" "$pids_csv" "${stale_meta:-0}"
+		return 0
+	fi
+	if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+		printf 'port-conflict\t0\t%s\t%s\n' "${busy_pid:-unknown}" "${stale_meta:-0}"
+		return 0
+	fi
+	printf 'stopped\t0\t\t%s\n' "${stale_meta:-0}"
+}
+
+# _web_stop_verified_service <name>
+# Exit codes:
+#   0  = verified managed process(es) stopped via pidfd_send_signal
+#   10 = not running / stale or missing metadata (never signaled)
+#   1/2/3 = fail closed (unsafe meta or pidfd/proc ownership verification unavailable; preserve metadata)
+_web_stop_verified_service() {
+	local name="${1:-}"
+	local meta_path="$PROJ_WEB_RUN/$name.meta"
+	python3 -c '
+import errno, json, os, select, signal, stat, sys, time
+
+state_dir, meta_path, name = sys.argv[1:4]
+canon_state = os.path.realpath(os.path.abspath(state_dir))
+my_uid = os.getuid()
+
+class UnverifiableError(Exception):
+    pass
+
+def preflight_pidfd():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise UnverifiableError("os.pidfd_open or signal.pidfd_send_signal unavailable")
+    self_pid = os.getpid()
+    pfd = None
+    try:
+        pfd = os.pidfd_open(self_pid, 0)
+        fd_pid = None
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val.isdigit():
+                        fd_pid = int(val)
+                    break
+        if fd_pid != self_pid:
+            raise UnverifiableError(f"/proc/self/fdinfo/{pfd} Pid mismatch ({fd_pid!r} != {self_pid})")
+        with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1 or len(raw[rparen + 2:].split()) <= 19:
+            raise UnverifiableError("malformed /proc/self/stat")
+        with open("/proc/self/environ", "rb") as fh:
+            fh.read(1)
+        signal.pidfd_send_signal(pfd, 0)
+    except OSError as exc:
+        raise UnverifiableError(f"{exc.strerror or exc} (errno {exc.errno})")
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+try:
+    preflight_pidfd()
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 via kernel pidfd//proc ({exc}); refusing to signal any process and preserving metadata\n")
+    sys.exit(3)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = None
+try:
+    fd = os.open(meta_path, flags)
+except OSError as exc:
+    if exc.errno == errno.ENOENT:
+        sys.exit(10)
+    sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+    sys.exit(2)
+
+try:
+    mst = os.fstat(fd)
+    if not stat.S_ISREG(mst.st_mode):
+        sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+        sys.exit(2)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = None
+        meta = json.load(fh)
+except Exception:
+    if fd is not None:
+        os.close(fd)
+    sys.exit(10)
+
+if not isinstance(meta, dict) or meta.get("name") != name:
+    sys.exit(10)
+
+raw_pid = meta.get("pid")
+recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
+raw_pgid = meta.get("pgid")
+meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
+meta_start = str(meta.get("starttime") or "")
+instance_id = str(meta.get("instance_id") or "")
+
+def fdinfo_pid(pfd):
+    try:
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val == "-1":
+                        return -1
+                    if val.isdigit():
+                        return int(val)
+                    raise UnverifiableError(f"unexpected fdinfo Pid value {val!r}")
+    except UnverifiableError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise UnverifiableError(f"unable to read /proc/self/fdinfo/{pfd}: {exc}")
+    raise UnverifiableError(f"missing Pid field in /proc/self/fdinfo/{pfd}")
+
+def read_proc_stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise UnverifiableError(f"unable to read /proc/{pid}/stat: {exc.strerror or exc}")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        raise UnverifiableError(f"malformed /proc/{pid}/stat")
+    fields = raw[rparen + 2:].split()
+    if len(fields) <= 19:
+        raise UnverifiableError(f"truncated /proc/{pid}/stat")
+    state = fields[0]
+    if state in ("Z", "X", "x"):
+        return None
+    try:
+        pgid = int(fields[2])
+    except ValueError:
+        raise UnverifiableError(f"invalid pgid in /proc/{pid}/stat")
+    return (state, pgid, fields[19])
+
+def env_matches(pid, require_primary_stat=False, live_pgid=None):
+    if not require_primary_stat:
+        try:
+            est = os.stat(f"/proc/{pid}/environ")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
+        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+            return False
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return False
+        raise UnverifiableError(f"unable to read /proc/{pid}/environ: {exc.strerror or exc}")
+    env = {}
+    for entry in data.split(b"\0"):
+        if b"=" in entry:
+            k, v = entry.split(b"=", 1)
+            env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
+    return (
+        bool(instance_id)
+        and env.get("PROJ_WEB_MANAGED") == "1"
+        and env.get("PROJ_WEB_NAME") == name
+        and env.get("PROJ_WEB_SERVICE") == name
+        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
+        and env.get("PROJ_WEB_STATE_DIR") == canon_state
+    )
+
+def open_verified_pidfd(pid, require_primary_stat=False):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        pfd = os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return None
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc.strerror or exc}")
+    try:
+        if fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        st = read_proc_stat(pid)
+        if st is None:
+            os.close(pfd)
+            return None
+        _, live_pgid, live_start = st
+        if require_primary_stat:
+            if not meta_start or live_start != meta_start:
+                os.close(pfd)
+                return None
+            if meta_pgid is None or live_pgid != meta_pgid:
+                os.close(pfd)
+                return None
+        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        return pfd
+    except Exception:
+        os.close(pfd)
+        raise
+
+def collect_descendants(handles):
+    added = []
+    if not instance_id:
+        return added
+    try:
+        proc_entries = os.listdir("/proc")
+    except OSError as exc:
+        raise UnverifiableError(f"unable to list /proc: {exc.strerror or exc}")
+    for entry in proc_entries:
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        if p <= 1 or p == os.getpid() or p in handles:
+            continue
+        if recorded_pid is not None and p == recorded_pid:
+            continue
+        try:
+            pst = os.stat(f"/proc/{p}")
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
+        if pst.st_uid != my_uid:
+            continue
+        pfd = open_verified_pidfd(p, require_primary_stat=False)
+        if pfd is not None:
+            handles[p] = pfd
+            added.append(p)
+    return added
+
+def send_sig_fd(pfd, sig):
+    try:
+        signal.pidfd_send_signal(pfd, sig)
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        raise UnverifiableError(f"pidfd_send_signal({sig}) failed: {exc.strerror or exc}")
+
+def wait_handles(handles, timeout_sec):
+    deadline = time.monotonic() + timeout_sec
+    while handles:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        poller = select.poll()
+        fd_to_pid = {}
+        for pid, pfd in list(handles.items()):
+            fd_to_pid[pfd] = pid
+            poller.register(pfd, select.POLLIN)
+        events = poller.poll(min(100, max(1, int(rem * 1000))))
+        for ev_fd, _ in events:
+            pid = fd_to_pid.get(ev_fd)
+            if pid is not None and pid in handles:
+                os.close(handles.pop(pid))
+        for pid, pfd in list(handles.items()):
+            try:
+                signal.pidfd_send_signal(pfd, 0)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    os.close(handles.pop(pid))
+                else:
+                    raise UnverifiableError(f"pidfd_send_signal(0) failed: {exc.strerror or exc}")
+
+handles = {}
+try:
+    if recorded_pid is not None:
+        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
+        if pfd is not None:
+            handles[recorded_pid] = pfd
+    collect_descendants(handles)
+    if not handles:
+        sys.exit(10)
+
+    for pid, pfd in list(handles.items()):
+        if not send_sig_fd(pfd, signal.SIGTERM):
+            os.close(handles.pop(pid))
+
+    wait_handles(handles, 5.0)
+
+    if handles:
+        newly_found = collect_descendants(handles)
+        for p in newly_found:
+            if not send_sig_fd(handles[p], signal.SIGTERM):
+                os.close(handles.pop(p))
+        if newly_found:
+            wait_handles(handles, 0.5)
+
+    for pid, pfd in list(handles.items()):
+        if not send_sig_fd(pfd, signal.SIGKILL):
+            os.close(handles.pop(pid))
+
+    if handles:
+        wait_handles(handles, 1.0)
+except UnverifiableError as exc:
+    sys.stderr.write(f"error: unable to verify or signal service \x27{name}\x27 ({exc}); preserving metadata\n")
+    sys.exit(3)
+finally:
+    for pfd in list(handles.values()):
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+' "$PROJ_STATE" "$meta_path" "$name"
+}
+
+_web_wait_for_bind_or_exit() {
+	local port="$1" pid="$2" wait_ms="${PROJ_WEB_START_WAIT_MS:-2000}"
+	local elapsed=0
+	while [ "$elapsed" -lt "$wait_ms" ]; do
+		if _web_port_in_use "$port" >/dev/null 2>&1; then
+			return 0
+		fi
+		if [ -n "$pid" ] && ! python3 -c '
+import os, sys
+try:
+    raw = open(f"/proc/{sys.argv[1]}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+    st = raw[raw.rfind(")") + 2:].split()[0]
+    sys.exit(1 if st in ("Z", "X", "x") else 0)
+except Exception:
+    sys.exit(1)
+' "$pid"; then
+			return 1
+		fi
+		sleep 0.1
+		elapsed=$((elapsed + 100))
+	done
+	_web_port_in_use "$port" >/dev/null 2>&1
 }
 
 # web_registered → name <TAB> port <TAB> status <TAB> pid <TAB> command
 web_registered() {
+	_validate_live_state_paths || return 1
 	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
-	local name port cmd pid
-	while IFS=$'\t' read -r name port cmd; do
-		[ -n "$name" ] || continue
-		pid=$(web_port_pid "$port")
-		if [ -n "$pid" ]; then
-			printf '%s\t%s\trunning\t%s\t%s\n' "$name" "$port" "$pid" "$cmd"
-		else
-			printf '%s\t%s\tstopped\t0\t%s\n' "$name" "$port" "$cmd"
-		fi
+	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv" || return 1
+	local name port cmd inspect_out status pid _extra
+	while IFS=$'\t' read -r name port cmd || [ -n "${name:-}" ]; do
+		case "$name" in ""|\#*) continue ;; esac
+		inspect_out=$(_web_inspect_service "$name" "$port") || return 1
+		IFS=$'\t' read -r status pid _extra <<< "$inspect_out"
+		printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$port" "$status" "${pid:-0}" "$cmd"
 	done < "$PROJ_WEB_REGISTRY"
+}
+
+web_status() { # <name> → name <TAB> port <TAB> status <TAB> pid <TAB> command
+	local name="${1:-}" row port cmd inspect_out status pid _extra
+	_web_validate_service_paths "$name" || return 1
+	row=$(_web_registry_row_readonly "$name") || { echo "not registered: $name" >&2; return 1; }
+	port=$(printf '%s' "$row" | cut -f2)
+	cmd=$(printf '%s' "$row" | cut -f3-)
+	_web_validate_port "$port" || return 1
+	inspect_out=$(_web_inspect_service "$name" "$port") || return 1
+	IFS=$'\t' read -r status pid _extra <<< "$inspect_out"
+	printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$port" "$status" "${pid:-0}" "$cmd"
+}
+
+web_status_json() { # <name> → single JSON object
+	local row name port status pid cmd
+	row=$(web_status "${1:-}") || return 1
+	IFS=$'\t' read -r name port status pid cmd <<< "$row"
+	jq -cn \
+		--arg name "$name" \
+		--arg port "$port" \
+		--arg status "$status" \
+		--arg pid "$pid" \
+		--arg command "$cmd" \
+		'{name:$name, port:$port, status:$status, pid:$pid, command:$command}'
 }
 
 _web_registry_touch() {
 	_validate_live_state_paths || return 1
-	mkdir -p "$PROJ_STATE"
+	mkdir -p "$PROJ_STATE" || return 1
 	if [ ! -e "$PROJ_WEB_REGISTRY" ]; then
-		_atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")" < /dev/null
+		_atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")" < /dev/null || return 1
 	fi
+	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv"
+}
+
+_web_registry_upsert_locked() {
+	local name="${1:-}" port="${2:-}" cmd="${3:-}"
+	_web_validate_service_paths "$name" || return 1
+	_web_validate_port "$port" || return 1
+	_web_validate_command "$cmd" || return 1
+	_web_registry_touch || return 1
+	{
+		awk -F'\t' -v n="$name" '$1 != n' "$PROJ_WEB_REGISTRY"
+		printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
+	} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
+}
+
+_web_registry_upsert() {
+	_web_with_lock _web_registry_upsert_locked "$@"
+}
+
+_web_start_locked() {
+	local name="${1:-}" port="${2:-}" cmd busy_pid inspect_out st old_pid old_pids _stale pid IFS=' '
+	shift 2 || true
+	[ $# -gt 0 ] || { echo "usage: web_start <name> <port> <command...>" >&2; return 2; }
+	cmd="$*"
+	_web_validate_service_paths "$name" || return 1
+	_web_validate_port "$port" || return 1
+	_web_validate_command "$cmd" || return 1
+	_web_preflight_pidfd || return 1
+	_web_registry_touch || return 1
+	if awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_WEB_REGISTRY"; then
+		echo "name already registered: $name" >&2
+		return 1
+	fi
+	if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+		echo "port $port is already in use (pid ${busy_pid:-unknown})" >&2
+		return 1
+	fi
+	inspect_out=$(_web_inspect_service "$name" "$port") || return 1
+	IFS=$'\t' read -r st old_pid old_pids _stale <<< "$inspect_out"
+	if [ "$st" = "unverifiable" ]; then
+		echo "refusing to start '$name': process ownership unverifiable; preserving metadata" >&2
+		return 1
+	fi
+	if [ "$st" = "running" ]; then
+		echo "service '$name' already has an active managed process (pid $old_pid)" >&2
+		return 1
+	fi
+	_web_remove_meta_safe "$name" || return 1
+	pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+	if ! {
+		cat "$PROJ_WEB_REGISTRY"
+		printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
+	} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
+		_web_stop_verified_service "$name" >/dev/null 2>&1 || true
+		_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
+		return 1
+	fi
+	if ! _web_wait_for_bind_or_exit "$port" "$pid"; then
+		if [ "${PROJ_WEB_START_WAIT_MS:-2000}" -gt 0 ]; then
+			echo "warning: $name started (pid $pid) but nothing listens on $port yet; see $PROJ_WEB_LOGS/$name.log" >&2
+		fi
+	fi
+	return 0
 }
 
 # web_start <name> <port> <command...> — register and launch as a daemon.
 web_start() {
-	local name="$1" port="$2" i
-	shift 2
-	[ $# -gt 0 ] || { echo "usage: web_start <name> <port> <command...>" >&2; return 2; }
-	_web_registry_touch
-	if awk -F'\t' -v n="$name" '$1==n{f=1}END{exit !f}' "$PROJ_WEB_REGISTRY"; then
-		echo "name already registered: $name" >&2
-		return 1
-	fi
-	if [ -n "$(web_port_pid "$port")" ]; then
-		echo "port $port is already in use" >&2
-		return 1
-	fi
-	mkdir -p "$PROJ_WEB_LOGS"
-	nohup bash -c "$*" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
-	for i in 1 2 3 4 5; do
-		sleep 1
-		[ -n "$(web_port_pid "$port")" ] && break
-	done
-	printf '%s\t%s\t%s\n' "$name" "$port" "$*" >> "$PROJ_WEB_REGISTRY"
-	if [ -z "$(web_port_pid "$port")" ]; then
-		echo "warning: $name started but nothing listens on $port yet; see $PROJ_WEB_LOGS/$name.log" >&2
-	fi
+	_web_with_lock _web_start_locked "$@"
 }
 
-# web_stop <name> — stop the listener, keep the registration
+_web_stop_locked() {
+	local name="${1:-}" row port stop_rc=0 busy_pid
+	_web_validate_service_paths "$name" || return 1
+	row=$(_web_registry_row "$name") || { echo "not registered: $name" >&2; return 1; }
+	port=$(printf '%s' "$row" | cut -f2)
+	_web_validate_port "$port" || return 1
+	_web_stop_verified_service "$name" || stop_rc=$?
+	case "$stop_rc" in
+		0)
+			_web_remove_meta_safe "$name" || return 1
+			return 0 ;;
+		10)
+			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+				_web_remove_meta_safe "$name" || return 1
+				echo "refusing to signal unmanaged process (pid ${busy_pid:-unknown}) listening on port $port for service '$name'" >&2
+				return 2
+			fi
+			_web_remove_meta_safe "$name" || return 1
+			return 0 ;;
+		*)
+			return 1 ;;
+	esac
+}
+
+# web_stop <name> — stop the verified managed process, keep the registration
 web_stop() {
-	local row port pid
-	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
-	port=$(echo "$row" | cut -f2)
-	pid=$(web_port_pid "$port")
-	[ -n "$pid" ] && kill "$pid" 2>/dev/null
+	local rc=0
+	_web_with_lock _web_stop_locked "$@" || rc=$?
+	[ "$rc" -eq 0 ] && return 0
+	return 1
 }
 
-# web_restart <name> — stop (if running) and re-run the registered command
+_web_restart_locked() {
+	local name="${1:-}" row port cmd busy_pid pid
+	_web_validate_service_paths "$name" || return 1
+	row=$(_web_registry_row "$name") || { echo "not registered: $name" >&2; return 1; }
+	port=$(printf '%s' "$row" | cut -f2)
+	cmd=$(printf '%s' "$row" | cut -f3-)
+	_web_validate_port "$port" || return 1
+	_web_validate_command "$cmd" || return 1
+	_web_stop_locked "$name" || return 1
+	if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+		echo "port $port is already in use (pid ${busy_pid:-unknown})" >&2
+		return 1
+	fi
+	pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+	_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
+	return 0
+}
+
+# web_restart <name> — stop verified managed process (if running) and re-run command
 web_restart() {
-	local row cmd
-	row=$(_web_registry_row "$1") || { echo "not registered: $1" >&2; return 1; }
-	cmd=$(echo "$row" | cut -f3-)
-	web_stop "$1" >/dev/null 2>&1
-	sleep 1
-	mkdir -p "$PROJ_WEB_LOGS"
-	nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$1.log" 2>&1 &
+	_web_with_lock _web_restart_locked "$@"
+}
+
+_web_rm_locked() {
+	local name="${1:-}" stop_rc=0
+	_web_validate_service_paths "$name" || return 1
+	_web_registry_touch || return 1
+	if awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_WEB_REGISTRY"; then
+		_web_stop_locked "$name" || stop_rc=$?
+		if [ "$stop_rc" -ne 0 ] && [ "$stop_rc" -ne 2 ]; then
+			return "$stop_rc"
+		fi
+	fi
+	_web_remove_meta_safe "$name" || return 1
+	awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
+		| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
 }
 
 # web_rm <name> — stop if running and drop the registration
 web_rm() {
-	_web_registry_touch || return 1
-	web_stop "$1" >/dev/null 2>&1
-	awk -F'\t' -v n="$1" '$1!=n' "$PROJ_WEB_REGISTRY" \
-		| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
+	_web_with_lock _web_rm_locked "$@"
 }
 
-# web_logs <name> — print the service log
+# web_logs <name> — print the service log (preserves ANSI/CR output; refuses non-regular/symlinks)
 web_logs() {
-	local f="$PROJ_WEB_LOGS/$1.log"
-	[ -f "$f" ] || { echo "no log for: $1" >&2; return 1; }
-	cat "$f"
+	local name="${1:-}" f
+	_web_validate_service_paths "$name" || return 1
+	f="$PROJ_WEB_LOGS/$name.log"
+	[ -e "$f" ] || [ -L "$f" ] || { echo "no log for: $name" >&2; return 1; }
+	python3 -c '
+import errno, os, stat, sys
+
+path, label = sys.argv[1], sys.argv[2]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked web log file: {label}\n")
+    else:
+        sys.stderr.write(f"failed to open web log {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.stderr.write(f"refusing non-regular web log file: {label}\n")
+        sys.exit(1)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+finally:
+    os.close(fd)
+' "$f" "$name.log"
 }
 
-# web_autostart — replay the registry at container start (idempotent: skips
-# ports that are already served)
-web_autostart() {
+_web_autostart_locked() {
+	_validate_live_state_paths || return 1
 	[ -f "$PROJ_WEB_REGISTRY" ] || return 0
-	local name port cmd
-	while IFS=$'\t' read -r name port cmd; do
-		[ -n "$name" ] || continue
-		if [ -z "$(web_port_pid "$port")" ]; then
-			mkdir -p "$PROJ_WEB_LOGS"
-			nohup bash -c "$cmd" >>"$PROJ_WEB_LOGS/$name.log" 2>&1 &
-			echo "web autostart: $name (port $port)"
+	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv" || return 1
+	local name port cmd inspect_out status pid detail _stale had_conflict=0 had_hard_err=0
+	while IFS=$'\t' read -r name port cmd || [ -n "${name:-}" ]; do
+		case "$name" in ""|\#*) continue ;; esac
+		if ! _web_validate_service_paths "$name" || ! _web_validate_port "$port" || ! _web_validate_command "$cmd"; then
+			had_hard_err=1
+			continue
 		fi
+		if ! inspect_out=$(_web_inspect_service "$name" "$port"); then
+			had_hard_err=1
+			continue
+		fi
+		IFS=$'\t' read -r status pid detail _stale <<< "$inspect_out"
+		case "$status" in
+			running) ;;
+			port-conflict)
+				if ! _web_remove_meta_safe "$name"; then
+					had_hard_err=1
+					continue
+				fi
+				echo "web autostart conflict: $name (port $port is held by unmanaged pid ${detail:-unknown})" >&2
+				had_conflict=1 ;;
+			unverifiable)
+				echo "web autostart error: $name (process ownership unverifiable; preserving metadata)" >&2
+				had_hard_err=1 ;;
+			stopped)
+				if ! _web_remove_meta_safe "$name"; then
+					had_hard_err=1
+					continue
+				fi
+				if _web_launch_daemon "$name" "$port" "$cmd" >/dev/null; then
+					echo "web autostart: $name (port $port)"
+				else
+					had_hard_err=1
+				fi ;;
+			*)
+				echo "web autostart error: $name (unexpected status '$status')" >&2
+				had_hard_err=1 ;;
+		esac
 	done < "$PROJ_WEB_REGISTRY"
+	[ "$had_hard_err" -eq 0 ] || return 1
+	[ "$had_conflict" -eq 0 ] || return 2
+	return 0
+}
+
+# web_autostart — replay the registry at container start (idempotent & locked;
+# exit 0 = ok, exit 2 = port-conflict only, exit 1 = hard verification/launch/registry error)
+web_autostart() {
+	_web_with_lock _web_autostart_locked "$@"
 }
 
 _web_registry_row() { # <name> → registry row, or fail
-	_web_registry_touch
+	_web_validate_service_name "${1:-}" || return 1
+	_web_registry_touch || return 1
 	local row
-	row=$(awk -F'\t' -v n="$1" '$1==n' "$PROJ_WEB_REGISTRY")
+	row=$(awk -F'\t' -v n="$1" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
+	[ -n "$row" ] || return 1
+	echo "$row"
+}
+
+_web_registry_row_readonly() { # <name> → registry row without mutating state, or fail
+	_web_validate_service_name "${1:-}" || return 1
+	_validate_live_state_paths || return 1
+	[ -e "$PROJ_WEB_REGISTRY" ] || [ -L "$PROJ_WEB_REGISTRY" ] || return 1
+	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv" || return 1
+	local row
+	row=$(awk -F'\t' -v n="$1" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
 	[ -n "$row" ] || return 1
 	echo "$row"
 }
 
 # ----------------------------------------------------------------- skills ---
 
-skill_source_add() { # <name> <git-url>
-	case "$1" in
-		*[!a-zA-Z0-9._-]*|'')
-			echo "invalid source name '$1' (use letters, digits, dash, dot, underscore)" >&2
-			return 1 ;;
-	esac
-	if awk -F'\t' -v n="$1" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
-		echo "source already exists: $1" >&2
+_safe_rm_source_cache_dir() {
+	local name="${1:-}"
+	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
+		echo "invalid source name: $name" >&2
 		return 1
 	fi
-	printf '%s\t%s\n' "$1" "$2" >> "$PROJ_SOURCES_FILE"
+	_validate_live_state_paths || return 1
+	python3 -c '
+import errno, os, stat, sys
+
+cache_root, name = sys.argv[1], sys.argv[2]
+abs_cache = os.path.abspath(cache_root)
+abs_sources = os.path.join(abs_cache, "sources")
+abs_target = os.path.join(abs_sources, name)
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+cache_fd = None
+sources_fd = None
+try:
+    try:
+        cache_fd = os.open(abs_cache, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
+        sys.stderr.write(f"unsafe or symlinked PROJ_CACHE directory: {abs_cache}\n")
+        sys.exit(1)
+
+    try:
+        sources_fd = os.open("sources", dir_flags, dir_fd=cache_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
+        sys.stderr.write(f"unsafe or symlinked source cache directory: {abs_sources}\n")
+        sys.exit(1)
+
+    canon_cache = os.path.realpath(abs_cache)
+    canon_sources = os.path.realpath(abs_sources)
+    canon_target = os.path.realpath(abs_target)
+
+    try:
+        if os.path.commonpath([canon_cache, canon_sources]) != canon_cache or canon_sources != os.path.join(canon_cache, "sources"):
+            sys.stderr.write(f"source cache root outside PROJ_CACHE: {canon_sources}\n")
+            sys.exit(1)
+        if os.path.commonpath([canon_cache, canon_target]) != canon_cache or canon_target == canon_cache or not canon_target.startswith(canon_cache + os.sep):
+            sys.stderr.write(f"source cache target outside canonical PROJ_CACHE: {canon_target}\n")
+            sys.exit(1)
+        if os.path.commonpath([canon_sources, canon_target]) != canon_sources or canon_target == canon_sources or not canon_target.startswith(canon_sources + os.sep):
+            sys.stderr.write(f"source cache target outside canonical sources dir: {canon_target}\n")
+            sys.exit(1)
+    except ValueError:
+        sys.stderr.write(f"source cache path containment error: {abs_target}\n")
+        sys.exit(1)
+
+    if os.path.dirname(canon_target) != canon_sources or os.path.basename(canon_target) != name:
+        sys.stderr.write(f"source cache path containment mismatch: {canon_target}\n")
+        sys.exit(1)
+
+    try:
+        tst = os.lstat(name, dir_fd=sources_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
+        sys.stderr.write(f"cannot inspect source cache target ({abs_target}): {exc.strerror or exc}\n")
+        sys.exit(1)
+
+    if stat.S_ISLNK(tst.st_mode):
+        sys.stderr.write(f"refusing symlinked source cache target: {abs_target}\n")
+        sys.exit(1)
+    if not stat.S_ISDIR(tst.st_mode):
+        sys.stderr.write(f"refusing non-directory source cache target: {abs_target}\n")
+        sys.exit(1)
+
+    def rmtree_fd(dfd):
+        for entry in os.listdir(dfd):
+            est = os.lstat(entry, dir_fd=dfd)
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                child_fd = os.open(entry, dir_flags, dir_fd=dfd)
+                try:
+                    if (est.st_mode & 0o700) != 0o700:
+                        os.fchmod(child_fd, (est.st_mode & 0o777) | 0o700)
+                    rmtree_fd(child_fd)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(entry, dir_fd=dfd)
+            else:
+                os.unlink(entry, dir_fd=dfd)
+
+    target_fd = os.open(name, dir_flags, dir_fd=sources_fd)
+    try:
+        if (tst.st_mode & 0o700) != 0o700:
+            os.fchmod(target_fd, (tst.st_mode & 0o777) | 0o700)
+        rmtree_fd(target_fd)
+    finally:
+        os.close(target_fd)
+    os.rmdir(name, dir_fd=sources_fd)
+finally:
+    if sources_fd is not None:
+        os.close(sources_fd)
+    if cache_fd is not None:
+        os.close(cache_fd)
+' "$PROJ_CACHE" "$name"
+}
+
+skill_source_add() { # <name> <git-url>
+	local name="${1:-}" url="${2:-}"
+	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
+		echo "invalid source name '$name' (use letters, digits, dash, dot, underscore)" >&2
+		return 1
+	fi
+	_validate_live_state_paths || return 1
+	_manifest_validate_url "$url" "source/$name" --reject-userinfo >/dev/null || return 1
+	if [ -e "$PROJ_SOURCES_FILE" ] || [ -L "$PROJ_SOURCES_FILE" ]; then
+		_validate_regular_text_file "$PROJ_SOURCES_FILE" "sources.tsv" || return 1
+		if awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
+			echo "source already exists: $name" >&2
+			return 1
+		fi
+	fi
+	_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$name" "$url"
 }
 
 skill_sources() { # → name <TAB> url
 	cat "$PROJ_SOURCES_FILE"
 }
 
-# skill_source_remove <name> — removes the registry row and cached clone
+# skill_source_remove <name> — removes the cached clone (contained) and registry row
 skill_source_remove() {
+	local name="${1:-}"
+	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
+		echo "invalid source name '$name' (use letters, digits, dash, dot, underscore)" >&2
+		return 1
+	fi
 	_validate_live_state_paths || return 1
-	if [ -f "$PROJ_SOURCES_FILE" ]; then
-		{ grep -v -F "$1	" "$PROJ_SOURCES_FILE" || true; } \
-			| _atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" || return 1
+	if [ ! -e "$PROJ_SOURCES_FILE" ] && [ ! -L "$PROJ_SOURCES_FILE" ]; then
+		echo "unknown source: $name" >&2
+		return 1
 	fi
-	if _validate_cache_git_dir "$PROJ_CACHE/sources/$1"; then
-		rm -rf "$PROJ_CACHE/sources/$1"
+	_validate_regular_text_file "$PROJ_SOURCES_FILE" "sources.tsv" || return 1
+	if ! awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
+		echo "unknown source: $name" >&2
+		return 1
 	fi
+	_safe_rm_source_cache_dir "$name" || return 1
+	awk -F'\t' -v n="$name" '$1!=n' "$PROJ_SOURCES_FILE" \
+		| _atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" || return 1
 }
 
 # skill_sync <name> — clone or fast-forward the cached source repo
 skill_sync() {
-	[ "$1" = "self" ] && return 0   # the devcontainer repo is always present
+	[ "${1:-}" = "self" ] && return 0   # the devcontainer repo is always present
+	local name="${1:-}" url dir
+	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
+		echo "invalid source name: $name" >&2
+		return 1
+	fi
 	_validate_live_state_paths || return 1
-	local name="$1" url dir
+	if [ ! -e "$PROJ_SOURCES_FILE" ] && [ ! -L "$PROJ_SOURCES_FILE" ]; then
+		echo "unknown source: $name" >&2
+		return 1
+	fi
+	_validate_regular_text_file "$PROJ_SOURCES_FILE" "sources.tsv" || return 1
 	url=$(awk -F'\t' -v n="$name" '$1==n{print $2}' "$PROJ_SOURCES_FILE")
 	if [ -z "$url" ]; then
 		echo "unknown source: $name" >&2
@@ -667,7 +2009,7 @@ skill_install_dir() {
 		echo "warning: '$skill' is installed from '$existing_src'; overwriting with '$src' version" >&2
 	fi
 	mkdir -p "$dest_root" || return 1
-	rm -rf "${dest_root:?}/$skill"
+	rm -rf -- "${dest_root:?}/$skill"
 	cp -R "$sdir" "$dest_root/$skill" || return 1
 	# record the last commit touching this skill's directory, so we can
 	# detect later whether the source moved the skill forward
@@ -697,18 +2039,47 @@ skill_install() {
 }
 
 skill_remove() { # <skill> [scope] — removes matching installs and rows
+	local skill="${1:-}" filter_scope="${2:-}"
+	if [ -z "$skill" ] || _has_control_chars "$skill" || ! _is_safe_name "$skill"; then
+		echo "invalid skill name: $skill" >&2
+		return 1
+	fi
 	_validate_live_state_paths || return 1
+	if [ ! -e "$PROJ_MANIFEST" ] && [ ! -L "$PROJ_MANIFEST" ]; then
+		echo "not installed: $skill${filter_scope:+ (scope $filter_scope)}" >&2
+		return 1
+	fi
+	_validate_regular_text_file "$PROJ_MANIFEST" "installed.tsv" || return 1
 	local rows s src scope dest sha
-	rows=$(awk -F'\t' -v s="$1" -v sc="${2:-}" '$1==s && (sc=="" || $3==sc)' "$PROJ_MANIFEST")
+	local -a validated_dests=()
+	rows=$(awk -F'\t' -v s="$skill" -v sc="$filter_scope" '$1==s && (sc=="" || $3==sc)' "$PROJ_MANIFEST")
 	if [ -z "$rows" ]; then
-		echo "not installed: $1${2:+ (scope $2)}" >&2
+		echo "not installed: $skill${filter_scope:+ (scope $filter_scope)}" >&2
 		return 1
 	fi
 	while IFS=$'\t' read -r s src scope dest sha; do
 		[ -n "$s" ] || continue
-		[ -n "$dest" ] && rm -rf "$dest"
+		[ -n "$dest" ] || continue
+		if [ "$scope" = "user" ]; then
+			if [ "$(basename "$dest")" != "$s" ] || ! _assert_path_contained "$HOME/.agents/skills" "$dest" --no-symlinks; then
+				echo "refusing skill removal outside canonical user skills dir: $dest" >&2
+				return 1
+			fi
+		elif [ "$scope" = "project" ]; then
+			if [[ "$dest" != */.agents/skills/"$s" ]] || ! _assert_path_contained "$PROJ_ROOT" "$dest" --no-symlinks; then
+				echo "refusing skill removal outside canonical PROJ_ROOT: $dest" >&2
+				return 1
+			fi
+		else
+			echo "refusing skill removal with invalid scope '$scope': $dest" >&2
+			return 1
+		fi
+		validated_dests+=("$dest")
 	done <<< "$rows"
-	awk -F'\t' -v s="$1" -v sc="${2:-}" '!($1==s && (sc=="" || $3==sc))' "$PROJ_MANIFEST" \
+	for dest in "${validated_dests[@]}"; do
+		rm -rf -- "$dest"
+	done
+	awk -F'\t' -v s="$skill" -v sc="$filter_scope" '!($1==s && (sc=="" || $3==sc))' "$PROJ_MANIFEST" \
 		| _atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")"
 }
 
@@ -1183,7 +2554,7 @@ _validate_live_state_paths() {
 	python3 -c '
 import os, stat, sys
 
-state_dir, cache_dir, src_file, manifest_file, web_file = sys.argv[1:6]
+state_dir, cache_dir, src_file, manifest_file, web_file, web_logs_dir, web_run_dir, web_lock_file = sys.argv[1:9]
 
 def check_dir_target(root_dir, target_dir, allow_self=False):
     abs_root = os.path.abspath(root_dir)
@@ -1250,18 +2621,25 @@ if not check_dir_target(state_dir, state_dir, allow_self=True):
     sys.stderr.write("unsafe or symlinked PROJ_STATE directory\n")
     sys.exit(1)
 
-for sub in ("presets", "web-logs"):
+for sub in ("presets", "web-logs", "web-run"):
     if not check_dir_target(state_dir, os.path.join(state_dir, sub)):
         sys.stderr.write(f"unsafe or symlinked state subdirectory: {sub}\n")
+        sys.exit(1)
+
+for dpath in (web_logs_dir, web_run_dir):
+    if not check_dir_target(state_dir, dpath):
+        sys.stderr.write(f"unsafe or symlinked web state subdirectory: {os.path.basename(dpath)}\n")
         sys.exit(1)
 
 for fpath in (
     os.path.join(state_dir, "sources.tsv"),
     os.path.join(state_dir, "installed.tsv"),
     os.path.join(state_dir, "web.tsv"),
+    os.path.join(state_dir, "web.lock"),
     src_file,
     manifest_file,
     web_file,
+    web_lock_file,
 ):
     if not check_file_target(state_dir, fpath):
         sys.stderr.write(f"unsafe, symlinked, or non-regular state file: {os.path.basename(fpath)}\n")
@@ -1281,7 +2659,7 @@ if not check_dir_target(cache_dir, cache_dir, allow_self=True):
 if not check_dir_target(cache_dir, os.path.join(cache_dir, "sources")):
     sys.stderr.write("unsafe or symlinked PROJ_CACHE/sources directory\n")
     sys.exit(1)
-' "$PROJ_STATE" "$PROJ_CACHE" "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST" "${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}"
+' "$PROJ_STATE" "$PROJ_CACHE" "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST" "${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}" "${PROJ_WEB_LOGS:-$PROJ_STATE/web-logs}" "${PROJ_WEB_RUN:-$PROJ_STATE/web-run}" "${PROJ_WEB_LOCK:-$PROJ_STATE/web.lock}"
 }
 
 _proj_exec_clean_git_env() {
@@ -2160,16 +3538,21 @@ manifest_apply() {
 				planned_changes=$((planned_changes + 1))
 				if [ "$dry_run" = "0" ]; then
 					_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
-					rm -rf "${PROJ_CACHE:?}/sources/$sname"
-					sync_rc=0
-					skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
-					if [ "$sync_rc" -eq 0 ]; then
-						detail="added and synced"
-						applied_changes=$((applied_changes + 1))
-					else
+					if ! _safe_rm_source_cache_dir "$sname" >/dev/null 2>&1; then
 						action="failed"
-						detail="sync-failed"
-						errors+=("source add failed (source $sname): git clone exited $sync_rc")
+						detail="unsafe-cache-path"
+						errors+=("source reset failed (source $sname): unsafe cache directory")
+					else
+						sync_rc=0
+						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -eq 0 ]; then
+							detail="added and synced"
+							applied_changes=$((applied_changes + 1))
+						else
+							action="failed"
+							detail="sync-failed"
+							errors+=("source add failed (source $sname): git clone exited $sync_rc")
+						fi
 					fi
 				fi
 			elif [ "$existing_url" != "$surl" ]; then
@@ -2179,16 +3562,21 @@ manifest_apply() {
 					planned_changes=$((planned_changes + 1))
 					if [ "$dry_run" = "0" ]; then
 						_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
-						rm -rf "${PROJ_CACHE:?}/sources/$sname"
-						sync_rc=0
-						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
-						if [ "$sync_rc" -eq 0 ]; then
-							detail="updated and synced"
-							applied_changes=$((applied_changes + 1))
-						else
+						if ! _safe_rm_source_cache_dir "$sname" >/dev/null 2>&1; then
 							action="failed"
-							detail="sync-failed"
-							errors+=("source update failed (source $sname): git clone exited $sync_rc")
+							detail="unsafe-cache-path"
+							errors+=("source reset failed (source $sname): unsafe cache directory")
+						else
+							sync_rc=0
+							skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
+							if [ "$sync_rc" -eq 0 ]; then
+								detail="updated and synced"
+								applied_changes=$((applied_changes + 1))
+							else
+								action="failed"
+								detail="sync-failed"
+								errors+=("source update failed (source $sname): git clone exited $sync_rc")
+							fi
 						fi
 					fi
 				else
@@ -2469,7 +3857,7 @@ manifest_apply() {
 				planned_changes=$((planned_changes + 1))
 				if [ "$dry_run" = "0" ]; then
 					web_rc=0
-					_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+					_web_registry_upsert "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
 					if [ "$web_rc" -eq 0 ]; then
 						detail="registered"
 						applied_changes=$((applied_changes + 1))
@@ -2491,7 +3879,7 @@ manifest_apply() {
 					planned_changes=$((planned_changes + 1))
 					if [ "$dry_run" = "0" ]; then
 						web_rc=0
-						_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+						_web_registry_upsert "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
 						if [ "$web_rc" -eq 0 ]; then
 							detail="updated"
 							applied_changes=$((applied_changes + 1))

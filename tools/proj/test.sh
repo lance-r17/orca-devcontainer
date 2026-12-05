@@ -4,11 +4,126 @@ set -euo pipefail
 
 PROJ_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PROJ_BIN="$PROJ_DIR/proj"
+REAL_PYTHON3="$(command -v python3)"
 unset PROJ_BOT_SYNC_BOTS PROJ_BOT_SYNC_EXCLUDE
 
+export PROJ_TEST_RUN_ID="proj-test-$$-$("$REAL_PYTHON3" -c 'import secrets; print(secrets.token_hex(12))')"
 TEST_TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/proj-test-XXXXXX")
+TEST_SANDBOX_LIST="$TEST_TMP_ROOT/.sandboxes.list"
+: > "$TEST_SANDBOX_LIST"
+
+_teardown_test_run_processes() {
+	local run_id="$1"
+	"$REAL_PYTHON3" -c '
+import os, select, signal, sys, time
+
+run_id = sys.argv[1]
+if not run_id:
+    sys.exit(0)
+
+my_uid = os.getuid()
+ancestors = {1, os.getpid()}
+cur = os.getpid()
+for _ in range(64):
+    try:
+        raw = open(f"/proc/{cur}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+        ppid = int(raw[raw.rfind(")") + 2:].split()[1])
+        if ppid <= 1 or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        cur = ppid
+    except (OSError, ValueError, IndexError):
+        break
+
+def fdinfo_pid(pfd):
+    try:
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    return int(val) if val.isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+def has_run_id(pid):
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != my_uid:
+            return False
+        data = open(f"/proc/{pid}/environ", "rb").read()
+    except OSError:
+        return False
+    target = b"PROJ_TEST_RUN_ID=" + run_id.encode("utf-8")
+    return target in data.split(b"\0")
+
+handles = {}
+try:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        if p in ancestors:
+            continue
+        try:
+            if os.stat(f"/proc/{p}").st_uid != my_uid:
+                continue
+            pfd = os.pidfd_open(p, 0)
+        except OSError:
+            continue
+        if fdinfo_pid(pfd) == p and has_run_id(p) and fdinfo_pid(pfd) == p:
+            handles[p] = pfd
+        else:
+            os.close(pfd)
+
+    for pid, pfd in list(handles.items()):
+        try:
+            signal.pidfd_send_signal(pfd, signal.SIGTERM)
+        except ProcessLookupError:
+            os.close(handles.pop(pid))
+
+    deadline = time.monotonic() + 3.0
+    while handles:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        poller = select.poll()
+        fd_to_pid = {}
+        for pid, pfd in list(handles.items()):
+            fd_to_pid[pfd] = pid
+            poller.register(pfd, select.POLLIN)
+        for ev_fd, _ in poller.poll(min(100, max(1, int(rem * 1000)))):
+            pid = fd_to_pid.get(ev_fd)
+            if pid is not None and pid in handles:
+                os.close(handles.pop(pid))
+        for pid, pfd in list(handles.items()):
+            try:
+                signal.pidfd_send_signal(pfd, 0)
+            except ProcessLookupError:
+                os.close(handles.pop(pid))
+
+    for pid, pfd in list(handles.items()):
+        try:
+            signal.pidfd_send_signal(pfd, signal.SIGKILL)
+        except ProcessLookupError:
+            os.close(handles.pop(pid))
+finally:
+    for pfd in list(handles.values()):
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+' "$run_id"
+}
+
 cleanup() {
-	rm -rf "$TEST_TMP_ROOT"
+	local sb
+	_teardown_test_run_processes "$PROJ_TEST_RUN_ID" || true
+	if [ -f "$TEST_SANDBOX_LIST" ]; then
+		while IFS= read -r sb || [ -n "${sb:-}" ]; do
+			[ -n "$sb" ] && rm -rf -- "$sb"
+		done < "$TEST_SANDBOX_LIST"
+	fi
+	rm -rf -- "$TEST_TMP_ROOT"
 }
 trap cleanup EXIT
 
@@ -64,7 +179,18 @@ make_sandbox() {
 	local sb
 	sb=$(mktemp -d "$TEST_TMP_ROOT/sb-XXXXXX")
 	mkdir -p "$sb/home" "$sb/bare"
+	printf '%s\n' "$sb" >> "$TEST_SANDBOX_LIST"
 	printf '%s\n' "$sb"
+}
+
+alloc_free_port() {
+	python3 -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+'
 }
 
 run_proj() {
@@ -79,6 +205,9 @@ run_proj() {
 		PROJ_MANIFEST="$sb/state/installed.tsv" \
 		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -100,6 +229,9 @@ run_proj_timeout() {
 		PROJ_MANIFEST="$sb/state/installed.tsv" \
 		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -1710,6 +1842,805 @@ v2" "origin v2"
 }
 
 # ----------------------------------------------------------------------------
+test_devcontainer_ensure_env() {
+	local sb repo_root ensure_script dc_dir mode_octal canary
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+	ensure_script="$repo_root/.devcontainer/ensure-env.sh"
+	[ -x "$ensure_script" ] || fail "missing executable ensure-env.sh"
+
+	# (a) Creates .env with 0600 mode from .env.example when missing (workspace path with spaces)
+	dc_dir="$sb/space dir/.devcontainer"
+	mkdir -p "$dc_dir"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_dir/.env.example"
+	sh "$ensure_script" "$dc_dir"
+	[ -f "$dc_dir/.env" ] && [ ! -L "$dc_dir/.env" ] || fail ".env was not created as regular file"
+	mode_octal=$(stat -c '%a' "$dc_dir/.env")
+	assert_eq "$mode_octal" "600" ".env mode should be 0600"
+	cmp -s "$dc_dir/.env" "$dc_dir/.env.example" || fail ".env contents should match .env.example"
+	assert_not_contains "$(grep -v '^[[:space:]]*#' "$dc_dir/.env" || true)" "KB_REMOTE=" "KB_REMOTE must remain commented/opt-in"
+
+	# (b) Preserves existing regular .env untouched
+	printf 'CUSTOM_VAR=keep_me\n' > "$dc_dir/.env"
+	chmod 600 "$dc_dir/.env"
+	sh "$ensure_script" "$dc_dir"
+	assert_eq "$(cat "$dc_dir/.env")" "CUSTOM_VAR=keep_me" "existing .env must not be overwritten"
+
+	# (c) Missing .env and missing .env.example creates empty 0600 .env
+	local dc_no_ex="$sb/no-example/.devcontainer"
+	mkdir -p "$dc_no_ex"
+	sh "$ensure_script" "$dc_no_ex"
+	[ -f "$dc_no_ex/.env" ] && [ ! -s "$dc_no_ex/.env" ] || fail "empty .env should be created when example missing"
+	assert_eq "$(stat -c '%a' "$dc_no_ex/.env")" "600" "empty .env mode should be 0600"
+
+	# (d) Symlinked .env (valid and dangling) and directory .env fail closed
+	canary="$sb/canary-outside.env"
+	printf 'OUTSIDE_SECRET=untouched\n' > "$canary"
+	local dc_sym="$sb/sym-env/.devcontainer"
+	mkdir -p "$dc_sym"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_sym/.env.example"
+	ln -s "$canary" "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on symlinked .env"
+	fi
+	assert_eq "$(cat "$canary")" "OUTSIDE_SECRET=untouched" "symlink target must remain untouched"
+
+	rm -f "$dc_sym/.env"
+	ln -s "$sb/dangling-target.env" "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on dangling symlink .env"
+	fi
+	[ ! -e "$sb/dangling-target.env" ] || fail "dangling symlink target must not be created"
+
+	rm -f "$dc_sym/.env"
+	mkdir -p "$dc_sym/.env"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed when .env is a directory"
+	fi
+	[ -z "$(ls -A "$dc_sym/.env")" ] || fail "ensure-env.sh must not create any file inside directory .env"
+	rmdir "$dc_sym/.env"
+
+	# FIFO at .env fails closed immediately without blocking
+	local fifo_rc=0
+	mkfifo "$dc_sym/.env"
+	timeout 5 sh "$ensure_script" "$dc_sym" >/dev/null 2>&1 || fifo_rc=$?
+	rm -f "$dc_sym/.env"
+	[ "$fifo_rc" -ne 0 ] && [ "$fifo_rc" -ne 124 ] || fail "ensure-env.sh on FIFO .env must fail closed immediately (rc=$fifo_rc)"
+
+	# (e) Symlinked .env.example fails closed
+	ln -s "$canary" "$dc_sym/.env.example.link"
+	mv "$dc_sym/.env.example.link" "$dc_sym/.env.example"
+	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
+		fail "ensure-env.sh must fail closed on symlinked .env.example"
+	fi
+	[ ! -e "$dc_sym/.env" ] || fail ".env must not be created when .env.example is symlinked"
+
+	# (f) Simulated linkat EPERM: renameat2 succeeds cleanly; unsupported renameat2 fails closed with manual instructions & zero temp leftovers
+	local shim_link="$sb/shim-link" dc_ren="$sb/ren-env/.devcontainer" dc_fail="$sb/fail-env/.devcontainer" fail_out fail_rc=0
+	mkdir -p "$shim_link" "$dc_ren" "$dc_fail"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_ren/.env.example"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_fail/.env.example"
+	cat > "$shim_link/python3" <<SHIM_LINK
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import ctypes.util, errno, os, sys
+def _no_link(*_a, **_kw):
+    raise OSError(errno.EPERM, "simulated EPERM")
+os.link = _no_link
+if os.environ.get("TEST_SIMULATE_NO_RENAMEAT2") == "1":
+    ctypes.util.find_library = lambda _n: None
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<ensure-env-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_LINK
+	chmod +x "$shim_link/python3"
+
+	PATH="$shim_link:$PATH" sh "$ensure_script" "$dc_ren"
+	[ -f "$dc_ren/.env" ] && [ ! -L "$dc_ren/.env" ] || fail "renameat2 fallback should create .env when linkat returns EPERM"
+	assert_eq "$(stat -c '%a' "$dc_ren/.env")" "600" "renameat2 fallback .env mode should be 0600"
+	cmp -s "$dc_ren/.env" "$dc_ren/.env.example" || fail "renameat2 fallback .env contents mismatch"
+	[ -z "$(find "$dc_ren" -maxdepth 1 -name '.env.bootstrap.*')" ] || fail "renameat2 fallback left temp files"
+
+	fail_out=$(PATH="$shim_link:$PATH" TEST_SIMULATE_NO_RENAMEAT2=1 sh "$ensure_script" "$dc_fail" 2>&1) || fail_rc=$?
+	[ "$fail_rc" -ne 0 ] || fail "ensure-env.sh must fail closed when neither linkat nor renameat2 is supported"
+	assert_contains "$fail_out" "cp .devcontainer/.env.example .devcontainer/.env && chmod 600 .devcontainer/.env" "missing manual instructions on unsupported atomic publish"
+	[ ! -e "$dc_fail/.env" ] || fail "failed ensure-env.sh must not leave .env behind"
+	[ -z "$(find "$dc_fail" -maxdepth 1 -name '.env.bootstrap.*')" ] || fail "failed ensure-env.sh must clean up bootstrap temp files"
+
+	# (g) Missing python3 fails closed with manual instructions
+	local empty_bin="$sb/empty-bin" miss_out miss_rc=0
+	mkdir -p "$empty_bin"
+	ln -s "$(command -v sh)" "$empty_bin/sh"
+	miss_out=$(PATH="$empty_bin" sh "$ensure_script" "$dc_fail" 2>&1) || miss_rc=$?
+	[ "$miss_rc" -ne 0 ] || fail "ensure-env.sh must fail closed when python3 is missing"
+	assert_contains "$miss_out" "cp .devcontainer/.env.example .devcontainer/.env && chmod 600 .devcontainer/.env" "missing manual instructions when python3 is absent"
+}
+
+# ----------------------------------------------------------------------------
+test_devcontainer_post_start_isolation() {
+	local sb repo_root fake_repo trace out rc=0
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+	fake_repo="$sb/fake-repo"
+	trace="$sb/post-start.trace"
+	mkdir -p "$fake_repo/.devcontainer" "$fake_repo/tools/proj" "$fake_repo/tools/kb"
+	cp "$repo_root/.devcontainer/post-start.sh" "$fake_repo/.devcontainer/post-start.sh"
+
+	local s
+	for s in start-orca-server.sh start-agy-remote-control.sh start-tailscaled.sh start-tailscale-healthcheck.sh; do
+		printf '#!/usr/bin/env bash\necho "%s" >> %q\n' "$s" "$trace" > "$fake_repo/.devcontainer/$s"
+		chmod +x "$fake_repo/.devcontainer/$s"
+	done
+
+	cat > "$fake_repo/tools/proj/proj" <<STUB_PROJ
+#!/usr/bin/env bash
+if [ "\$1" = "web" ] && [ "\$2" = "autostart" ]; then
+	echo "proj-web-autostart" >> $(printf '%q' "$trace")
+	echo "web autostart conflict: demo (port 8080 is held by unmanaged pid 1234)" >&2
+	exit "\${STUB_AUTOSTART_RC:-1}"
+fi
+if [ "\$1" = "self" ] && [ "\$2" = "install-skill" ]; then
+	echo "proj-self-install-skill" >> $(printf '%q' "$trace")
+	exit 0
+fi
+exit 2
+STUB_PROJ
+	chmod +x "$fake_repo/tools/proj/proj"
+
+	cat > "$fake_repo/tools/kb/kb" <<STUB_KB
+#!/usr/bin/env bash
+if [ "\$1" = "setup" ]; then
+	echo "kb-setup" >> $(printf '%q' "$trace")
+	exit "\${STUB_KB_RC:-0}"
+fi
+exit 2
+STUB_KB
+	chmod +x "$fake_repo/tools/kb/kb"
+
+	# 1. proj web autostart exit 2 (port-conflict) warns without failing startup and still runs remaining steps
+	out=$(STUB_AUTOSTART_RC=2 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	assert_eq "$rc" "0" "post-start.sh must exit 0 when web autostart exits 2 (port-conflict only)"
+	assert_contains "$out" "post-start warning: proj web autostart exited 2" "post-start.sh should warn on autostart exit 2"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must execute sequentially on exit 2"
+
+	# 2. Hard failure in proj web autostart (exit 1) logs error, still runs remaining steps, and exits non-zero
+	: > "$trace"
+	rc=0
+	out=$(STUB_AUTOSTART_RC=1 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when web autostart exits 1 (hard failure)"
+	assert_contains "$out" "post-start error: proj web autostart exited 1" "post-start.sh should report error on autostart hard failure"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must still execute sequentially when autostart fails hard"
+
+	# 3. Failure in kb setup propagates non-zero exit while still running all steps
+	: > "$trace"
+	rc=0
+	out=$(STUB_AUTOSTART_RC=0 STUB_KB_RC=1 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when kb setup fails"
+	assert_contains "$out" "post-start error: kb setup exited 1" "post-start.sh should report fatal step error"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must execute sequentially even when kb setup fails"
+}
+
+# ----------------------------------------------------------------------------
+test_skill_source_remove_containment() {
+	local sb outside bare_matt bare_legit bare_other bad_id
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside/target" "$sb/state" "$sb/cache/sources"
+	printf 'CANARY_SAFE\n' > "$outside/canary.txt"
+	printf 'EXTERNAL_DIR_SAFE\n' > "$outside/target/keep.txt"
+
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_legit=$(make_bare_repo "$sb" "legit-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+	bare_other=$(make_bare_repo "$sb" "a-legit-src" "skills/s2/SKILL.md" "---
+name: s2
+description: s2
+---
+v1")
+
+	printf 'mattpocock\t%s\nlegit-src\t%s\na-legit-src\t%s\n' \
+		"$bare_matt" "$bare_legit" "$bare_other" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync legit-src >/dev/null
+	run_proj "$sb" skill sync a-legit-src >/dev/null
+
+	# 1. Invalid / traversal / control-char source names rejected
+	for bad_id in "" "." ".." "../outside" "/tmp/evil" "-rf" "bad/name" "bad name" 'bad\name'; do
+		if run_proj "$sb" skill source-remove "$bad_id" --yes >/dev/null 2>&1; then
+			fail "expected skill source-remove to reject invalid id: $bad_id"
+		fi
+	done
+	assert_eq "$(cat "$outside/canary.txt")" "CANARY_SAFE" "outside canary intact after invalid source ids"
+
+	# 2. Unregistered source name rejected even when cache dir exists
+	mkdir -p "$sb/cache/sources/unregistered-dir"
+	printf 'keep\n' > "$sb/cache/sources/unregistered-dir/file.txt"
+	if run_proj "$sb" skill source-remove "unregistered-dir" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject unregistered source"
+	fi
+	[ -f "$sb/cache/sources/unregistered-dir/file.txt" ] || fail "unregistered cache dir should remain intact"
+
+	# 3. Symlinked cache entry escaping $PROJ_CACHE rejected without deleting external target or registry row
+	printf 'sym-src\t%s\n' "$bare_legit" >> "$sb/state/sources.tsv"
+	ln -s "$outside/target" "$sb/cache/sources/sym-src"
+	if run_proj "$sb" skill source-remove "sym-src" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject symlinked cache target"
+	fi
+	[ -f "$outside/target/keep.txt" ] || fail "external symlink target must remain intact"
+	grep -q '^sym-src	' "$sb/state/sources.tsv" || fail "rejected symlink source-remove must not drop registry row"
+
+	# 4. Symlinked sources.tsv fails closed
+	cp "$sb/state/sources.tsv" "$sb/state/sources.tsv.bak"
+	rm -f "$sb/state/sources.tsv"
+	ln -s "$outside/canary.txt" "$sb/state/sources.tsv"
+	if run_proj "$sb" skill source-remove "legit-src" --yes >/dev/null 2>&1; then
+		fail "expected skill source-remove to reject symlinked sources.tsv"
+	fi
+	assert_eq "$(cat "$outside/canary.txt")" "CANARY_SAFE" "symlinked sources.tsv canary untouched"
+	rm -f "$sb/state/sources.tsv"
+	mv "$sb/state/sources.tsv.bak" "$sb/state/sources.tsv"
+
+	# 5. Legitimate registered source removes cleanly and does NOT match prefix/substring siblings
+	run_proj "$sb" skill source-remove "legit-src" --yes
+	[ ! -e "$sb/cache/sources/legit-src" ] || fail "legit-src cache should be removed"
+	if grep -q '^legit-src	' "$sb/state/sources.tsv"; then
+		fail "legit-src row should be removed from sources.tsv"
+	fi
+	grep -q '^a-legit-src	' "$sb/state/sources.tsv" || fail "a-legit-src sibling row must remain intact"
+	[ -d "$sb/cache/sources/a-legit-src/.git" ] || fail "a-legit-src cache must remain intact"
+}
+
+# ----------------------------------------------------------------------------
+test_proj_web_lifecycle_ownership_and_port_conflict() {
+	local sb port out status_json managed_pid new_pid unrelated_pid busy_pid rc
+	sb=$(make_sandbox)
+	mkdir -p "$sb/www"
+	printf 'hello web\n' > "$sb/www/index.html"
+	port=$(alloc_free_port)
+
+	# 0. web status on fresh sandbox is strictly read-only (does not create web.tsv)
+	if run_proj "$sb" web status demo --json >/dev/null 2>&1; then
+		fail "web status must fail on unregistered service"
+	fi
+	[ ! -e "$sb/state/web.tsv" ] || fail "web status must not create web.tsv when absent"
+
+	# 1. Normal managed lifecycle: start -> status -> registered -> logs -> stop -> restart -> rm
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web start demo "$port" -- \
+		python3 -m http.server "$port" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
+
+	[ -f "$sb/state/web-run/demo.meta" ] && [ ! -L "$sb/state/web-run/demo.meta" ] || fail "missing demo.meta"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/demo.meta")" "600" "demo.meta should be 0600"
+
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "running" and (.pid | tonumber) > 1' >/dev/null
+	managed_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should be alive"
+
+	out=$(run_proj "$sb" web registered --json)
+	printf '%s' "$out" | jq -e --arg p "$managed_pid" 'length == 1 and .[0].name == "demo" and .[0].status == "running" and .[0].pid == $p' >/dev/null
+
+	run_proj "$sb" web logs demo >/dev/null
+
+	# Verify ANSI/CR output in logs streams cleanly while FIFO log fails closed without blocking
+	printf '\033[32mready\033[0m\r\n' >> "$sb/state/web-logs/demo.log"
+	out=$(run_proj "$sb" web logs demo)
+	assert_contains "$out" "ready" "web logs should stream ANSI/CR log output"
+	mkfifo "$sb/state/web-logs/fifo-log.log"
+	rc=0
+	run_proj_timeout 5 "$sb" web logs fifo-log >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "web logs on FIFO must fail closed immediately without blocking (rc=$rc)"
+	rm -f "$sb/state/web-logs/fifo-log.log"
+
+	# Verify multi-process managed service (parent + descendant child) stops cleanly via verified pidfd handles
+	local mp_port mp_parent mp_child
+	mp_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mp-svc "$mp_port" -- \
+		'sleep 60 & child=$!; echo "CHILD_PID:$child"; wait'
+	for _ in $(seq 1 30); do
+		grep -q '^CHILD_PID:[0-9]\+' "$sb/state/web-logs/mp-svc.log" 2>/dev/null && break
+		sleep 0.05
+	done
+	mp_parent=$(run_proj "$sb" web status mp-svc --json | jq -r '.pid')
+	mp_child=$(sed -n 's/^CHILD_PID:\([0-9]*\).*/\1/p' "$sb/state/web-logs/mp-svc.log" | head -1)
+	[ -n "$mp_child" ] || fail "missing mp-svc child pid in log"
+	kill -0 "$mp_parent" 2>/dev/null || fail "mp-svc parent should be alive"
+	kill -0 "$mp_child" 2>/dev/null || fail "mp-svc child should be alive"
+	run_proj "$sb" web stop mp-svc
+	! kill -0 "$mp_parent" 2>/dev/null || fail "mp-svc parent should exit on pidfd stop"
+	! kill -0 "$mp_child" 2>/dev/null || fail "mp-svc child should exit on pidfd stop"
+	run_proj "$sb" web rm mp-svc --yes
+
+	# Simulated unavailable pidfd fails closed without signaling or deleting .meta
+	local shim_nopidfd="$sb/shim-nopidfd" nop_port nop_pid rc_nop out_nop
+	mkdir -p "$shim_nopidfd"
+	cat > "$shim_nopidfd/python3" <<SHIM_NOPIDFD
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import os, sys
+if hasattr(os, "pidfd_open"):
+    delattr(os, "pidfd_open")
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<nopidfd-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_NOPIDFD
+	chmod +x "$shim_nopidfd/python3"
+	nop_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start pidfd-req "$nop_port" -- sleep 60
+	nop_pid=$(run_proj "$sb" web status pidfd-req --json | jq -r '.pid')
+	rc_nop=0
+	out_nop=$(PATH="$shim_nopidfd:$PATH" run_proj "$sb" web stop pidfd-req 2>&1) || rc_nop=$?
+	[ "$rc_nop" -ne 0 ] || fail "web stop must fail closed when pidfd_open is unavailable"
+	assert_contains "$out_nop" "pidfd" "unavailable pidfd should print clear diagnostic"
+	kill -0 "$nop_pid" 2>/dev/null || fail "unavailable pidfd failure must not signal managed process"
+	[ -f "$sb/state/web-run/pidfd-req.meta" ] || fail "unavailable pidfd failure must preserve .meta"
+	run_proj "$sb" web rm pidfd-req --yes
+	! kill -0 "$nop_pid" 2>/dev/null || fail "web rm with real pidfd should stop pidfd-req"
+
+	# EPERM on os.pidfd_open (kernel preflight + live target inspection/stop):
+	# fails closed without spawning/signaling, reports unverifiable, and preserves .meta
+	local shim_eperm_all="$sb/shim-eperm-all" shim_eperm_target="$sb/shim-eperm-target"
+	local sb_eperm eperm_port rc_ep out_ep eperm_pid meta_before
+	mkdir -p "$shim_eperm_all" "$shim_eperm_target"
+	cat > "$shim_eperm_all/python3" <<SHIM_EPERM_ALL
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import errno, os, sys
+def _deny_pidfd(pid, flags=0):
+    raise PermissionError(errno.EPERM, "Operation not permitted")
+os.pidfd_open = _deny_pidfd
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<eperm-all-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_EPERM_ALL
+	chmod +x "$shim_eperm_all/python3"
+
+	cat > "$shim_eperm_target/python3" <<SHIM_EPERM_TARGET
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import errno, os, sys
+_orig_pidfd_open = os.pidfd_open
+def _deny_target_pidfd(pid, flags=0):
+    if pid == os.getpid():
+        return _orig_pidfd_open(pid, flags)
+    raise PermissionError(errno.EPERM, "Operation not permitted")
+os.pidfd_open = _deny_target_pidfd
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<eperm-target-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_EPERM_TARGET
+	chmod +x "$shim_eperm_target/python3"
+
+	sb_eperm=$(make_sandbox)
+	eperm_port=$(alloc_free_port)
+	rc_ep=0
+	out_ep=$(PATH="$shim_eperm_all:$PATH" PROJ_WEB_START_WAIT_MS=0 run_proj "$sb_eperm" web start eperm-new "$eperm_port" -- sleep 60 2>&1) || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web start must fail closed during kernel preflight on pidfd_open EPERM"
+	assert_contains "$out_ep" "pidfd" "pidfd_open EPERM on web start should emit clear diagnostic"
+	[ ! -e "$sb_eperm/state/web.tsv" ] || fail "failed preflight web start must not create web.tsv"
+	[ ! -e "$sb_eperm/state/web-run/eperm-new.meta" ] || fail "failed preflight web start must not create .meta"
+	"$REAL_PYTHON3" -c '
+import os, sys
+canon_state = os.path.realpath(sys.argv[1]).encode("utf-8")
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    try:
+        env = open(f"/proc/{entry}/environ", "rb").read().split(b"\0")
+    except OSError:
+        continue
+    if b"PROJ_WEB_NAME=eperm-new" in env and b"PROJ_WEB_STATE_DIR=" + canon_state in env:
+        sys.exit(1)
+' "$sb_eperm/state" || fail "failed preflight web start must not spawn any daemon process"
+
+	# Live managed daemon: verify EPERM (both preflight and target-level) preserves .meta, never signals, and reports unverifiable
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start eperm-live "$eperm_port" -- sleep 60 >/dev/null
+	eperm_pid=$(run_proj "$sb" web status eperm-live --json | jq -r '.pid')
+	[ -n "$eperm_pid" ] && [ "$eperm_pid" != "0" ] || fail "missing eperm-live pid"
+	meta_before=$(cat "$sb/state/web-run/eperm-live.meta")
+
+	local shim_dir
+	for shim_dir in "$shim_eperm_all" "$shim_eperm_target"; do
+		out_ep=$(PATH="$shim_dir:$PATH" run_proj "$sb" web status eperm-live --json 2>"$sb/eperm-status.err")
+		printf '%s' "$out_ep" | jq -e '.name == "eperm-live" and .status == "unverifiable" and .pid == "0"' >/dev/null || fail "web status must report unverifiable under pidfd EPERM"
+		[ -s "$sb/eperm-status.err" ] || fail "web status unverifiable must emit clear stderr diagnostic"
+		[ -f "$sb/state/web-run/eperm-live.meta" ] || fail "unverifiable status must preserve .meta"
+		assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "unverifiable status must preserve .meta intact"
+
+		rc_ep=0
+		out_ep=$(PATH="$shim_dir:$PATH" run_proj "$sb" web stop eperm-live 2>&1) || rc_ep=$?
+		[ "$rc_ep" -ne 0 ] || fail "web stop must fail closed on pidfd EPERM"
+		assert_contains "$out_ep" "preserving metadata" "web stop EPERM failure must report preserved metadata"
+		kill -0 "$eperm_pid" 2>/dev/null || fail "web stop EPERM failure must leave live daemon running"
+		[ -f "$sb/state/web-run/eperm-live.meta" ] || fail "web stop EPERM failure must preserve .meta"
+		assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web stop EPERM must preserve .meta byte-for-byte"
+	done
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web restart eperm-live >/dev/null 2>&1 || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web restart must fail closed on pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web restart EPERM must leave live daemon running"
+	assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web restart EPERM must preserve .meta"
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web rm eperm-live --yes >/dev/null 2>&1 || rc_ep=$?
+	[ "$rc_ep" -ne 0 ] || fail "web rm must fail closed on pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web rm EPERM must leave live daemon running"
+	grep -q '^eperm-live	' "$sb/state/web.tsv" || fail "web rm EPERM must preserve registry entry"
+
+	rc_ep=0
+	PATH="$shim_eperm_all:$PATH" run_proj "$sb" web autostart >/dev/null 2>&1 || rc_ep=$?
+	assert_eq "$rc_ep" "1" "web autostart must return hard error exit 1 (not 2) on unverifiable pidfd EPERM"
+	kill -0 "$eperm_pid" 2>/dev/null || fail "web autostart EPERM must leave live daemon running"
+	assert_eq "$(cat "$sb/state/web-run/eperm-live.meta")" "$meta_before" "web autostart EPERM must preserve .meta"
+
+	run_proj "$sb" web stop eperm-live
+	! kill -0 "$eperm_pid" 2>/dev/null || fail "normal web stop after removing EPERM shim should stop eperm-live"
+	[ ! -e "$sb/state/web-run/eperm-live.meta" ] || fail "normal web stop should clean up eperm-live.meta"
+	run_proj "$sb" web rm eperm-live --yes
+
+	# Mid-run abort teardown test: invokes real tools/proj/test.sh EXIT trap path (zero duplicated cleanup)
+	local abort_report="$sb/abort-report.tsv" abort_rc=0
+	local child_run_id child_daemon_pid child_sb child_tmp_root
+	set +e
+	bash "$PROJ_DIR/test.sh" --self-test-abort-teardown "$abort_report" "$mp_port" >/dev/null 2>&1
+	abort_rc=$?
+	set -e
+	[ "$abort_rc" -ne 0 ] || fail "abort self-test script must exit non-zero"
+	[ -f "$abort_report" ] || fail "abort self-test must write report file"
+	IFS=$'\t' read -r child_run_id child_daemon_pid child_sb child_tmp_root < "$abort_report"
+	[ -n "$child_run_id" ] && [ "$child_run_id" != "$PROJ_TEST_RUN_ID" ] || fail "abort self-test must run under a fresh PROJ_TEST_RUN_ID"
+	[ -n "$child_daemon_pid" ] && [ -n "$child_sb" ] && [ -n "$child_tmp_root" ] || fail "incomplete abort self-test report"
+	[ ! -e "$child_sb" ] || fail "real EXIT trap must remove aborted child sandbox directory ($child_sb)"
+	[ ! -e "$child_tmp_root" ] || fail "real EXIT trap must remove aborted child TEST_TMP_ROOT ($child_tmp_root)"
+	"$REAL_PYTHON3" -c '
+import os, sys
+
+run_id = sys.argv[1].encode("utf-8")
+daemon_pid = int(sys.argv[2])
+try:
+    raw = open(f"/proc/{daemon_pid}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+    state = raw[raw.rfind(")") + 2:].split()[0]
+    if state not in ("Z", "X", "x"):
+        sys.exit(1)
+except OSError:
+    pass
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    try:
+        env = open(f"/proc/{entry}/environ", "rb").read().split(b"\0")
+    except OSError:
+        continue
+    if b"PROJ_TEST_RUN_ID=" + run_id in env:
+        sys.exit(1)
+' "$child_run_id" "$child_daemon_pid" || fail "real EXIT trap left behind aborted daemon or PROJ_TEST_RUN_ID process"
+
+	run_proj "$sb" web stop demo
+	! kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should have exited after stop"
+	[ ! -e "$sb/state/web-run/demo.meta" ] || fail "demo.meta should be cleaned up on stop"
+
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "stopped" and .pid == "0"' >/dev/null
+
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web restart demo
+	status_json=$(run_proj "$sb" web status demo --json)
+	printf '%s' "$status_json" | jq -e '.name == "demo" and .status == "running" and (.pid | tonumber) > 1' >/dev/null
+	new_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	[ "$new_pid" != "$managed_pid" ] || fail "restart should launch a fresh managed pid"
+
+	run_proj "$sb" web rm demo --yes
+	! kill -0 "$new_pid" 2>/dev/null || fail "managed pid $new_pid should exit on web rm"
+	[ ! -e "$sb/state/web-run/demo.meta" ] || fail "demo.meta should be removed on web rm"
+	[ -z "$(cat "$sb/state/web.tsv")" ] || fail "web.tsv should be empty after web rm"
+
+	# 2. PID reuse / unrelated process protection (stale starttime & tampered starttime without PROJ_WEB env)
+	sleep 60 &
+	unrelated_pid=$!
+
+	mkdir -p "$sb/state/web-run"
+	printf 'stale-svc\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":1,"starttime":"1","instance_id":"fake","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process on PID reuse (mismatch starttime)"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "stale metadata should be cleaned up on stop"
+
+	# Even if starttime+pgid in metadata were spoofed to match unrelated sleep, missing PROJ_WEB_* env markers MUST prevent signaling
+	local real_pgid real_start
+	read -r real_pgid real_start < <(python3 -c '
+import sys
+raw = open(f"/proc/{sys.argv[1]}/stat").read().strip()
+fields = raw[raw.rfind(")") + 2:].split()
+print(fields[2], fields[19])
+' "$unrelated_pid")
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"fake-id","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$real_pgid" "$real_start" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process lacking PROJ_WEB_* env markers"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "unverified metadata should be cleaned up on stop"
+
+	# Empty starttime in metadata must NEVER bypass starttime verification
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"","instance_id":"fake-id","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$real_pgid" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process when starttime is empty"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "empty-starttime metadata should be cleaned up on stop"
+
+	# Primary PID carrying exact PROJ_WEB_* env markers MUST still be rejected if starttime or pgid mismatches
+	# (never rescued by descendant scan)
+	local canon_state spoof_inst spoof_pid spoof_pgid spoof_start
+	canon_state=$(readlink -f "$sb/state")
+	spoof_inst="spoof-instance-abcdef0123456789"
+	env PROJ_WEB_MANAGED=1 \
+		PROJ_WEB_NAME=spoof-primary \
+		PROJ_WEB_SERVICE=spoof-primary \
+		PROJ_WEB_INSTANCE_ID="$spoof_inst" \
+		PROJ_WEB_STATE_DIR="$canon_state" \
+		sleep 60 &
+	spoof_pid=$!
+	read -r spoof_pgid spoof_start < <(python3 -c '
+import sys
+raw = open(f"/proc/{sys.argv[1]}/stat").read().strip()
+fields = raw[raw.rfind(")") + 2:].split()
+print(fields[2], fields[19])
+' "$spoof_pid")
+	printf 'spoof-primary\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+
+	# (a) Mismatched starttime with matching PROJ_WEB_* markers & matching pgid
+	printf '{"version":1,"name":"spoof-primary","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"%s","state_dir":"%s"}\n' \
+		"$port" "$spoof_pid" "$spoof_pgid" "${spoof_start}99" "$spoof_inst" "$canon_state" > "$sb/state/web-run/spoof-primary.meta"
+	status_json=$(run_proj "$sb" web status spoof-primary --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null || fail "recorded_pid with mismatched starttime must never be accepted via descendant scan"
+	run_proj "$sb" web stop spoof-primary
+	kill -0 "$spoof_pid" 2>/dev/null || fail "web stop must NEVER signal recorded_pid on starttime mismatch even with PROJ_WEB_* env"
+
+	# (b) Mismatched pgid with matching PROJ_WEB_* markers & matching starttime
+	printf '{"version":1,"name":"spoof-primary","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"%s","state_dir":"%s"}\n' \
+		"$port" "$spoof_pid" "$((spoof_pgid + 12345))" "$spoof_start" "$spoof_inst" "$canon_state" > "$sb/state/web-run/spoof-primary.meta"
+	status_json=$(run_proj "$sb" web status spoof-primary --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null || fail "recorded_pid with mismatched pgid must never be accepted via descendant scan"
+	run_proj "$sb" web stop spoof-primary
+	kill -0 "$spoof_pid" 2>/dev/null || fail "web stop must NEVER signal recorded_pid on pgid mismatch even with PROJ_WEB_* env"
+
+	kill "$spoof_pid" 2>/dev/null || true
+	wait "$spoof_pid" 2>/dev/null || true
+
+	# 3. Port occupied by unrelated listener
+	python3 -c '
+import socket, time, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(5)
+while True:
+    time.sleep(1)
+' "$port" &
+	busy_pid=$!
+	for _ in $(seq 1 30); do
+		ss -tlnH 2>/dev/null | grep -q ":${port}\b" && break
+		sleep 0.1
+	done
+
+	if PROJ_WEB_START_WAIT_MS=200 run_proj "$sb" web start clash "$port" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must fail when port is already occupied"
+	fi
+	kill -0 "$busy_pid" 2>/dev/null || fail "failed web start must leave unrelated port listener alive"
+	if grep -q '^clash	' "$sb/state/web.tsv"; then
+		fail "failed web start must not register clash in web.tsv"
+	fi
+
+	printf 'busy-svc\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
+	status_json=$(run_proj "$sb" web status busy-svc --json)
+	printf '%s' "$status_json" | jq -e '.name == "busy-svc" and .status == "port-conflict" and .pid == "0"' >/dev/null
+	out=$(run_proj "$sb" web registered --json)
+	printf '%s' "$out" | jq -e '.[0].status == "port-conflict" and .[0].pid == "0"' >/dev/null
+
+	rc=0
+	run_proj "$sb" web stop busy-svc >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "web stop must refuse signaling unrelated listener on port-conflict"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web stop killed unrelated listener!"
+
+	rc=0
+	run_proj "$sb" web restart busy-svc >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "web restart must fail on port-conflict"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web restart killed unrelated listener!"
+
+	local ok_auto_port
+	ok_auto_port=$(alloc_free_port)
+	printf 'busy-svc\t%s\tsleep 60\nok-auto\t%s\tsleep 60\n' "$port" "$ok_auto_port" > "$sb/state/web.tsv"
+	rc=0
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web autostart >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "2" "web autostart must return exit 2 when only port-conflict occurs"
+	kill -0 "$busy_pid" 2>/dev/null || fail "web autostart killed unrelated listener!"
+	run_proj "$sb" web status ok-auto --json | jq -e '.status == "running"' >/dev/null || fail "web autostart should still start non-conflicting services"
+	run_proj "$sb" web rm ok-auto --yes
+
+	kill "$busy_pid" "$unrelated_pid" 2>/dev/null || true
+	wait "$busy_pid" "$unrelated_pid" 2>/dev/null || true
+}
+
+# ----------------------------------------------------------------------------
+test_proj_web_concurrency_and_symlink_fences() {
+	local sb outside p1 p2 p3 p4 pids=() i ok_count=0 bad_name
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside" "$sb/state"
+	printf 'OUTSIDE_WEB_CANARY\n' > "$outside/canary.txt"
+
+	# 1. Parallel distinct web start calls serialize without corrupting web.tsv
+	p1=$(alloc_free_port); p2=$(alloc_free_port); p3=$(alloc_free_port); p4=$(alloc_free_port)
+	for i in 1 2 3 4; do
+		local pp
+		eval "pp=\$p$i"
+		PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start "par-$i" "$pp" -- sleep 60 >/dev/null &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || fail "parallel distinct web start failed"
+	done
+	assert_eq "$(wc -l < "$sb/state/web.tsv" | tr -d ' ')" "4" "all 4 parallel starts should persist cleanly"
+	for i in 1 2 3 4; do
+		run_proj "$sb" web status "par-$i" --json | jq -e '.status == "running" and (.pid | tonumber) > 1' >/dev/null
+		run_proj "$sb" web rm "par-$i" --yes
+	done
+
+	# 2. Parallel duplicate web start calls allow exactly one winner
+	pids=()
+	for i in 1 2 3 4; do
+		(
+			if PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start dup-svc "$p1" -- sleep 60 >/dev/null 2>&1; then
+				touch "$sb/win-$i"
+			fi
+		) &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || true
+	done
+	ok_count=$(find "$sb" -maxdepth 1 -name 'win-*' | wc -l | tr -d ' ')
+	assert_eq "$ok_count" "1" "exactly 1 parallel duplicate web start should win"
+	assert_eq "$(grep -c '^dup-svc	' "$sb/state/web.tsv")" "1" "web.tsv should contain exactly 1 dup-svc row"
+	run_proj "$sb" web rm dup-svc --yes
+
+	# 3. Parallel web autostart calls launch exactly once per service
+	printf 'auto-a\t%s\techo AUTO_LAUNCH_A; sleep 60\nauto-b\t%s\techo AUTO_LAUNCH_B; sleep 60\n' "$p1" "$p2" > "$sb/state/web.tsv"
+	pids=()
+	for i in 1 2 3 4; do
+		run_proj "$sb" web autostart >/dev/null &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || fail "parallel web autostart failed"
+	done
+	assert_eq "$(grep -c 'AUTO_LAUNCH_A' "$sb/state/web-logs/auto-a.log")" "1" "auto-a must launch exactly once across parallel autostarts"
+	assert_eq "$(grep -c 'AUTO_LAUNCH_B' "$sb/state/web-logs/auto-b.log")" "1" "auto-b must launch exactly once across parallel autostarts"
+	run_proj "$sb" web rm auto-a --yes
+	run_proj "$sb" web rm auto-b --yes
+
+	# 4. Invalid service names fail closed
+	for bad_name in "" "." ".." "../evil" "-dash" "bad/name" "bad name"; do
+		if run_proj "$sb" web start "$bad_name" "$p1" -- sleep 60 >/dev/null 2>&1; then
+			fail "web start must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web stop "$bad_name" >/dev/null 2>&1; then
+			fail "web stop must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web status "$bad_name" >/dev/null 2>&1; then
+			fail "web status must reject invalid name: $bad_name"
+		fi
+		if run_proj "$sb" web logs "$bad_name" >/dev/null 2>&1; then
+			fail "web logs must reject invalid name: $bad_name"
+		fi
+	done
+
+	# 5. Symlinked web.tsv, web.lock, web-run, meta, web-logs, and log paths fail closed
+	local sb_sym
+	sb_sym=$(make_sandbox)
+	mkdir -p "$sb_sym/state"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web.tsv"
+	if run_proj "$sb_sym" web start sym-tsv "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web.tsv"
+	fi
+	if run_proj "$sb_sym" web registered >/dev/null 2>&1; then
+		fail "web registered must reject symlinked web.tsv"
+	fi
+	rm -f "$sb_sym/state/web.tsv"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web.lock"
+	if run_proj "$sb_sym" web start sym-lock "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web.lock"
+	fi
+	rm -f "$sb_sym/state/web.lock"
+
+	ln -s "$outside" "$sb_sym/state/web-run"
+	if run_proj "$sb_sym" web start sym-run "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web-run dir"
+	fi
+	rm -f "$sb_sym/state/web-run"
+
+	ln -s "$outside" "$sb_sym/state/web-logs"
+	if run_proj "$sb_sym" web start sym-logsdir "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked web-logs dir"
+	fi
+	rm -f "$sb_sym/state/web-logs"
+
+	mkdir -p "$sb_sym/state/web-run" "$sb_sym/state/web-logs"
+	ln -s "$outside/canary.txt" "$sb_sym/state/web-run/sym-meta.meta"
+	if run_proj "$sb_sym" web start sym-meta "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked .meta file"
+	fi
+	rm -f "$sb_sym/state/web-run/sym-meta.meta"
+
+	ln -s "$outside/canary.txt" "$sb_sym/state/web-logs/sym-log.log"
+	if run_proj "$sb_sym" web start sym-log "$p1" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must reject symlinked .log file"
+	fi
+	if run_proj "$sb_sym" web logs sym-log >/dev/null 2>&1; then
+		fail "web logs must reject symlinked .log file"
+	fi
+	rm -f "$sb_sym/state/web-logs/sym-log.log"
+
+	assert_eq "$(cat "$outside/canary.txt")" "OUTSIDE_WEB_CANARY" "outside canary must remain untouched after all symlink fences"
+}
+
+if [ "${1:-}" = "--self-test-abort-teardown" ]; then
+	abort_report="${2:?missing report path}"
+	abort_port="${3:?missing port}"
+	abort_sb=$(make_sandbox)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$abort_sb" web start abort-svc "$abort_port" -- sleep 60 >/dev/null
+	daemon_pid=$(run_proj "$abort_sb" web status abort-svc --json | jq -r '.pid')
+	[ -n "$daemon_pid" ] && [ "$daemon_pid" != "0" ] || fail "abort self-test failed to launch daemon"
+	printf '%s\t%s\t%s\t%s\n' "$PROJ_TEST_RUN_ID" "$daemon_pid" "$abort_sb" "$TEST_TMP_ROOT" > "$abort_report"
+	exit 1
+fi
+
+# ----------------------------------------------------------------------------
 run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
 run_test "manifest apply dry-run zero-mutation, --trust-web-commands, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
 run_test "manifest apply preservation, upgrades, and --force semantics" test_manifest_apply_preservation_and_force
@@ -1729,5 +2660,10 @@ run_test "bot-sync enforces strict non-symlink checks and read-only --adopt --dr
 run_test "live state preflight, atomic mktemp, and cache .git containment checks" test_live_state_preflight_temp_trap_and_cache_git
 run_test "manifest apply sanitizes inherited git env overrides during refresh" test_manifest_apply_sanitized_git_env_overrides
 run_test "cache upstream validation blocks rogue remotes, insteadOf rewrites, unsafe merge refs, and detached HEAD" test_cache_upstream_remote_mismatch_and_insteadof_guards
+run_test "devcontainer ensure-env.sh creates 0600 .env idempotently and rejects symlinks" test_devcontainer_ensure_env
+run_test "devcontainer post-start.sh isolates autostart conflicts without skipping skill or kb setup" test_devcontainer_post_start_isolation
+run_test "skill source-remove enforces strict identifier, registry membership, and PROJ_CACHE containment" test_skill_source_remove_containment
+run_test "proj web persists/verifies process ownership and blocks signaling unrelated PIDs or port listeners" test_proj_web_lifecycle_ownership_and_port_conflict
+run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences
 
 printf 'All tools/proj tests passed.\n'

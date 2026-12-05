@@ -23,13 +23,17 @@ proj project fetch-all              # refresh all remotes (never hangs on auth p
 proj web list [--json]              # discovered listening services (port/process/URLs)
 proj web url <port> [--local|--tailnet]   # one URL; tailnet = iPhone via Tailscale
 proj web qr <port> [--png <path>]   # ASCII QR of the tailnet URL, or PNG file for bots
-proj web registered [--json]        # managed services (name/port/status/command)
+proj web registered [--json]        # managed services (name/port/status/pid/command)
+proj web status [<name>] [--json]   # single or all managed service status
 proj web start <name> <port> -- <cmd>   # register + daemonize; auto-restarts on container start
-proj web stop|restart <name>        # lifecycle; restart re-runs the registered command
+proj web stop|restart <name>        # lifecycle; verifies PID/identity before signaling
 proj web logs <name>                # print the service log
 proj web rm <name> --yes            # stop + drop the registration
+proj web autostart                  # replay web.tsv (0=ok, 2=port-conflict only, 1=hard error)
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
+
+Managed `proj web` **Managed services** persist runtime ownership metadata (`pid`, `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, and canonical `$PROJ_STATE`) under `$PROJ_STATE/web-run/<name>.meta` and serialize registry updates and `start`/`stop`/`restart`/`rm`/`autostart` operations with an exclusive lock (`$PROJ_STATE/web.lock`). Lifecycle commands preflight real kernel `pidfd_open` + `pidfd_send_signal` + `/proc/self` support before launching or trusting absent metadata, verify positive process ownership against `/proc` (excluding a mismatched recorded `pid` from descendant matching), and deliver signals exclusively via kernel-bound `pidfd` handles on Linux (`pidfd_open` + `pidfd_send_signal`). Whenever verification is unavailable or denied (e.g. `EPERM`/`EACCES`/`ENOSYS`), `status`/`registered` report `unverifiable` while preserving `web-run/<name>.meta`, and `start`/`stop`/`restart`/`rm`/`autostart` fail closed without signaling or removing metadata; they never signal an unrelated **Discovered listener** on PID reuse or **Port conflict** (`port-conflict`). `proj web autostart` returns `0` when all services are running or started, `2` when only **Port conflict** (`port-conflict`) occurred (allowing container `post-start.sh` to warn without failing startup), and `1` on hard registry, lock, verification (`unverifiable`), or launch failures. `$PROJ_STATE` and `$PROJ_CACHE` must reside on trusted user-owned storage.
 
 ## Skills
 
@@ -47,7 +51,10 @@ proj skill install <source> <skill> [--scope user|project] [--project <cat/name>
 proj skill upgrade                     # re-install outdated skills from sources
 proj skill doctor [--json]             # untracked dirs, missing files, category hygiene warnings
 proj skill remove <skill> --yes        # DESTRUCTIVE, see rules below
+proj skill source-remove <name> --yes  # DESTRUCTIVE, validates source + cache containment
 ```
+
+`proj skill source-remove` requires a valid **Source** identifier, exact column-1 membership in `sources.tsv`, and canonical `realpath` containment under `$PROJ_CACHE/sources/` before removing cached directories.
 
 `proj skill doctor` emits non-fatal `category-skill-warning` rows (exit 0) if untracked `.agents/skills/*` directories exist directly inside a non-git **Category** directory (for example `/workspaces/projects/learning/.agents/skills/<skill>`).
 

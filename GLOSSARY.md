@@ -31,6 +31,18 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
 - **Repo-managed bot** — a project-owned bot whose parity is governed by a
   repository (`.repo-managed`, `.proj-bot-ignore`, Git tracking, `SOUL.md`/`bot.json`
   repo provenance, or exclude globs) and always refused by `proj bot-sync`.
+- **Managed service** — a daemonized command registered in
+  `${PROJ_STATE}/web.tsv` (`proj web start`) whose runtime identity (`pid`,
+  `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, and canonical
+  `$PROJ_STATE`) is persisted in `${PROJ_STATE}/web-run/<name>.meta` and
+  verified via kernel `pidfd` before signaling.
+- **Discovered listener** — an active TCP listening socket reported by
+  `proj web list` (live socket inspection via `ss`), independent of whether it
+  was launched by `proj web`.
+- **Port conflict** (`port-conflict`) — the status reported when a **Managed service**'s
+  configured port is currently bound by an unmanaged **Discovered listener**;
+  `proj web` refuses to signal or hijack the unrelated process and surfaces the
+  conflict cleanly.
 
 ## Orca
 

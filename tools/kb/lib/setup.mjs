@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { defaultKbRoot, initVault, reindexVault } from "./store.mjs";
 
@@ -40,8 +40,8 @@ function symlinkForce(target, linkPath, { allowSudo = false } = {}) {
   }
 }
 
-function installResearcherSkill(homeDir) {
-  const skillSrcDir = path.join(KB_TOOL_DIR, "skills", "researcher");
+function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR) {
+  const skillSrcDir = path.join(toolDir, "skills", "researcher");
   if (!fs.existsSync(path.join(skillSrcDir, "SKILL.md"))) {
     throw new Error(`Missing skill source directory: ${skillSrcDir}`);
   }
@@ -53,7 +53,7 @@ function installResearcherSkill(homeDir) {
   fs.cpSync(skillSrcDir, destDir, { recursive: true });
 
   // Compute source SHA matching tools/proj/lib.sh skill_install_dir semantics.
-  const repoRoot = path.resolve(KB_TOOL_DIR, "..", "..");
+  const repoRoot = path.resolve(toolDir, "..", "..");
   let sha = "";
   try {
     const rel = path.relative(repoRoot, skillSrcDir);
@@ -170,30 +170,59 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function spawnDetachedWebService(homeDir, kbCmd, port, checkFn) {
-  const projState = process.env.PROJ_STATE || path.join(homeDir, ".config", "proj");
-  const logDir = path.join(projState, "web-logs");
-  fs.mkdirSync(logDir, { recursive: true });
-  const logPath = path.join(logDir, "kb-mcp.log");
-  const logFd = fs.openSync(logPath, "a");
-  try {
-    const child = spawn(kbCmd, ["serve", "--port", String(port)], {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-    });
-    child.unref();
-  } finally {
-    fs.closeSync(logFd);
+function resolveStatePath(envKey, defaultRel, projState) {
+  const cur = process.env[envKey];
+  if (!cur) return path.join(projState, defaultRel);
+  const absState = path.resolve(projState);
+  const absCur = path.resolve(cur);
+  if (absCur === absState || absCur.startsWith(absState + path.sep)) {
+    return cur;
   }
-  for (let i = 0; i < 20; i++) {
-    sleepMs(100);
-    if (checkFn()?.status === "running") return true;
-  }
-  return false;
+  return path.join(projState, defaultRel);
 }
 
-function configureProjWeb(homeDir, kbCmd, port) {
-  const repoProj = path.resolve(KB_TOOL_DIR, "..", "proj", "proj");
+function checkKbHealthSync(port) {
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `const http=require("node:http");const req=http.get({host:"127.0.0.1",port:${Number(port)},path:"/health"},res=>{let b="";res.on("data",d=>b+=d);res.on("end",()=>{try{const j=JSON.parse(b);process.exit(res.statusCode===200&&j&&j.ok===true?0:1)}catch{process.exit(1)}})});req.on("error",()=>process.exit(1));req.setTimeout(1000,()=>{req.destroy();process.exit(1)});`,
+      ],
+      { timeout: 2000, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function verifyWebServiceReady(projBin, port, projEnv, { timeoutMs = 3000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const raw = execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], {
+      env: projEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const st = raw ? JSON.parse(raw) : null;
+    if (!st || st.status !== "running") {
+      throw new Error(
+        `kb-mcp failed to stay running on port ${port} (status: ${st?.status || "unknown"})`
+      );
+    }
+    if (checkKbHealthSync(port)) {
+      return { pid: st.pid, ready: true };
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`kb-mcp did not become ready on port ${port} within ${timeoutMs}ms`);
+    }
+    sleepMs(100);
+  }
+}
+
+function configureProjWeb(homeDir, kbCmd, port, toolDir = KB_TOOL_DIR, kbRoot = defaultKbRoot()) {
+  const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
     ? repoProj
     : commandExists("proj")
@@ -201,8 +230,25 @@ function configureProjWeb(homeDir, kbCmd, port) {
       : null;
   if (!projBin) return { status: "skipped (proj not found)" };
 
+  const projState = process.env.PROJ_STATE || path.join(homeDir, ".config", "proj");
+  const projCache = process.env.PROJ_CACHE || path.join(homeDir, ".cache", "proj");
+  const projEnv = {
+    ...process.env,
+    HOME: homeDir,
+    KB_ROOT: kbRoot,
+    PROJ_STATE: projState,
+    PROJ_CACHE: projCache,
+    PROJ_SOURCES_FILE: resolveStatePath("PROJ_SOURCES_FILE", "sources.tsv", projState),
+    PROJ_MANIFEST: resolveStatePath("PROJ_MANIFEST", "installed.tsv", projState),
+    PROJ_WEB_REGISTRY: resolveStatePath("PROJ_WEB_REGISTRY", "web.tsv", projState),
+    PROJ_WEB_LOGS: resolveStatePath("PROJ_WEB_LOGS", "web-logs", projState),
+    PROJ_WEB_RUN: resolveStatePath("PROJ_WEB_RUN", "web-run", projState),
+    PROJ_WEB_LOCK: resolveStatePath("PROJ_WEB_LOCK", "web.lock", projState),
+  };
+
   const readRegistered = () => {
     const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
+      env: projEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
@@ -215,31 +261,36 @@ function configureProjWeb(homeDir, kbCmd, port) {
 
   if (existing && (existing.command !== desiredCmd || String(existing.port) !== String(port))) {
     execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], {
+      env: projEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     existing = null;
   }
 
   if (!existing) {
-    // Register in proj's web.tsv via `proj web start`, then ensure it runs in a
-    // detached session (`setsid`) so it survives parent PTY/process-group exit.
     execFileSync(
       projBin,
       ["web", "start", "kb-mcp", String(port), "--", kbCmd, "serve", "--port", String(port)],
-      { stdio: ["ignore", "pipe", "pipe"] }
+      { env: projEnv, stdio: ["ignore", "pipe", "pipe"] }
     );
-    execFileSync(projBin, ["web", "stop", "kb-mcp"], {
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-    spawnDetachedWebService(homeDir, kbCmd, port, readRegistered);
+    verifyWebServiceReady(projBin, port, projEnv);
     return { status: "started", port };
   }
 
+  if (existing.status === "port-conflict") {
+    throw new Error(`Cannot start kb-mcp on port ${port}: port-conflict with unmanaged listener`);
+  }
+
   if (existing.status === "running") {
+    verifyWebServiceReady(projBin, port, projEnv);
     return { status: "running", port };
   }
 
-  spawnDetachedWebService(homeDir, kbCmd, port, readRegistered);
+  execFileSync(projBin, ["web", "restart", "kb-mcp"], {
+    env: projEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  verifyWebServiceReady(projBin, port, projEnv);
   return { status: "restarted", port };
 }
 
@@ -342,6 +393,7 @@ export function runSetup({
   kbRemote = process.env.KB_REMOTE || "",
   homeDir = os.homedir(),
   sysBin = "/usr/local/bin/kb",
+  toolDir = KB_TOOL_DIR,
 } = {}) {
   const cloned = cloneVaultIfNeeded(kbRoot, kbRemote);
   const vault = initVault(kbRoot);
@@ -349,8 +401,10 @@ export function runSetup({
     reindexVault(vault);
   }
 
-  const selfBin = fs.realpathSync(path.join(KB_TOOL_DIR, "kb"));
-  fs.chmodSync(selfBin, 0o755);
+  const selfBin = fs.realpathSync(path.join(toolDir, "kb"));
+  if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
+    fs.chmodSync(selfBin, 0o755);
+  }
 
   const sysLinked = symlinkForce(selfBin, sysBin, {
     allowSudo: true,
@@ -359,11 +413,13 @@ export function runSetup({
   symlinkForce(selfBin, localBin);
 
   const kbCmd = fs.existsSync(sysBin) ? sysBin : selfBin;
-  const skill = installResearcherSkill(homeDir);
+  const skill = installResearcherSkill(homeDir, toolDir);
   const antigravity = configureAntigravityMcp(homeDir, kbCmd);
   const codex = configureCodexMcp(kbCmd);
   const pi = configurePiMcp(kbCmd);
-  const web = skipWeb ? { status: "skipped (--skip-web)" } : configureProjWeb(homeDir, kbCmd, port);
+  const web = skipWeb
+    ? { status: "skipped (--skip-web)" }
+    : configureProjWeb(homeDir, kbCmd, port, toolDir, vault.root);
 
   return {
     vault,

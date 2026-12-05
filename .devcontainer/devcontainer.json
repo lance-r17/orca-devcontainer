@@ -48,9 +48,10 @@
 	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces && bash .devcontainer/../tools/proj/proj self install-skill && bash .devcontainer/../tools/kb/kb setup --skip-web",
 
 	// Start the Orca server, the Antigravity remote-control daemon, tailscaled,
-	// the tailnet health check and registered web services in the background
-	// every time the container starts, and refresh the proj-cli agent skill and kb setup.
-	"postStartCommand": "bash .devcontainer/start-orca-server.sh && bash .devcontainer/start-agy-remote-control.sh && bash .devcontainer/start-tailscaled.sh && bash .devcontainer/start-tailscale-healthcheck.sh && bash tools/proj/proj web autostart && bash tools/proj/proj self install-skill && bash tools/kb/kb setup",
+	// the tailnet health check, registered web services, proj-cli skill refresh,
+	// and kb setup sequentially via post-start.sh so a proj web autostart port
+	// conflict warns without skipping skill refresh or kb setup.
+	"postStartCommand": "bash .devcontainer/post-start.sh",
 
 	// Address embedded in Orca pairing links. The container's own IP is not
 	// reachable from other machines, so set this to the Docker HOST's address
@@ -61,9 +62,17 @@
 		"ORCA_PAIRING_ADDRESS": "127.0.0.1"
 	},
 
-	// Load secrets (e.g. GH_TOKEN) from a gitignored env file. Create it from
-	// .devcontainer/.env.example before rebuilding — Docker fails to start the
-	// container if the file is missing.
+	// Auto-create gitignored .devcontainer/.env (mode 0600) from .env.example on
+	// fresh clones before Docker reads --env-file in runArgs. Never overwrites
+	// an existing regular .env, fails closed on symlinks/non-regular files, and
+	// keeps KB_REMOTE opt-in. Host prerequisite: POSIX `sh` + `python3` (macOS,
+	// Linux, WSL, or Git Bash). On native Windows hosts without `sh`/`python3`,
+	// copy .devcontainer/.env.example to .devcontainer/.env, restrict permissions,
+	// AND remove "initializeCommand" below before opening.
+	"initializeCommand": ["sh", ".devcontainer/ensure-env.sh"],
+
+	// Load optional overrides/secrets (e.g. GH_TOKEN, KB_REMOTE) from the
+	// gitignored env file auto-bootstrapped above (or copied from .env.example).
 	"runArgs": ["--env-file", "${localWorkspaceFolder}/.devcontainer/.env"],
 
 	// Configure tool-specific properties.

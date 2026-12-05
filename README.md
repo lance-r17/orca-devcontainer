@@ -12,10 +12,9 @@ Substitute uppercase placeholders (`YOUR_GITHUB_USER`, `YOUR_HOST_ADDRESS`, `YOU
 ```bash
 git clone https://github.com/YOUR_GITHUB_USER/orca-devcontainer.git
 cd orca-devcontainer
-cp .devcontainer/.env.example .devcontainer/.env
 ```
 
-Fill in `.devcontainer/.env` (`GH_TOKEN`, optional `KB_REMOTE`) before opening the repository in Dev Containers — Docker fails to boot if `.devcontainer/.env` does not exist. Note that `.devcontainer/devcontainer.json` sets `remoteEnv.ORCA_PAIRING_ADDRESS` to `127.0.0.1` for lifecycle startup, so use `proj server pair-url YOUR_HOST_ADDRESS` for one-off remote pairing; for a permanent startup override, edit/remove `remoteEnv` in `.devcontainer/devcontainer.json` (and update `.devcontainer/.env` if desired) and rebuild/reopen the Dev Container so Dev Containers reapplies the environment.
+Opening the repository in Dev Containers auto-bootstraps gitignored `.devcontainer/.env` (`0600`) from `.devcontainer/.env.example` via `initializeCommand` when absent (`KB_REMOTE` remains opt-in and no secrets are pre-populated; existing `.env` files are never overwritten). **Host prerequisite:** automatic bootstrap requires POSIX `sh` and `python3` on the host (macOS, Linux, WSL, or Git Bash). On native Windows hosts without `sh`/`python3`, manually bypass `initializeCommand` before opening by: (1) copying `.devcontainer/.env.example` to `.devcontainer/.env` and restricting file permissions, **and** (2) removing `"initializeCommand"` from `.devcontainer/devcontainer.json`. Edit `.devcontainer/.env` if you want to set `GH_TOKEN` or `KB_REMOTE`. Note that `.devcontainer/devcontainer.json` sets `remoteEnv.ORCA_PAIRING_ADDRESS` to `127.0.0.1` for lifecycle startup, so use `proj server pair-url YOUR_HOST_ADDRESS` for one-off remote pairing; for a permanent startup override, edit/remove `remoteEnv` in `.devcontainer/devcontainer.json` (and update `.devcontainer/.env` if desired) and rebuild/reopen the Dev Container so Dev Containers reapplies the environment.
 
 ## Persistent Architecture
 
@@ -45,3 +44,7 @@ npm ci
 BASE_PATH=/ npm run check
 python3 -m http.server 3000 --directory /workspaces/orca/site/dist
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
