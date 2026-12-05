@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { convertHtmlToMarkdown } from '../src/integrations/markdown-export.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -914,10 +915,18 @@ function scanTextForPublicSafety(text, relLabel, rules, violations) {
     if (rule.test) {
       const hits = rule.test(text);
       if (hits.length > 0) {
-        violations.push(`${relLabel}: ${rule.label} (${hits.join(', ')})`);
+        violations.push(
+          `${relLabel}: ${rule.label} (${hits.length} match${hits.length === 1 ? '' : 'es'})`,
+        );
       }
-    } else if (rule.re && rule.re.test(text)) {
-      violations.push(`${relLabel}: ${rule.label}`);
+    } else if (rule.re) {
+      const flags = rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`;
+      const matches = text.match(new RegExp(rule.re.source, flags)) || [];
+      if (matches.length > 0) {
+        violations.push(
+          `${relLabel}: ${rule.label} (${matches.length} match${matches.length === 1 ? '' : 'es'})`,
+        );
+      }
     }
   }
 }
@@ -1010,7 +1019,7 @@ function validateGfmTables(markdownNoFences, relLabel, errors) {
       continue;
     }
     if (!/^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|$/.test(rows[1])) {
-      errors.push(`${relLabel}: GFM table #${b + 1} missing valid separator row: "${rows[1]}"`);
+      errors.push(`${relLabel}: GFM table #${b + 1} row 2 is not a valid GFM separator row`);
       continue;
     }
     const headerCols = countTableColumns(rows[0]);
@@ -1104,7 +1113,7 @@ function checkMarkdownAndLlms() {
       }
       const firstLine = md.split(/\r?\n/)[0] || '';
       if (!/^# \S+/.test(firstLine)) {
-        errors.push(`${relMd} must begin with "# <Title>" (found "${firstLine}")`);
+        errors.push(`${relMd} line 1 must begin with a Markdown H1 heading ("# <Title>")`);
       }
 
       for (const chrome of FORBIDDEN_UI_CHROME) {
@@ -1144,6 +1153,8 @@ function checkMarkdownAndLlms() {
     const isZh = route.startsWith('/zh-cn/');
     const expectedCopyLabel = isZh ? '复制 MD' : 'COPY MD';
     const expectedRawLabel = isZh ? '原文 ↗' : 'RAW ↗';
+    const expectedCopyAria = isZh ? '复制 MD — 复制本页 Markdown' : 'COPY MD — copy page as Markdown';
+    const expectedRawAria = isZh ? '原文 — 查看本页原始 Markdown 文件' : 'RAW — open raw Markdown file';
     const expectedMdHref = `${BASE_PREFIX}${route}index.md`;
 
     if (!html.includes('data-vm-md-actions')) {
@@ -1155,8 +1166,14 @@ function checkMarkdownAndLlms() {
     if (!html.includes('data-vm-md-copy') || !html.includes(expectedCopyLabel)) {
       errors.push(`Doc page ${route} HTML missing Copy Markdown button "${expectedCopyLabel}"`);
     }
+    if (!html.includes(`aria-label="${expectedCopyAria}"`)) {
+      errors.push(`Doc page ${route} HTML missing WCAG Copy Markdown aria-label "${expectedCopyAria}"`);
+    }
     if (!html.includes('data-vm-md-raw') || !html.includes(`href="${expectedMdHref}"`) || !html.includes(expectedRawLabel)) {
       errors.push(`Doc page ${route} HTML missing raw link "${expectedRawLabel}" -> "${expectedMdHref}"`);
+    }
+    if (!html.includes(`aria-label="${expectedRawAria}"`)) {
+      errors.push(`Doc page ${route} HTML missing WCAG raw link aria-label "${expectedRawAria}"`);
     }
     if (!/aria-live\s*=\s*["']polite["']/i.test(html)) {
       errors.push(`Doc page ${route} HTML missing aria-live="polite" status region`);
@@ -1205,34 +1222,48 @@ function checkMarkdownAndLlms() {
       errors.push('dist/llms.txt missing summary blockquote or bilingual Documentation sections');
     }
 
-    const referencedRoutes = new Set();
-    for (const line of llmsText.split(/\r?\n/)) {
+    const referencedRoutes = new Map();
+    const llmsLines = llmsText.split(/\r?\n/);
+    for (let idx = 0; idx < llmsLines.length; idx++) {
+      const lineNum = idx + 1;
+      const line = llmsLines[idx];
       if (!line.startsWith('- [')) continue;
       const m = line.match(/^- \[([^\]]+)\]\(([^)]+)\):\s+(.+)$/);
       if (!m) {
-        errors.push(`dist/llms.txt malformed entry line: "${line}"`);
+        errors.push(`dist/llms.txt line ${lineNum} has a malformed Markdown list entry`);
         continue;
       }
       const urlStr = m[2].trim();
       llmsLinkCount++;
 
       if (!urlStr.startsWith(expectedPrefix) || !urlStr.endsWith('/index.md')) {
-        errors.push(`dist/llms.txt URL does not honor SITE_URL/BASE_PATH (${expectedPrefix}.../index.md): ${urlStr}`);
+        errors.push(
+          `dist/llms.txt line ${lineNum} URL does not honor SITE_URL/BASE_PATH (${expectedPrefix}.../index.md)`,
+        );
         continue;
       }
       if (urlStr.replace(/^https?:\/\//, '').includes('//')) {
-        errors.push(`dist/llms.txt URL contains double slash: ${urlStr}`);
+        errors.push(`dist/llms.txt line ${lineNum} URL contains a double slash`);
       }
 
-      const parsedUrl = new URL(urlStr);
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(urlStr);
+      } catch {
+        errors.push(`dist/llms.txt line ${lineNum} contains an invalid URL`);
+        continue;
+      }
+
       const target = resolveDistTarget(parsedUrl.pathname);
       if (!target || target.error) {
-        errors.push(`dist/llms.txt references missing target on disk: ${urlStr} (${target?.error})`);
+        errors.push(`dist/llms.txt line ${lineNum} references a missing target on disk`);
       }
 
       const relToPrefix = urlStr.slice(`${SITE_URL}${BASE_PREFIX}`.length);
       const route = relToPrefix.replace(/index\.md$/, '');
-      referencedRoutes.add(route);
+      if (!referencedRoutes.has(route)) {
+        referencedRoutes.set(route, lineNum);
+      }
     }
 
     for (const docRoute of docRoutes) {
@@ -1240,9 +1271,9 @@ function checkMarkdownAndLlms() {
         errors.push(`dist/llms.txt missing doc route: ${docRoute}`);
       }
     }
-    for (const refRoute of referencedRoutes) {
+    for (const [refRoute, lineNum] of referencedRoutes) {
       if (!docRoutes.includes(refRoute)) {
-        errors.push(`dist/llms.txt references unexpected non-doc route: ${refRoute}`);
+        errors.push(`dist/llms.txt line ${lineNum} references an unexpected non-doc route`);
       }
     }
 
@@ -1258,6 +1289,178 @@ function checkMarkdownAndLlms() {
     tableCountTotal,
     llmsLinkCount,
   };
+}
+
+function checkPrivacyRedaction() {
+  const syntheticFixtures = [
+    {
+      name: 'tailnet domain',
+      value: ['synthetic-node', 'ts', 'net'].join('.'),
+      marker: 'synthetic-node',
+    },
+    {
+      name: 'private repo identifier',
+      value: ['lance-r17', 'knowledge'].join('/'),
+      marker: 'lance-r17',
+    },
+    {
+      name: 'pairing URL',
+      value: ['orca:', '//', 'pair', '?token=synthetic123'].join(''),
+      marker: 'synthetic123',
+    },
+    {
+      name: 'CGNAT IP',
+      value: ['100', '64', '12', '34'].join('.'),
+      marker: '100.64',
+    },
+    {
+      name: 'RFC1918 IP',
+      value: ['10', '24', '36', '48'].join('.'),
+      marker: '10.24',
+    },
+    {
+      name: 'personal email',
+      value: ['synthetic-user', 'personal-mail.invalid'].join('@'),
+      marker: 'personal-mail.invalid',
+    },
+    {
+      name: 'auth token',
+      value: ['ghp', '_SyntheticTestToken123456'].join(''),
+      marker: 'SyntheticTestToken123456',
+    },
+    {
+      name: 'private key header',
+      value: ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join(''),
+      marker: 'RSA PRIVATE KEY',
+    },
+  ];
+
+  for (const fixture of syntheticFixtures) {
+    const violations = [];
+    scanTextForPublicSafety(
+      `prefix ${fixture.value} suffix`,
+      'synthetic/fixture.md',
+      GENERATED_OUTPUT_PRIVACY_RULES,
+      violations,
+    );
+    if (violations.length === 0) {
+      throw new Error(`Privacy redaction regression test failed: ${fixture.name} did not trigger`);
+    }
+    const combined = violations.join('\n');
+    if (combined.includes(fixture.value) || combined.includes(fixture.marker)) {
+      throw new Error(
+        `Privacy redaction regression test failed: violation leaked synthetic ${fixture.name}`,
+      );
+    }
+  }
+
+  const combinedPayload = syntheticFixtures.map((f) => f.value).join('\n');
+  const combinedViolations = [];
+  scanTextForPublicSafety(
+    combinedPayload,
+    'synthetic/combined.md',
+    GENERATED_OUTPUT_PRIVACY_RULES,
+    combinedViolations,
+  );
+  if (combinedViolations.length < syntheticFixtures.length) {
+    throw new Error(
+      `Privacy redaction regression test failed: expected >= ${syntheticFixtures.length} violations, got ${combinedViolations.length}`,
+    );
+  }
+  const thrownLikeMessage = `Public-safety check failed:\n- ${combinedViolations.join('\n- ')}`;
+  for (const fixture of syntheticFixtures) {
+    if (thrownLikeMessage.includes(fixture.value) || thrownLikeMessage.includes(fixture.marker)) {
+      throw new Error(
+        `Privacy redaction regression test failed: combined diagnostic leaked synthetic ${fixture.name}`,
+      );
+    }
+  }
+
+  // Also ensure validateGfmTables redacts raw malformed row lines
+  const badTableErrors = [];
+  const tableMarker = ['RAW', 'SEP', 'SECRET', 'MARKER'].join('_');
+  validateGfmTables(`| Col A | Col B |\n| ${tableMarker} | invalid |`, 'synthetic/table.md', badTableErrors);
+  if (badTableErrors.length === 0) {
+    throw new Error('Table diagnostic test failed: invalid separator row was not flagged');
+  }
+  if (badTableErrors.join('\n').includes(tableMarker)) {
+    throw new Error('Table diagnostic test failed: invalid separator error echoed raw row text');
+  }
+
+  return syntheticFixtures.length;
+}
+
+function checkMarkdownPreservation() {
+  const fixtureHtml = `<!doctype html>
+<html>
+  <head><meta name="description" content="Fallback description"></head>
+  <body>
+    <main>
+      <div class="vm-page-header">
+        <div class="vm-page-index"><span class="vm-page-numeral">01</span><span class="vm-page-code">FIXTURE</span></div>
+        <h1 class="vm-page-title">Preservation Fixture &amp; Checks</h1>
+        <p class="vm-page-subtitle">Subtitle &amp; summary</p>
+      </div>
+      <div class="sl-markdown-content">
+        <div class="sl-heading-wrapper level-h2">
+          <h2 id="sec">Heading &amp; <code>Anchor</code></h2>
+          <a class="sl-anchor-link" href="#sec"><span class="sr-only">Section titled “Heading &amp; Anchor”</span></a>
+        </div>
+        <aside class="starlight-aside starlight-aside--warning">
+          <p class="starlight-aside__title" aria-hidden="true"><svg></svg>Custom Warning</p>
+          <div class="starlight-aside__content"><p>Check <a href="../target/">Target</a>.</p></div>
+        </aside>
+        <div class="expressive-code">
+          <figure class="frame not-content">
+            <figcaption class="header"><span class="title"></span><span class="sr-only">Terminal window</span></figcaption>
+            <pre data-language="text"><code><div class="ec-line"><div class="code">alpha</div></div><div class="ec-line"><div class="code">\n</div></div></code></pre>
+            <div class="copy"><button title="Copy to clipboard"></button></div>
+          </figure>
+        </div>
+        <div class="expressive-code">
+          <pre data-language="plaintext"><code><div class="ec-line"><div class="code">beta</div></div></code></pre>
+        </div>
+        <div class="expressive-code">
+          <pre data-language="markdown"><code><div class="ec-line"><div class="code">\`\`\`bash</div></div><div class="ec-line"><div class="code">echo hi</div></div><div class="ec-line"><div class="code">\`\`\`</div></div></code></pre>
+        </div>
+        <pre><code class="language-plaintext">first\n\n</code></pre>
+        <table>
+          <thead><tr><th>Cmd</th><th>Desc</th></tr></thead>
+          <tbody><tr><td><code>a | b</code></td><td>left | right</td></tr></tbody>
+        </table>
+      </div>
+    </main>
+  </body>
+</html>`;
+
+  const result = convertHtmlToMarkdown(fixtureHtml, {
+    pageCanonicalUrl: 'https://example.test/docs/sample/',
+  });
+
+  if (!result || !result.markdown) {
+    throw new Error('Markdown preservation fixture failed: convertHtmlToMarkdown returned empty output');
+  }
+
+  const md = result.markdown;
+  const assertions = [
+    ['H1 title decoded', md.startsWith('# Preservation Fixture & Checks\n')],
+    ['Subtitle blockquote decoded', md.includes('\n> Subtitle & summary\n')],
+    ['Heading anchor & sr-only stripped', md.includes('\n## Heading & `Anchor`\n') && !md.includes('Section titled')],
+    ['Aside converted to WARNING alert', md.includes('> [!WARNING]\n> **Custom Warning**\n>\n> Check [Target](https://example.test/docs/target/).')],
+    ['Expressive Code preserves text label + trailing blank line', md.includes('```text\nalpha\n\n```')],
+    ['Expressive Code preserves plaintext info string', md.includes('```plaintext\nbeta\n```')],
+    ['Expressive Code expands to 4-backtick fence when content has triple backticks', md.includes('````markdown\n```bash\necho hi\n```\n````')],
+    ['Plain pre preserves plaintext label + intentional extra trailing blank line', md.includes('```plaintext\nfirst\n\n```')],
+    ['GFM table escapes inner pipes in code and prose', md.includes('| `a \\| b` | left \\| right |')],
+    ['Expressive Code UI chrome stripped', !md.includes('Terminal window') && !md.includes('Copy to clipboard')],
+  ];
+
+  const failures = assertions.filter(([, ok]) => !ok).map(([name]) => name);
+  if (failures.length > 0) {
+    throw new Error(`Markdown preservation test failed:\n- ${failures.join('\n- ')}`);
+  }
+
+  return assertions.length;
 }
 
 if (!NO_BUILD) {
@@ -1286,6 +1489,12 @@ console.log('==> Anti-AI-Slop CSS & layout check passed');
 
 const scannedFiles = checkPublicSafety();
 console.log(`==> Public-safety check passed (${scannedFiles} files scanned, 0 leaks)`);
+
+const privacyCases = checkPrivacyRedaction();
+console.log(`==> Privacy diagnostic redaction check passed (${privacyCases} synthetic cases, 0 secret echoes)`);
+
+const preservationCases = checkMarkdownPreservation();
+console.log(`==> Markdown preservation check passed (${preservationCases} fixture assertions)`);
 
 const mdStats = checkMarkdownAndLlms();
 console.log(

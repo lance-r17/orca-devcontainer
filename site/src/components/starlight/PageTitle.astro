@@ -31,8 +31,8 @@ const labels = isZh
 			copied: '已复制',
 			error: '复制失败',
 			raw: '原文 ↗',
-			copyAria: '复制本页 Markdown',
-			rawAria: '查看本页原始 Markdown 文件',
+			copyAria: '复制 MD — 复制本页 Markdown',
+			rawAria: '原文 — 查看本页原始 Markdown 文件',
 			statusCopied: '已复制本页 Markdown 到剪贴板',
 			statusError: '获取或复制本页 Markdown 失败',
 		}
@@ -41,8 +41,8 @@ const labels = isZh
 			copied: 'COPIED',
 			error: 'COPY FAILED',
 			raw: 'RAW ↗',
-			copyAria: 'Copy page as Markdown',
-			rawAria: 'Open raw Markdown file',
+			copyAria: 'COPY MD — copy page as Markdown',
+			rawAria: 'RAW — open raw Markdown file',
 			statusCopied: 'Copied page Markdown to clipboard',
 			statusError: 'Failed to fetch or copy page Markdown',
 		};
@@ -99,24 +99,37 @@ const labels = isZh
 
 <script>
 	const markdownCache = new Map<string, string>();
+	const inFlightFetches = new Map<string, Promise<string>>();
 
 	async function fetchMarkdown(url: string): Promise<string> {
 		const cached = markdownCache.get(url);
 		if (cached !== undefined) {
 			return cached;
 		}
-		const response = await fetch(url, {
-			headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
-		});
-		if (!response.ok) {
-			throw new Error(`HTTP ${response.status}`);
+		const pending = inFlightFetches.get(url);
+		if (pending !== undefined) {
+			return pending;
 		}
-		const text = await response.text();
-		if (!text.trim()) {
-			throw new Error('Empty Markdown response');
+		const request = (async () => {
+			const response = await fetch(url, {
+				headers: { Accept: 'text/markdown, text/plain;q=0.9, */*;q=0.1' },
+			});
+			if (!response.ok) {
+				throw new Error(`HTTP ${response.status}`);
+			}
+			const text = await response.text();
+			if (!text.trim()) {
+				throw new Error('Empty Markdown response');
+			}
+			markdownCache.set(url, text);
+			return text;
+		})();
+		inFlightFetches.set(url, request);
+		try {
+			return await request;
+		} finally {
+			inFlightFetches.delete(url);
 		}
-		markdownCache.set(url, text);
-		return text;
 	}
 
 	async function copyTextToClipboard(text: string): Promise<void> {
@@ -175,12 +188,28 @@ const labels = isZh
 			const statusError = group.dataset.statusError || 'Failed to fetch or copy page Markdown';
 
 			let resetTimer: number | undefined;
+			let clickSeq = 0;
 
-			copyBtn.addEventListener('click', async () => {
+			const clearResetTimer = () => {
 				if (resetTimer !== undefined) {
 					window.clearTimeout(resetTimer);
 					resetTimer = undefined;
 				}
+			};
+
+			const scheduleReset = (delayMs: number, seq: number) => {
+				clearResetTimer();
+				resetTimer = window.setTimeout(() => {
+					if (seq !== clickSeq) return;
+					labelEl.textContent = copyLabel;
+					delete copyBtn.dataset.state;
+					resetTimer = undefined;
+				}, delayMs);
+			};
+
+			copyBtn.addEventListener('click', async () => {
+				const seq = ++clickSeq;
+				clearResetTimer();
 				if (statusEl) {
 					statusEl.textContent = '';
 				}
@@ -188,27 +217,21 @@ const labels = isZh
 				try {
 					const markdown = await fetchMarkdown(mdUrl);
 					await copyTextToClipboard(markdown);
+					if (seq !== clickSeq) return;
 					labelEl.textContent = copiedLabel;
 					copyBtn.dataset.state = 'copied';
 					if (statusEl) {
 						statusEl.textContent = statusCopied;
 					}
-					resetTimer = window.setTimeout(() => {
-						labelEl.textContent = copyLabel;
-						delete copyBtn.dataset.state;
-						resetTimer = undefined;
-					}, 2000);
+					scheduleReset(2000, seq);
 				} catch {
+					if (seq !== clickSeq) return;
 					labelEl.textContent = errorLabel;
 					copyBtn.dataset.state = 'error';
 					if (statusEl) {
 						statusEl.textContent = statusError;
 					}
-					resetTimer = window.setTimeout(() => {
-						labelEl.textContent = copyLabel;
-						delete copyBtn.dataset.state;
-						resetTimer = undefined;
-					}, 2500);
+					scheduleReset(2500, seq);
 				}
 			});
 		}

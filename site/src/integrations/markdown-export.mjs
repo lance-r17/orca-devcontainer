@@ -263,12 +263,15 @@ function renderInlineNode(node, ctx) {
   }
 }
 
-function formatFencedCode(code, language = '') {
-  const cleanCode = code.replace(/\r\n/g, '\n').replace(/\n+$/, '');
+function formatFencedCode(code, language = '', { stripSingleTrailingNewline = false } = {}) {
+  let cleanCode = code.replace(/\r\n/g, '\n');
+  if (stripSingleTrailingNewline && cleanCode.endsWith('\n')) {
+    cleanCode = cleanCode.slice(0, -1);
+  }
   const backtickRuns = [...cleanCode.matchAll(/`+/g)].map((m) => m[0].length);
   const fenceLen = Math.max(3, ...backtickRuns.map((n) => n + 1));
   const fence = '`'.repeat(fenceLen);
-  const lang = language === 'plaintext' || language === 'text' ? '' : language;
+  const lang = String(language || '').trim();
   return `${fence}${lang}\n${cleanCode}\n${fence}`;
 }
 
@@ -282,11 +285,11 @@ function renderExpressiveCode(node) {
       const codeEl = querySelector(lineNode, '.code') || lineNode;
       return collectRawText(codeEl).replace(/[\r\n]+/g, '');
     });
-    return formatFencedCode(lines.join('\n'), lang);
+    return formatFencedCode(lines.join('\n'), lang, { stripSingleTrailingNewline: false });
   }
 
   const codeEl = querySelector(pre, 'code') || pre;
-  return formatFencedCode(collectRawText(codeEl), lang);
+  return formatFencedCode(collectRawText(codeEl), lang, { stripSingleTrailingNewline: true });
 }
 
 function renderPlainPre(node) {
@@ -294,7 +297,7 @@ function renderPlainPre(node) {
   const classAttr = `${node.attributes?.class || ''} ${codeEl?.attributes?.class || ''}`;
   const langMatch = classAttr.match(/\blanguage-([A-Za-z0-9_+-]+)\b/);
   const lang = decodeHtmlEntities(node.attributes?.['data-language'] || langMatch?.[1] || '').trim();
-  return formatFencedCode(collectRawText(codeEl || node), lang);
+  return formatFencedCode(collectRawText(codeEl || node), lang, { stripSingleTrailingNewline: true });
 }
 
 function renderTable(node, ctx) {
