@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { convertHtmlToMarkdown } from '../src/integrations/markdown-export.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -855,6 +856,81 @@ function checkAntiAiSlop() {
   }
 }
 
+const BASE_PUBLIC_SAFETY_RULES = [
+  {
+    label: 'Real *.ts.net tailnet domain',
+    test: (text) => {
+      const matches = text.match(/[a-z0-9_.<>*-]+\.ts\.net\b/gi) || [];
+      return matches.filter(
+        (m) =>
+          !/^orca-devcontainer\.YOUR_TAILNET\.ts\.net$/i.test(m) &&
+          !/^YOUR_TAILNET\.ts\.net$/i.test(m) &&
+          !/^orca-devcontainer\.<tailnet>\.ts\.net$/i.test(m) &&
+          !/^<tailnet>\.ts\.net$/i.test(m) &&
+          !/^\*\.ts\.net$/i.test(m),
+      );
+    },
+  },
+  {
+    label: 'Private knowledge repo identifier',
+    re: new RegExp(`lance-r17${'/'}knowledge`, 'i'),
+  },
+  {
+    label: 'Literal pairing URL scheme',
+    re: new RegExp(`orca:${'//'}pair\\?`, 'i'),
+  },
+  {
+    label: 'Numeric CGNAT Tailscale IP',
+    re: /\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/,
+  },
+  {
+    label: 'Private key material',
+    re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  },
+  {
+    label: 'API / GitHub / Tailscale auth token',
+    re: new RegExp(`\\b(${'ghp_'}[A-Za-z0-9]{10,}|${'github_pat_'}[A-Za-z0-9_]{10,}|${'tskey-'}[A-Za-z0-9-]+|${'sk-'}[A-Za-z0-9]{20,})\\b`),
+  },
+];
+
+const GENERATED_OUTPUT_PRIVACY_RULES = [
+  ...BASE_PUBLIC_SAFETY_RULES,
+  {
+    label: 'Private RFC1918 IPv4 address',
+    re: /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/,
+  },
+  {
+    label: 'Personal email address',
+    test: (text) => {
+      const matches = text.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g) || [];
+      return matches.filter(
+        (m) => !/^git@github\.com$/i.test(m) && !/@example\./i.test(m),
+      );
+    },
+  },
+];
+
+function scanTextForPublicSafety(text, relLabel, rules, violations) {
+  for (const rule of rules) {
+    if (rule.test) {
+      const hits = rule.test(text);
+      if (hits.length > 0) {
+        violations.push(
+          `${relLabel}: ${rule.label} (${hits.length} match${hits.length === 1 ? '' : 'es'})`,
+        );
+      }
+    } else if (rule.re) {
+      const flags = rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`;
+      const matches = text.match(new RegExp(rule.re.source, flags)) || [];
+      if (matches.length > 0) {
+        violations.push(
+          `${relLabel}: ${rule.label} (${matches.length} match${matches.length === 1 ? '' : 'es'})`,
+        );
+      }
+    }
+  }
+}
+
 function checkPublicSafety() {
   const scanTargets = [
     ...walkFiles(SITE_DIR, new Set(['node_modules', 'dist', '.astro', 'package-lock.json'])),
@@ -863,58 +939,12 @@ function checkPublicSafety() {
     path.join(REPO_ROOT, 'README.md'),
   ].filter((f) => fs.existsSync(f) && fs.statSync(f).isFile());
 
-  const forbidden = [
-    {
-      label: 'Real *.ts.net tailnet domain',
-      test: (text) => {
-        const matches = text.match(/[a-z0-9_.<>*-]+\.ts\.net\b/gi) || [];
-        return matches.filter(
-          (m) =>
-            !/^orca-devcontainer\.YOUR_TAILNET\.ts\.net$/i.test(m) &&
-            !/^YOUR_TAILNET\.ts\.net$/i.test(m) &&
-            !/^orca-devcontainer\.<tailnet>\.ts\.net$/i.test(m) &&
-            !/^<tailnet>\.ts\.net$/i.test(m) &&
-            !/^\*\.ts\.net$/i.test(m),
-        );
-      },
-    },
-    {
-      label: 'Private knowledge repo identifier',
-      re: new RegExp(`lance-r17${'/'}knowledge`, 'i'),
-    },
-    {
-      label: 'Literal pairing URL scheme',
-      re: new RegExp(`orca:${'//'}pair\\?`, 'i'),
-    },
-    {
-      label: 'Numeric CGNAT Tailscale IP',
-      re: /\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/,
-    },
-    {
-      label: 'Private key material',
-      re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-    },
-    {
-      label: 'API / GitHub / Tailscale auth token',
-      re: new RegExp(`\\b(${'ghp_'}[A-Za-z0-9]{10,}|${'github_pat_'}[A-Za-z0-9_]{10,}|${'tskey-'}[A-Za-z0-9-]+|${'sk-'}[A-Za-z0-9]{20,})\\b`),
-    },
-  ];
-
   const violations = [];
 
   for (const file of scanTargets) {
     const rel = toPosix(path.relative(REPO_ROOT, file));
     const text = fs.readFileSync(file, 'utf8');
-    for (const rule of forbidden) {
-      if (rule.test) {
-        const hits = rule.test(text);
-        if (hits.length > 0) {
-          violations.push(`${rel}: ${rule.label} (${hits.join(', ')})`);
-        }
-      } else if (rule.re && rule.re.test(text)) {
-        violations.push(`${rel}: ${rule.label}`);
-      }
-    }
+    scanTextForPublicSafety(text, rel, BASE_PUBLIC_SAFETY_RULES, violations);
   }
 
   if (violations.length > 0) {
@@ -922,6 +952,515 @@ function checkPublicSafety() {
   }
 
   return scanTargets.length;
+}
+
+function stripFencedCodeBlocks(markdown) {
+  const lines = markdown.split(/\r?\n/);
+  const kept = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const openMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (!inFence && openMatch) {
+      inFence = true;
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      continue;
+    }
+    if (inFence) {
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    kept.push(line);
+  }
+
+  return kept.join('\n');
+}
+
+function countTableColumns(rowLine) {
+  const unescaped = rowLine.trim().replace(/\\\|/g, 'ESCAPED_PIPE');
+  const trimmed = unescaped.replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').length;
+}
+
+function validateGfmTables(markdownNoFences, relLabel, errors) {
+  const lines = markdownNoFences.split(/\r?\n/);
+  const blocks = [];
+  let current = [];
+
+  for (const line of lines) {
+    if (line.trim().startsWith('|')) {
+      current.push(line.trim());
+    } else if (current.length > 0) {
+      blocks.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    blocks.push(current);
+  }
+
+  if (blocks.length === 0) {
+    errors.push(`${relLabel}: expected at least 1 expanded GFM table`);
+    return 0;
+  }
+
+  for (let b = 0; b < blocks.length; b++) {
+    const rows = blocks[b];
+    if (rows.length < 2) {
+      errors.push(`${relLabel}: GFM table #${b + 1} has fewer than 2 rows`);
+      continue;
+    }
+    if (!/^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|$/.test(rows[1])) {
+      errors.push(`${relLabel}: GFM table #${b + 1} row 2 is not a valid GFM separator row`);
+      continue;
+    }
+    const headerCols = countTableColumns(rows[0]);
+    for (let r = 1; r < rows.length; r++) {
+      const cols = countTableColumns(rows[r]);
+      if (cols !== headerCols) {
+        errors.push(
+          `${relLabel}: GFM table #${b + 1} row ${r + 1} has ${cols} columns, expected ${headerCols}`,
+        );
+      }
+    }
+  }
+
+  return blocks.length;
+}
+
+function checkMarkdownAndLlms() {
+  const NON_DOC_ROUTES = new Set(['/', '/zh-cn/', '/404.html', '/zh-cn/404/']);
+  const EXPECTED_SUBROUTE_SNIPPETS = {
+    '/quickstart/': ['GH_TOKEN', 'ORCA_PAIRING_ADDRESS', '> [!CAUTION]', '> [!NOTE]', '```bash', '```dotenv'],
+    '/architecture/': [
+      'orca-node-home',
+      'orca-pi-home',
+      'orca-server-data',
+      'orca-workspaces',
+      'postCreateCommand',
+      ':6768',
+      '> [!TIP]',
+    ],
+    '/proj-cli/': [
+      'proj project list',
+      'proj web start',
+      'proj server status',
+      'proj web stop SERVICE_NAME \\| proj web restart SERVICE_NAME',
+      '> [!NOTE]',
+      '> [!TIP]',
+    ],
+    '/kb-vault/': ['notes/DOMAIN/SLUG.md', 'POST /mcp', 'kb promote', '> [!CAUTION]'],
+    '/remote-access/': ['tailscale status', 'proj web qr', '> [!NOTE]', '> [!CAUTION]'],
+  };
+  const FORBIDDEN_UI_CHROME = [
+    'COPY MD',
+    '复制 MD',
+    'RAW ↗',
+    '原文 ↗',
+    'Section titled',
+    'Copy to clipboard',
+    'Terminal window',
+    'vm-page-index',
+    'vm-page-numeral',
+    'vm-md-actions',
+  ];
+  const FORBIDDEN_JSX_TAGS = [
+    '<CliReferenceTable',
+    '<PortsTable',
+    '<VolumesTable',
+    '<EnvVarsTable',
+    '<KbSpecTable',
+    '<LifecycleTable',
+    '<ToolchainTable',
+    '<CategoriesTable',
+    '<VolumeTopologyDiagram',
+    '<Aside',
+  ];
+
+  const errors = [];
+  const allHtmlFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.html'));
+  const routeToHtmlFile = new Map(allHtmlFiles.map((f) => [distFileToSiteRelRoute(f), f]));
+  const docRoutes = [...routeToHtmlFile.keys()].filter((r) => !NON_DOC_ROUTES.has(r)).sort();
+
+  for (const excludedMdRel of ['index.md', 'zh-cn/index.md', 'zh-cn/404/index.md']) {
+    const excludedPath = path.join(DIST_DIR, excludedMdRel);
+    if (fs.existsSync(excludedPath)) {
+      errors.push(`Non-doc route must not emit Markdown endpoint: dist/${excludedMdRel}`);
+    }
+  }
+
+  let tableCountTotal = 0;
+
+  for (const route of docRoutes) {
+    const relDir = route.replace(/^\/+/, '');
+    const mdFile = path.join(DIST_DIR, relDir, 'index.md');
+    const relMd = `dist/${toPosix(path.relative(DIST_DIR, mdFile))}`;
+
+    if (!fs.existsSync(mdFile)) {
+      errors.push(`Missing generated Markdown endpoint for doc route ${route}: ${relMd}`);
+    } else {
+      const md = fs.readFileSync(mdFile, 'utf8');
+      if (md.trim().length < 100) {
+        errors.push(`${relMd} is unexpectedly empty or too short (${md.trim().length} chars)`);
+      }
+      const firstLine = md.split(/\r?\n/)[0] || '';
+      if (!/^# \S+/.test(firstLine)) {
+        errors.push(`${relMd} line 1 must begin with a Markdown H1 heading ("# <Title>")`);
+      }
+
+      for (const chrome of FORBIDDEN_UI_CHROME) {
+        if (md.includes(chrome)) {
+          errors.push(`${relMd} leaked UI chrome token "${chrome}"`);
+        }
+      }
+      for (const jsxTag of FORBIDDEN_JSX_TAGS) {
+        if (md.includes(jsxTag)) {
+          errors.push(`${relMd} leaked raw MDX/JSX tag "${jsxTag}"`);
+        }
+      }
+
+      const mdNoFences = stripFencedCodeBlocks(md);
+      if (/^import\s+.+\s+from\s+['"]/m.test(mdNoFences)) {
+        errors.push(`${relMd} leaked raw MDX import statement`);
+      }
+      if (/<(?:div|table|thead|tbody|tr|th|td|aside|figure|svg|script|style|button|span)\b/i.test(mdNoFences)) {
+        errors.push(`${relMd} leaked raw HTML block/chrome tag outside fenced code`);
+      }
+
+      tableCountTotal += validateGfmTables(mdNoFences, relMd, errors);
+
+      const subroute = route.startsWith('/zh-cn/') ? `/${route.slice('/zh-cn/'.length)}` : route;
+      for (const required of EXPECTED_SUBROUTE_SNIPPETS[subroute] || []) {
+        if (!md.includes(required)) {
+          errors.push(`${relMd} missing expected expanded snippet "${required}"`);
+        }
+      }
+
+      scanTextForPublicSafety(md, relMd, GENERATED_OUTPUT_PRIVACY_RULES, errors);
+    }
+
+    // Verify rendered HTML Copy Markdown + RAW controls
+    const htmlFile = routeToHtmlFile.get(route);
+    const html = stripScriptAndStyle(fs.readFileSync(htmlFile, 'utf8'));
+    const isZh = route.startsWith('/zh-cn/');
+    const expectedCopyLabel = isZh ? '复制 MD' : 'COPY MD';
+    const expectedRawLabel = isZh ? '原文 ↗' : 'RAW ↗';
+    const expectedCopyAria = isZh ? '复制 MD — 复制本页 Markdown' : 'COPY MD — copy page as Markdown';
+    const expectedRawAria = isZh ? '原文 — 查看本页原始 Markdown 文件' : 'RAW — open raw Markdown file';
+    const expectedMdHref = `${BASE_PREFIX}${route}index.md`;
+
+    if (!html.includes('data-vm-md-actions')) {
+      errors.push(`Doc page ${route} HTML missing [data-vm-md-actions]`);
+    }
+    if (!html.includes(`data-md-url="${expectedMdHref}"`)) {
+      errors.push(`Doc page ${route} HTML missing data-md-url="${expectedMdHref}"`);
+    }
+    if (!html.includes('data-vm-md-copy') || !html.includes(expectedCopyLabel)) {
+      errors.push(`Doc page ${route} HTML missing Copy Markdown button "${expectedCopyLabel}"`);
+    }
+    if (!html.includes(`aria-label="${expectedCopyAria}"`)) {
+      errors.push(`Doc page ${route} HTML missing WCAG Copy Markdown aria-label "${expectedCopyAria}"`);
+    }
+    if (!html.includes('data-vm-md-raw') || !html.includes(`href="${expectedMdHref}"`) || !html.includes(expectedRawLabel)) {
+      errors.push(`Doc page ${route} HTML missing raw link "${expectedRawLabel}" -> "${expectedMdHref}"`);
+    }
+    if (!html.includes(`aria-label="${expectedRawAria}"`)) {
+      errors.push(`Doc page ${route} HTML missing WCAG raw link aria-label "${expectedRawAria}"`);
+    }
+    if (!/aria-live\s*=\s*["']polite["']/i.test(html)) {
+      errors.push(`Doc page ${route} HTML missing aria-live="polite" status region`);
+    }
+    const target = resolveDistTarget(expectedMdHref);
+    if (!target || target.error) {
+      errors.push(`Doc page ${route} raw link target missing on disk: ${expectedMdHref}`);
+    }
+  }
+
+  // Ensure landing and 404 pages never render Copy Markdown controls
+  for (const nonDocRoute of NON_DOC_ROUTES) {
+    const htmlFile = routeToHtmlFile.get(nonDocRoute);
+    if (!htmlFile) continue;
+    const html = stripScriptAndStyle(fs.readFileSync(htmlFile, 'utf8'));
+    for (const forbiddenMarkup of [
+      'data-vm-md-actions',
+      'data-vm-md-copy',
+      'data-vm-md-raw',
+      'vm-md-copy-btn',
+      'vm-md-raw-link',
+      'COPY MD',
+      '复制 MD',
+      'RAW ↗',
+      '原文 ↗',
+    ]) {
+      if (html.includes(forbiddenMarkup)) {
+        errors.push(`Non-doc page ${nonDocRoute} must NOT render Copy Markdown markup (${forbiddenMarkup})`);
+      }
+    }
+  }
+
+  // Verify root llms.txt
+  const llmsPath = path.join(DIST_DIR, 'llms.txt');
+  const expectedPrefix = `${SITE_URL}${BASE_PREFIX}/`;
+  let llmsLinkCount = 0;
+
+  if (!fs.existsSync(llmsPath)) {
+    errors.push(`Missing root llms.txt at ${llmsPath}`);
+  } else {
+    const llmsText = fs.readFileSync(llmsPath, 'utf8');
+    if (!llmsText.startsWith('# ORCA DEVCONTAINER')) {
+      errors.push('dist/llms.txt must start with "# ORCA DEVCONTAINER"');
+    }
+    if (!llmsText.includes('\n> ') || !llmsText.includes('## Documentation (English)') || !llmsText.includes('## 文档 (简体中文)')) {
+      errors.push('dist/llms.txt missing summary blockquote or bilingual Documentation sections');
+    }
+
+    const referencedRoutes = new Map();
+    const llmsLines = llmsText.split(/\r?\n/);
+    for (let idx = 0; idx < llmsLines.length; idx++) {
+      const lineNum = idx + 1;
+      const line = llmsLines[idx];
+      if (!line.startsWith('- [')) continue;
+      const m = line.match(/^- \[([^\]]+)\]\(([^)]+)\):\s+(.+)$/);
+      if (!m) {
+        errors.push(`dist/llms.txt line ${lineNum} has a malformed Markdown list entry`);
+        continue;
+      }
+      const urlStr = m[2].trim();
+      llmsLinkCount++;
+
+      if (!urlStr.startsWith(expectedPrefix) || !urlStr.endsWith('/index.md')) {
+        errors.push(
+          `dist/llms.txt line ${lineNum} URL does not honor SITE_URL/BASE_PATH (${expectedPrefix}.../index.md)`,
+        );
+        continue;
+      }
+      if (urlStr.replace(/^https?:\/\//, '').includes('//')) {
+        errors.push(`dist/llms.txt line ${lineNum} URL contains a double slash`);
+      }
+
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(urlStr);
+      } catch {
+        errors.push(`dist/llms.txt line ${lineNum} contains an invalid URL`);
+        continue;
+      }
+
+      const target = resolveDistTarget(parsedUrl.pathname);
+      if (!target || target.error) {
+        errors.push(`dist/llms.txt line ${lineNum} references a missing target on disk`);
+      }
+
+      const relToPrefix = urlStr.slice(`${SITE_URL}${BASE_PREFIX}`.length);
+      const route = relToPrefix.replace(/index\.md$/, '');
+      if (!referencedRoutes.has(route)) {
+        referencedRoutes.set(route, lineNum);
+      }
+    }
+
+    for (const docRoute of docRoutes) {
+      if (!referencedRoutes.has(docRoute)) {
+        errors.push(`dist/llms.txt missing doc route: ${docRoute}`);
+      }
+    }
+    for (const [refRoute, lineNum] of referencedRoutes) {
+      if (!docRoutes.includes(refRoute)) {
+        errors.push(`dist/llms.txt line ${lineNum} references an unexpected non-doc route`);
+      }
+    }
+
+    scanTextForPublicSafety(llmsText, 'dist/llms.txt', GENERATED_OUTPUT_PRIVACY_RULES, errors);
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Markdown & llms.txt verification failed (${errors.length} issue(s)):\n- ${errors.join('\n- ')}`);
+  }
+
+  return {
+    docCount: docRoutes.length,
+    tableCountTotal,
+    llmsLinkCount,
+  };
+}
+
+function checkPrivacyRedaction() {
+  const syntheticFixtures = [
+    {
+      name: 'tailnet domain',
+      value: ['synthetic-node', 'ts', 'net'].join('.'),
+      marker: 'synthetic-node',
+    },
+    {
+      name: 'private repo identifier',
+      value: ['lance-r17', 'knowledge'].join('/'),
+      marker: 'lance-r17',
+    },
+    {
+      name: 'pairing URL',
+      value: ['orca:', '//', 'pair', '?token=synthetic123'].join(''),
+      marker: 'synthetic123',
+    },
+    {
+      name: 'CGNAT IP',
+      value: ['100', '64', '12', '34'].join('.'),
+      marker: '100.64',
+    },
+    {
+      name: 'RFC1918 IP',
+      value: ['10', '24', '36', '48'].join('.'),
+      marker: '10.24',
+    },
+    {
+      name: 'personal email',
+      value: ['synthetic-user', 'personal-mail.invalid'].join('@'),
+      marker: 'personal-mail.invalid',
+    },
+    {
+      name: 'auth token',
+      value: ['ghp', '_SyntheticTestToken123456'].join(''),
+      marker: 'SyntheticTestToken123456',
+    },
+    {
+      name: 'private key header',
+      value: ['-----BEGIN ', 'RSA PRIVATE KEY', '-----'].join(''),
+      marker: 'RSA PRIVATE KEY',
+    },
+  ];
+
+  for (const fixture of syntheticFixtures) {
+    const violations = [];
+    scanTextForPublicSafety(
+      `prefix ${fixture.value} suffix`,
+      'synthetic/fixture.md',
+      GENERATED_OUTPUT_PRIVACY_RULES,
+      violations,
+    );
+    if (violations.length === 0) {
+      throw new Error(`Privacy redaction regression test failed: ${fixture.name} did not trigger`);
+    }
+    const combined = violations.join('\n');
+    if (combined.includes(fixture.value) || combined.includes(fixture.marker)) {
+      throw new Error(
+        `Privacy redaction regression test failed: violation leaked synthetic ${fixture.name}`,
+      );
+    }
+  }
+
+  const combinedPayload = syntheticFixtures.map((f) => f.value).join('\n');
+  const combinedViolations = [];
+  scanTextForPublicSafety(
+    combinedPayload,
+    'synthetic/combined.md',
+    GENERATED_OUTPUT_PRIVACY_RULES,
+    combinedViolations,
+  );
+  if (combinedViolations.length < syntheticFixtures.length) {
+    throw new Error(
+      `Privacy redaction regression test failed: expected >= ${syntheticFixtures.length} violations, got ${combinedViolations.length}`,
+    );
+  }
+  const thrownLikeMessage = `Public-safety check failed:\n- ${combinedViolations.join('\n- ')}`;
+  for (const fixture of syntheticFixtures) {
+    if (thrownLikeMessage.includes(fixture.value) || thrownLikeMessage.includes(fixture.marker)) {
+      throw new Error(
+        `Privacy redaction regression test failed: combined diagnostic leaked synthetic ${fixture.name}`,
+      );
+    }
+  }
+
+  // Also ensure validateGfmTables redacts raw malformed row lines
+  const badTableErrors = [];
+  const tableMarker = ['RAW', 'SEP', 'SECRET', 'MARKER'].join('_');
+  validateGfmTables(`| Col A | Col B |\n| ${tableMarker} | invalid |`, 'synthetic/table.md', badTableErrors);
+  if (badTableErrors.length === 0) {
+    throw new Error('Table diagnostic test failed: invalid separator row was not flagged');
+  }
+  if (badTableErrors.join('\n').includes(tableMarker)) {
+    throw new Error('Table diagnostic test failed: invalid separator error echoed raw row text');
+  }
+
+  return syntheticFixtures.length;
+}
+
+function checkMarkdownPreservation() {
+  const fixtureHtml = `<!doctype html>
+<html>
+  <head><meta name="description" content="Fallback description"></head>
+  <body>
+    <main>
+      <div class="vm-page-header">
+        <div class="vm-page-index"><span class="vm-page-numeral">01</span><span class="vm-page-code">FIXTURE</span></div>
+        <h1 class="vm-page-title">Preservation Fixture &amp; Checks</h1>
+        <p class="vm-page-subtitle">Subtitle &amp; summary</p>
+      </div>
+      <div class="sl-markdown-content">
+        <div class="sl-heading-wrapper level-h2">
+          <h2 id="sec">Heading &amp; <code>Anchor</code></h2>
+          <a class="sl-anchor-link" href="#sec"><span class="sr-only">Section titled “Heading &amp; Anchor”</span></a>
+        </div>
+        <aside class="starlight-aside starlight-aside--warning">
+          <p class="starlight-aside__title" aria-hidden="true"><svg></svg>Custom Warning</p>
+          <div class="starlight-aside__content"><p>Check <a href="../target/">Target</a>.</p></div>
+        </aside>
+        <div class="expressive-code">
+          <figure class="frame not-content">
+            <figcaption class="header"><span class="title"></span><span class="sr-only">Terminal window</span></figcaption>
+            <pre data-language="text"><code><div class="ec-line"><div class="code">alpha</div></div><div class="ec-line"><div class="code">\n</div></div></code></pre>
+            <div class="copy"><button title="Copy to clipboard"></button></div>
+          </figure>
+        </div>
+        <div class="expressive-code">
+          <pre data-language="plaintext"><code><div class="ec-line"><div class="code">beta</div></div></code></pre>
+        </div>
+        <div class="expressive-code">
+          <pre data-language="markdown"><code><div class="ec-line"><div class="code">\`\`\`bash</div></div><div class="ec-line"><div class="code">echo hi</div></div><div class="ec-line"><div class="code">\`\`\`</div></div></code></pre>
+        </div>
+        <pre><code class="language-plaintext">first\n\n</code></pre>
+        <table>
+          <thead><tr><th>Cmd</th><th>Desc</th></tr></thead>
+          <tbody><tr><td><code>a | b</code></td><td>left | right</td></tr></tbody>
+        </table>
+      </div>
+    </main>
+  </body>
+</html>`;
+
+  const result = convertHtmlToMarkdown(fixtureHtml, {
+    pageCanonicalUrl: 'https://example.test/docs/sample/',
+  });
+
+  if (!result || !result.markdown) {
+    throw new Error('Markdown preservation fixture failed: convertHtmlToMarkdown returned empty output');
+  }
+
+  const md = result.markdown;
+  const assertions = [
+    ['H1 title decoded', md.startsWith('# Preservation Fixture & Checks\n')],
+    ['Subtitle blockquote decoded', md.includes('\n> Subtitle & summary\n')],
+    ['Heading anchor & sr-only stripped', md.includes('\n## Heading & `Anchor`\n') && !md.includes('Section titled')],
+    ['Aside converted to WARNING alert', md.includes('> [!WARNING]\n> **Custom Warning**\n>\n> Check [Target](https://example.test/docs/target/).')],
+    ['Expressive Code preserves text label + trailing blank line', md.includes('```text\nalpha\n\n```')],
+    ['Expressive Code preserves plaintext info string', md.includes('```plaintext\nbeta\n```')],
+    ['Expressive Code expands to 4-backtick fence when content has triple backticks', md.includes('````markdown\n```bash\necho hi\n```\n````')],
+    ['Plain pre preserves plaintext label + intentional extra trailing blank line', md.includes('```plaintext\nfirst\n\n```')],
+    ['GFM table escapes inner pipes in code and prose', md.includes('| `a \\| b` | left \\| right |')],
+    ['Expressive Code UI chrome stripped', !md.includes('Terminal window') && !md.includes('Copy to clipboard')],
+  ];
+
+  const failures = assertions.filter(([, ok]) => !ok).map(([name]) => name);
+  if (failures.length > 0) {
+    throw new Error(`Markdown preservation test failed:\n- ${failures.join('\n- ')}`);
+  }
+
+  return assertions.length;
 }
 
 if (!NO_BUILD) {
@@ -950,3 +1489,14 @@ console.log('==> Anti-AI-Slop CSS & layout check passed');
 
 const scannedFiles = checkPublicSafety();
 console.log(`==> Public-safety check passed (${scannedFiles} files scanned, 0 leaks)`);
+
+const privacyCases = checkPrivacyRedaction();
+console.log(`==> Privacy diagnostic redaction check passed (${privacyCases} synthetic cases, 0 secret echoes)`);
+
+const preservationCases = checkMarkdownPreservation();
+console.log(`==> Markdown preservation check passed (${preservationCases} fixture assertions)`);
+
+const mdStats = checkMarkdownAndLlms();
+console.log(
+  `==> Markdown & llms.txt check passed (${mdStats.docCount} index.md pages, ${mdStats.tableCountTotal} GFM tables, ${mdStats.llmsLinkCount} llms.txt links, BASE_PATH=${BASE_PATH})`,
+);
