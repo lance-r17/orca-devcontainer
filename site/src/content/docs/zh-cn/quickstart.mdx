@@ -49,7 +49,12 @@ proj server pair-url YOUR_HOST_ADDRESS
 # 向运行中的服务端请求对应 YOUR_HOST_ADDRESS 的可撤销 YOUR_PAIRING_LINK（无需重启）
 ```
 
-- **永久修改启动默认地址**：修改 `.devcontainer/devcontainer.json` 中 `remoteEnv.ORCA_PAIRING_ADDRESS`（或将该键从 `remoteEnv` 移除以改由 `.devcontainer/.env` 生效），随后执行 `proj server restart --yes` 或重建容器。
+- **永久修改启动默认地址（需重建或重新打开容器）**：修改 `.devcontainer/devcontainer.json` 中 `remoteEnv.ORCA_PAIRING_ADDRESS`（或将该键从 `remoteEnv` 移除并在 `.devcontainer/.env` 中设置 `ORCA_PAIRING_ADDRESS`），随后**重建或重新打开 Dev Container**，让 Dev Containers 运行时重新注入 `remoteEnv` 与 Docker `--env-file`。
+- **临时进程重启（仅读取当前 Shell 环境）**：`proj server restart --yes`（见 `tools/proj/proj`）直接在当前调用终端的环境变量中执行 `.devcontainer/start-orca-server.sh`，既不会重新加载 `.devcontainer/devcontainer.json`，也不会重新读取 `.devcontainer/.env`，因此在已有终端直接执行仍会沿用旧的 `127.0.0.1`。仅当你已在当前 Shell 显式覆盖有效值时才需手动重启服务端（注意在持久化配置并重建容器前，该方式仅对本次运行临时生效）：
+
+```bash
+ORCA_PAIRING_ADDRESS=YOUR_HOST_ADDRESS proj server restart --yes
+```
 
 ### 环境变量一览
 

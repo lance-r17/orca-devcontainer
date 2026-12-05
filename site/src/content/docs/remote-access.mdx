@@ -31,6 +31,8 @@ Web services started inside the devcontainer are reachable from any device on yo
 `proj web start` saves only the command string in `~/.config/proj/web.tsv` without preserving your shell working directory (`tools/proj/lib.sh`), and `proj web autostart` replays registered commands on every container boot from `/workspaces/orca`. Running `python3 -m http.server` without `--directory` can therefore expose `.devcontainer/.env` and workspace secrets across your tailnet. Always pass an explicit absolute `--directory` targeting ONLY generated public static output (such as `/workspaces/orca/site/dist`), and note that even with zero Docker host ports exposed, any peer on your tailnet whose Tailscale ACLs allow access to `orca-devcontainer` and that port can reach the preview.
 </Aside>
 
+Before serving `/workspaces/orca/site/dist` at `/` via `python3 -m http.server`, run `cd /workspaces/orca/site && npm ci && BASE_PATH=/ npm run check` so generated assets and navigation links target `/`. The default `npm run check` builds with `BASE_PATH=/orca-devcontainer` for GitHub Pages subpath hosting, which causes `/orca-devcontainer/...` stylesheets and links to return HTTP 404 when served at `/`.
+
 <CliReferenceTable locale="en" group="remotePreview" />
 
 You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader.

@@ -49,7 +49,12 @@ proj server pair-url YOUR_HOST_ADDRESS
 # Outputs a fresh revocable YOUR_PAIRING_LINK for YOUR_HOST_ADDRESS without restarting orcad
 ```
 
-- **Permanent startup override**: edit `"ORCA_PAIRING_ADDRESS"` inside `.devcontainer/devcontainer.json`'s `remoteEnv` (or remove that key from `remoteEnv` so `.devcontainer/.env` takes effect), then run `proj server restart --yes` or rebuild the container.
+- **Permanent startup override (rebuild/reopen required)**: edit `"ORCA_PAIRING_ADDRESS"` inside `.devcontainer/devcontainer.json`'s `remoteEnv` (or remove that key from `remoteEnv` and set `ORCA_PAIRING_ADDRESS` in `.devcontainer/.env`), then **rebuild or reopen the Dev Container** so Dev Containers reapplies `remoteEnv` and Docker's `--env-file`.
+- **Transient runtime restart (manual shell override only)**: `proj server restart --yes` (`tools/proj/proj`) executes `.devcontainer/start-orca-server.sh` inside the invoking shell's existing environment—it neither reloads `.devcontainer/devcontainer.json` nor reapplies `.devcontainer/.env`, so an existing terminal still passes the stale `127.0.0.1` value. Use a manual restart only if you pass the new effective value in that shell (this remains transient until persisted and rebuilt):
+
+```bash
+ORCA_PAIRING_ADDRESS=YOUR_HOST_ADDRESS proj server restart --yes
+```
 
 ### Environment Variables Reference
 

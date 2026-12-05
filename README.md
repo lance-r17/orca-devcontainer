@@ -15,7 +15,7 @@ cd orca-devcontainer
 cp .devcontainer/.env.example .devcontainer/.env
 ```
 
-Fill in `.devcontainer/.env` (`GH_TOKEN`, optional `KB_REMOTE`) before opening the repository in Dev Containers — Docker fails to boot if `.devcontainer/.env` does not exist. Note that `.devcontainer/devcontainer.json` sets `remoteEnv.ORCA_PAIRING_ADDRESS` to `127.0.0.1` for lifecycle startup, so use `proj server pair-url YOUR_HOST_ADDRESS` for one-off remote pairing or edit `remoteEnv` to override the startup default.
+Fill in `.devcontainer/.env` (`GH_TOKEN`, optional `KB_REMOTE`) before opening the repository in Dev Containers — Docker fails to boot if `.devcontainer/.env` does not exist. Note that `.devcontainer/devcontainer.json` sets `remoteEnv.ORCA_PAIRING_ADDRESS` to `127.0.0.1` for lifecycle startup, so use `proj server pair-url YOUR_HOST_ADDRESS` for one-off remote pairing; for a permanent startup override, edit/remove `remoteEnv` in `.devcontainer/devcontainer.json` (and update `.devcontainer/.env` if desired) and rebuild/reopen the Dev Container so Dev Containers reapplies the environment.
 
 ## Persistent Architecture
 
@@ -29,10 +29,19 @@ Fill in `.devcontainer/.env` (`GH_TOKEN`, optional `KB_REMOTE`) before opening t
 
 ## Docs Site Development
 
-The bilingual Astro + Starlight site lives in [`site/`](site/):
+The bilingual Astro + Starlight site lives in [`site/`](site/). The default `npm run check` builds with `BASE_PATH=/orca-devcontainer` for GitHub Pages subpath deployment:
 
 ```bash
 cd site
 npm ci
 npm run check
+```
+
+To preview `site/dist` locally or over Tailnet at `/` with `python3 -m http.server`, rebuild with `BASE_PATH=/` first so stylesheets and links resolve at `/` instead of `/orca-devcontainer/...`:
+
+```bash
+cd site
+npm ci
+BASE_PATH=/ npm run check
+python3 -m http.server 3000 --directory /workspaces/orca/site/dist
 ```

@@ -369,8 +369,8 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     requiredInEnvFile: false,
     sourceFile: '.devcontainer/devcontainer.json remoteEnv & .env.example',
     description: {
-      en: 'Address advertised in pairing links. Because devcontainer.json remoteEnv pins this to 127.0.0.1 for lifecycle hooks, it overrides .devcontainer/.env at startup in start-orca-server.sh. Run proj server pair-url YOUR_HOST_ADDRESS for one-off remote pairing, or edit/remove remoteEnv in devcontainer.json for a permanent startup change.',
-      'zh-cn': '写入配对链接的宿主机地址。由于 devcontainer.json 的 remoteEnv 默认将其固定为 127.0.0.1，容器启动时执行 start-orca-server.sh 会优先采用 remoteEnv 而非 .devcontainer/.env 中的值。临时远程配对请运行 proj server pair-url YOUR_HOST_ADDRESS；如需永久修改启动默认值，请调整或移除 devcontainer.json 中的 remoteEnv。',
+      en: 'Address advertised in pairing links. Because devcontainer.json remoteEnv pins this to 127.0.0.1 for lifecycle hooks, it overrides .devcontainer/.env at startup in start-orca-server.sh. Run proj server pair-url YOUR_HOST_ADDRESS for zero-rebuild one-off pairing; for a permanent startup change, edit/remove remoteEnv in .devcontainer/devcontainer.json (and update .devcontainer/.env if desired) then rebuild/reopen the Dev Container so the new environment takes effect. proj server restart --yes runs start-orca-server.sh in the invoking shell environment without reloading devcontainer.json or .devcontainer/.env.',
+      'zh-cn': '写入配对链接的宿主机地址。由于 devcontainer.json 的 remoteEnv 默认将其固定为 127.0.0.1，容器启动时执行 start-orca-server.sh 会优先采用 remoteEnv 而非 .devcontainer/.env。临时跨设备配对请运行 proj server pair-url YOUR_HOST_ADDRESS；如需永久修改启动默认地址，请调整或移除 .devcontainer/devcontainer.json 中的 remoteEnv（并在需要时更新 .devcontainer/.env）后重建/重新打开 Dev Container 以重新应用容器环境。注意 proj server restart --yes 仅在当前调用 Shell 的环境中执行 start-orca-server.sh，不会重新加载 devcontainer.json 或 .devcontainer/.env。',
     },
   },
   {
@@ -716,8 +716,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj server restart --yes',
       description: {
-        en: 'Restart orca-ide serve via start-orca-server.sh (briefly disconnects paired clients; requires --yes).',
-        'zh-cn': '通过 start-orca-server.sh 重启服务端（已配对客户端会短暂断开；必须传 --yes）。',
+        en: 'Restart orca-ide serve via start-orca-server.sh using the invoking shell environment (does not reload devcontainer.json or .devcontainer/.env; briefly disconnects paired clients; requires --yes).',
+        'zh-cn': '在当前 Shell 环境中通过 start-orca-server.sh 重启服务端（不会重新加载 devcontainer.json 或 .devcontainer/.env；已配对客户端会短暂断开；必须传 --yes）。',
       },
     },
     {
@@ -837,10 +837,17 @@ export const CLI_CONTRACTS = {
   ],
   remotePreview: [
     {
+      command: `cd /workspaces/orca/site && npm ci && BASE_PATH=/ npm run check`,
+      description: {
+        en: `Build ${PLACEHOLDERS.previewDir} for root-path serving (/) before starting http.server. The default BASE_PATH=/orca-devcontainer targets GitHub Pages subpath hosting and causes /orca-devcontainer/... assets to 404 when served at /.`,
+        'zh-cn': `启动 http.server 前先以根路径（BASE_PATH=/）构建 ${PLACEHOLDERS.previewDir}。默认的 BASE_PATH=/orca-devcontainer 面向 GitHub Pages 子路径部署，直接挂载在 / 预览会导致 /orca-devcontainer/... 资源返回 404。`,
+      },
+    },
+    {
       command: `proj web start docs-preview 3000 -- python3 -m http.server 3000 --directory ${PLACEHOLDERS.previewDir}`,
       description: {
-        en: `Register a persistent preview daemon serving ONLY built static assets under ${PLACEHOLDERS.previewDir} (never the repo root).`,
-        'zh-cn': `注册持久化预览守护进程，仅暴露 ${PLACEHOLDERS.previewDir} 下的构建产物目录（切勿指向仓库根目录）。`,
+        en: `Register a persistent preview daemon serving ONLY the root-built static output under ${PLACEHOLDERS.previewDir} at / (never the repo root).`,
+        'zh-cn': `注册持久化预览守护进程，仅在 / 暴露 ${PLACEHOLDERS.previewDir} 下的根路径构建产物（切勿指向仓库根目录）。`,
       },
     },
     {

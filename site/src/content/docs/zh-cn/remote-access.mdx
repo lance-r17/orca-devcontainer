@@ -31,6 +31,8 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 `proj web start` 仅将命令字符串写入 `~/.config/proj/web.tsv`，**不会保存当前工作目录（`cwd`）**（见 `tools/proj/lib.sh`），且每次容器启动都会由 `proj web autostart` 从 `/workspaces/orca` 重新拉起已注册命令。若运行 `python3 -m http.server` 时未指定根目录，可能直接将工作区内的 `.devcontainer/.env` 与本地密钥暴露到 Tailnet。务必传入指向**纯公开构建产物目录**的绝对路径 `--directory`（例如 `/workspaces/orca/site/dist`）；同时即使宿主机未开放任何 Docker 端口，所有被 Tailscale ACL 允许访问 `orca-devcontainer` 节点与该端口的同网设备均可访问该预览服务。
 </Aside>
 
+在使用 `python3 -m http.server` 于根路径 `/` 提供 `/workspaces/orca/site/dist` 预览前，务必先执行 `cd /workspaces/orca/site && npm ci && BASE_PATH=/ npm run check` 生成根路径产物。默认的 `npm run check` 使用 `BASE_PATH=/orca-devcontainer` 面向 GitHub Pages 子路径部署，直接挂载到 `/` 预览会使生成的 `/orca-devcontainer/...` 样式表与导航链接返回 HTTP 404。
+
 <CliReferenceTable locale="zh-cn" group="remotePreview" />
 
 同样地，在手机上打开 `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。
