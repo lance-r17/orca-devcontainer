@@ -1909,6 +1909,12 @@ test_proj_web_lifecycle_ownership_and_port_conflict() {
 	printf 'hello web\n' > "$sb/www/index.html"
 	port=$(alloc_free_port)
 
+	# 0. web status on fresh sandbox is strictly read-only (does not create web.tsv)
+	if run_proj "$sb" web status demo --json >/dev/null 2>&1; then
+		fail "web status must fail on unregistered service"
+	fi
+	[ ! -e "$sb/state/web.tsv" ] || fail "web status must not create web.tsv when absent"
+
 	# 1. Normal managed lifecycle: start -> status -> registered -> logs -> stop -> restart -> rm
 	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web start demo "$port" -- \
 		python3 -m http.server "$port" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
@@ -1925,6 +1931,16 @@ test_proj_web_lifecycle_ownership_and_port_conflict() {
 	printf '%s' "$out" | jq -e --arg p "$managed_pid" 'length == 1 and .[0].name == "demo" and .[0].status == "running" and .[0].pid == $p' >/dev/null
 
 	run_proj "$sb" web logs demo >/dev/null
+
+	# Verify ANSI/CR output in logs streams cleanly while FIFO log fails closed without blocking
+	printf '\033[32mready\033[0m\r\n' >> "$sb/state/web-logs/demo.log"
+	out=$(run_proj "$sb" web logs demo)
+	assert_contains "$out" "ready" "web logs should stream ANSI/CR log output"
+	mkfifo "$sb/state/web-logs/fifo-log.log"
+	rc=0
+	run_proj_timeout 5 "$sb" web logs fifo-log >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "web logs on FIFO must fail closed immediately without blocking (rc=$rc)"
+	rm -f "$sb/state/web-logs/fifo-log.log"
 
 	run_proj "$sb" web stop demo
 	! kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should have exited after stop"
@@ -1976,6 +1992,15 @@ print(fields[2], fields[19])
 	run_proj "$sb" web stop stale-svc
 	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process lacking PROJ_WEB_* env markers"
 	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "unverified metadata should be cleaned up on stop"
+
+	# Empty starttime in metadata must NEVER bypass starttime verification
+	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"","instance_id":"fake-id","state_dir":"%s"}\n' \
+		"$port" "$unrelated_pid" "$real_pgid" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
+	status_json=$(run_proj "$sb" web status stale-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
+	run_proj "$sb" web stop stale-svc
+	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process when starttime is empty"
+	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "empty-starttime metadata should be cleaned up on stop"
 
 	# 3. Port occupied by unrelated listener
 	python3 -c '

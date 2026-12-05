@@ -754,24 +754,32 @@ _web_inspect_service() {
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
 	local inspect_res
 	inspect_res=$(python3 -c '
-import json, os, stat, subprocess, sys
+import errno, json, os, stat, subprocess, sys
 
 state_dir, meta_path, name = sys.argv[1:4]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
 
-if not os.path.lexists(meta_path):
-    print("stopped\t0\t\t0")
-    sys.exit(0)
-
-mst = os.lstat(meta_path)
-if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(meta_path, flags)
+except OSError as exc:
+    if exc.errno == errno.ENOENT:
+        print("stopped\t0\t\t0")
+        sys.exit(0)
     sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
     sys.exit(2)
 
 try:
-    with open(meta_path, "r", encoding="utf-8") as fh:
+    mst = os.fstat(fd)
+    if not stat.S_ISREG(mst.st_mode):
+        sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+        sys.exit(2)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = None
         meta = json.load(fh)
 except Exception:
+    if fd is not None:
+        os.close(fd)
     print("stopped\t0\t\t1")
     sys.exit(0)
 
@@ -843,13 +851,12 @@ def env_matches(pid):
     if env is None:
         return False
     instance_id = str(meta.get("instance_id") or "")
-    meta_state = str(meta.get("state_dir") or canon_state)
     return (
         bool(instance_id)
         and env.get("PROJ_WEB_MANAGED") == "1"
         and env.get("PROJ_WEB_SERVICE") == name
         and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
-        and env.get("PROJ_WEB_STATE_DIR") in (canon_state, meta_state)
+        and env.get("PROJ_WEB_STATE_DIR") == canon_state
     )
 
 verified_pids = []
@@ -861,8 +868,8 @@ if isinstance(meta_pid, int) and meta_pid > 1:
     st = read_proc_stat(meta_pid)
     if st is not None:
         _, live_pgid, live_start = st
-        start_ok = (not meta_start) or (live_start == meta_start)
-        pgid_ok = (meta_pgid is None) or (live_pgid == meta_pgid)
+        start_ok = bool(meta_start) and (live_start == meta_start)
+        pgid_ok = isinstance(meta_pgid, int) and (live_pgid == meta_pgid)
         if start_ok and pgid_ok and env_matches(meta_pid):
             verified_pids.append(meta_pid)
 
@@ -904,7 +911,7 @@ _web_signal_verified_pids() {
 	local name="${1:-}" pids_csv="${2:-}"
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
 	python3 -c '
-import json, os, signal, subprocess, sys, time
+import json, os, signal, stat, subprocess, sys, time
 
 state_dir, meta_path, name, pids_csv = sys.argv[1:5]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
@@ -912,8 +919,24 @@ pids = [int(p) for p in pids_csv.split(",") if p.strip().isdigit()]
 if not pids:
     sys.exit(0)
 
-with open(meta_path, "r", encoding="utf-8") as fh:
-    meta = json.load(fh)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = None
+try:
+    fd = os.open(meta_path, flags)
+    mst = os.fstat(fd)
+    if not stat.S_ISREG(mst.st_mode):
+        sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+        sys.exit(1)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fd = None
+        meta = json.load(fh)
+except Exception:
+    if fd is not None:
+        os.close(fd)
+    sys.exit(1)
+
+if not isinstance(meta, dict) or meta.get("name") != name:
+    sys.exit(1)
 
 has_proc_environ = os.path.exists("/proc/self/environ")
 has_proc_stat = os.path.exists("/proc/self/stat")
@@ -921,7 +944,6 @@ meta_pid = meta.get("pid")
 meta_pgid = meta.get("pgid")
 meta_start = str(meta.get("starttime") or "")
 instance_id = str(meta.get("instance_id") or "")
-meta_state = str(meta.get("state_dir") or canon_state)
 
 def is_verified_target(pid):
     if pid <= 1:
@@ -939,9 +961,9 @@ def is_verified_target(pid):
             live_pgid = int(fields[2])
             live_start = fields[19]
             if pid == meta_pid:
-                if meta_start and live_start != meta_start:
+                if not meta_start or live_start != meta_start:
                     return False
-                if meta_pgid is not None and live_pgid != meta_pgid:
+                if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
                     return False
         except (OSError, ValueError):
             return False
@@ -961,15 +983,23 @@ def is_verified_target(pid):
             and env.get("PROJ_WEB_MANAGED") == "1"
             and env.get("PROJ_WEB_SERVICE") == name
             and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
-            and env.get("PROJ_WEB_STATE_DIR") in (canon_state, meta_state)
+            and env.get("PROJ_WEB_STATE_DIR") == canon_state
         )
     try:
         res = subprocess.run(["ps", "-o", "stat=,pgid=,lstart=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
         if res.returncode != 0 or not res.stdout.strip():
             return False
+        line = res.stdout.strip()
+        parts = line.split(None, 2)
+        if len(parts) < 3 or parts[0].startswith("Z") or not parts[1].isdigit():
+            return False
+        if pid == meta_pid and isinstance(meta_pgid, int) and int(parts[1]) != meta_pgid:
+            return False
+        if pid == meta_pid and (not meta_start or meta_start not in parts[2]):
+            return False
         cmd = str(meta.get("command") or "")
-        return bool(cmd) and cmd in res.stdout
-    except (OSError, subprocess.SubprocessError):
+        return bool(cmd) and cmd in parts[2]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 for pid in pids:
@@ -1033,7 +1063,7 @@ web_registered() {
 web_status() { # <name> → name <TAB> port <TAB> status <TAB> pid <TAB> command
 	local name="${1:-}" row port cmd inspect_out status pid _extra
 	_web_validate_service_paths "$name" || return 1
-	row=$(_web_registry_row "$name") || { echo "not registered: $name" >&2; return 1; }
+	row=$(_web_registry_row_readonly "$name") || { echo "not registered: $name" >&2; return 1; }
 	port=$(printf '%s' "$row" | cut -f2)
 	cmd=$(printf '%s' "$row" | cut -f3-)
 	_web_validate_port "$port" || return 1
@@ -1081,7 +1111,7 @@ _web_registry_upsert() {
 }
 
 _web_start_locked() {
-	local name="${1:-}" port="${2:-}" cmd busy_pid inspect_out st old_pid old_pids _stale pid
+	local name="${1:-}" port="${2:-}" cmd busy_pid inspect_out st old_pid old_pids _stale pid IFS=' '
 	shift 2 || true
 	[ $# -gt 0 ] || { echo "usage: web_start <name> <port> <command...>" >&2; return 2; }
 	cmd="$*"
@@ -1200,14 +1230,40 @@ web_rm() {
 	_web_with_lock _web_rm_locked "$@"
 }
 
-# web_logs <name> — print the service log
+# web_logs <name> — print the service log (preserves ANSI/CR output; refuses non-regular/symlinks)
 web_logs() {
 	local name="${1:-}" f
 	_web_validate_service_paths "$name" || return 1
 	f="$PROJ_WEB_LOGS/$name.log"
-	[ -e "$f" ] || { echo "no log for: $name" >&2; return 1; }
-	_validate_regular_text_file "$f" "$name.log" || return 1
-	cat "$f"
+	[ -e "$f" ] || [ -L "$f" ] || { echo "no log for: $name" >&2; return 1; }
+	python3 -c '
+import errno, os, stat, sys
+
+path, label = sys.argv[1], sys.argv[2]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked web log file: {label}\n")
+    else:
+        sys.stderr.write(f"failed to open web log {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.stderr.write(f"refusing non-regular web log file: {label}\n")
+        sys.exit(1)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+finally:
+    os.close(fd)
+' "$f" "$name.log"
 }
 
 _web_autostart_locked() {
@@ -1248,6 +1304,17 @@ web_autostart() {
 _web_registry_row() { # <name> → registry row, or fail
 	_web_validate_service_name "${1:-}" || return 1
 	_web_registry_touch || return 1
+	local row
+	row=$(awk -F'\t' -v n="$1" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
+	[ -n "$row" ] || return 1
+	echo "$row"
+}
+
+_web_registry_row_readonly() { # <name> → registry row without mutating state, or fail
+	_web_validate_service_name "${1:-}" || return 1
+	_validate_live_state_paths || return 1
+	[ -e "$PROJ_WEB_REGISTRY" ] || [ -L "$PROJ_WEB_REGISTRY" ] || return 1
+	_validate_regular_text_file "$PROJ_WEB_REGISTRY" "web.tsv" || return 1
 	local row
 	row=$(awk -F'\t' -v n="$1" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
 	[ -n "$row" ] || return 1

@@ -53,7 +53,7 @@ function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR) {
   fs.cpSync(skillSrcDir, destDir, { recursive: true });
 
   // Compute source SHA matching tools/proj/lib.sh skill_install_dir semantics.
-  const repoRoot = path.resolve(KB_TOOL_DIR, "..", "..");
+  const repoRoot = path.resolve(toolDir, "..", "..");
   let sha = "";
   try {
     const rel = path.relative(repoRoot, skillSrcDir);
