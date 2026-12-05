@@ -15,6 +15,7 @@ import {
   validateSlug,
 } from "./lib/frontmatter.mjs";
 import { createHttpServer } from "./lib/http.mjs";
+import { runSetup } from "./lib/setup.mjs";
 import {
   getNote,
   initVault,
@@ -40,6 +41,110 @@ async function test(name, fn) {
 
 function makeTempVault() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "kb-test-"));
+}
+
+const REAL_BIN_PATHS = {
+  git: execFileSync("which", ["git"], { encoding: "utf8" }).trim(),
+  ln: execFileSync("which", ["ln"], { encoding: "utf8" }).trim(),
+  which: execFileSync("which", ["which"], { encoding: "utf8" }).trim(),
+};
+
+function createSeedBareRemote(sandbox) {
+  const bareDir = path.join(sandbox, "remote.git");
+  const seedDir = path.join(sandbox, "seed");
+  execFileSync(REAL_BIN_PATHS.git, ["init", "--bare", "-b", "main", bareDir], {
+    stdio: "ignore",
+  });
+  execFileSync(REAL_BIN_PATHS.git, ["init", "-b", "main", seedDir], {
+    stdio: "ignore",
+  });
+  execFileSync(REAL_BIN_PATHS.git, ["-C", seedDir, "config", "user.name", "Seed User"]);
+  execFileSync(REAL_BIN_PATHS.git, ["-C", seedDir, "config", "user.email", "seed@example.com"]);
+
+  fs.writeFileSync(path.join(seedDir, "AGENTS.md"), "# Personal Home Repo Rules\n", "utf8");
+  fs.mkdirSync(path.join(seedDir, "notes", "tooling"), { recursive: true });
+  const seededNote = serializeNote(
+    {
+      title: "Remote Seeded Note",
+      domain: "tooling",
+      tags: ["remote", "bootstrap"],
+      summary: "Seeded note containing RemoteNoteUniqueToken.",
+      confidence: "high",
+      verified_at: "2026-12-05",
+      sources: ["https://example.com/remote-seed"],
+      related: [],
+    },
+    "# Remote Seeded Note\n\nRemoteNoteUniqueToken verified in bare remote."
+  );
+  fs.writeFileSync(path.join(seedDir, "notes", "tooling", "remote-note.md"), seededNote, "utf8");
+
+  execFileSync(REAL_BIN_PATHS.git, ["-C", seedDir, "add", "-A"]);
+  execFileSync(
+    REAL_BIN_PATHS.git,
+    ["-C", seedDir, "commit", "-m", "seed home repo vault"],
+    { stdio: "ignore" }
+  );
+  execFileSync(
+    REAL_BIN_PATHS.git,
+    ["-C", seedDir, "remote", "add", "origin", bareDir]
+  );
+  execFileSync(
+    REAL_BIN_PATHS.git,
+    ["-C", seedDir, "push", "-u", "origin", "main"],
+    { stdio: "ignore" }
+  );
+  return bareDir;
+}
+
+function gitStatus(dir) {
+  return execFileSync(REAL_BIN_PATHS.git, ["-C", dir, "status", "--porcelain"], {
+    encoding: "utf8",
+  }).trimEnd();
+}
+
+function gitCommitSubjects(dir) {
+  return execFileSync(REAL_BIN_PATHS.git, ["-C", dir, "log", "--format=%s"], {
+    encoding: "utf8",
+  })
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+}
+
+async function withIsolatedSetupEnv(fn) {
+  const sandbox = makeTempVault();
+  const binDir = path.join(sandbox, "bin");
+  const tmpHome = path.join(sandbox, "home");
+  const tmpSysBin = path.join(sandbox, "sys-bin", "kb");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(tmpHome, { recursive: true });
+
+  fs.symlinkSync(REAL_BIN_PATHS.git, path.join(binDir, "git"));
+  fs.symlinkSync(REAL_BIN_PATHS.ln, path.join(binDir, "ln"));
+  fs.symlinkSync(REAL_BIN_PATHS.which, path.join(binDir, "which"));
+
+  const prevPath = process.env.PATH;
+  const prevHome = process.env.HOME;
+  const prevProjState = process.env.PROJ_STATE;
+  const prevKbRemote = process.env.KB_REMOTE;
+
+  process.env.PATH = binDir;
+  process.env.HOME = tmpHome;
+  process.env.PROJ_STATE = path.join(tmpHome, ".config", "proj");
+  delete process.env.KB_REMOTE;
+
+  try {
+    return await fn({ sandbox, tmpHome, tmpSysBin });
+  } finally {
+    process.env.PATH = prevPath;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevProjState === undefined) delete process.env.PROJ_STATE;
+    else process.env.PROJ_STATE = prevProjState;
+    if (prevKbRemote === undefined) delete process.env.KB_REMOTE;
+    else process.env.KB_REMOTE = prevKbRemote;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
 }
 
 async function run() {
@@ -549,6 +654,265 @@ async function run() {
       } finally {
         await new Promise((resolve) => server.close(resolve));
       }
+    });
+
+    await test("promoteDraft isolates git commits by pathspec and preserves unrelated staged files", () => {
+      const root = makeTempVault();
+      tmpRoots.push(root);
+      initVault(root);
+
+      fs.writeFileSync(path.join(root, "AGENTS.md"), "# Home Repo Rules\n", "utf8");
+      execFileSync("git", ["-C", root, "add", "AGENTS.md"]);
+      assert.equal(gitStatus(root), "A  AGENTS.md");
+
+      saveDraft(root, {
+        slug: "isolated-note",
+        title: "Isolated Commit Note",
+        domain: "tooling",
+        summary: "Verifies pathspec-scoped promotion commits.",
+        sources: ["https://example.com/isolated"],
+        body: "Body for pathspec isolation test.",
+      });
+      const p1 = promoteDraft(root, {
+        slug: "isolated-note",
+        changelogNote: "Initial",
+        today: "2026-12-05",
+      });
+      assert.equal(p1.committed, true);
+
+      const committedFiles = execFileSync(
+        "git",
+        ["-C", root, "show", "--name-only", "--format=", "HEAD"],
+        { encoding: "utf8" }
+      )
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .sort();
+      assert.deepEqual(committedFiles, [
+        "INDEX.md",
+        "notes/tooling/isolated-note.md",
+      ]);
+
+      assert.equal(gitStatus(root), "A  AGENTS.md");
+
+      // Re-promoting identical content while AGENTS.md is still staged must be a clean no-op.
+      saveDraft(root, {
+        slug: "isolated-note-dup",
+        target_slug: "isolated-note",
+        title: "Isolated Commit Note",
+        domain: "tooling",
+        summary: "Verifies pathspec-scoped promotion commits.",
+        sources: ["https://example.com/isolated"],
+        body: "Body for pathspec isolation test.",
+      });
+      const p2 = promoteDraft(root, {
+        slug: "isolated-note-dup",
+        targetSlug: "isolated-note",
+        changelogNote: "Initial",
+        today: "2026-12-05",
+      });
+      assert.equal(p2.committed, false);
+      assert.equal(p2.commitSha, p1.commitSha);
+      assert.equal(gitStatus(root), "A  AGENTS.md");
+    });
+
+    await test("runSetup clones KB_REMOTE onto an absent directory, indexes notes, and is idempotent", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const bareRepo = createSeedBareRemote(sandbox);
+        process.env.KB_REMOTE = bareRepo;
+        const targetDir = path.join(sandbox, "nested", "knowledge");
+
+        runSetup({
+          kbRoot: targetDir,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+
+        assert.ok(fs.existsSync(path.join(targetDir, ".git")));
+        assert.ok(fs.existsSync(path.join(targetDir, ".kb", "index.sqlite")));
+        assert.match(
+          fs.readFileSync(path.join(targetDir, "AGENTS.md"), "utf8"),
+          /Personal Home Repo Rules/
+        );
+
+        assert.deepEqual(gitCommitSubjects(targetDir), ["seed home repo vault"]);
+
+        const found = searchNotes(targetDir, { query: "RemoteNoteUniqueToken" });
+        assert.equal(found.length, 1);
+        assert.equal(found[0].id, "tooling/remote-note");
+        assert.match(
+          fs.readFileSync(path.join(targetDir, "INDEX.md"), "utf8"),
+          /Remote Seeded Note/
+        );
+
+        // Re-running setup when .git already exists must be idempotent.
+        runSetup({
+          kbRoot: targetDir,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+        assert.deepEqual(gitCommitSubjects(targetDir), ["seed home repo vault"]);
+      });
+    });
+
+    await test("runSetup clones KB_REMOTE onto an existing empty directory without orphan root commit", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const bareRepo = createSeedBareRemote(sandbox);
+        process.env.KB_REMOTE = bareRepo;
+        const targetDir = path.join(sandbox, "empty-vault");
+        fs.mkdirSync(targetDir);
+
+        runSetup({
+          kbRoot: targetDir,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+
+        assert.deepEqual(gitCommitSubjects(targetDir), ["seed home repo vault"]);
+        assert.equal(
+          searchNotes(targetDir, { query: "RemoteNoteUniqueToken" }).length,
+          1
+        );
+      });
+    });
+
+    await test("runSetup falls back to initVault when KB_REMOTE is unset", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const targetDir = path.join(sandbox, "fresh-local");
+
+        runSetup({
+          kbRoot: targetDir,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+
+        assert.ok(fs.existsSync(path.join(targetDir, ".kb", "index.sqlite")));
+        assert.deepEqual(gitCommitSubjects(targetDir), [
+          "kb: initialize knowledge vault",
+        ]);
+      });
+    });
+
+    await test("runSetup refuses to overwrite a non-empty directory without .git when KB_REMOTE is set", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const bareRepo = createSeedBareRemote(sandbox);
+        process.env.KB_REMOTE = bareRepo;
+        const targetDir = path.join(sandbox, "existing-non-git");
+        fs.mkdirSync(targetDir);
+        fs.writeFileSync(path.join(targetDir, "keep.txt"), "important", "utf8");
+
+        assert.throws(
+          () =>
+            runSetup({
+              kbRoot: targetDir,
+              skipWeb: true,
+              homeDir: tmpHome,
+              sysBin: tmpSysBin,
+            }),
+          /non-empty/
+        );
+        assert.ok(!fs.existsSync(path.join(targetDir, ".git")));
+        assert.equal(
+          fs.readFileSync(path.join(targetDir, "keep.txt"), "utf8"),
+          "important"
+        );
+      });
+    });
+
+    await test("runSetup routes GitHub KB_REMOTE via gh repo clone when authenticated and git clone with GIT_TERMINAL_PROMPT=0 otherwise", async () => {
+      // Authenticated gh case
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const bareRepo = createSeedBareRemote(sandbox);
+        const traceFile = path.join(sandbox, "trace.log");
+        const ghStub = [
+          "#!/bin/sh",
+          'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "repo" ] && [ "$2" = "clone" ]; then',
+          `  printf 'gh:%s:%s:%s:%s\\n' "\${GIT_TERMINAL_PROMPT:-unset}" "$2" "$3" "$4" >> '${traceFile}'`,
+          `  exec '${REAL_BIN_PATHS.git}' clone -- '${bareRepo}' "$4"`,
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n");
+        fs.writeFileSync(path.join(sandbox, "bin", "gh"), ghStub, { mode: 0o755 });
+
+        process.env.KB_REMOTE = "example-org/knowledge";
+        const ghTarget = path.join(sandbox, "gh-vault");
+
+        runSetup({
+          kbRoot: ghTarget,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+
+        const trace = fs.readFileSync(traceFile, "utf8");
+        assert.match(
+          trace,
+          new RegExp(`^gh:0:clone:example-org/knowledge:${ghTarget}$`, "m")
+        );
+        assert.deepEqual(gitCommitSubjects(ghTarget), ["seed home repo vault"]);
+      });
+
+      // Unauthenticated gh case -> falls back to git clone with GIT_TERMINAL_PROMPT=0
+      await withIsolatedSetupEnv(async ({ sandbox, tmpHome, tmpSysBin }) => {
+        const bareRepo = createSeedBareRemote(sandbox);
+        const traceFile = path.join(sandbox, "trace.log");
+        const ghStub = [
+          "#!/bin/sh",
+          'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then',
+          "  exit 1",
+          "fi",
+          'if [ "$1" = "repo" ] && [ "$2" = "clone" ]; then',
+          `  printf 'ERROR:gh-repo-clone-called\\n' >> '${traceFile}'`,
+          "  exit 99",
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n");
+        const gitStub = [
+          "#!/bin/sh",
+          'if [ "$1" = "clone" ]; then',
+          `  printf 'git:%s:%s\\n' "\${GIT_TERMINAL_PROMPT:-unset}" "$*" >> '${traceFile}'`,
+          '  dest=""',
+          '  for arg in "$@"; do dest="$arg"; done',
+          `  exec '${REAL_BIN_PATHS.git}' clone -- '${bareRepo}' "$dest"`,
+          "fi",
+          `exec '${REAL_BIN_PATHS.git}' "$@"`,
+          "",
+        ].join("\n");
+        fs.writeFileSync(path.join(sandbox, "bin", "gh"), ghStub, { mode: 0o755 });
+        fs.rmSync(path.join(sandbox, "bin", "git"), { force: true });
+        fs.writeFileSync(path.join(sandbox, "bin", "git"), gitStub, { mode: 0o755 });
+
+        process.env.KB_REMOTE = "https://github.com/example-org/knowledge.git";
+        const gitTarget = path.join(sandbox, "git-vault");
+
+        runSetup({
+          kbRoot: gitTarget,
+          skipWeb: true,
+          homeDir: tmpHome,
+          sysBin: tmpSysBin,
+        });
+
+        const trace = fs.readFileSync(traceFile, "utf8");
+        assert.ok(!trace.includes("ERROR:gh-repo-clone-called"));
+        assert.match(
+          trace,
+          new RegExp(
+            `^git:0:clone -- https://github\\.com/example-org/knowledge\\.git ${gitTarget}$`,
+            "m"
+          )
+        );
+        assert.deepEqual(gitCommitSubjects(gitTarget), ["seed home repo vault"]);
+      });
     });
 
     process.stdout.write("\nAll tools/kb tests passed.\n");

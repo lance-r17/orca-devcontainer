@@ -83,12 +83,17 @@ function ensureGitRepo(kbRoot) {
 function commitPaths(kbRoot, relPaths, message) {
   runGit(kbRoot, ["add", "-A", "--", ...relPaths]);
   try {
-    execFileSync("git", ["-C", kbRoot, "diff", "--cached", "--quiet"], {
-      stdio: "ignore",
-    });
-    return { committed: false, sha: runGit(kbRoot, ["rev-parse", "--short", "HEAD"], { allowFail: true }) };
+    execFileSync(
+      "git",
+      ["-C", kbRoot, "diff", "--cached", "--quiet", "--", ...relPaths],
+      { stdio: "ignore" }
+    );
+    return {
+      committed: false,
+      sha: runGit(kbRoot, ["rev-parse", "--short", "HEAD"], { allowFail: true }),
+    };
   } catch {
-    runGit(kbRoot, ["commit", "-m", message]);
+    runGit(kbRoot, ["commit", "-m", message, "--", ...relPaths]);
     const sha = runGit(kbRoot, ["rev-parse", "--short", "HEAD"], {
       allowFail: true,
     });
