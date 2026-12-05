@@ -2629,6 +2629,400 @@ test_proj_web_concurrency_and_symlink_fences() {
 	assert_eq "$(cat "$outside/canary.txt")" "OUTSIDE_WEB_CANARY" "outside canary must remain untouched after all symlink fences"
 }
 
+# ----------------------------------------------------------------------------
+_make_tui_sandbox() {
+	local sb
+	sb=$(make_sandbox)
+	mkdir -p "$sb/bin" "$sb/state" "$sb/projects/work/demo-app" "$sb/home/.orca-server"
+	git init -b main "$sb/projects/work/demo-app" >/dev/null 2>&1
+	printf 'demo\tself\tuser\t%s/home/.agents/skills/demo\tabcd\n' "$sb" > "$sb/state/installed.tsv"
+	printf 'Advertised endpoint ws://127.0.0.1:6768\n' > "$sb/home/.orca-server/orca-serve.log"
+
+	cat > "$sb/bin/gum" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+sub="${1:-}"
+shift || true
+case "$sub" in
+	choose)
+		printf 'choose %s\n' "$*" >> "$PROJ_TEST_SB/gum-events.log"
+		if [ -f "$PROJ_TEST_SB/gum-script.txt" ] && [ -s "$PROJ_TEST_SB/gum-script.txt" ]; then
+			line=$(head -n 1 "$PROJ_TEST_SB/gum-script.txt")
+			tail -n +2 "$PROJ_TEST_SB/gum-script.txt" > "$PROJ_TEST_SB/gum-script.txt.tmp"
+			mv "$PROJ_TEST_SB/gum-script.txt.tmp" "$PROJ_TEST_SB/gum-script.txt"
+			[ -n "$line" ] || exit 1
+			printf '%s\n' "$line"
+			exit 0
+		fi
+		exit 1 ;;
+	style)
+		out=()
+		skip=0
+		for a in "$@"; do
+			if [ "$skip" -eq 1 ]; then
+				skip=0
+				continue
+			fi
+			case "$a" in
+				--faint|--bold|--italic) ;;
+				--foreground|--background|--border|--border-foreground|--padding|--margin|--width|--align)
+					skip=1 ;;
+				*)
+					out+=("$a") ;;
+			esac
+		done
+		printf '%s\n' "${out[*]:-}" ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/gum"
+
+	cat > "$sb/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+if [ "${PROJ_TEST_SERVER_UP:-1}" = "1" ]; then
+	exit 0
+fi
+exit 1
+EOF
+	chmod +x "$sb/bin/pgrep"
+
+	cat > "$sb/bin/tailscale" <<'EOF'
+#!/usr/bin/env bash
+if [ -z "${PROJ_TEST_TS_DNS:-}" ]; then
+	exit 1
+fi
+case "${1:-}" in
+	status)
+		printf '{"Self":{"DNSName":"%s."}}\n' "$PROJ_TEST_TS_DNS" ;;
+	ip)
+		printf '%s\n' "${PROJ_TEST_TS_IP:-100.64.0.42}" ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/tailscale"
+
+	printf '%s\n' "$sb"
+}
+
+test_tui_banner_pty_matrix() {
+	local sb
+	sb=$(_make_tui_sandbox)
+	"$REAL_PYTHON3" - "$PROJ_BIN" "$sb" "$TEST_GITCONFIG" "$PROJ_TEST_RUN_ID" <<'PY'
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+proj_bin, sb, gitconfig, run_id = sys.argv[1:5]
+ansi_sgr = re.compile(r"\x1b\[[0-9;]*m")
+cursor_up_re = re.compile(rb"\x1b\[(\d+)A\r")
+half_blocks = ("▀", "▄", "█")
+
+def make_env(extra):
+    env = os.environ.copy()
+    for k in ("NO_COLOR", "COLORTERM", "PROJ_NO_ANIM", "PROJ_LOGO", "LINES", "COLUMNS", "TERM"):
+        env.pop(k, None)
+    env.update({
+        "HOME": f"{sb}/home",
+        "PROJ_ROOT": f"{sb}/projects",
+        "PROJ_STATE": f"{sb}/state",
+        "PROJ_CACHE": f"{sb}/cache",
+        "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+        "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+        "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+        "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+        "PROJ_WEB_RUN": f"{sb}/state/web-run",
+        "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+        "PROJ_TEST_RUN_ID": run_id,
+        "PROJ_TEST_SB": sb,
+        "PROJ_TEST_SERVER_UP": "1",
+        "PROJ_TEST_TS_DNS": "sandbox-node.example.invalid",
+        "PROJ_TEST_TS_IP": "100.64.0.42",
+        "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+        "KB_ROOT": f"{sb}/kb",
+        "GIT_ALLOW_PROTOCOL": "file",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": gitconfig,
+        "PATH": f"{sb}/bin:" + env.get("PATH", ""),
+    })
+    env.update(extra)
+    return env
+
+def run_pty(rows, cols, extra_env):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    def preexec():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [proj_bin],
+        stdin=slave, stdout=slave, stderr=slave,
+        env=make_env(extra_env),
+        preexec_fn=preexec,
+        close_fds=True,
+    )
+    os.close(slave)
+    chunks = []
+    while True:
+        r, _, _ = select.select([master], [], [], 5.0)
+        if not r:
+            proc.kill()
+            raise AssertionError("PTY read timed out")
+        try:
+            data = os.read(master, 8192)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    os.close(master)
+    rc = proc.wait(timeout=5)
+    elapsed = time.monotonic() - t0
+    return rc, b"".join(chunks), elapsed
+
+def split_frames(raw, expected_n):
+    assert raw.startswith(b"\x1b[?25l"), f"Missing leading cursor hide: {raw[:40]!r}"
+    assert raw.endswith(b"\x1b[?25h"), f"Missing trailing cursor show: {raw[-40:]!r}"
+    assert raw.count(b"\x1b[?25l") == 1
+    assert raw.count(b"\x1b[?25h") == 1
+    body = raw[len(b"\x1b[?25l"):-len(b"\x1b[?25h")]
+    sep = f"\x1b[{expected_n}A\r".encode()
+    parts = body.split(sep)
+    assert len(parts) == 8, f"Expected 8 frames separated by {sep!r}, got {len(parts)}"
+    # Last frame ends with an extra trailing blank line before cursor restore
+    assert parts[-1].endswith(b"\r\n\r\n"), "Final frame missing trailing blank line"
+    parts[-1] = parts[-1][:-2]
+    return [p.decode("utf-8") for p in parts]
+
+def vis_lines(text):
+    lines = text.replace("\r\n", "\n").splitlines()
+    return [ansi_sgr.sub("", ln) for ln in lines]
+
+# 1. 80x24 TrueColor animated wide layout
+rc, raw_tc, el_tc = run_pty(24, 80, {"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+assert rc == 0, f"80x24 tc exit {rc}"
+assert 0.40 <= el_tc < 2.5, f"80x24 animation timing out of range: {el_tc:.3f}s"
+frames_tc = split_frames(raw_tc, 11)
+assert b"\x1b[38;2;" in raw_tc and b"\x1b[48;2;" in raw_tc
+assert b"\x1b[38;5;" not in raw_tc and b"\x1b[48;5;" not in raw_tc
+# Verify 5-pillar info colors in TrueColor
+for rgb in (b"38;2;56;189;248m", b"38;2;200;99;130m", b"38;2;99;102;241m", b"38;2;79;143;247m"):
+    assert rgb in raw_tc, f"Missing pillar RGB {rgb!r}"
+
+for fi, frame in enumerate(frames_tc):
+    v = vis_lines(frame)
+    assert len(v) == 11, f"frame {fi} wide line count {len(v)} != 11"
+    max_w = max(len(ln) for ln in v)
+    assert max_w <= 80, f"frame {fi} exceeded 80 cols: {max_w}"
+    # Row 2..7 have 24-cell sprite + "  " + info_block
+    assert v[2][24:26] == "  " and v[2][26:].startswith("proj · orca devcontainer"), f"bad wide header: {v[2]!r}"
+    # Check 24-cell sprite width & mirror symmetry across all 11 rows
+    for r in range(11):
+        spr = v[r][:24] if len(v[r]) >= 24 else v[r]
+        assert len(spr) == 24, f"frame {fi} row {r} sprite len {len(spr)}"
+        assert spr == spr[::-1], f"frame {fi} row {r} sprite asymmetric: {spr!r}"
+    # Verify bottom-to-top growth
+    if fi == 0:
+        assert all(v[r][:24] == " " * 24 for r in range(6))
+        assert any(c in v[10][:24] for c in half_blocks)
+    elif fi == 7:
+        assert all(any(c in v[r][:24] for c in half_blocks) for r in range(11))
+
+# 2. 80x24 xterm-256 fallback (COLORTERM unset, and COLORTERM=256color overriding TERM=xterm-kitty)
+for env256 in ({"TERM": "xterm-256color"}, {"TERM": "xterm-kitty", "COLORTERM": "256color"}):
+    rc, raw_256, _ = run_pty(24, 80, env256)
+    assert rc == 0
+    assert b"\x1b[38;5;" in raw_256 and b"\x1b[48;5;" in raw_256
+    assert b"\x1b[38;2;" not in raw_256 and b"\x1b[48;2;" not in raw_256
+    for code in (b"38;5;39m", b"38;5;168m", b"38;5;63m", b"38;5;69m"):
+        assert code in raw_256, f"Missing 256-color pillar {code!r}"
+    f256 = split_frames(raw_256, 11)
+    assert max(len(ln) for f in f256 for ln in vis_lines(f)) <= 80
+
+# 3. 44x24 stacked animated layout (including clipping long tailnet hostname)
+rc, raw_44, _ = run_pty(24, 44, {
+    "TERM": "xterm-256color",
+    "COLORTERM": "truecolor",
+    "PROJ_TEST_TS_DNS": "very-long-tailnet-node-hostname.example.invalid",
+})
+assert rc == 0
+frames_44 = split_frames(raw_44, 18)
+for fi, frame in enumerate(frames_44):
+    v = vis_lines(frame)
+    assert len(v) == 18, f"44x24 frame {fi} height {len(v)} != 18"
+    assert all(len(ln) == 24 for ln in v[:11]), f"44x24 frame {fi} sprite width != 24"
+    assert v[11] == ""
+    assert v[12].startswith("proj · orca devcontainer")
+    max_w = max(len(ln) for ln in v)
+    assert max_w <= 44, f"44x24 frame {fi} line wrapping: max_w={max_w}"
+
+# 4. 30x24 narrow plain-text fallback (zero ANSI escapes, zero wrapping)
+rc, raw_30, el_30 = run_pty(24, 30, {"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+assert rc == 0 and el_30 < 0.4
+assert b"\x1b" not in raw_30, f"30x24 emitted ANSI escapes: {raw_30!r}"
+txt_30 = raw_30.decode("utf-8").replace("\r\n", "\n")
+assert not any(c in txt_30 for c in half_blocks)
+lines_30 = [ln for ln in txt_30.splitlines() if ln]
+assert len(lines_30) == 6 and max(len(ln) for ln in lines_30) <= 30
+
+# 5. NO_COLOR=1 and TERM=dumb plain-text fallbacks (zero ANSI escapes)
+for plain_env in ({"TERM": "xterm-256color", "COLORTERM": "truecolor", "NO_COLOR": "1"}, {"TERM": "dumb"}):
+    rc, raw_plain, el_plain = run_pty(24, 80, plain_env)
+    assert rc == 0 and el_plain < 0.4
+    assert b"\x1b" not in raw_plain, f"Plain mode {plain_env} emitted ANSI: {raw_plain!r}"
+    txt_p = raw_plain.decode("utf-8").replace("\r\n", "\n")
+    assert not any(c in txt_p for c in half_blocks)
+    assert "proj · orca devcontainer" in txt_p
+
+# 6. PROJ_NO_ANIM=1 across 80x24 (exact equality with Frame 7) and 44x24
+rc, raw_na_80, el_na = run_pty(24, 80, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_NO_ANIM": "1"})
+assert rc == 0 and el_na < 0.4
+for seq in (b"\x1b[?25l", b"\x1b[?25h"):
+    assert seq not in raw_na_80
+assert not cursor_up_re.search(raw_na_80)
+na_text_80 = raw_na_80.decode("utf-8")
+assert na_text_80.endswith("\r\n\r\n")
+assert na_text_80[:-2] == frames_tc[7], "PROJ_NO_ANIM=1 output differs from settled Frame 7"
+
+rc, raw_na_44, _ = run_pty(24, 44, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_NO_ANIM": "1"})
+assert rc == 0
+assert b"\x1b[?25l" not in raw_na_44 and b"\x1b[?25h" not in raw_na_44
+v_na_44 = vis_lines(raw_na_44.decode("utf-8"))
+assert max(len(ln) for ln in v_na_44) <= 44
+
+# 7. PROJ_LOGO=orca across 80x24 (wide), 64x24 (stacked vs 24-cell stack wide), 44x24 (stacked)
+rc, raw_orca_80, el_orca = run_pty(24, 80, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_LOGO": "orca"})
+assert rc == 0 and el_orca < 0.4
+assert b"\x1b[?25l" not in raw_orca_80 and b"\x1b[?25h" not in raw_orca_80 and not cursor_up_re.search(raw_orca_80)
+v_orca_80 = vis_lines(raw_orca_80.decode("utf-8").rstrip("\r\n"))
+assert len(v_orca_80) == 11 and max(len(ln) for ln in v_orca_80) <= 80
+assert v_orca_80[2][34:36] == "  " and v_orca_80[2][36:].startswith("proj · orca devcontainer")
+
+rc, raw_orca_64, _ = run_pty(24, 64, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_LOGO": "orca"})
+assert rc == 0
+v_orca_64 = vis_lines(raw_orca_64.decode("utf-8").rstrip("\r\n"))
+assert len(v_orca_64) == 18 and max(len(ln) for ln in v_orca_64) <= 64, "34-cell min_wide should stack at 64 cols"
+
+rc, raw_stack_64, _ = run_pty(24, 64, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_NO_ANIM": "1"})
+assert rc == 0
+v_stack_64 = vis_lines(raw_stack_64.decode("utf-8").rstrip("\r\n"))
+assert len(v_stack_64) == 11 and max(len(ln) for ln in v_stack_64) <= 64, "24-cell stack should sit wide at 64 cols"
+
+rc, raw_orca_44, _ = run_pty(24, 44, {"TERM": "xterm-256color", "COLORTERM": "truecolor", "PROJ_LOGO": "orca"})
+assert rc == 0
+v_orca_44 = vis_lines(raw_orca_44.decode("utf-8").rstrip("\r\n"))
+assert len(v_orca_44) == 18 and max(len(ln) for ln in v_orca_44) <= 44
+
+# 8. Non-TTY piped stdout stays static without animation escapes
+res_pipe = subprocess.run([proj_bin], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=make_env({"TERM": "xterm-256color", "COLORTERM": "truecolor"}))
+assert res_pipe.returncode == 0
+assert b"\x1b[?25l" not in res_pipe.stdout and b"\x1b[?25h" not in res_pipe.stdout and not cursor_up_re.search(res_pipe.stdout)
+assert "proj · orca devcontainer" in ansi_sgr.sub("", res_pipe.stdout.decode("utf-8"))
+
+# 9. Second main-menu iteration (first_run=0) does NOT replay launch_banner animation
+with open(f"{sb}/gum-script.txt", "w", encoding="utf-8") as fh:
+    fh.write("Projects\nBack\nQuit\n")
+rc, raw_loop, _ = run_pty(24, 80, {"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+os.remove(f"{sb}/gum-script.txt")
+assert rc == 0
+assert raw_loop.count(b"\x1b[?25l") == 1 and raw_loop.count(b"\x1b[?25h") == 1
+assert "server ● 127.0.0.1:6768" in raw_loop.decode("utf-8")
+PY
+}
+
+test_tui_banner_signal_cursor_restore_and_headless_cli() {
+	local sb
+	sb=$(_make_tui_sandbox)
+	# Verify mid-animation SIGINT / SIGTERM restore cursor (\033[?25h) reliably
+	"$REAL_PYTHON3" - "$PROJ_BIN" "$sb" "$TEST_GITCONFIG" "$PROJ_TEST_RUN_ID" <<'PY'
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+proj_bin, sb, gitconfig, run_id = sys.argv[1:5]
+env = os.environ.copy()
+for k in ("NO_COLOR", "COLORTERM", "PROJ_NO_ANIM", "PROJ_LOGO", "LINES", "COLUMNS", "TERM"):
+    env.pop(k, None)
+env.update({
+    "TERM": "xterm-256color",
+    "COLORTERM": "truecolor",
+    "HOME": f"{sb}/home",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+    "PROJ_TEST_RUN_ID": run_id,
+    "PROJ_TEST_SB": sb,
+    "PROJ_TEST_SERVER_UP": "1",
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "GIT_ALLOW_PROTOCOL": "file",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": gitconfig,
+    "PATH": f"{sb}/bin:" + env.get("PATH", ""),
+})
+
+for sig, expected_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    def preexec():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    proc = subprocess.Popen(
+        [proj_bin],
+        stdin=slave, stdout=slave, stderr=slave,
+        env=env,
+        preexec_fn=preexec,
+        close_fds=True,
+    )
+    os.close(slave)
+    buf = b""
+    sent = False
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not sent and b"\x1b[?25l" in buf:
+                os.kill(proc.pid, sig)
+                sent = True
+        elif proc.poll() is not None:
+            break
+    os.close(master)
+    rc = proc.wait(timeout=3)
+    assert sent, f"Never observed cursor hide before {sig.name}"
+    assert rc == expected_rc, f"{sig.name}: expected rc {expected_rc}, got {rc}"
+    hide_pos = buf.find(b"\x1b[?25l")
+    show_pos = buf.find(b"\x1b[?25h", hide_pos + 1)
+    assert show_pos > hide_pos, f"{sig.name}: cursor not restored after hide: {buf!r}"
+PY
+
+	# Verify headless CLI subcommands stay zero-delay with zero banner/animation output
+	local t0 t1 out elapsed_ms
+	for cmd in "--help" "project list --json" "skill sources --json"; do
+		t0=$("$REAL_PYTHON3" -c 'import time; print(time.monotonic())')
+		# shellcheck disable=SC2086
+		out=$(run_proj "$sb" $cmd)
+		t1=$("$REAL_PYTHON3" -c 'import time; print(time.monotonic())')
+		elapsed_ms=$("$REAL_PYTHON3" -c "print(int(($t1 - $t0) * 1000))")
+		[ "$elapsed_ms" -lt 450 ] || fail "headless CLI '$cmd' took ${elapsed_ms}ms (expected < 450ms)"
+		assert_not_contains "$out" $'\033' "headless CLI '$cmd' must not emit ANSI escapes"
+		assert_not_contains "$out" "▀" "headless CLI '$cmd' must not emit banner sprite"
+		assert_not_contains "$out" "▄" "headless CLI '$cmd' must not emit banner sprite"
+	done
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -2665,5 +3059,7 @@ run_test "devcontainer post-start.sh isolates autostart conflicts without skippi
 run_test "skill source-remove enforces strict identifier, registry membership, and PROJ_CACHE containment" test_skill_source_remove_containment
 run_test "proj web persists/verifies process ownership and blocks signaling unrelated PIDs or port listeners" test_proj_web_lifecycle_ownership_and_port_conflict
 run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences
+run_test "TUI launch banner 5-layer stack, colors, animation, layouts, and fallbacks across real PTYs" test_tui_banner_pty_matrix
+run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI zero-delay" test_tui_banner_signal_cursor_restore_and_headless_cli
 
 printf 'All tools/proj tests passed.\n'

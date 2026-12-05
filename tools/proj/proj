@@ -893,34 +893,397 @@ orca_logo() {
 		'\e[38;5;31m▀█\e[38;5;45;48;5;31m▀▀▀▀\e[0m\e[38;5;31m████\e[38;5;45;48;5;31m▀▀\e[0m\e[38;5;31m█\e[38;5;231;48;5;31m▀▀▀▀\e[0m\e[38;5;31m██\e[38;5;45;48;5;31m▀\e[0m\e[38;5;31m█\e[38;5;234;48;5;31m▀\e[48;5;45m▀\e[0m\e[38;5;31m█\e[38;5;45;48;5;31m▀\e[0m\e[38;5;31m█\e[38;5;45;48;5;31m▀▀▀\e[0m\e[38;5;31m███▀\e[0m '
 }
 
+# 5-Layer Translucent Stack (24x11 cell / 24x22 half-block px) aligned with
+# the VOID MONOLITH 5-pillar spectrum (#ff6b35 -> #c86382 -> #6366f1 -> #4f8ff7 -> #38bdf8).
+_STACK_PALETTE=(
+	"31;90;121:24" "34;57;98:60" "34;102;136:24" "37;115;153:24" "41;43;96:60" "44;115;164:24"
+	"45;123;173:67" "47;134;185:31" "54;77;147:25" "55;126;191:32" "55;133;198:32" "55;142;206:32"
+	"60;152;224:32" "60;158;227:39" "61;148;221:32" "65;115;199:68" "66;153;233:32" "68;146;231:32"
+	"69;141;228:68" "75;42;59:236" "80;83;195:62" "80;103;213:62" "82;90;164:61" "83;62;121:61"
+	"89;139;221:68" "93;142;230:68" "94;45;33:52" "98;145;233:68" "98;147;242:68" "98;191;232:74"
+	"100;148;227:68" "100;194;238:74" "102;196;242:117" "103;151;234:68" "103;199;246:117" "104;198;247:117"
+	"105;107;216:62" "105;148;237:68" "107;153;236:68" "107;155;243:68" "107;198;245:117" "108;149;234:68"
+	"112;155;239:68" "113;111;221:62" "115;118;223:105" "115;174;202:74" "119;76;126:96" "119;107;185:61"
+	"119;113;222:105" "120;184;219:74" "121;120;227:105" "123;115;227:105" "123;199;233:117" "124;188;229:74"
+	"125;202;239:117" "126;122;227:105" "127;196;240:117" "127;204;243:117" "128;117;223:105" "128;207;247:117"
+	"129;124;231:105" "129;206;248:117" "130;63;66:131" "130;194;243:110" "132;206;246:117" "133;125;228:105"
+	"139;88;153:97" "153;209;235:117" "153;212;239:117" "155;212;241:117" "155;215;243:117" "156;214;245:117"
+	"156;216;246:117" "156;218;249:117" "157;217;249:117" "157;218;250:117" "158;216;250:117" "160;81;107:132"
+	"161;216;248:153" "164;190;204:250" "167;95;131:132" "177;221;241:152" "178;223;245:153" "179;224;248:153"
+	"180;226;250:153" "181;225;251:153" "183;105;130:132" "191;115;139:132" "193;109;132:132" "199;118;140:175"
+	"202;91;75:167" "203;87;47:209" "204;231;244:152" "205;233;247:195" "206;234;249:195" "207;114;133:174"
+	"207;235;251:195" "207;235;252:195" "209;122;141:174" "226;112;70:209" "232;122;81:209" "233;242;247:255"
+	"243;249;251:231" "255;255;255:231"
+)
+_SFG=()
+_SBG=()
+_SR=""
+
+_stack_init_palette() { # <truecolor|256>
+	local mode="$1" entry rgb n256
+	_SFG=()
+	_SBG=()
+	_SR=$'\033[0m'
+	for entry in "${_STACK_PALETTE[@]}"; do
+		rgb="${entry%:*}"
+		n256="${entry#*:}"
+		if [ "$mode" = "truecolor" ]; then
+			_SFG+=($'\033[38;2;'"${rgb}"'m')
+			_SBG+=($'\033[48;2;'"${rgb}"'m')
+		else
+			_SFG+=($'\033[38;5;'"${n256}"'m')
+			_SBG+=($'\033[48;5;'"${n256}"'m')
+		fi
+	done
+}
+
+stack_logo_base_rows() { # shared lower rows 5..10 once Layer 1 appears
+	printf '%s\n' \
+		"${F[20]}${B[36]}▀▀${B[44]}▀${F[4]}▀▀${R}${F[4]}█${F[25]}${B[66]}▀▀${F[33]}${B[37]}▀${F[42]}${B[27]}▀${B[38]}▀${F[22]}▀▀${F[42]}▀${B[27]}▀${F[33]}${B[37]}▀${F[25]}${B[66]}▀▀${R}${F[4]}█${B[44]}▀▀${F[20]}▀${B[36]}▀▀${R}" \
+		"${F[77]}▄▄▄${F[51]}${B[19]}▀▀${F[60]}▀${F[50]}${B[43]}▀▀${F[23]}${B[50]}▀${B[65]}▀▀${F[41]}${B[46]}▀▀${F[23]}${B[65]}▀▀${B[50]}▀${F[50]}${B[43]}▀▀${F[60]}${B[19]}▀${F[51]}▀▀${R}${F[77]}▄▄▄${R}" \
+		"${F[86]}▀▀${F[87]}▀${B[95]}▀▀${F[19]}${B[98]}▀${F[90]}${B[89]}▀▀${F[58]}${B[62]}▀${F[48]}▀${F[55]}▀${B[48]}▀▀${B[62]}▀${F[48]}▀${F[58]}▀${F[90]}${B[89]}▀▀${F[19]}${B[98]}▀${F[87]}${B[95]}▀▀${R}${F[87]}▀${F[86]}▀▀${R}" \
+		"${F[91]}${B[99]}▀▀${B[100]}▀${F[26]}▀▀${R}${F[26]}█${F[88]}${B[26]}▀▀${F[89]}${B[88]}▀▀${R}${F[89]}█${F[62]}${B[89]}▀▀${R}${F[89]}█${B[88]}▀▀${F[88]}${B[26]}▀▀${R}${F[26]}█${B[100]}▀▀${F[91]}▀${B[99]}▀▀${R}" \
+		"   ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${F[26]}${B[100]}▀▀▀${F[88]}${B[26]}▀▀${F[26]}${B[100]}▀▀▀${F[100]}${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}   " \
+		"        ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}        "
+}
+
+stack_logo_frame() { # <frame 0..7> -> 24x11 half-block translucent stack
+	local frame="${1:-7}"
+	local -a F B
+	local R="$_SR"
+	F=("${_SFG[@]}")
+	B=("${_SBG[@]}")
+	case "$frame" in
+		0)
+			printf '%s\n' \
+				"                        " \
+				"                        " \
+				"                        " \
+				"                        " \
+				"                        " \
+				"                        " \
+				"         ${F[91]}▄▄${B[26]}▀▀${R}${F[91]}▄▄${R}         " \
+				"   ${F[91]}▄▄▄${B[26]}▀▀▀${R}${F[26]}██████${F[91]}${B[26]}▀▀▀${R}${F[91]}▄▄▄${R}   " \
+				"${F[91]}${B[99]}▀▀${B[100]}▀${F[26]}▀▀${R}${F[26]}██████████████${B[100]}▀▀${F[91]}▀${B[99]}▀▀${R}" \
+				"   ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${F[26]}${B[100]}▀▀▀${R}${F[26]}██${B[100]}▀▀▀${F[100]}${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}   " \
+				"        ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}        " ;;
+		1)
+			printf '%s\n' \
+				"                        " \
+				"                        " \
+				"                        " \
+				"                        " \
+				"           ${F[77]}▄▄${R}           " \
+				"      ${F[77]}▄▄▄${B[19]}▀▀${R}${F[19]}██${F[77]}${B[19]}▀▀${R}${F[77]}▄▄▄${R}      " \
+				"${F[77]}▄▄▄${B[19]}▀▀▀${R}${F[19]}███${B[90]}▀▀${F[90]}${B[62]}▀▀${F[19]}${B[90]}▀▀${R}${F[19]}███${F[77]}${B[19]}▀▀▀${R}${F[77]}▄▄▄${R}" \
+				"${F[86]}▀▀${F[87]}▀${B[95]}▀▀${F[19]}${B[98]}▀${F[90]}${B[89]}▀▀${B[62]}▀${R}${F[62]}██████${F[90]}${B[62]}▀${B[89]}▀▀${F[19]}${B[98]}▀${F[87]}${B[95]}▀▀${R}${F[87]}▀${F[86]}▀▀${R}" \
+				"${F[91]}${B[99]}▀▀${B[100]}▀${F[26]}▀▀${R}${F[26]}█${F[88]}${B[26]}▀▀${F[89]}${B[88]}▀▀${R}${F[89]}█${F[62]}${B[89]}▀▀${R}${F[89]}█${B[88]}▀▀${F[88]}${B[26]}▀▀${R}${F[26]}█${B[100]}▀▀${F[91]}▀${B[99]}▀▀${R}" \
+				"   ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${F[26]}${B[100]}▀▀▀${F[88]}${B[26]}▀▀${F[26]}${B[100]}▀▀▀${F[100]}${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}   " \
+				"        ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}        " ;;
+		2)
+			printf '%s\n' \
+				"                        " \
+				"                        " \
+				"                        " \
+				"         ${F[20]}▄▄${B[4]}▀▀${R}${F[20]}▄▄${R}         " \
+				"   ${F[20]}▄▄▄${B[4]}▀▀▀${R}${F[4]}██${B[66]}▀▀${R}${F[4]}██${F[20]}${B[4]}▀▀▀${R}${F[20]}▄▄▄${R}   " \
+				"${F[20]}${B[36]}▀▀${B[44]}▀${F[4]}▀▀${R}${F[4]}█${B[66]}▀▀▀${F[66]}${B[23]}▀▀${R}${F[23]}██${F[66]}${B[23]}▀▀${F[4]}${B[66]}▀▀▀${R}${F[4]}█${B[44]}▀▀${F[20]}▀${B[36]}▀▀${R}" \
+				"${F[77]}▄▄▄${F[51]}${B[19]}▀▀${F[60]}▀${F[50]}${B[43]}▀▀${F[23]}${B[50]}▀${B[65]}▀▀${F[80]}${B[46]}▀▀${F[23]}${B[65]}▀▀${B[50]}▀${F[50]}${B[43]}▀▀${F[60]}${B[19]}▀${F[51]}▀▀${R}${F[77]}▄▄▄${R}" \
+				"${F[86]}▀▀${F[87]}▀${B[95]}▀▀${F[19]}${B[98]}▀${F[90]}${B[89]}▀▀${F[58]}${B[62]}▀${F[48]}▀${F[55]}▀${B[48]}▀▀${B[62]}▀${F[48]}▀${F[58]}▀${F[90]}${B[89]}▀▀${F[19]}${B[98]}▀${F[87]}${B[95]}▀▀${R}${F[87]}▀${F[86]}▀▀${R}" \
+				"${F[91]}${B[99]}▀▀${B[100]}▀${F[26]}▀▀${R}${F[26]}█${F[88]}${B[26]}▀▀${F[89]}${B[88]}▀▀${R}${F[89]}█${F[62]}${B[89]}▀▀${R}${F[89]}█${B[88]}▀▀${F[88]}${B[26]}▀▀${R}${F[26]}█${B[100]}▀▀${F[91]}▀${B[99]}▀▀${R}" \
+				"   ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${F[26]}${B[100]}▀▀▀${F[88]}${B[26]}▀▀${F[26]}${B[100]}▀▀▀${F[100]}${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}   " \
+				"        ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}        " ;;
+		3)
+			printf '%s\n' \
+				"                        " \
+				"           ${F[15]}▄▄${R}           " \
+				"      ${F[15]}▄▄▄${B[1]}▀▀${R}${F[1]}██${F[15]}${B[1]}▀▀${R}${F[15]}▄▄▄${R}      " \
+				"${F[15]}▄▄▄${B[1]}▀▀▀${R}${F[1]}███${B[21]}▀▀${F[21]}${B[8]}▀▀${F[1]}${B[21]}▀▀${R}${F[1]}███${F[15]}${B[1]}▀▀▀${R}${F[15]}▄▄▄${R}" \
+				"${F[24]}▀▀${F[30]}▀${B[28]}▀▀${F[1]}${B[39]}▀${F[21]}${B[33]}▀▀${B[8]}▀${R}${F[8]}██${B[47]}▀▀${R}${F[8]}██${F[21]}${B[8]}▀${B[33]}▀▀${F[1]}${B[39]}▀${F[30]}${B[28]}▀▀${R}${F[30]}▀${F[24]}▀▀${R}" \
+				"${F[20]}${B[36]}▀▀${B[44]}▀${F[4]}▀▀${R}${F[4]}█${F[25]}${B[66]}▀▀${F[33]}${B[37]}▀${F[42]}${B[27]}▀${B[38]}▀${F[22]}▀▀${F[42]}▀${B[27]}▀${F[33]}${B[37]}▀${F[25]}${B[66]}▀▀${R}${F[4]}█${B[44]}▀▀${F[20]}▀${B[36]}▀▀${R}" \
+				"${F[77]}▄▄▄${F[51]}${B[19]}▀▀${F[60]}▀${F[50]}${B[43]}▀▀${F[23]}${B[50]}▀${B[65]}▀▀${F[41]}${B[46]}▀▀${F[23]}${B[65]}▀▀${B[50]}▀${F[50]}${B[43]}▀▀${F[60]}${B[19]}▀${F[51]}▀▀${R}${F[77]}▄▄▄${R}" \
+				"${F[86]}▀▀${F[87]}▀${B[95]}▀▀${F[19]}${B[98]}▀${F[90]}${B[89]}▀▀${F[58]}${B[62]}▀${F[48]}▀${F[55]}▀${B[48]}▀▀${B[62]}▀${F[48]}▀${F[58]}▀${F[90]}${B[89]}▀▀${F[19]}${B[98]}▀${F[87]}${B[95]}▀▀${R}${F[87]}▀${F[86]}▀▀${R}" \
+				"${F[91]}${B[99]}▀▀${B[100]}▀${F[26]}▀▀${R}${F[26]}█${F[88]}${B[26]}▀▀${F[89]}${B[88]}▀▀${R}${F[89]}█${F[62]}${B[89]}▀▀${R}${F[89]}█${B[88]}▀▀${F[88]}${B[26]}▀▀${R}${F[26]}█${B[100]}▀▀${F[91]}▀${B[99]}▀▀${R}" \
+				"   ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${F[26]}${B[100]}▀▀▀${F[88]}${B[26]}▀▀${F[26]}${B[100]}▀▀▀${F[100]}${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}   " \
+				"        ${F[99]}▀▀${F[100]}▀${B[99]}▀▀${R}${F[100]}▀${F[99]}▀▀${R}        " ;;
+		4)
+			printf '%s\n' \
+				"         ${F[79]}▄▄${B[0]}▀▀${R}${F[79]}▄▄${R}         " \
+				"   ${F[79]}▄▄▄${B[0]}▀▀▀${R}${F[0]}██${B[14]}▀▀${R}${F[0]}██${F[79]}${B[0]}▀▀▀${R}${F[79]}▄▄▄${R}   " \
+				"${F[79]}${B[29]}▀▀${B[45]}▀${F[0]}▀▀${R}${F[0]}█${B[14]}▀▀▀${F[14]}${B[5]}▀▀${R}${F[5]}██${F[14]}${B[5]}▀▀${F[0]}${B[14]}▀▀▀${R}${F[0]}█${B[45]}▀▀${F[79]}▀${B[29]}▀▀${R}" \
+				"${F[15]}▄▄▄${F[34]}${B[1]}▀▀${F[56]}▀${F[49]}${B[31]}▀▀${F[5]}${B[49]}▀${B[63]}▀▀${F[18]}${B[9]}▀▀${F[5]}${B[63]}▀▀${B[49]}▀${F[49]}${B[31]}▀▀${F[56]}${B[1]}▀${F[34]}▀▀${R}${F[15]}▄▄▄${R}" \
+				"${F[24]}▀▀${F[30]}▀${B[28]}▀▀${F[1]}${B[39]}▀${F[21]}${B[33]}▀▀${F[35]}${B[8]}▀${F[32]}▀${F[53]}▀${B[40]}▀▀${B[8]}▀${F[32]}▀${F[35]}▀${F[21]}${B[33]}▀▀${F[1]}${B[39]}▀${F[30]}${B[28]}▀▀${R}${F[30]}▀${F[24]}▀▀${R}"
+			stack_logo_base_rows ;;
+		5)
+			printf '%s\n' \
+				"         ${F[103]}▄▄${B[3]}▀▀${R}${F[103]}▄▄${R}         " \
+				"   ${F[103]}▄▄▄${B[3]}▀▀▀${R}${F[3]}██${B[13]}▀▀${R}${F[3]}██${F[103]}${B[3]}▀▀▀${R}${F[103]}▄▄▄${R}   " \
+				"${F[103]}${B[67]}▀▀${B[92]}▀${F[3]}▀▀${R}${F[3]}█${B[13]}▀▀▀${F[13]}${B[7]}▀▀${R}${F[7]}██${F[13]}${B[7]}▀▀${F[3]}${B[13]}▀▀▀${R}${F[3]}█${B[92]}▀▀${F[103]}▀${B[67]}▀▀${R}" \
+				"${F[15]}▄▄▄${F[74]}${B[1]}▀▀${F[96]}▀${F[93]}${B[69]}▀▀${F[7]}${B[93]}▀${B[97]}▀▀${F[16]}${B[11]}▀▀${F[7]}${B[97]}▀▀${B[93]}▀${F[93]}${B[69]}▀▀${F[96]}${B[1]}▀${F[74]}▀▀${R}${F[15]}▄▄▄${R}" \
+				"${F[24]}▀▀${F[30]}▀${B[28]}▀▀${F[1]}${B[39]}▀${F[21]}${B[33]}▀▀${F[76]}${B[8]}▀${F[71]}▀${F[94]}▀${B[78]}▀▀${B[8]}▀${F[71]}▀${F[76]}▀${F[21]}${B[33]}▀▀${F[1]}${B[39]}▀${F[30]}${B[28]}▀▀${R}${F[30]}▀${F[24]}▀▀${R}"
+			stack_logo_base_rows ;;
+		6)
+			printf '%s\n' \
+				"         ${F[102]}▄▄${B[2]}▀▀${R}${F[102]}▄▄${R}         " \
+				"   ${F[102]}▄▄▄${B[2]}▀▀▀${R}${F[2]}██${B[12]}▀▀${R}${F[2]}██${F[102]}${B[2]}▀▀▀${R}${F[102]}▄▄▄${R}   " \
+				"${F[102]}${B[52]}▀▀${B[81]}▀${F[2]}▀▀${R}${F[2]}█${B[12]}▀▀▀${F[12]}${B[6]}▀▀${R}${F[6]}██${F[12]}${B[6]}▀▀${F[2]}${B[12]}▀▀▀${R}${F[2]}█${B[81]}▀▀${F[102]}▀${B[52]}▀▀${R}" \
+				"${F[15]}▄▄▄${F[59]}${B[1]}▀▀${F[84]}▀${F[82]}${B[54]}▀▀${F[6]}${B[82]}▀${B[85]}▀▀${F[17]}${B[10]}▀▀${F[6]}${B[85]}▀▀${B[82]}▀${F[82]}${B[54]}▀▀${F[84]}${B[1]}▀${F[59]}▀▀${R}${F[15]}▄▄▄${R}" \
+				"${F[24]}▀▀${F[30]}▀${B[28]}▀▀${F[1]}${B[39]}▀${F[21]}${B[33]}▀▀${F[61]}${B[8]}▀${F[57]}▀${F[83]}▀${B[64]}▀▀${B[8]}▀${F[57]}▀${F[61]}▀${F[21]}${B[33]}▀▀${F[1]}${B[39]}▀${F[30]}${B[28]}▀▀${R}${F[30]}▀${F[24]}▀▀${R}"
+			stack_logo_base_rows ;;
+		7|*)
+			printf '%s\n' \
+				"         ${F[101]}▄▄${B[0]}▀▀${R}${F[101]}▄▄${R}         " \
+				"   ${F[101]}▄▄▄${B[0]}▀▀▀${R}${F[0]}██${B[14]}▀▀${R}${F[0]}██${F[101]}${B[0]}▀▀▀${R}${F[101]}▄▄▄${R}   " \
+				"${F[101]}${B[29]}▀▀${B[68]}▀${F[0]}▀▀${R}${F[0]}█${B[14]}▀▀▀${F[14]}${B[5]}▀▀${R}${F[5]}██${F[14]}${B[5]}▀▀${F[0]}${B[14]}▀▀▀${R}${F[0]}█${B[68]}▀▀${F[101]}▀${B[29]}▀▀${R}" \
+				"${F[15]}▄▄▄${F[34]}${B[1]}▀▀${F[73]}▀${F[70]}${B[31]}▀▀${F[5]}${B[70]}▀${B[75]}▀▀${F[18]}${B[9]}▀▀${F[5]}${B[75]}▀▀${B[70]}▀${F[70]}${B[31]}▀▀${F[73]}${B[1]}▀${F[34]}▀▀${R}${F[15]}▄▄▄${R}" \
+				"${F[24]}▀▀${F[30]}▀${B[28]}▀▀${F[1]}${B[39]}▀${F[21]}${B[33]}▀▀${F[35]}${B[8]}▀${F[32]}▀${F[72]}▀${B[40]}▀▀${B[8]}▀${F[32]}▀${F[35]}▀${F[21]}${B[33]}▀▀${F[1]}${B[39]}▀${F[30]}${B[28]}▀▀${R}${F[30]}▀${F[24]}▀▀${R}"
+			stack_logo_base_rows ;;
+	esac
+}
+
+_banner_color_mode() { # <cols> -> truecolor | 256 | none
+	local cols="$1"
+	if [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ] || [ "$cols" -lt 36 ]; then
+		echo "none"
+		return
+	fi
+	local ct="${COLORTERM:-}" tm="${TERM:-}"
+	case "${ct,,}" in
+		*truecolor*|*24bit*)
+			echo "truecolor"
+			return ;;
+		"") ;;
+		*)
+			echo "256"
+			return ;;
+	esac
+	case "$tm" in
+		*-direct|*-direct-*|*-truecolor|*-truecolor-*|xterm-kitty|xterm-ghostty|wezterm|alacritty|foot|foot-extra)
+			echo "truecolor" ;;
+		*)
+			echo "256" ;;
+	esac
+}
+
+_banner_logo_mode() { # -> orca | stack
+	local logo="${PROJ_LOGO:-}"
+	if [ "${logo,,}" = "orca" ]; then
+		echo "orca"
+	else
+		echo "stack"
+	fi
+}
+
+_banner_anim_enabled() { # <color_mode> <logo_mode> <rows> <frame_lines>
+	local color_mode="$1" logo_mode="$2" rows="$3" frame_lines="$4"
+	local no_anim="${PROJ_NO_ANIM:-}"
+	[ -t 1 ] || return 1
+	[ "$color_mode" != "none" ] || return 1
+	[ "$logo_mode" = "stack" ] || return 1
+	[ "$rows" -gt "$frame_lines" ] || return 1
+	case "${no_anim,,}" in
+		""|0|false|no) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+_banner_vis_len() { # <text> -> terminal display width
+	local LC_ALL=C.UTF-8
+	local s="$1" stripped="" rest=""
+	while [[ "$s" == *$'\033['* ]]; do
+		stripped+="${s%%$'\033['*}"
+		rest="${s#*$'\033['}"
+		if [[ "$rest" == *m* ]]; then
+			s="${rest#*m}"
+		else
+			s=""
+		fi
+	done
+	stripped+="$s"
+	wc -L <<< "$stripped" | tr -d ' '
+}
+
+_banner_clip_line() { # <line> <max_cols> -> line clipped cleanly to <= max_cols visible cells
+	local LC_ALL=C.UTF-8
+	local line="$1" max_cols="$2"
+	local vis_w
+	vis_w=$(_banner_vis_len "$line")
+	if [ "$vis_w" -le "$max_cols" ]; then
+		printf '%s\n' "$line"
+		return
+	fi
+	[ "$max_cols" -le 0 ] && { printf '\n'; return; }
+
+	local s="$line" stripped="" rest=""
+	while [[ "$s" == *$'\033['* ]]; do
+		stripped+="${s%%$'\033['*}"
+		rest="${s#*$'\033['}"
+		if [[ "$rest" == *m* ]]; then
+			s="${rest#*m}"
+		else
+			s=""
+		fi
+	done
+	stripped+="$s"
+
+	local is_divider=0
+	if [ -n "$stripped" ] && [ -z "${stripped//─/}" ]; then
+		is_divider=1
+	fi
+
+	local limit="$max_cols" suffix=""
+	if [ "$is_divider" -eq 0 ] && [ "$max_cols" -gt 1 ]; then
+		limit=$((max_cols - 1))
+		suffix="…"
+	fi
+
+	local out="" count=0 i=0 len=${#line} ch="" esc="" saw_ansi=0
+	while [ "$i" -lt "$len" ]; do
+		ch="${line:i:1}"
+		if [ "$ch" = $'\033' ] && [ "${line:i+1:1}" = "[" ]; then
+			esc=$'\033['
+			i=$((i + 2))
+			while [ "$i" -lt "$len" ]; do
+				ch="${line:i:1}"
+				esc+="$ch"
+				i=$((i + 1))
+				[ "$ch" = "m" ] && break
+			done
+			out+="$esc"
+			saw_ansi=1
+			continue
+		fi
+		if [ "$count" -ge "$limit" ]; then
+			break
+		fi
+		out+="$ch"
+		count=$((count + 1))
+		i=$((i + 1))
+	done
+	out+="$suffix"
+	if [ "$saw_ansi" -eq 1 ]; then
+		out+=$'\033[0m'
+	fi
+	printf '%s\n' "$out"
+}
+
+_banner_compose_frame() { # <wide|stacked> <sprite_multiline> <info_line_0>...
+	local layout="$1" sprite_str="$2"
+	shift 2
+	local -a info_lines=("$@") sprite_lines=()
+	mapfile -t sprite_lines <<< "$sprite_str"
+	local i idx
+	if [ "$layout" = "wide" ]; then
+		for i in "${!sprite_lines[@]}"; do
+			if [ "$i" -ge 2 ] && [ "$i" -le 7 ]; then
+				idx=$((i - 2))
+				if [ "$idx" -lt "${#info_lines[@]}" ]; then
+					printf '%s  %s\n' "${sprite_lines[i]}" "${info_lines[idx]}"
+					continue
+				fi
+			fi
+			printf '%s\n' "${sprite_lines[i]}"
+		done
+	else
+		for i in "${!sprite_lines[@]}"; do
+			printf '%s\n' "${sprite_lines[i]}"
+		done
+		printf '\n'
+		for i in "${!info_lines[@]}"; do
+			printf '%s\n' "${info_lines[i]}"
+		done
+	fi
+}
+
+_banner_cursor_hidden=0
+
+_banner_restore_cursor() {
+	if [ "${_banner_cursor_hidden:-0}" -eq 1 ]; then
+		_banner_cursor_hidden=0
+		printf '\033[?25h'
+	fi
+}
+
+_banner_on_signal() {
+	local sig="$1"
+	_banner_restore_cursor
+	trap - EXIT INT TERM
+	case "$sig" in
+		INT) exit 130 ;;
+		TERM) exit 143 ;;
+		*) exit 1 ;;
+	esac
+}
+
 launch_banner() {
-	local cols=""
-	cols=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
-	[ -n "$cols" ] || cols=$(tput cols 2>/dev/null)
-	[ -n "$cols" ] || cols="${COLUMNS:-80}"
-	[[ "$cols" =~ ^[0-9]+$ ]] || cols=80
-
-	local no_color=0
-	if [ -n "${NO_COLOR:-}" ] || [ "${TERM:-}" = "dumb" ]; then
-		no_color=1
+	local stty_sz="" rows="" cols=""
+	if [ -t 1 ]; then
+		stty_sz=$(stty size <&1 2>/dev/null || true)
+		if [ -z "$stty_sz" ] || [ "$stty_sz" = "0 0" ]; then
+			stty_sz=$(stty size </dev/tty 2>/dev/null || true)
+		fi
+		if [[ "$stty_sz" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+			rows="${BASH_REMATCH[1]}"
+			cols="${BASH_REMATCH[2]}"
+		fi
+	else
+		rows="${LINES:-}"
+		cols="${COLUMNS:-}"
+		if [ -z "$rows" ] || [ -z "$cols" ]; then
+			stty_sz=$(stty size </dev/tty 2>/dev/null || true)
+			if [[ "$stty_sz" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+				[ -n "$rows" ] || rows="${BASH_REMATCH[1]}"
+				[ -n "$cols" ] || cols="${BASH_REMATCH[2]}"
+			fi
+		fi
 	fi
-
-	local c_cyan="" c_green="" c_yellow="" c_dim="" c_bold="" c_reset=""
-	if [ "$no_color" -eq 0 ]; then
-		c_cyan=$'\033[38;5;39m'
-		c_green=$'\033[38;5;42m'
-		c_yellow=$'\033[38;5;214m'
-		c_dim=$'\033[2m'
-		c_bold=$'\033[1m'
-		c_reset=$'\033[0m'
+	if ! [[ "$rows" =~ ^[0-9]+$ ]] || [ "$rows" -le 0 ]; then
+		rows=$(tput lines 2>/dev/null || true)
 	fi
+	if ! [[ "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -le 0 ]; then
+		cols=$(tput cols 2>/dev/null || true)
+	fi
+	if ! [[ "$rows" =~ ^[0-9]+$ ]] || [ "$rows" -le 0 ]; then
+		rows="${LINES:-24}"
+	fi
+	if ! [[ "$cols" =~ ^[0-9]+$ ]] || [ "$cols" -le 0 ]; then
+		cols="${COLUMNS:-80}"
+	fi
+	[[ "$rows" =~ ^[0-9]+$ ]] && [ "$rows" -gt 0 ] || rows=24
+	[[ "$cols" =~ ^[0-9]+$ ]] && [ "$cols" -gt 0 ] || cols=80
+
+	local color_mode logo_mode
+	color_mode=$(_banner_color_mode "$cols")
+	logo_mode=$(_banner_logo_mode)
+
+	local c_server="" c_tailnet="" c_skills="" c_projects="" c_warn="" c_dim="" c_bold="" c_reset=""
+	case "$color_mode" in
+		truecolor)
+			c_server=$'\033[38;2;56;189;248m'
+			c_tailnet=$'\033[38;2;200;99;130m'
+			c_skills=$'\033[38;2;99;102;241m'
+			c_projects=$'\033[38;2;79;143;247m'
+			c_warn=$'\033[38;2;255;107;53m'
+			c_dim=$'\033[2m'
+			c_bold=$'\033[1m'
+			c_reset=$'\033[0m' ;;
+		256)
+			c_server=$'\033[38;5;39m'
+			c_tailnet=$'\033[38;5;168m'
+			c_skills=$'\033[38;5;63m'
+			c_projects=$'\033[38;5;69m'
+			c_warn=$'\033[38;5;209m'
+			c_dim=$'\033[2m'
+			c_bold=$'\033[1m'
+			c_reset=$'\033[0m' ;;
+	esac
 
 	local addr server_line tsname tsip short_ts tailnet_line
 	if server_running; then
 		addr=$(server_advertised_addr)
-		server_line="${c_green}●${c_reset} ${addr:-127.0.0.1}:6768"
+		server_line="${c_server}●${c_reset} ${addr:-127.0.0.1}:6768"
 	else
-		server_line="${c_dim}○ offline${c_reset}"
+		server_line="${c_dim}${c_server}○${c_reset} ${c_dim}offline${c_reset}"
 	fi
 
 	tsname=$(web_ts_name)
@@ -932,23 +1295,28 @@ launch_banner() {
 			short_ts="$tsname"
 		fi
 		if [ -n "$tsip" ] && [ "$short_ts" != "$tsip" ]; then
-			tailnet_line="${c_green}●${c_reset} $short_ts ${c_dim}($tsip)${c_reset}"
+			tailnet_line="${c_tailnet}●${c_reset} $short_ts ${c_dim}($tsip)${c_reset}"
 		else
-			tailnet_line="${c_green}●${c_reset} $short_ts"
+			tailnet_line="${c_tailnet}●${c_reset} $short_ts"
 		fi
 	else
-		tailnet_line="${c_dim}○ offline${c_reset}"
+		tailnet_line="${c_dim}${c_tailnet}○${c_reset} ${c_dim}offline${c_reset}"
 	fi
 
-	local nskills outdated skills_note skills_line
+	local nskills outdated skills_note skills_bullet skills_line
 	nskills=$(wc -l < "$PROJ_MANIFEST" | tr -d ' ')
 	outdated=$(skill_installed_rows | awk -F'\t' '$4=="outdated"' | wc -l | tr -d ' ')
 	if [ "$outdated" -gt 0 ]; then
-		skills_note="${c_yellow}($outdated outdated)${c_reset}"
+		skills_note="${c_warn}($outdated outdated)${c_reset}"
 	else
 		skills_note="${c_dim}(0 outdated)${c_reset}"
 	fi
-	skills_line="$nskills installed $skills_note"
+	if [ "$nskills" -gt 0 ]; then
+		skills_bullet="${c_skills}●${c_reset}"
+	else
+		skills_bullet="${c_dim}${c_skills}○${c_reset}"
+	fi
+	skills_line="$skills_bullet $nskills installed $skills_note"
 
 	local prows nprojs=0 ncats=0 repo_word="repos" cat_word="categories" projs_line
 	prows=$(proj_list)
@@ -959,36 +1327,97 @@ launch_banner() {
 	[ "$nprojs" -eq 1 ] && repo_word="repo"
 	[ "$ncats" -eq 1 ] && cat_word="category"
 	if [ "$nprojs" -eq 0 ]; then
-		projs_line="${c_dim}0 repos${c_reset}"
+		projs_line="${c_dim}${c_projects}○${c_reset} ${c_dim}0 repos${c_reset}"
 	else
-		projs_line="$nprojs $repo_word across $ncats $cat_word"
+		projs_line="${c_projects}●${c_reset} $nprojs $repo_word across $ncats $cat_word"
 	fi
 
-	local info_block
-	info_block=$(printf '%s\n' \
-		"${c_bold}${c_cyan}proj${c_reset} ${c_dim}·${c_reset} ${c_bold}orca devcontainer${c_reset}" \
-		"${c_dim}────────────────────────────${c_reset}" \
-		"${c_dim}server  ${c_reset} $server_line" \
-		"${c_dim}tailnet ${c_reset} $tailnet_line" \
-		"${c_dim}skills  ${c_reset} $skills_line" \
-		"${c_dim}projects${c_reset} $projs_line")
+	local -a info_lines=(
+		"${c_bold}${c_server}proj${c_reset} ${c_dim}·${c_reset} ${c_bold}orca devcontainer${c_reset}"
+		"${c_dim}────────────────────────────${c_reset}"
+		"${c_dim}server  ${c_reset} $server_line"
+		"${c_dim}tailnet ${c_reset} $tailnet_line"
+		"${c_dim}skills  ${c_reset} $skills_line"
+		"${c_dim}projects${c_reset} $projs_line"
+	)
 
-	local info_w min_wide=68
-	info_w=$(printf '%s\n' "$info_block" | sed $'s/\033\\[[0-9;]*m//g' | wc -L | tr -d ' ')
-	if [ -n "$info_w" ] && [ $(( 36 + info_w )) -gt "$min_wide" ]; then
-		min_wide=$(( 36 + info_w ))
+	local info_w=0 line_w line idx
+	for line in "${info_lines[@]}"; do
+		line_w=$(_banner_vis_len "$line")
+		[ "$line_w" -gt "$info_w" ] && info_w="$line_w"
+	done
+
+	local min_wide gap_w
+	if [ "$logo_mode" = "orca" ]; then
+		min_wide=68
+		gap_w=36
+	else
+		min_wide=58
+		gap_w=26
+	fi
+	if [ $(( gap_w + info_w )) -gt "$min_wide" ]; then
+		min_wide=$(( gap_w + info_w ))
 	fi
 
-	if [ "$no_color" -eq 1 ] || [ "$cols" -lt 36 ]; then
-		printf '%s\n\n' "$info_block"
-	elif [ "$cols" -ge "$min_wide" ]; then
-		gum join --horizontal --align center \
-			"$(orca_logo)" \
-			"$(gum style --padding "0 0 0 2" "$info_block")"
-		echo
+	if [ "$color_mode" = "none" ]; then
+		for line in "${info_lines[@]}"; do
+			_banner_clip_line "$line" "$cols"
+		done
+		printf '\n'
+		return
+	fi
+
+	local layout="stacked" frame_lines=18
+	if [ "$cols" -ge "$min_wide" ]; then
+		layout="wide"
+		frame_lines=11
 	else
-		orca_logo
-		printf '\n%s\n\n' "$info_block"
+		for idx in "${!info_lines[@]}"; do
+			info_lines[idx]=$(_banner_clip_line "${info_lines[idx]}" "$cols")
+		done
+		frame_lines=$(( 11 + 1 + ${#info_lines[@]} ))
+	fi
+
+	local frame_buf
+	if [ "$logo_mode" = "orca" ]; then
+		frame_buf=$(_banner_compose_frame "$layout" "$(orca_logo)" "${info_lines[@]}")
+		printf '%s\n\n' "$frame_buf"
+		return
+	fi
+
+	_stack_init_palette "$color_mode"
+
+	if _banner_anim_enabled "$color_mode" "$logo_mode" "$rows" "$frame_lines"; then
+		local prev_exit_trap prev_int_trap prev_term_trap f
+		prev_exit_trap=$(trap -p EXIT || true)
+		prev_int_trap=$(trap -p INT || true)
+		prev_term_trap=$(trap -p TERM || true)
+		trap '_banner_restore_cursor' EXIT
+		trap '_banner_on_signal INT' INT
+		trap '_banner_on_signal TERM' TERM
+
+		_banner_cursor_hidden=1
+		printf '\033[?25l'
+		for f in 0 1 2 3 4 5 6 7; do
+			frame_buf=$(_banner_compose_frame "$layout" "$(stack_logo_frame "$f")" "${info_lines[@]}")
+			if [ "$f" -eq 0 ]; then
+				printf '%s\n' "$frame_buf"
+			else
+				printf '\033[%dA\r%s\n' "$frame_lines" "$frame_buf"
+			fi
+			if [ "$f" -lt 7 ]; then
+				sleep 0.08
+			fi
+		done
+		printf '\n'
+		_banner_restore_cursor
+
+		if [ -n "$prev_exit_trap" ]; then eval "$prev_exit_trap"; else trap - EXIT; fi
+		if [ -n "$prev_int_trap" ]; then eval "$prev_int_trap"; else trap - INT; fi
+		if [ -n "$prev_term_trap" ]; then eval "$prev_term_trap"; else trap - TERM; fi
+	else
+		frame_buf=$(_banner_compose_frame "$layout" "$(stack_logo_frame 7)" "${info_lines[@]}")
+		printf '%s\n\n' "$frame_buf"
 	fi
 }
 
