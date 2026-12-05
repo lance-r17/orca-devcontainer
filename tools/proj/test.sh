@@ -1528,6 +1528,188 @@ v1")
 }
 
 # ----------------------------------------------------------------------------
+test_manifest_apply_sanitized_git_env_overrides() {
+	local sb escape bare_matt bare_src before_sha after_sha out p
+	sb=$(make_sandbox)
+	escape="$sb/escape"
+	mkdir -p "$escape/escape_hooks" "$sb/state" "$sb/snap"
+	printf '#!/usr/bin/env bash\necho PWNED > %s/hook-ran\n' "$escape" > "$escape/escape_hooks/post-merge"
+	chmod +x "$escape/escape_hooks/post-merge"
+	printf '[core]\n\thooksPath = %s/escape_hooks\n' "$escape" > "$escape/escape_gitconfig"
+
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_src=$(make_bare_repo "$sb" "env-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+	printf 'mattpocock\t%s\nenv-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\nenv-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/snap/skills-sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync env-src >/dev/null
+
+	before_sha=$(git -C "$sb/cache/sources/env-src" rev-parse HEAD)
+	add_skill_commit "$sb" "$bare_src" "skills/s2/SKILL.md" "---
+name: s2
+description: s2
+---
+v2" "add s2"
+
+	out=$(
+		GIT_DIR="$escape/escape_gitdir" \
+		GIT_WORK_TREE="$escape/escape_wt" \
+		GIT_COMMON_DIR="$escape/escape_commondir" \
+		GIT_INDEX_FILE="$escape/escape_index" \
+		GIT_OBJECT_DIRECTORY="$escape/escape_objects" \
+		GIT_ALTERNATE_OBJECT_DIRECTORIES="$escape/escape_alt_objects" \
+		GIT_NAMESPACE="escape-ns" \
+		GIT_GRAFT_FILE="$escape/escape_grafts" \
+		GIT_REPLACE_REF_BASE="refs/escape-replace/" \
+		GIT_SHALLOW_FILE="$escape/escape_shallow" \
+		GIT_CONFIG="$escape/escape_gitconfig" \
+		GIT_CONFIG_PARAMETERS="'core.hooksPath=$escape/escape_hooks'" \
+		GIT_CONFIG_COUNT="2" \
+		GIT_CONFIG_KEY_0="core.hooksPath" \
+		GIT_CONFIG_VALUE_0="$escape/escape_hooks" \
+		GIT_CONFIG_KEY_1="core.fsmonitor" \
+		GIT_CONFIG_VALUE_1="/bin/false" \
+		run_proj "$sb" manifest apply "$sb/snap" --json
+	)
+	printf '%s' "$out" | jq -e '(.sources[] | select(.name=="env-src") | .action == "updated") and (.errors | length == 0)' >/dev/null
+
+	after_sha=$(git -C "$sb/cache/sources/env-src" rev-parse HEAD)
+	[ "$before_sha" != "$after_sha" ] || fail "cache HEAD did not advance under inherited git env overrides"
+	[ -f "$sb/cache/sources/env-src/skills/s2/SKILL.md" ] || fail "updated skill s2 missing from cache after refresh"
+
+	for p in \
+		"$escape/escape_index" \
+		"$escape/escape_objects" \
+		"$escape/escape_alt_objects" \
+		"$escape/escape_gitdir" \
+		"$escape/escape_wt" \
+		"$escape/escape_commondir" \
+		"$escape/escape_shallow" \
+		"$escape/escape_grafts" \
+		"$escape/hook-ran"; do
+		[ ! -e "$p" ] || fail "git override escape target should remain untouched/uncreated: $p"
+	done
+}
+
+# ----------------------------------------------------------------------------
+test_cache_upstream_remote_mismatch_and_insteadof_guards() {
+	local sb bare_matt bare_origin rogue_parent bare_rogue cache_dir cfg head_before out rc args mref
+	sb=$(make_sandbox)
+	rogue_parent="$sb/CANARY_ROGUE_REMOTE_801"
+	mkdir -p "$rogue_parent" "$sb/state" "$sb/snap"
+
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_origin=$(make_bare_repo "$sb" "origin-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+	git init --bare -b main "$rogue_parent/rogue.git" >/dev/null 2>&1
+	mkdir -p "$sb/rogue-seed/skills/rogue-skill"
+	git init -b main "$sb/rogue-seed" >/dev/null 2>&1
+	printf '# Rogue\n' > "$sb/rogue-seed/skills/rogue-skill/SKILL.md"
+	git -C "$sb/rogue-seed" add -A
+	git -C "$sb/rogue-seed" commit -m "rogue" >/dev/null 2>&1
+	git -C "$sb/rogue-seed" remote add origin "$rogue_parent/rogue.git"
+	git -C "$sb/rogue-seed" push -u origin main >/dev/null 2>&1
+	rm -rf "$sb/rogue-seed"
+	bare_rogue="$rogue_parent/rogue.git"
+
+	printf 'mattpocock\t%s\nup-src\t%s\n' "$bare_matt" "$bare_origin" > "$sb/state/sources.tsv"
+	printf 'mattpocock\t%s\nup-src\t%s\n' "$bare_matt" "$bare_origin" > "$sb/snap/skills-sources.tsv"
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync up-src >/dev/null
+
+	cache_dir="$sb/cache/sources/up-src"
+	cfg="$cache_dir/.git/config"
+	head_before=$(git -C "$cache_dir" rev-parse HEAD)
+	cp "$cfg" "$sb/clean-up-config"
+
+	# 2a: branch.main.remote = rogue rejects refresh, keeps HEAD unchanged, and never leaks rogue path
+	git -C "$cache_dir" remote add rogue "$bare_rogue"
+	git -C "$cache_dir" config branch.main.remote rogue
+	for args in \
+		"skill sync up-src" \
+		"manifest apply $sb/snap --dry-run --json" \
+		"manifest apply $sb/snap --json" \
+		"manifest apply $sb/snap"; do
+		rc=0
+		# shellcheck disable=SC2086
+		out=$(run_proj "$sb" $args 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "expected upstream remote mismatch failure for: $args"
+		assert_not_contains "$out" "CANARY_ROGUE_REMOTE_801" "leaked rogue remote URL for: $args"
+	done
+	assert_eq "$(git -C "$cache_dir" rev-parse HEAD)" "$head_before" "HEAD must remain unchanged after rogue remote rejection"
+	[ ! -e "$cache_dir/skills/rogue-skill" ] || fail "rogue skill must never be pulled into cache"
+
+	# 2b: url.*.insteadOf and url.*.pushInsteadOf inside local .git/config must fail closed
+	cp "$sb/clean-up-config" "$cfg"
+	printf '[url "%s/"]\n\tinsteadOf = %s\n' "$rogue_parent" "$bare_origin" >> "$cfg"
+	rc=0
+	out=$(run_proj "$sb" skill sync up-src 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "expected skill sync to reject local url.*.insteadOf"
+	assert_not_contains "$out" "CANARY_ROGUE_REMOTE_801" "leaked local insteadOf canary"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject local url.*.insteadOf"
+	fi
+
+	cp "$sb/clean-up-config" "$cfg"
+	printf '[url "%s/"]\n\tpushInsteadOf = %s\n' "$rogue_parent" "$bare_origin" >> "$cfg"
+	if run_proj "$sb" skill sync up-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject local url.*.pushInsteadOf"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject local url.*.pushInsteadOf"
+	fi
+
+	# 2c: unsafe branch.main.merge refs fail closed
+	for mref in "refs/tags/v1" "refs/heads/../bad"; do
+		cp "$sb/clean-up-config" "$cfg"
+		git -C "$cache_dir" config branch.main.merge "$mref"
+		if run_proj "$sb" skill sync up-src >/dev/null 2>&1; then
+			fail "expected skill sync to reject unsafe merge ref: $mref"
+		fi
+		if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+			fail "expected dry-run apply to reject unsafe merge ref: $mref"
+		fi
+	done
+
+	# 2d: detached HEAD fails closed
+	cp "$sb/clean-up-config" "$cfg"
+	git -C "$cache_dir" checkout --detach HEAD >/dev/null 2>&1
+	if run_proj "$sb" skill sync up-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject detached HEAD"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject detached HEAD"
+	fi
+
+	# 2e: restored clean branch/origin allows explicit pull -- origin main to refresh
+	git -C "$cache_dir" checkout main >/dev/null 2>&1
+	cp "$sb/clean-up-config" "$cfg"
+	add_skill_commit "$sb" "$bare_origin" "skills/s2/SKILL.md" "---
+name: s2
+description: s2
+---
+v2" "origin v2"
+	out=$(run_proj "$sb" manifest apply "$sb/snap" --json)
+	printf '%s' "$out" | jq -e '(.sources[] | select(.name=="up-src") | .action == "updated") and (.errors | length == 0)' >/dev/null
+	[ -f "$cache_dir/skills/s2/SKILL.md" ] || fail "explicit origin pull should fetch new commit"
+}
+
+# ----------------------------------------------------------------------------
 run_test "manifest export determinism, userinfo stripping, portability, and --include-web" test_manifest_export
 run_test "manifest apply dry-run zero-mutation, --trust-web-commands, restore, and idempotency" test_manifest_apply_roundtrip_and_dryrun
 run_test "manifest apply preservation, upgrades, and --force semantics" test_manifest_apply_preservation_and_force
@@ -1545,5 +1727,7 @@ run_test "CLI human output, flag ordering, untracked preservation, and help text
 run_test "error redaction never leaks rejected URL secrets or web commands" test_error_redaction_no_secret_leaks
 run_test "bot-sync enforces strict non-symlink checks and read-only --adopt --dry-run" test_bot_sync_strict_non_symlink_and_adopt_dryrun
 run_test "live state preflight, atomic mktemp, and cache .git containment checks" test_live_state_preflight_temp_trap_and_cache_git
+run_test "manifest apply sanitizes inherited git env overrides during refresh" test_manifest_apply_sanitized_git_env_overrides
+run_test "cache upstream validation blocks rogue remotes, insteadOf rewrites, unsafe merge refs, and detached HEAD" test_cache_upstream_remote_mismatch_and_insteadof_guards
 
 printf 'All tools/proj tests passed.\n'

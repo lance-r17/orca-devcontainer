@@ -536,16 +536,15 @@ skill_sync() {
 	fi
 	dir="$PROJ_CACHE/sources/$name"
 	_manifest_validate_url "$url" "source/$name" --reject-userinfo >/dev/null || return 1
+	if [ -d "$dir/.git" ]; then
+		_proj_refresh_source_cache "$dir" "$name"
+		return $?
+	fi
 	if ! _validate_cache_git_dir "$dir"; then
 		echo "refusing unsafe source cache or git metadata path (source/$name)" >&2
 		return 1
 	fi
-	if [ -d "$dir/.git" ]; then
-		_validate_cache_origin_url "$dir" "$name" || return 1
-		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C "$dir" pull --ff-only --quiet
-	else
-		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git clone --depth 1 --quiet "$url" "$dir"
-	fi
+	_proj_git_clean - clone --depth 1 --quiet -- "$url" "$dir"
 }
 
 # skill_list_rows <source> → path <TAB> category <TAB> skill <TAB> status <TAB> description
@@ -674,7 +673,7 @@ skill_install_dir() {
 	# detect later whether the source moved the skill forward
 	local rel sha
 	rel=$(realpath --relative-to="$sroot" "$sdir")
-	sha=$(git -C "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
+	sha=$(_proj_git_clean "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
 	# upsert manifest row atomically (identity = name+scope for user, name+scope+dest for project)
 	mkdir -p "$(dirname "$PROJ_MANIFEST")" || return 1
 	{
@@ -732,7 +731,7 @@ skill_status() {
 	[ -n "$sdir" ] || { echo gone-from-source; return; }
 	[ -n "$sha" ] || { echo unknown; return; }
 	rel=$(realpath --relative-to="$dir" "$sdir")
-	head=$(git -C "$dir" log -1 --format=%H -- "$rel" 2>/dev/null)
+	head=$(_proj_git_clean "$dir" log -1 --format=%H -- "$rel" 2>/dev/null)
 	if [ "$sha" = "$head" ]; then echo current; else echo outdated; fi
 }
 
@@ -1285,9 +1284,46 @@ if not check_dir_target(cache_dir, os.path.join(cache_dir, "sources")):
 ' "$PROJ_STATE" "$PROJ_CACHE" "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST" "${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}"
 }
 
+_proj_exec_clean_git_env() {
+	(
+		local v
+		unset \
+			GIT_DIR \
+			GIT_WORK_TREE \
+			GIT_COMMON_DIR \
+			GIT_INDEX_FILE \
+			GIT_OBJECT_DIRECTORY \
+			GIT_ALTERNATE_OBJECT_DIRECTORIES \
+			GIT_NAMESPACE \
+			GIT_GRAFT_FILE \
+			GIT_REPLACE_REF_BASE \
+			GIT_SHALLOW_FILE \
+			GIT_CONFIG \
+			GIT_CONFIG_PARAMETERS \
+			GIT_CONFIG_COUNT
+		for v in "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
+			[ -n "$v" ] && unset "$v"
+		done
+		export GIT_TERMINAL_PROMPT=0
+		exec "$@"
+	)
+}
+
+# _proj_git_clean <dir|-> <git-args...>
+_proj_git_clean() {
+	local dir="$1"
+	shift
+	if [ "$dir" = "-" ]; then
+		_proj_exec_clean_git_env git "$@"
+	else
+		_proj_exec_clean_git_env git -C "$dir" "$@"
+	fi
+}
+
 _validate_cache_git_dir() {
+	local cache_dir="$1" rp_out
 	python3 -c '
-import os, stat, subprocess, sys
+import os, stat, sys
 
 cache_root, cache_dir = sys.argv[1], sys.argv[2]
 abs_root = os.path.abspath(cache_root)
@@ -1331,95 +1367,156 @@ if os.path.lexists(abs_target):
                     sys.exit(1)
                 if not (stat.S_ISREG(pst.st_mode) or stat.S_ISDIR(pst.st_mode)):
                     sys.exit(1)
-        cfg_path = os.path.join(git_path, "config")
-        if not os.path.isfile(cfg_path):
+        if not os.path.isfile(os.path.join(git_path, "config")):
             sys.exit(1)
-        clean_env = dict(os.environ)
-        for ev in (
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
-        ):
-            clean_env.pop(ev, None)
-        cfg_env = dict(clean_env)
-        cfg_env["GIT_CONFIG_NOSYSTEM"] = "1"
-        cfg_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        cfg_res = subprocess.run(
-            ["git", "config", "--file", cfg_path, "--no-includes", "--list", "--name-only"],
-            env=cfg_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        if cfg_res.returncode != 0:
-            sys.exit(1)
-        banned_keys = {
-            "core.worktree",
-            "core.hookspath",
-            "core.fsmonitor",
-            "core.sshcommand",
-            "core.gitproxy",
-            "core.askpass",
-            "include.path",
-        }
-        for line in cfg_res.stdout.splitlines():
-            kl = line.strip().lower()
-            if not kl:
-                continue
-            if kl in banned_keys or kl.startswith("include.") or kl.startswith("includeif."):
-                sys.exit(1)
-        rp_res = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
-                "-C",
-                abs_target,
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-dir",
-                "--git-common-dir",
-                "--show-toplevel",
-                "--is-inside-work-tree",
-                "--is-bare-repository",
-            ],
-            env=clean_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        if rp_res.returncode != 0:
-            sys.exit(1)
-        lines = [ln.rstrip("\r\n") for ln in rp_res.stdout.splitlines()]
-        if len(lines) != 5:
-            sys.exit(1)
-        git_dir_out, common_dir_out, toplevel_out, inside_wt, is_bare = lines
-        canon_git_path = os.path.realpath(git_path)
-        if os.path.realpath(git_dir_out) != canon_git_path:
-            sys.exit(1)
-        if os.path.realpath(common_dir_out) != canon_git_path:
-            sys.exit(1)
-        if os.path.realpath(toplevel_out) != canon_target:
-            sys.exit(1)
-        if inside_wt != "true" or is_bare != "false":
-            sys.exit(1)
-' "$PROJ_CACHE" "$1"
+' "$PROJ_CACHE" "$cache_dir" || return 1
+
+	[ -d "$cache_dir/.git" ] || return 0
+
+	(
+		set -o pipefail
+		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+			_proj_git_clean - config --file "$cache_dir/.git/config" --no-includes --list --name-only -z 2>/dev/null \
+			| python3 -c '
+import sys
+
+banned_keys = {
+    "core.worktree",
+    "core.hookspath",
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.gitproxy",
+    "core.askpass",
+    "include.path",
+}
+data = sys.stdin.buffer.read()
+for raw in data.split(b"\0"):
+    if not raw:
+        continue
+    kl = raw.decode("utf-8", errors="surrogateescape").strip().lower()
+    if not kl:
+        continue
+    if (
+        kl in banned_keys
+        or kl.startswith("include.")
+        or kl.startswith("includeif.")
+        or (kl.startswith("url.") and (kl.endswith(".insteadof") or kl.endswith(".pushinsteadof")))
+    ):
+        sys.exit(1)
+'
+	) || return 1
+
+	rp_out=$(_proj_git_clean "$cache_dir" -c core.fsmonitor=false rev-parse --path-format=absolute \
+		--git-dir --git-common-dir --show-toplevel --is-inside-work-tree --is-bare-repository 2>/dev/null) || return 1
+
+	python3 -c '
+import os, sys
+
+cache_dir, rp_out = sys.argv[1], sys.argv[2]
+lines = [ln.rstrip("\r\n") for ln in rp_out.splitlines()]
+if len(lines) != 5:
+    sys.exit(1)
+git_dir_out, common_dir_out, toplevel_out, inside_wt, is_bare = lines
+canon_git_path = os.path.realpath(os.path.join(cache_dir, ".git"))
+canon_target = os.path.realpath(cache_dir)
+if os.path.realpath(git_dir_out) != canon_git_path:
+    sys.exit(1)
+if os.path.realpath(common_dir_out) != canon_git_path:
+    sys.exit(1)
+if os.path.realpath(toplevel_out) != canon_target:
+    sys.exit(1)
+if inside_wt != "true" or is_bare != "false":
+    sys.exit(1)
+' "$cache_dir" "$rp_out"
 }
 
-_validate_cache_origin_url() {
-	local cache_dir="$1" name="$2" live_origin
+_proj_is_safe_git_branch() {
+	local b="${1:-}"
+	python3 -c '
+import sys
+
+b = sys.argv[1]
+if not b:
+    sys.exit(1)
+if b.startswith(("-", "/")) or b.endswith(("/", ".", ".lock")):
+    sys.exit(1)
+if ".." in b or "//" in b or "@{" in b:
+    sys.exit(1)
+if any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() or c in "~^:?*[\\" for c in b):
+    sys.exit(1)
+' "$b" || return 1
+	_proj_git_clean - check-ref-format "refs/heads/$b" >/dev/null 2>&1
+}
+
+_proj_resolve_cache_upstream() {
+	local cache_dir="$1" name="$2"
+	local local_origin live_origin branch cfg_remotes rem_rc cfg_merges merge_rc upstream_branch
+	if ! _validate_cache_git_dir "$cache_dir"; then
+		echo "refusing unsafe source cache or git metadata path (source/$name)" >&2
+		return 1
+	fi
 	[ -d "$cache_dir/.git" ] || return 0
-	live_origin=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$cache_dir" remote get-url origin 2>/dev/null || true)
-	if [ -z "$live_origin" ]; then
+
+	local_origin=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+		_proj_git_clean "$cache_dir" config --local --get remote.origin.url 2>/dev/null || true)
+	live_origin=$(_proj_git_clean "$cache_dir" remote get-url origin 2>/dev/null || true)
+	if [ -z "$local_origin" ] || [ -z "$live_origin" ]; then
 		echo "missing origin remote in cached source (source/$name)" >&2
 		return 1
 	fi
+	_manifest_validate_url "$local_origin" "source/$name" --reject-userinfo >/dev/null || return 1
 	_manifest_validate_url "$live_origin" "source/$name" --reject-userinfo >/dev/null || return 1
+
+	branch=$(_proj_git_clean "$cache_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+	if ! _proj_is_safe_git_branch "$branch"; then
+		echo "cannot resolve safe current branch in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	rem_rc=0
+	cfg_remotes=$(_proj_git_clean "$cache_dir" config --get-all "branch.$branch.remote" 2>/dev/null) || rem_rc=$?
+	if [ "$rem_rc" -eq 0 ]; then
+		if [ "$cfg_remotes" != "origin" ]; then
+			echo "refusing upstream remote mismatch in cached source (source/$name)" >&2
+			return 1
+		fi
+	elif [ "$rem_rc" -ne 1 ]; then
+		echo "failed to read upstream remote config in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	merge_rc=0
+	cfg_merges=$(_proj_git_clean "$cache_dir" config --get-all "branch.$branch.merge" 2>/dev/null) || merge_rc=$?
+	if [ "$merge_rc" -eq 1 ]; then
+		upstream_branch="$branch"
+	elif [ "$merge_rc" -eq 0 ]; then
+		case "$cfg_merges" in
+			*$'\n'*)
+				echo "refusing ambiguous upstream merge config in cached source (source/$name)" >&2
+				return 1 ;;
+			refs/heads/*)
+				upstream_branch="${cfg_merges#refs/heads/}"
+				if ! _proj_is_safe_git_branch "$upstream_branch"; then
+					echo "refusing unsafe upstream branch ref in cached source (source/$name)" >&2
+					return 1
+				fi ;;
+			*)
+				echo "refusing non-branch upstream merge ref in cached source (source/$name)" >&2
+				return 1 ;;
+		esac
+	else
+		echo "failed to read upstream branch config in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	printf '%s\n' "$upstream_branch"
+}
+
+_proj_refresh_source_cache() {
+	local cache_dir="$1" name="$2" upstream_branch rc=0
+	upstream_branch=$(_proj_resolve_cache_upstream "$cache_dir" "$name") || return 2
+	_proj_git_clean "$cache_dir" pull --ff-only --quiet -- origin "$upstream_branch" || rc=$?
+	return "$rc"
 }
 
 _manifest_validate_url() {
@@ -1574,9 +1671,9 @@ _manifest_git_clone() {
 	fi
 	mkdir -p "$(dirname "$dest")"
 	if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$url"; then
-		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 gh repo clone "$url" "$dest"
+		_proj_exec_clean_git_env gh repo clone "$url" "$dest"
 	else
-		env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git clone --quiet "$url" "$dest"
+		_proj_git_clean - clone --quiet -- "$url" "$dest"
 	fi
 }
 
@@ -1880,7 +1977,7 @@ _manifest_validate_files() {
 				return 1
 			fi
 			if [ -d "$PROJ_CACHE/sources/$sname/.git" ]; then
-				_validate_cache_origin_url "$PROJ_CACHE/sources/$sname" "$sname" || return 1
+				_proj_resolve_cache_upstream "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null || return 1
 			fi
 		done < "$abs_dir/skills-sources.tsv"
 	fi
@@ -2065,7 +2162,7 @@ manifest_apply() {
 					_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
 					rm -rf "${PROJ_CACHE:?}/sources/$sname"
 					sync_rc=0
-					(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+					skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
 					if [ "$sync_rc" -eq 0 ]; then
 						detail="added and synced"
 						applied_changes=$((applied_changes + 1))
@@ -2084,7 +2181,7 @@ manifest_apply() {
 						_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
 						rm -rf "${PROJ_CACHE:?}/sources/$sname"
 						sync_rc=0
-						(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
 						if [ "$sync_rc" -eq 0 ]; then
 							detail="updated and synced"
 							applied_changes=$((applied_changes + 1))
@@ -2105,7 +2202,7 @@ manifest_apply() {
 					planned_changes=$((planned_changes + 1))
 					if [ "$dry_run" = "0" ]; then
 						sync_rc=0
-						(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR; GIT_TERMINAL_PROMPT=0 skill_sync "$sname") >/dev/null 2>&1 || sync_rc=$?
+						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
 						if [ "$sync_rc" -eq 0 ]; then
 							detail="synced"
 							applied_changes=$((applied_changes + 1))
@@ -2120,20 +2217,20 @@ manifest_apply() {
 						action="failed"
 						detail="unsafe-cache-git"
 						errors+=("source refresh failed (source $sname): unsafe cache git directory")
-					elif ! _validate_cache_origin_url "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1; then
+					elif ! _proj_resolve_cache_upstream "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1; then
 						action="failed"
 						detail="unsafe-origin-url"
-						errors+=("source refresh failed (source $sname): invalid or credentialed origin remote")
+						errors+=("source refresh failed (source $sname): unsafe cache git configuration or upstream")
 					elif [ "$dry_run" = "0" ]; then
-						before_sha=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+						before_sha=$(_proj_git_clean "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
 						sync_rc=0
-						env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR GIT_TERMINAL_PROMPT=0 git -C "$PROJ_CACHE/sources/$sname" pull --ff-only --quiet >/dev/null 2>&1 || sync_rc=$?
+						_proj_refresh_source_cache "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1 || sync_rc=$?
 						if [ "$sync_rc" -ne 0 ]; then
 							action="failed"
 							detail="refresh-failed"
 							errors+=("source refresh failed (source $sname): git pull exited $sync_rc")
 						else
-							after_sha=$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR git -C "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+							after_sha=$(_proj_git_clean "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
 							if [ "$before_sha" != "$after_sha" ]; then
 								action="updated"
 								detail="refreshed (${before_sha:0:7}..${after_sha:0:7})"
@@ -2278,11 +2375,11 @@ manifest_apply() {
 					detail="installed-from-other-source"
 				elif [ "$status" = "current" ]; then
 					if [ -n "${sha:-}" ] && [ -n "$live_sha" ] && [ "$live_sha" != "$sha" ]; then
-						if git -C "$src_repo" cat-file -e "$sha^{commit}" 2>/dev/null; then
-							if git -C "$src_repo" merge-base --is-ancestor "$sha" "$live_sha" 2>/dev/null; then
+						if _proj_git_clean "$src_repo" cat-file -e "$sha^{commit}" 2>/dev/null; then
+							if _proj_git_clean "$src_repo" merge-base --is-ancestor "$sha" "$live_sha" 2>/dev/null; then
 								action="noop"
 								detail="local-newer"
-							elif git -C "$src_repo" merge-base --is-ancestor "$live_sha" "$sha" 2>/dev/null; then
+							elif _proj_git_clean "$src_repo" merge-base --is-ancestor "$live_sha" "$sha" 2>/dev/null; then
 								action="upgrade"
 								detail="stale-vs-manifest"
 							else
@@ -2305,11 +2402,11 @@ manifest_apply() {
 					head_sha=""
 					if [ -n "$sdir" ] && [ -d "$src_repo/.git" ]; then
 						rel_in_src=$(realpath --relative-to="$src_repo" "$sdir")
-						head_sha=$(git -C "$src_repo" log -1 --format=%H -- "$rel_in_src" 2>/dev/null || true)
+						head_sha=$(_proj_git_clean "$src_repo" log -1 --format=%H -- "$rel_in_src" 2>/dev/null || true)
 					fi
 					if [ -n "$head_sha" ] && [ -n "$live_sha" ] \
-						&& git -C "$src_repo" cat-file -e "$live_sha^{commit}" 2>/dev/null \
-						&& git -C "$src_repo" merge-base --is-ancestor "$head_sha" "$live_sha" 2>/dev/null; then
+						&& _proj_git_clean "$src_repo" cat-file -e "$live_sha^{commit}" 2>/dev/null \
+						&& _proj_git_clean "$src_repo" merge-base --is-ancestor "$head_sha" "$live_sha" 2>/dev/null; then
 						action="noop"
 						detail="local-newer"
 					else
