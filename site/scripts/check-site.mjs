@@ -205,6 +205,14 @@ function checkDist() {
       }
     }
 
+    // Prevent duplicated leading section numerals in page headers or hero kickers (e.g. "02 02 // ...")
+    for (const blockMatch of html.matchAll(/<div\b[^>]*class="[^"]*\b(?:vm-page-index|vm-kicker-line)\b[^"]*"[^>]*>[\s\S]*?<\/div>/gi)) {
+      const text = blockMatch[0].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (/^(\d{2})\s+\1\b/.test(text)) {
+        errors.push(`Duplicated leading numeral in header/kicker on ${route}: "${text}"`);
+      }
+    }
+
     // Check href / src attributes
     for (const match of html.matchAll(/\b(href|src)\s*=\s*["']([^"']+)["']/gi)) {
       const attr = match[1].toLowerCase();

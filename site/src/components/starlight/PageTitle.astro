@@ -9,11 +9,11 @@ const cleanSlug = entry.id.replace(/^zh-cn\/?/, '').replace(/\/index$/, '');
 const isLanding = cleanSlug === '' || cleanSlug === 'index';
 
 const SECTION_CODE: Record<string, { code: string; en: string; 'zh-cn': string }> = {
-	quickstart: { code: '01', en: 'QUICKSTART // ENV & PAIRING', 'zh-cn': '01 // 快速开始与配对' },
-	architecture: { code: '02', en: 'ARCHITECTURE // 4 VOLUMES', 'zh-cn': '02 // 系统架构与四卷拓扑' },
-	'proj-cli': { code: '03', en: 'PROJ CLI // WORKSPACE & WEB', 'zh-cn': '03 // PROJ CLI 与服务管理' },
-	'kb-vault': { code: '04', en: 'KB VAULT // FTS5 & DUAL MCP', 'zh-cn': '04 // KB 知识库与双传输 MCP' },
-	'remote-access': { code: '05', en: 'TAILNET // USERSPACE MESH', 'zh-cn': '05 // TAILNET 用户态远程访问' },
+	quickstart: { code: '01', en: 'QUICKSTART // ENV & PAIRING', 'zh-cn': '快速开始 // .ENV 与配对' },
+	architecture: { code: '02', en: 'ARCHITECTURE // 4 VOLUMES', 'zh-cn': '系统架构 // 四卷拓扑' },
+	'proj-cli': { code: '03', en: 'PROJ CLI // WORKSPACE & WEB', 'zh-cn': 'PROJ CLI // 工作区与服务' },
+	'kb-vault': { code: '04', en: 'KB VAULT // FTS5 & DUAL MCP', 'zh-cn': 'KB 知识库 // FTS5 与双传输 MCP' },
+	'remote-access': { code: '05', en: 'TAILNET // USERSPACE MESH', 'zh-cn': 'TAILNET // 用户态网格' },
 };
 
 const meta = SECTION_CODE[cleanSlug];
