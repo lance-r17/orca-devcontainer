@@ -30,7 +30,11 @@ import {
 } from "./lib/adapters/copilot-gh.mjs";
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
-import { runStdioServer } from "./lib/mcp.mjs";
+import {
+  MAX_MCP_PAUSE_BYTES,
+  MAX_MCP_QUEUED_BYTES,
+  runStdioServer,
+} from "./lib/mcp.mjs";
 import {
   COLD_START_PRIORS,
   SHRINKAGE_K,
@@ -1845,6 +1849,41 @@ exit 1
         // [2, 4, 6] => P75 = 4 + 0.5*(6-4) = 5.0; shrinkage (5*20 + 3*5)/8 = 115/8 = 14.375
         assert.equal(calMixed.p75.w5, 5);
         assert.equal(calMixed.est_delta.w5, 14.375);
+
+        // Round 2 Fix #1 regression: single <=30-run cohort per (pool_id, task_size);
+        // 30 older 7d-only runs + 30 newer 5h-only runs => cohort has only the 30 newer 5h runs,
+        // samples_total === 30, and 7d falls back cleanly to M cold-start prior (2.0%, NOT 26%).
+        const cohortStmt = db.prepare(`
+          INSERT INTO task_runs (
+            task_id, size_class, role, provider, pool_id, model,
+            started_at_ms, finished_at_ms, delta_5h_pct, delta_7d_pct, window_crossed, outcome
+          ) VALUES (?, 'M', 'coding', 'antigravity', 'antigravity:claude_gpt', 'claude-sonnet-4-5', ?, ?, ?, ?, 0, 'success')
+        `);
+        for (let i = 0; i < 30; i++) {
+          cohortStmt.run(
+            `cohort-old-7d-${i}`,
+            nowMs - (100 - i) * 60_000,
+            nowMs - (99 - i) * 60_000,
+            null,
+            26.0
+          );
+        }
+        for (let i = 0; i < 30; i++) {
+          cohortStmt.run(
+            `cohort-new-5h-${i}`,
+            nowMs - (50 - i) * 60_000,
+            nowMs - (49 - i) * 60_000,
+            12.0,
+            null
+          );
+        }
+        const calCohort = calibratePoolTaskDelta(db, "antigravity:claude_gpt", "M", nowMs);
+        assert.equal(calCohort.samples_total, 30);
+        assert.equal(calCohort.sample_counts.w5, 30);
+        assert.equal(calCohort.sample_counts.w7, 0);
+        assert.equal(calCohort.p75.w5, 12);
+        assert.equal(calCohort.p75.w7, null);
+        assert.equal(calCohort.est_delta.w7, COLD_START_PRIORS.M.w7);
       });
 
       // 9b. recordRunStart / recordRunFinish window_crossed detection (after > before AND reset advance AND idle activation)
@@ -2920,6 +2959,155 @@ console.log(JSON.stringify({
       assert.equal(batchErr.error.code, -32600);
       assert.ok(writtenLines.some((m) => m.id === 6));
     });
+
+    // Round 2 Fix #3 regression: distinct 1 MiB pause threshold & strict hard 2 MiB queued-bytes ceiling
+    assert.equal(MAX_MCP_PAUSE_BYTES, 1024 * 1024);
+    assert.equal(MAX_MCP_QUEUED_BYTES, 2 * 1024 * 1024);
+    await withSandbox(async ({ stateDir, env }) => {
+      // Sub-case A: cooperative PassThrough pauses at maxPauseBytes and keeps total <= maxQueuedBytes
+      const mockInput = new PassThrough();
+      let pauseCalls = 0;
+      const origPause = mockInput.pause.bind(mockInput);
+      mockInput.pause = () => {
+        pauseCalls++;
+        return origPause();
+      };
+      const written = [];
+      const mockOutput = new EventEmitter();
+      mockOutput.write = (chunk) => {
+        written.push(JSON.parse(String(chunk).trim()));
+        return true;
+      };
+      let releaseSlow = null;
+      const slowAdapters = {
+        antigravity: async () => {
+          await new Promise((r) => {
+            releaseSlow = r;
+          });
+          return { skipped: true, status: "skipped", snapshots: [] };
+        },
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      let peakQueuedA = 0;
+      let peakTotalA = 0;
+      const doneA = runStdioServer({
+        stateDir,
+        env,
+        adapters: slowAdapters,
+        input: mockInput,
+        output: mockOutput,
+        maxPauseBytes: 256,
+        maxQueuedBytes: 512,
+        onBufferSample: ({ queuedBytes, totalBytes }) => {
+          if (queuedBytes > peakQueuedA) peakQueuedA = queuedBytes;
+          if (totalBytes > peakTotalA) peakTotalA = totalBytes;
+        },
+      });
+
+      mockInput.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "quota_status", arguments: { fresh: true } },
+        }) + "\n"
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(releaseSlow);
+
+      // Push 320 bytes (>= 256 pause threshold, <= 512 hard limit) while req 1 is blocked
+      const pingLine = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", pad: "a".repeat(110) }) + "\n";
+      mockInput.write(pingLine);
+      mockInput.write(pingLine.replace('"id":2', '"id":3'));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(pauseCalls >= 1, "input.pause() must trigger at pause threshold before hard ceiling");
+      assert.ok(peakTotalA <= 512);
+      assert.ok(peakQueuedA <= 512);
+
+      releaseSlow();
+      mockInput.end();
+      await doneA;
+      assert.ok(written.some((m) => m.id === 2));
+      assert.ok(written.some((m) => m.id === 3));
+
+      // Sub-case B: misbehaving peer ignoring pause() hits strict maxQueuedBytes check pre-enqueue
+      const abuseInput = new EventEmitter();
+      let abusePaused = false;
+      abuseInput.pause = () => {
+        abusePaused = true;
+      };
+      abuseInput.resume = () => {
+        abusePaused = false;
+      };
+      const abuseWritten = [];
+      const abuseOutput = new EventEmitter();
+      abuseOutput.write = (chunk) => {
+        abuseWritten.push(JSON.parse(String(chunk).trim()));
+        return true;
+      };
+      let releaseAbuseSlow = null;
+      const abuseAdapters = {
+        ...slowAdapters,
+        antigravity: async () => {
+          await new Promise((r) => {
+            releaseAbuseSlow = r;
+          });
+          return { skipped: true, status: "skipped", snapshots: [] };
+        },
+      };
+
+      let peakQueuedB = 0;
+      let peakTotalB = 0;
+      const doneB = runStdioServer({
+        stateDir,
+        env,
+        adapters: abuseAdapters,
+        input: abuseInput,
+        output: abuseOutput,
+        maxPauseBytes: 256,
+        maxQueuedBytes: 512,
+        onBufferSample: ({ queuedBytes, totalBytes }) => {
+          if (queuedBytes > peakQueuedB) peakQueuedB = queuedBytes;
+          if (totalBytes > peakTotalB) peakTotalB = totalBytes;
+        },
+      });
+
+      abuseInput.emit(
+        "data",
+        Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 10,
+            method: "tools/call",
+            params: { name: "quota_status", arguments: { fresh: true } },
+          }) + "\n"
+        )
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(releaseAbuseSlow);
+
+      // Push chunk 1 (300 bytes -> pauses, total 300 <= 512), then push chunk 2 (300 bytes -> would reach 600 > 512)
+      const chunk300 = Buffer.from(
+        JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping", pad: "b".repeat(250) }) + "\n"
+      );
+      abuseInput.emit("data", chunk300);
+      assert.equal(abusePaused, true);
+      abuseInput.emit("data", chunk300);
+      assert.ok(peakTotalB <= 512, `peak total bytes ${peakTotalB} must stay <= 512`);
+      assert.ok(peakQueuedB <= 512, `peak queued bytes ${peakQueuedB} must stay <= 512`);
+
+      releaseAbuseSlow();
+      await doneB;
+      const qOverflowErr = abuseWritten.find(
+        (m) => m.error && /Queued input exceeds 512 byte limit/.test(m.error.message)
+      );
+      assert.ok(qOverflowErr);
+      assert.equal(qOverflowErr.error.code, -32600);
+    });
   });
 
   // 12. Idempotent setup.mjs (--skip-web and plain setup) preserving kb & manifest entries
@@ -3139,12 +3327,37 @@ fs.writeFileSync(f, JSON.stringify({ mcpServers: { quota: { command: "quota", ar
       assert.equal(rFresh2.mcp.codex, "already configured");
       assert.equal(rFresh2.mcp.pi, "configured");
 
-      // Failing codex host must be isolated so pi and Antigravity still succeed
-      writeExecutable(path.join(freshBin, "codex"), "#!/bin/sh\necho 'codex boom' >&2\nexit 9\n");
+      // Failing codex host must be isolated so pi and Antigravity still succeed,
+      // and raw stderr excerpts/canaries from child CLIs or malformed mcp_config.json are never leaked.
+      const codexCanary = "CODEX_STDERR_CANARY_4419";
+      const piCanary = "PI_STDERR_CANARY_5520";
+      const agyMcpCanary = "AGY_MCP_CANARY_6631";
+      writeExecutable(
+        path.join(freshBin, "codex"),
+        `#!/bin/sh\necho '${codexCanary}' >&2\nexit 7\n`
+      );
+      writeExecutable(
+        path.join(freshBin, "pi"),
+        `#!/bin/sh\necho '${piCanary}' >&2\nexit 8\n`
+      );
       const rIsolated = runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: freshEnv });
-      assert.match(rIsolated.mcp.codex, /^error \(/);
-      assert.equal(rIsolated.mcp.pi, "configured");
+      assert.equal(rIsolated.mcp.codex, "error (codex mcp add exited with status 7)");
+      assert.equal(rIsolated.mcp.pi, "error (pi mcp add exited with status 8)");
+      assert.equal(rIsolated.mcp.codex.includes(codexCanary), false);
+      assert.equal(rIsolated.mcp.pi.includes(piCanary), false);
       assert.ok(fs.existsSync(rIsolated.mcp.antigravity));
+
+      fs.writeFileSync(
+        rIsolated.mcp.antigravity,
+        `{"mcpServers": {"bad": "${agyMcpCanary}`,
+        { encoding: "utf8", mode: 0o600 }
+      );
+      assert.throws(
+        () => runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: freshEnv }),
+        (err) =>
+          err.message === "Invalid Antigravity mcp_config.json: malformed JSON" &&
+          !err.message.includes(agyMcpCanary)
+      );
     });
   });
 
@@ -3244,6 +3457,35 @@ console.log(JSON.stringify({
       });
       assert.equal(cliGetSanitized.includes("opaque_disk_canary_555"), false);
       assert.equal(JSON.parse(cliGetSanitized).preferred_agent, null);
+
+      // Round 2 Fix #2 regression: malformed $QUOTA_STATE/config.json throws static redacted
+      // error without leaking file excerpts/canary tokens in thrown errors, stdout, or stderr.
+      const validCfgJson = JSON.stringify({ monthly_budget_usd: 45, preferred_agent: null });
+      const malformedCanary = "QUOTA_JSON_CANARY_884219";
+      fs.writeFileSync(cfgFile, `{"bad_field": "${malformedCanary}`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      assert.throws(
+        () => readQuotaConfig(stateDir),
+        (err) =>
+          err.message === "Invalid quota config.json: malformed JSON" &&
+          !err.message.includes(malformedCanary)
+      );
+      await assert.rejects(
+        () => execFileAsync(QUOTA_BIN, ["config", "get"], { env }),
+        (err) => {
+          assert.notEqual(err.code, 0);
+          assert.match(
+            String(err.stderr || ""),
+            /Invalid quota config\.json: malformed JSON/
+          );
+          assert.equal(String(err.stdout || "").includes(malformedCanary), false);
+          assert.equal(String(err.stderr || "").includes(malformedCanary), false);
+          return true;
+        }
+      );
+      fs.writeFileSync(cfgFile, validCfgJson, { encoding: "utf8", mode: 0o600 });
 
       // recommend JSON + human
       const rec = JSON.parse(

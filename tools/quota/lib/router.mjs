@@ -7,7 +7,7 @@ import { WINDOW_MINUTES } from "./normalize.mjs";
 import {
   defaultQuotaConfig,
   defaultQuotaStateDir,
-  getCalibrationWindowDeltas,
+  getCalibrationSamples,
   getLatestSnapshots,
   getMonthlySpendUsd,
   getTaskRun,
@@ -367,20 +367,28 @@ export function calibratePoolTaskDelta(
 ) {
   const size = validateTaskSize(taskSize);
   const priors = COLD_START_PRIORS[size];
-  const sampleOpts = {
-    nowMs,
-    days: CALIBRATION_LOOKBACK_DAYS,
-    limit: CALIBRATION_MAX_SAMPLES,
+  const cohort = db
+    ? getCalibrationSamples(db, poolId, size, {
+        nowMs,
+        days: CALIBRATION_LOOKBACK_DAYS,
+        limit: CALIBRATION_MAX_SAMPLES,
+      })
+    : [];
+
+  const extractCohortDeltas = (field) => {
+    const out = [];
+    for (const row of cohort) {
+      const val = row?.[field];
+      if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+        out.push(val);
+      }
+    }
+    return out;
   };
-  const deltas5 = db
-    ? getCalibrationWindowDeltas(db, poolId, size, "delta_5h_pct", sampleOpts)
-    : [];
-  const deltas7 = db
-    ? getCalibrationWindowDeltas(db, poolId, size, "delta_7d_pct", sampleOpts)
-    : [];
-  const deltas30 = db
-    ? getCalibrationWindowDeltas(db, poolId, size, "delta_30d_pct", sampleOpts)
-    : [];
+
+  const deltas5 = extractCohortDeltas("delta_5h_pct");
+  const deltas7 = extractCohortDeltas("delta_7d_pct");
+  const deltas30 = extractCohortDeltas("delta_30d_pct");
 
   const blend = (priorVal, arr) => {
     const n = arr.length;
@@ -400,7 +408,7 @@ export function calibratePoolTaskDelta(
     pool_id: poolId,
     task_size: size,
     k,
-    samples_total: Math.max(b5.n, b7.n, b30.n),
+    samples_total: cohort.length,
     priors: { ...priors },
     p75: { w5: b5.p75, w7: b7.p75, w30: b30.p75 },
     sample_counts: { w5: b5.n, w7: b7.n, w30: b30.n },

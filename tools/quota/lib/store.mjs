@@ -55,12 +55,6 @@ export const ALLOWED_PREFERRED_AGENTS = Object.freeze([
   "gh",
 ]);
 
-const CALIBRATION_DELTA_COLUMNS = new Set([
-  "delta_5h_pct",
-  "delta_7d_pct",
-  "delta_30d_pct",
-]);
-
 const TASK_RUNS_PHASE2_COLUMNS = Object.freeze([
   { name: "effort", ddl: "TEXT" },
   { name: "caller", ddl: "TEXT" },
@@ -918,8 +912,8 @@ export function readQuotaConfig(stateDir = defaultQuotaStateDir()) {
   let parsed;
   try {
     parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch (err) {
-    throw new Error(`Invalid quota config.json: ${err.message}`);
+  } catch {
+    throw new Error("Invalid quota config.json: malformed JSON");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid quota config.json: root must be an object");
@@ -1238,44 +1232,6 @@ export function getCalibrationSamples(
     .all(String(poolId), String(sizeClass), cutoffMs, maxRows);
 }
 
-/**
- * Fetch up to `limit` non-null measured delta percentages for a specific window column
- * from completed, non-crossed runs over the last `days` days.
- */
-export function getCalibrationWindowDeltas(
-  db,
-  poolId,
-  sizeClass,
-  windowCol,
-  { nowMs = Date.now(), days = 30, limit = 30 } = {}
-) {
-  if (!CALIBRATION_DELTA_COLUMNS.has(windowCol)) {
-    throw new Error(`Invalid calibration delta column: ${windowCol}`);
-  }
-  const cutoffMs = Math.trunc(nowMs) - Math.max(1, Math.trunc(days)) * MS_PER_DAY;
-  const maxRows = Math.max(1, Math.trunc(limit));
-  const rows = db
-    .prepare(
-      `
-      SELECT ${windowCol} AS delta_val
-      FROM task_runs
-      WHERE pool_id = ?
-        AND size_class = ?
-        AND finished_at_ms IS NOT NULL
-        AND finished_at_ms >= ?
-        AND COALESCE(window_crossed, 0) = 0
-        AND (outcome IS NULL OR outcome IN ('success', 'usage_limited', 'failed'))
-        AND ${windowCol} IS NOT NULL
-        AND ${windowCol} >= 0
-      ORDER BY finished_at_ms DESC, id DESC
-      LIMIT ?
-    `
-    )
-    .all(String(poolId), String(sizeClass), cutoffMs, maxRows);
-  return rows
-    .map((r) => r.delta_val)
-    .filter((v) => typeof v === "number" && Number.isFinite(v) && v >= 0);
-}
 
 /**
  * Read a single task_runs record by `task_id`.

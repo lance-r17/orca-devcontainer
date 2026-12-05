@@ -7,7 +7,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { sanitizeErrorMessage } from "./normalize.mjs";
 import {
   assertSafeRegularPath,
   defaultQuotaStateDir,
@@ -211,7 +210,11 @@ function configureAntigravityMcp(homeDir, quotaCmd) {
     }
     const raw = fs.readFileSync(cfgPath, "utf8").trim();
     if (raw) {
-      cfg = JSON.parse(raw);
+      try {
+        cfg = JSON.parse(raw);
+      } catch {
+        throw new Error("Invalid Antigravity mcp_config.json: malformed JSON");
+      }
     }
   }
   if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
@@ -231,6 +234,16 @@ function configureAntigravityMcp(homeDir, quotaCmd) {
     preserveMode: true,
   });
   return cfgPath;
+}
+
+function formatHostMcpError(toolName, err) {
+  if (typeof err?.status === "number") {
+    return `error (${toolName} mcp add exited with status ${err.status})`;
+  }
+  const code = typeof err?.code === "string" ? err.code : null;
+  return code
+    ? `error (${toolName} mcp configuration failed: ${code})`
+    : `error (${toolName} mcp configuration failed)`;
 }
 
 function configureCodexMcp(quotaCmd, childEnv) {
@@ -280,16 +293,12 @@ function configureCodexMcp(quotaCmd, childEnv) {
 
     execFileSync("codex", ["mcp", "add", "quota", "--", quotaCmd, "mcp"], {
       env: childEnv,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: "ignore",
     });
     enforceRegularFileMode(codexCfgPath, targetMode);
     return { status: "configured" };
   } catch (err) {
-    const msg =
-      sanitizeErrorMessage(err?.message || String(err), 120) ||
-      "codex mcp configuration failed";
-    return { status: `error (${msg})` };
+    return { status: formatHostMcpError("codex", err) };
   }
 }
 
@@ -320,15 +329,12 @@ function configurePiMcp(quotaCmd, childEnv) {
         quotaCmd,
         "mcp",
       ],
-      { env: childEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      { env: childEnv, stdio: "ignore" }
     );
     enforceRegularFileMode(piMcpPath, targetMode);
     return { status: "configured" };
   } catch (err) {
-    const msg =
-      sanitizeErrorMessage(err?.message || String(err), 120) ||
-      "pi mcp configuration failed";
-    return { status: `error (${msg})` };
+    return { status: formatHostMcpError("pi", err) };
   }
 }
 

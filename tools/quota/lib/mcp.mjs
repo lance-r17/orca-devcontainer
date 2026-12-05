@@ -22,9 +22,10 @@ export const SUPPORTED_PROTOCOLS = new Set([
 ]);
 
 export const MAX_MCP_LINE_BYTES = 1024 * 1024; // 1 MiB bounded line limit
+export const MAX_MCP_PAUSE_BYTES = 1024 * 1024; // 1 MiB pause watermark
 export const MAX_MCP_BATCH_SIZE = 32;
 export const MAX_MCP_PENDING_REQUESTS = 32;
-export const MAX_MCP_QUEUED_BYTES = 2 * 1024 * 1024;
+export const MAX_MCP_QUEUED_BYTES = 2 * 1024 * 1024; // 2 MiB hard queued ceiling
 
 export const TOOL_DEFS = [
   {
@@ -376,7 +377,9 @@ export function runStdioServer({
   maxLineBytes = MAX_MCP_LINE_BYTES,
   maxBatchSize = MAX_MCP_BATCH_SIZE,
   maxPendingRequests = MAX_MCP_PENDING_REQUESTS,
+  maxPauseBytes = null,
   maxQueuedBytes = MAX_MCP_QUEUED_BYTES,
+  onBufferSample = null,
 } = {}) {
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
   // Ensure SQLite ledger exists cleanly before serving requests.
@@ -390,7 +393,18 @@ export function runStdioServer({
     adapters,
   };
 
+  const effectivePauseBytes =
+    typeof maxPauseBytes === "number" &&
+    Number.isFinite(maxPauseBytes) &&
+    maxPauseBytes > 0
+      ? Math.min(Math.trunc(maxPauseBytes), maxQueuedBytes)
+      : Math.min(
+          MAX_MCP_PAUSE_BYTES,
+          Math.max(1, Math.floor(maxQueuedBytes / 2))
+        );
+
   const unreadChunks = [];
+  let unreadBytes = 0;
   let pending = Buffer.alloc(0);
   let discardingOversize = false;
   const queue = [];
@@ -399,17 +413,30 @@ export function runStdioServer({
   let inputPaused = false;
   let writingBackpressure = false;
   let inputEnded = false;
+  let overflowClosed = false;
   let flushedEof = false;
   let pumping = false;
   let needsRepump = false;
   let settled = false;
 
+  const totalBufferedBytes = () => unreadBytes + pending.length + queuedBytes;
+  const sampleBuffer = () => {
+    if (typeof onBufferSample === "function") {
+      onBufferSample({
+        unreadBytes,
+        pendingBytes: pending.length,
+        queuedBytes,
+        totalBytes: totalBufferedBytes(),
+      });
+    }
+  };
+
   const updateInputFlow = () => {
-    if (settled || inputEnded) return;
+    if (settled || inputEnded || overflowClosed) return;
     const saturated =
       writingBackpressure ||
       queue.length + (inFlight ? 1 : 0) >= maxPendingRequests ||
-      queuedBytes + pending.length >= maxQueuedBytes ||
+      totalBufferedBytes() >= effectivePauseBytes ||
       unreadChunks.length > 0;
     if (saturated && !inputPaused) {
       inputPaused = true;
@@ -422,6 +449,7 @@ export function runStdioServer({
 
   const extractIntoQueue = () => {
     while (
+      !overflowClosed &&
       unreadChunks.length > 0 &&
       queue.length + (inFlight ? 1 : 0) < maxPendingRequests &&
       queuedBytes < maxQueuedBytes
@@ -430,6 +458,7 @@ export function runStdioServer({
       const nlIdx = buf.indexOf(0x0a);
       if (nlIdx === -1) {
         unreadChunks.shift();
+        unreadBytes = Math.max(0, unreadBytes - buf.length);
         if (!discardingOversize) {
           if (pending.length + buf.length > maxLineBytes) {
             pending = Buffer.alloc(0);
@@ -438,6 +467,7 @@ export function runStdioServer({
             pending = pending.length > 0 ? Buffer.concat([pending, buf]) : buf;
           }
         }
+        sampleBuffer();
         continue;
       }
 
@@ -448,30 +478,34 @@ export function runStdioServer({
       } else {
         unreadChunks.shift();
       }
+      unreadBytes = Math.max(0, unreadBytes - (nlIdx + 1));
 
       if (discardingOversize) {
         discardingOversize = false;
         pending = Buffer.alloc(0);
         queue.push({ kind: "oversize", bytes: 0 });
+        sampleBuffer();
         continue;
       }
 
       if (pending.length + slice.length > maxLineBytes) {
         pending = Buffer.alloc(0);
         queue.push({ kind: "oversize", bytes: 0 });
+        sampleBuffer();
         continue;
       }
 
       const fullBuf = pending.length > 0 ? Buffer.concat([pending, slice]) : slice;
       pending = Buffer.alloc(0);
       const lineText = fullBuf.toString("utf8");
-      if (lineText.trim().length > 0) {
+      if (lineText.trim().length > 0 && queuedBytes + fullBuf.length <= maxQueuedBytes) {
         queue.push({ kind: "line", text: lineText, bytes: fullBuf.length });
         queuedBytes += fullBuf.length;
       }
+      sampleBuffer();
     }
 
-    if (unreadChunks.length === 0 && inputEnded && !flushedEof) {
+    if (!overflowClosed && unreadChunks.length === 0 && inputEnded && !flushedEof) {
       flushedEof = true;
       if (discardingOversize) {
         discardingOversize = false;
@@ -481,11 +515,12 @@ export function runStdioServer({
         const fullBuf = pending;
         pending = Buffer.alloc(0);
         const tailText = fullBuf.toString("utf8");
-        if (tailText.trim().length > 0) {
+        if (tailText.trim().length > 0 && queuedBytes + fullBuf.length <= maxQueuedBytes) {
           queue.push({ kind: "line", text: tailText, bytes: fullBuf.length });
           queuedBytes += fullBuf.length;
         }
       }
+      sampleBuffer();
     }
   };
 
@@ -549,6 +584,13 @@ export function runStdioServer({
     };
 
     const processQueueItem = async (item) => {
+      if (item.kind === "queue_overflow") {
+        await writeResponseAsync(
+          jsonRpcError(null, -32600, `Queued input exceeds ${maxQueuedBytes} byte limit`)
+        );
+        finishResolve();
+        return;
+      }
       if (item.kind === "oversize") {
         await writeResponseAsync(
           jsonRpcError(null, -32600, `Request line exceeds ${maxLineBytes} byte limit`)
@@ -621,6 +663,7 @@ export function runStdioServer({
               const item = queue.shift();
               if (item.bytes > 0) {
                 queuedBytes = Math.max(0, queuedBytes - item.bytes);
+                sampleBuffer();
               }
               inFlight = true;
               extractIntoQueue();
@@ -643,16 +686,38 @@ export function runStdioServer({
     };
 
     const onData = (chunk) => {
-      if (settled) return;
+      if (settled || overflowClosed) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
       if (buf.length === 0) return;
+
+      if (totalBufferedBytes() + buf.length > maxQueuedBytes) {
+        overflowClosed = true;
+        inputPaused = true;
+        input.pause?.();
+        input.off?.("data", onData);
+        input.off?.("end", onEnd);
+        unreadChunks.length = 0;
+        unreadBytes = 0;
+        pending = Buffer.alloc(0);
+        discardingOversize = false;
+        queue.length = 0;
+        queuedBytes = 0;
+        sampleBuffer();
+        queue.push({ kind: "queue_overflow", bytes: 0 });
+        schedulePump();
+        return;
+      }
+
       unreadChunks.push(buf);
+      unreadBytes += buf.length;
+      sampleBuffer();
       extractIntoQueue();
       updateInputFlow();
       schedulePump();
     };
 
     const onEnd = () => {
+      if (overflowClosed) return;
       inputEnded = true;
       extractIntoQueue();
       schedulePump();
