@@ -197,7 +197,15 @@ run_proj() {
 	local sb="$1"
 	shift
 	env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
 		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
 		PROJ_ROOT="$sb/projects" \
 		PROJ_STATE="$sb/state" \
 		PROJ_CACHE="$sb/cache" \
@@ -221,7 +229,15 @@ run_proj_timeout() {
 	local secs="$1" sb="$2"
 	shift 2
 	timeout "$secs" env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
 		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
 		PROJ_ROOT="$sb/projects" \
 		PROJ_STATE="$sb/state" \
 		PROJ_CACHE="$sb/cache" \
@@ -3090,6 +3106,110 @@ PY
 	done
 }
 
+test_proj_quota_passthrough() {
+	local sb out sync_out rc=0
+	sb=$(make_sandbox)
+	mkdir -p "$sb/bin" "$sb/home/.pi/agent/sessions/proj-a" "$sb/home/.codex" "$sb/home/.claude" "$sb/home/.config/gh"
+
+	cat > "$sb/bin/agy" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+	echo "1.5.22"
+	exit 0
+fi
+if [ "${1:-}" = "usage" ] && [ "${2:-}" = "--json" ]; then
+	cat <<'JSON'
+{"status":"SUCCESS","num_turns":0,"conversation_id":"","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"2026-12-09T16:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2026-12-05T19:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"2026-12-08T17:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}
+JSON
+	exit 0
+fi
+exit 1
+EOF
+	chmod +x "$sb/bin/agy"
+
+	cat > "$sb/bin/codex" <<'EOF'
+#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "codex-shim" } } }) + "\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        rateLimits: {
+          planType: "pro",
+          primary: { usedPercent: 20, windowDurationMins: 300, resetsAt: 1796500000 },
+          secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: 1796900000 }
+        }
+      }
+    }) + "\n");
+  }
+});
+EOF
+	chmod +x "$sb/bin/codex"
+
+	cat > "$sb/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "--include" ] && [ "${3:-}" = "--hostname" ] && [ "${4:-}" = "github.com" ] && [ "${5:-}" = "/copilot_internal/user" ]; then
+	printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+	cat <<'JSON'
+{"login":"octotest","copilot_plan":"individual_pro","quota_reset_date_utc":"2026-12-31T00:00:00Z","quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":240,"percent_remaining":80}}}
+JSON
+	exit 0
+fi
+exit 1
+EOF
+	chmod +x "$sb/bin/gh"
+
+	printf '%s\n' '{"type":"message","timestamp":"2026-12-05T10:00:00Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet","content":"TOP_SECRET_PROMPT_CANARY","usage":{"input":100,"output":50,"cacheRead":20,"cacheWrite":0,"cost":{"total":0.012}}}}' \
+		> "$sb/home/.pi/agent/sessions/proj-a/session.jsonl"
+
+	local help_out
+	help_out=$(run_proj "$sb" --help)
+	assert_contains "$help_out" "proj quota status" "proj --help advertises proj quota status"
+
+	local qhelp_out
+	qhelp_out=$(run_proj "$sb" quota --help)
+	assert_contains "$qhelp_out" "quota status" "proj quota --help delegates to quota CLI"
+	assert_contains "$qhelp_out" "sync-logs" "proj quota --help shows sync-logs"
+
+	out=$(env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
+		"$PROJ_BIN" quota status --json)
+	printf '%s' "$out" | jq -e '
+		(.pools | map(select(.pool_id == "antigravity:gemini")) | length == 1) and
+		(.pools | map(select(.pool_id == "antigravity:claude_gpt" and .win_5h_inactive == 1)) | length == 1) and
+		(.pools | map(select(.pool_id == "codex:default" and .w5.rem_pct == 80)) | length == 1) and
+		(.pools | map(select(.pool_id == "copilot:premium" and .w30.rem_pct == 80)) | length == 1)
+	' >/dev/null || fail "proj quota status --json missing expected pools: $out"
+
+	[ -f "$sb/quota-state/quota.sqlite" ] || fail "proj quota status did not create isolated quota.sqlite"
+	[ ! -e "$sb/state" ] || fail "proj quota status must not initialize or mutate PROJ_STATE"
+
+	sync_out=$(env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
+		"$PROJ_BIN" quota sync-logs --json)
+	printf '%s' "$sync_out" | jq -e '.scanned_files == 1 and .rows_added == 1 and .total_rows == 1' >/dev/null || fail "proj quota sync-logs --json mismatch: $sync_out"
+
+	if run_proj "$sb" quota unknown-subcommand >/dev/null 2>&1; then
+		fail "proj quota unknown-subcommand should exit non-zero"
+	else
+		rc=$?
+		assert_eq "$rc" "2" "proj quota preserves exit code 2"
+	fi
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -3128,5 +3248,6 @@ run_test "proj web persists/verifies process ownership and blocks signaling unre
 run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences
 run_test "TUI launch banner 5-layer stack, colors, animation, layouts, and fallbacks across real PTYs" test_tui_banner_pty_matrix
 run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI zero-delay" test_tui_banner_signal_cursor_restore_and_headless_cli
+run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough
 
 printf 'All tools/proj tests passed.\n'

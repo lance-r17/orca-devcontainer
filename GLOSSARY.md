@@ -67,3 +67,20 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
 - **`researcher`** — the iterative multi-round research skill installed from
   `tools/kb/skills/researcher/` that enforces KB-first lookup, draft staging,
   concise round briefs, and explicit promotion gating.
+
+## quota
+
+- **Quota pool** — a normalized billing/rate-limit bucket (`<provider>:<pool>`)
+  exposing remaining percentages and reset timestamps across canonical `5h`, `7d`,
+  and `30d` windows with a provenance precision tag (`exact`, `estimated`, or
+  `telemetry_only`).
+- **Quota ledger** — the container-local SQLite WAL database at
+  `${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite` storing collected
+  **Quota pool** snapshots (`quota_snapshots`), per-provider backoff state
+  (`collector_state`), incremental JSONL byte cursors (`log_cursors`), and
+  numeric-only token/cost counters (`session_telemetry`, `task_runs`).
+- **`quota`** — the zero-dependency Node ESM CLI (`tools/quota/quota`, also
+  invoked via `proj quota`) that collects **Quota pool** state under a
+  kernel-held `flock(2)` single-flight lock (delegating live probe auth to each
+  official provider CLI without directly reading credential files) and syncs
+  local session telemetry into the **Quota ledger** without retaining prompt text.

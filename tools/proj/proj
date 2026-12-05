@@ -64,6 +64,10 @@ Web services (registered daemons; issue #5):
   proj web rm <name> --yes
   proj web autostart                        replay registered services (postStart)
 
+Quota:
+  proj quota status [--fresh] [--provider <p>] [--json]
+  proj quota sync-logs [--json]
+
 Misc:
   proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
   proj self update          pull the devcontainer repo and refresh the skill
@@ -178,6 +182,15 @@ cli_bot_sync() {
 	bot_sync "$mode" "$dir" "$bots_csv" "$exclude_csv" "$dry_run" "$json" "$adopt"
 }
 
+cli_quota() {
+	local quota_bin="$PROJ_DIR/../quota/quota"
+	if [ ! -x "$quota_bin" ]; then
+		echo "quota CLI not found or not executable: $quota_bin" >&2
+		return 1
+	fi
+	"$quota_bin" "$@"
+}
+
 cli_main() {
 	case "${1:-}" in
 		-h|--help|help)
@@ -190,6 +203,10 @@ cli_main() {
 		manifest)
 			shift
 			cli_manifest "$@"
+			return $? ;;
+		quota)
+			shift
+			cli_quota "$@"
 			return $? ;;
 	esac
 	local area="${1:-}" verb="${2:-}"
