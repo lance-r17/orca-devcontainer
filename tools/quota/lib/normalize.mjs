@@ -77,12 +77,14 @@ export function sanitizeErrorMessage(input, maxLen = 240) {
 }
 
 /**
- * Parse RFC 9110 Retry-After (delta-seconds or HTTP-date) into bounded milliseconds.
+ * Parse RFC 9110 Retry-After (delta-seconds or HTTP-date) into milliseconds.
+ * Server-supplied deadlines are preserved without an artificial 24h ceiling unless
+ * an explicit `maxMs` cap is provided by the caller.
  */
 export function parseRetryAfterMs(
   value,
   nowMs = Date.now(),
-  maxMs = MAX_RETRY_AFTER_MS
+  maxMs = null
 ) {
   if (value === null || value === undefined) {
     return null;
@@ -105,11 +107,15 @@ export function parseRetryAfterMs(
   if (!Number.isFinite(delayMs) || delayMs <= 0) {
     return null;
   }
-  return Math.min(maxMs, Math.ceil(delayMs));
+  const ceilMs = Math.ceil(delayMs);
+  if (typeof maxMs === "number" && Number.isFinite(maxMs) && maxMs > 0) {
+    return Math.min(maxMs, ceilMs);
+  }
+  return ceilMs;
 }
 
 /**
- * Compute bounded exponential backoff, strictly honoring any larger Retry-After delay.
+ * Compute bounded exponential backoff while strictly honoring any larger server Retry-After delay.
  */
 export function computeExponentialBackoffMs(
   consecutiveFailures,
@@ -123,7 +129,7 @@ export function computeExponentialBackoffMs(
     Number.isFinite(retryAfterMs) &&
     retryAfterMs > 0
   ) {
-    return Math.min(maxMs, Math.max(backoff, Math.ceil(retryAfterMs)));
+    return Math.max(backoff, Math.ceil(retryAfterMs));
   }
   return backoff;
 }

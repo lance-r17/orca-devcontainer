@@ -197,7 +197,14 @@ run_proj() {
 	local sb="$1"
 	shift
 	env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
 		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
 		QUOTA_STATE="$sb/quota-state" \
 		PROJ_ROOT="$sb/projects" \
 		PROJ_STATE="$sb/state" \
@@ -222,7 +229,14 @@ run_proj_timeout() {
 	local secs="$1" sb="$2"
 	shift 2
 	timeout "$secs" env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
 		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
 		QUOTA_STATE="$sb/quota-state" \
 		PROJ_ROOT="$sb/projects" \
 		PROJ_STATE="$sb/state" \
@@ -3095,7 +3109,7 @@ PY
 test_proj_quota_passthrough() {
 	local sb out sync_out rc=0
 	sb=$(make_sandbox)
-	mkdir -p "$sb/bin" "$sb/home/.pi/agent/sessions/proj-a"
+	mkdir -p "$sb/bin" "$sb/home/.pi/agent/sessions/proj-a" "$sb/home/.codex" "$sb/home/.claude" "$sb/home/.config/gh"
 
 	cat > "$sb/bin/agy" <<'EOF'
 #!/usr/bin/env bash
@@ -3141,7 +3155,8 @@ EOF
 
 	cat > "$sb/bin/gh" <<'EOF'
 #!/usr/bin/env bash
-if [ "${1:-}" = "api" ] && [ "${2:-}" = "--hostname" ] && [ "${3:-}" = "github.com" ] && [ "${4:-}" = "/copilot_internal/user" ]; then
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "--include" ] && [ "${3:-}" = "--hostname" ] && [ "${4:-}" = "github.com" ] && [ "${5:-}" = "/copilot_internal/user" ]; then
+	printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
 	cat <<'JSON'
 {"login":"octotest","copilot_plan":"individual_pro","quota_reset_date_utc":"2026-12-31T00:00:00Z","quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":240,"percent_remaining":80}}}
 JSON
@@ -3164,7 +3179,9 @@ EOF
 	assert_contains "$qhelp_out" "sync-logs" "proj quota --help shows sync-logs"
 
 	out=$(env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST PATH="$sb/bin:$PATH" \
-		HOME="$sb/home" QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
 		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
 		"$PROJ_BIN" quota status --json)
 	printf '%s' "$out" | jq -e '
@@ -3178,7 +3195,9 @@ EOF
 	[ ! -e "$sb/state" ] || fail "proj quota status must not initialize or mutate PROJ_STATE"
 
 	sync_out=$(env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST PATH="$sb/bin:$PATH" \
-		HOME="$sb/home" QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
 		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
 		"$PROJ_BIN" quota sync-logs --json)
 	printf '%s' "$sync_out" | jq -e '.scanned_files == 1 and .rows_added == 1 and .total_rows == 1' >/dev/null || fail "proj quota sync-logs --json mismatch: $sync_out"

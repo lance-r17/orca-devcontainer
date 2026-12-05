@@ -2,11 +2,11 @@
 // 100% offline hermetic fixture unit & CLI suite for tools/quota.
 
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { formatStatusTable, parseQuotaArgs } from "./bin/quota.mjs";
@@ -16,10 +16,15 @@ import {
   projectMonthlyCapWindow,
 } from "./lib/adapters/api-balance.mjs";
 import {
+  CODEX_RPC_MAX_STDOUT_BYTES,
   CodexUsageApiKeyAuthError,
   collectCodexRpc,
 } from "./lib/adapters/codex-rpc.mjs";
-import { collectCopilotGh } from "./lib/adapters/copilot-gh.mjs";
+import {
+  COPILOT_GH_ARGS,
+  collectCopilotGh,
+  parseHttpIncludeOutput,
+} from "./lib/adapters/copilot-gh.mjs";
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
@@ -66,6 +71,7 @@ async function withSandbox(fn) {
   fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
   fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
   fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".config", "gh"), { recursive: true });
   fs.mkdirSync(path.join(homeDir, ".config", "orca"), { recursive: true });
 
   // Decoy credential files that tools/quota must never read or leak.
@@ -93,6 +99,10 @@ async function withSandbox(fn) {
   const env = {
     PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
     HOME: homeDir,
+    CODEX_HOME: path.join(homeDir, ".codex"),
+    CLAUDE_CONFIG_DIR: path.join(homeDir, ".claude"),
+    PI_CODING_AGENT_DIR: path.join(homeDir, ".pi", "agent"),
+    GH_CONFIG_DIR: path.join(homeDir, ".config", "gh"),
     QUOTA_STATE: stateDir,
     PROJ_ROOT: projRoot,
     PROJ_STATE: projState,
@@ -101,6 +111,30 @@ async function withSandbox(fn) {
     GIT_TERMINAL_PROMPT: "0",
     TZ: "UTC",
   };
+
+  const isolatedKeys = [
+    "HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "GH_CONFIG_DIR",
+    "QUOTA_STATE",
+    "PROJ_ROOT",
+    "PROJ_STATE",
+    "PROJ_CACHE",
+    "KB_ROOT",
+    "GIT_TERMINAL_PROMPT",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GH_HOST",
+  ];
+  const prevProcessEnv = Object.fromEntries(
+    isolatedKeys.map((k) => [k, process.env[k]])
+  );
+  for (const k of isolatedKeys) {
+    if (env[k] === undefined) delete process.env[k];
+    else process.env[k] = env[k];
+  }
 
   try {
     return await fn({
@@ -111,6 +145,10 @@ async function withSandbox(fn) {
       env,
     });
   } finally {
+    for (const k of isolatedKeys) {
+      if (prevProcessEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = prevProcessEnv[k];
+    }
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 }
@@ -441,16 +479,103 @@ setInterval(() => {}, 1000);
       assert.match(timeoutRes.error, /timed out/i);
       const hungPid = Number(fs.readFileSync(hungPidFile, "utf8"));
       assert.equal(isPidAlive(hungPid), false, "Hung child must be killed by SIGKILL fallback");
+
+      // Unterminated stdout overflow (> 512 KiB without newlines) settles cleanly and reaps PID
+      assert.equal(CODEX_RPC_MAX_STDOUT_BYTES, 512 * 1024);
+      const overflowPidFile = path.join(stateDir, "codex-overflow.pid");
+      const codexOverflow = path.join(binDir, "codex-overflow");
+      writeExecutable(
+        codexOverflow,
+        `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+fs.writeFileSync(${JSON.stringify(overflowPidFile)}, String(process.pid), "utf8");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", () => {
+  const chunk = Buffer.alloc(16 * 1024, "a");
+  for (let i = 0; i < 40; i++) {
+    process.stdout.write(chunk);
+  }
+});
+setInterval(() => {}, 1000);
+`
+      );
+      const overflowRes = await collectCodexRpc({
+        env,
+        command: codexOverflow,
+        initTimeoutMs: 2000,
+        rpcTimeoutMs: 2000,
+        killGraceMs: 60,
+      });
+      assert.equal(overflowRes.status, "error");
+      assert.match(overflowRes.error, /524288 byte cap/);
+      const overflowPid = Number(fs.readFileSync(overflowPidFile, "utf8"));
+      assert.equal(isPidAlive(overflowPid), false, "Overflowing child PID must be reaped");
+
+      // Repeated initialize replies must NOT re-arm rpcTimeoutMs or resend rateLimits/read
+      const dupPidFile = path.join(stateDir, "codex-dup.pid");
+      const dupReadCountFile = path.join(stateDir, "codex-dup-reads.txt");
+      const codexDupInit = path.join(binDir, "codex-dup-init");
+      writeExecutable(
+        codexDupInit,
+        `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+fs.writeFileSync(${JSON.stringify(dupPidFile)}, String(process.pid), "utf8");
+const rl = readline.createInterface({ input: process.stdin });
+let spamStarted = false;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize" && !spamStarted) {
+    spamStarted = true;
+    const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n";
+    process.stdout.write(reply);
+    setInterval(() => {
+      try { process.stdout.write(reply); } catch {}
+    }, 35);
+  } else if (msg.method === "account/rateLimits/read") {
+    fs.appendFileSync(${JSON.stringify(dupReadCountFile)}, "read\\n", "utf8");
+  }
+});
+setInterval(() => {}, 1000);
+`
+      );
+      const dupStart = Date.now();
+      const dupRes = await collectCodexRpc({
+        env,
+        command: codexDupInit,
+        initTimeoutMs: 1000,
+        rpcTimeoutMs: 220,
+        killGraceMs: 60,
+      });
+      const dupElapsed = Date.now() - dupStart;
+      assert.equal(dupRes.status, "error");
+      assert.match(dupRes.error, /rateLimits\/read timed out/i);
+      assert.ok(dupElapsed < 550, `rpcTimeoutMs was extended by duplicate init (${dupElapsed}ms)`);
+      const reads = fs.readFileSync(dupReadCountFile, "utf8").trim().split("\n").filter(Boolean);
+      assert.equal(reads.length, 1, "account/rateLimits/read must be sent exactly once");
+      const dupPid = Number(fs.readFileSync(dupPidFile, "utf8"));
+      assert.equal(isPidAlive(dupPid), false, "Duplicate-init child PID must be reaped");
     });
   });
 
   // 3. Copilot gh adapter
-  await runTest("copilot-gh: forces --hostname github.com, normalizes 30d window, and handles 401/403/429 backoff", async () => {
-    await withSandbox(async ({ env }) => {
+  await runTest("copilot-gh: uses --include & --hostname github.com, parses HTTP headers, and honors full Retry-After", async () => {
+    await withSandbox(async ({ env, stateDir }) => {
       const dirtyEnv = { ...env, GH_HOST: "evil.enterprise.example" };
       let seenArgs = null;
-      const nowMs = 1_800_000_000_000;
+      const nowMs = Date.parse("2026-12-05T16:00:00Z");
 
+      assert.deepEqual([...COPILOT_GH_ARGS], [
+        "api",
+        "--include",
+        "--hostname",
+        "github.com",
+        "/copilot_internal/user",
+      ]);
+
+      // Multi-header block (100 Continue + 200 OK with \r\n\r\n)
       const okRes = await collectCopilotGh({
         env: dirtyEnv,
         now: () => nowMs,
@@ -458,18 +583,25 @@ setInterval(() => {}, 1000);
           seenArgs = args;
           return {
             code: 0,
-            stdout: JSON.stringify({
-              login: "octodev",
-              copilot_plan: "individual_pro",
-              quota_reset_date_utc: "2026-12-31T00:00:00Z",
-              quota_snapshots: {
-                premium_interactions: {
-                  entitlement: 300,
-                  remaining: 225,
-                  percent_remaining: 75,
+            stdout: [
+              "HTTP/1.1 100 Continue",
+              "",
+              "HTTP/2.0 200 OK",
+              "Content-Type: application/json; charset=utf-8",
+              "",
+              JSON.stringify({
+                login: "octodev",
+                copilot_plan: "individual_pro",
+                quota_reset_date_utc: "2026-12-31T00:00:00Z",
+                quota_snapshots: {
+                  premium_interactions: {
+                    entitlement: 300,
+                    remaining: 225,
+                    percent_remaining: 75,
+                  },
                 },
-              },
-            }),
+              }),
+            ].join("\r\n"),
             stderr: "",
             timedOut: false,
             stdoutOverflow: false,
@@ -480,6 +612,7 @@ setInterval(() => {}, 1000);
 
       assert.deepEqual(seenArgs, [
         "api",
+        "--include",
         "--hostname",
         "github.com",
         "/copilot_internal/user",
@@ -496,7 +629,7 @@ setInterval(() => {}, 1000);
         previousFailures: 2,
         runCommand: async () => ({
           code: 1,
-          stdout: "",
+          stdout: "HTTP/2.0 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"message\":\"Forbidden\"}",
           stderr: "gh: Forbidden (HTTP 403)",
           timedOut: false,
           stdoutOverflow: false,
@@ -506,22 +639,86 @@ setInterval(() => {}, 1000);
       assert.equal(fail403.status, "unavailable");
       assert.equal(fail403.retryAtMs, nowMs + 240_000);
 
-      // 429 with Retry-After header -> strictly respected
-      const fail429 = await collectCopilotGh({
+      // 429 with 48h RFC 9110 HTTP-date Retry-After containing comma (must NOT truncate at comma or 24h)
+      const fortyEightHoursMs = 48 * 60 * 60 * 1000;
+      const httpDate48h = "Mon, 07 Dec 2026 16:00:00 GMT";
+      const parsedInc = parseHttpIncludeOutput(
+        `HTTP/2.0 429 Too Many Requests\r\nRetry-After: ${httpDate48h}\r\n\r\n{"message":"API rate limit exceeded"}`
+      );
+      assert.equal(parsedInc.httpStatus, 429);
+      assert.equal(parsedInc.headers.get("retry-after"), httpDate48h);
+
+      const fail429Date = await collectCopilotGh({
         env: dirtyEnv,
         now: () => nowMs,
         previousFailures: 0,
         runCommand: async () => ({
           code: 1,
-          stdout: "",
-          stderr: "gh: HTTP 429 rate limit exceeded\nRetry-After: 180",
+          stdout: `HTTP/2.0 429 Too Many Requests\r\nRetry-After: ${httpDate48h}\r\n\r\n{"message":"API rate limit exceeded"}`,
+          stderr: "gh: HTTP 429",
           timedOut: false,
           stdoutOverflow: false,
           spawnError: null,
         }),
       });
-      assert.equal(fail429.status, "rate_limited");
-      assert.equal(fail429.retryAtMs, nowMs + 180_000);
+      assert.equal(fail429Date.status, "rate_limited");
+      assert.equal(fail429Date.retryAtMs, nowMs + fortyEightHoursMs);
+
+      // 429 with 48h delta-seconds (172800s) -> full 48h deadline honored even under --fresh
+      const fail429Secs = await collectCopilotGh({
+        env: dirtyEnv,
+        now: () => nowMs,
+        previousFailures: 0,
+        runCommand: async () => ({
+          code: 1,
+          stdout: "HTTP/2.0 429 Too Many Requests\nRetry-After: 172800\n\n{\"message\":\"rate limited\"}",
+          stderr: "",
+          timedOut: false,
+          stdoutOverflow: false,
+          spawnError: null,
+        }),
+      });
+      assert.equal(fail429Secs.status, "rate_limited");
+      assert.equal(fail429Secs.retryAtMs, nowMs + fortyEightHoursMs);
+
+      // Verify collectQuota --fresh enforces full 48h deadline (at +36h still frozen)
+      let clock = nowMs;
+      let copilotCalls = 0;
+      const adapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => {
+          copilotCalls++;
+          return fail429Secs;
+        },
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+      await collectQuota({ stateDir, env, now: () => clock, adapters });
+      assert.equal(copilotCalls, 1);
+
+      clock = nowMs + 36 * 60 * 60 * 1000;
+      const frozenAt36h = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(copilotCalls, 1, "--fresh must honor full 48h Retry-After past 24h");
+      const copPool = frozenAt36h.pools.find((p) => p.provider === "copilot");
+      assert.equal(copPool.cooldown_active, true);
+      assert.equal(copPool.retry_at_ms, nowMs + fortyEightHoursMs);
+
+      clock = nowMs + fortyEightHoursMs + 1000;
+      await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(copilotCalls, 2);
     });
   });
 
@@ -861,8 +1058,8 @@ setInterval(() => {}, 1000);
     });
   });
 
-  // 6. Single-flight lock, 60s TTL, and --fresh retry_at_ms freeze
-  await runTest("cache: single-flight lock coalescing, stale lock cleanup, 60s TTL, and --fresh retry_at_ms freeze", async () => {
+  // 6. Kernel-held flock(2) single-flight lock, 60s TTL, and --fresh retry_at_ms freeze
+  await runTest("cache: flock single-flight coalescing, multi-process exclusion, SIGKILL release, 60s TTL, and --fresh freeze", async () => {
     await withSandbox(async ({ stateDir, env }) => {
       let currentNow = 1_750_000_000_000;
       let agyCalls = 0;
@@ -915,7 +1112,7 @@ setInterval(() => {}, 1000);
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       });
 
-      // 4 concurrent callers coalesce into 1 upstream collection.
+      // 4 concurrent in-process callers coalesce into 1 upstream collection.
       const batch = await Promise.all([
         collectQuota({ stateDir, env, now: () => currentNow, adapters: makeAdapters() }),
         collectQuota({ stateDir, env, now: () => currentNow, adapters: makeAdapters() }),
@@ -928,7 +1125,8 @@ setInterval(() => {}, 1000);
         batch.filter((r) => r.pools.some((p) => p.coalesced)).length,
         3
       );
-      assert.equal(fs.existsSync(path.join(stateDir, "collect.lock")), false);
+      const lockPath = path.join(stateDir, "collect.lock");
+      assert.equal(fs.lstatSync(lockPath).isFile(), true, "collect.lock stays as regular file");
 
       // Within 60s TTL (t + 30s), default status uses cache (0 new calls).
       currentNow += 30_000;
@@ -968,19 +1166,144 @@ setInterval(() => {}, 1000);
       assert.equal(agyCalls, 3);
       assert.equal(copilotCalls, 2);
 
-      // Stale lock (dead PID) is reclaimed cleanly and lock is released even on throw.
-      const lockPath = path.join(stateDir, "collect.lock");
+      // Multi-process flock(2) test 1: concurrent stale-lock recovery (dead PID JSON in collect.lock)
+      const cacheModuleUrl = pathToFileURL(path.join(QUOTA_DIR, "lib", "cache.mjs")).href;
+      const lockInoBefore = fs.lstatSync(lockPath).ino;
       fs.writeFileSync(
         lockPath,
         JSON.stringify({ pid: 999_999, token: "dead-lock", createdAtMs: 1000 }),
         "utf8"
       );
-      const lock = await acquireSingleFlightLock(lockPath, { now: () => currentNow });
-      assert.equal(fs.existsSync(lockPath), true);
-      lock.release();
-      assert.equal(fs.existsSync(lockPath), false);
+      const criticalMarker = path.join(stateDir, "critical.marker");
+      const childHoldScript = `
+import fs from "node:fs";
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath, markerPath, id, holdMs] = process.argv.slice(1);
+const lock = await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000 });
+const enterNs = process.hrtime.bigint();
+try {
+  // Exclusive critical-section marker proves zero overlap across kernel processes
+  const fd = fs.openSync(markerPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+  fs.writeSync(fd, id);
+  fs.closeSync(fd);
+  await new Promise((r) => setTimeout(r, Number(holdMs)));
+  fs.unlinkSync(markerPath);
+} finally {
+  var exitNs = process.hrtime.bigint();
+  lock.release();
+}
+process.stdout.write(JSON.stringify({ id, waited: lock.waited, enterNs: String(enterNs), exitNs: String(exitNs) }) + "\\n");
+`;
+      const children = await Promise.all(
+        [0, 1, 2, 3].map((i) =>
+          execFileAsync(
+            process.execPath,
+            ["--input-type=module", "-e", childHoldScript, lockPath, criticalMarker, String(i), "60"],
+            { env }
+          )
+        )
+      );
+      const runs = children.map((r) => JSON.parse(r.stdout.trim()));
+      assert.equal(runs.length, 4);
+      assert.ok(runs.some((r) => r.waited), "At least one concurrent child must have waited on flock");
+      runs.sort((a, b) => (BigInt(a.enterNs) < BigInt(b.enterNs) ? -1 : 1));
+      for (let i = 1; i < runs.length; i++) {
+        assert.ok(
+          BigInt(runs[i].enterNs) >= BigInt(runs[i - 1].exitNs),
+          "Concurrent child processes overlapped in critical section"
+        );
+      }
+      assert.equal(fs.lstatSync(lockPath).ino, lockInoBefore, "collect.lock must never be unlinked");
 
-      // Symlinked quota.sqlite or collect.lock must fail closed.
+      // Multi-process flock(2) test 2: delayed live owner is NEVER preempted even past a short threshold
+      const liveOwnerScript = `
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath] = process.argv.slice(1);
+const lock = await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000 });
+const enterNs = process.hrtime.bigint();
+process.stdout.write("READY\\n");
+await new Promise((r) => setTimeout(r, 350));
+const exitNs = process.hrtime.bigint();
+lock.release();
+process.stdout.write(JSON.stringify({ enterNs: String(enterNs), exitNs: String(exitNs) }) + "\\n");
+`;
+      const waiterScript = `
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath] = process.argv.slice(1);
+const lock = await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000, staleLockMs: 50 });
+const enterNs = process.hrtime.bigint();
+const exitNs = process.hrtime.bigint();
+lock.release();
+process.stdout.write(JSON.stringify({ waited: lock.waited, enterNs: String(enterNs), exitNs: String(exitNs) }) + "\\n");
+`;
+      const ownerChild = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", liveOwnerScript, lockPath],
+        { env, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      let ownerOut = "";
+      await new Promise((resolve, reject) => {
+        ownerChild.on("error", reject);
+        ownerChild.stdout.on("data", (chunk) => {
+          ownerOut += chunk.toString("utf8");
+          if (ownerOut.includes("READY\n")) resolve();
+        });
+      });
+      const waiterProm = execFileAsync(
+        process.execPath,
+        ["--input-type=module", "-e", waiterScript, lockPath],
+        { env }
+      );
+      const ownerExitCode = await new Promise((resolve) =>
+        ownerChild.once("close", (code) => resolve(code))
+      );
+      assert.equal(ownerExitCode, 0);
+      const waiterRes = await waiterProm;
+      const ownerLines = ownerOut.trim().split("\n");
+      const ownerInfo = JSON.parse(ownerLines[ownerLines.length - 1]);
+      const waiterInfo = JSON.parse(waiterRes.stdout.trim());
+      assert.equal(waiterInfo.waited, true);
+      assert.ok(
+        BigInt(waiterInfo.enterNs) >= BigInt(ownerInfo.exitNs),
+        "Waiter preempted live lock holder before release"
+      );
+
+      // Multi-process flock(2) test 3: crashed owner (SIGKILL) releases kernel flock promptly
+      const crashOwnerScript = `
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath] = process.argv.slice(1);
+await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000 });
+process.stdout.write("LOCKED\\n");
+setInterval(() => {}, 1000);
+`;
+      const crashChild = spawn(
+        process.execPath,
+        ["--input-type=module", "-e", crashOwnerScript, lockPath],
+        { env, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      let crashOut = "";
+      await new Promise((resolve, reject) => {
+        crashChild.on("error", reject);
+        crashChild.stdout.on("data", (chunk) => {
+          crashOut += chunk.toString("utf8");
+          if (crashOut.includes("LOCKED\n")) resolve();
+        });
+      });
+      const crashWaiterProm = execFileAsync(
+        process.execPath,
+        ["--input-type=module", "-e", waiterScript, lockPath],
+        { env }
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      crashChild.kill("SIGKILL");
+      await new Promise((resolve) => crashChild.once("close", resolve));
+      const crashWaiterRes = await crashWaiterProm;
+      const crashWaiterInfo = JSON.parse(crashWaiterRes.stdout.trim());
+      assert.equal(crashWaiterInfo.waited, true);
+      assert.equal(fs.lstatSync(lockPath).ino, lockInoBefore, "collect.lock must stay intact after SIGKILL recovery");
+
+      // Symlinked collect.lock must fail closed.
+      fs.unlinkSync(lockPath);
       const evilTarget = path.join(stateDir, "evil.target");
       fs.writeFileSync(evilTarget, "x", "utf8");
       fs.symlinkSync(evilTarget, lockPath);
@@ -1046,8 +1369,8 @@ rl.on("line", (line) => {
       writeExecutable(
         path.join(binDir, "gh"),
         `#!/usr/bin/env bash
-if [ "\${1:-}" = "api" ] && [ "\${2:-}" = "--hostname" ] && [ "\${3:-}" = "github.com" ] && [ "\${4:-}" = "/copilot_internal/user" ]; then
-  echo '{"login":"octo","copilot_plan":"individual_pro","quota_reset_date_utc":"2026-12-31T00:00:00Z","quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":270,"percent_remaining":90}}}'
+if [ "\${1:-}" = "api" ] && [ "\${2:-}" = "--include" ] && [ "\${3:-}" = "--hostname" ] && [ "\${4:-}" = "github.com" ] && [ "\${5:-}" = "/copilot_internal/user" ]; then
+  printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{"login":"octo","copilot_plan":"individual_pro","quota_reset_date_utc":"2026-12-31T00:00:00Z","quota_snapshots":{"premium_interactions":{"entitlement":300,"remaining":270,"percent_remaining":90}}}\n'
   exit 0
 fi
 exit 1

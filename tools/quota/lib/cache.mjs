@@ -1,5 +1,6 @@
-// Single-flight file lock, 60s TTL snapshot cache, and Retry-After cooldown enforcement.
+// Single-flight file lock (kernel-held flock(2)), 60s TTL snapshot cache, and Retry-After cooldown enforcement.
 
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -26,6 +27,10 @@ export const DEFAULT_STALE_LOCK_MS = 60_000;
 export const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 export const DEFAULT_LOCK_POLL_MS = 25;
 
+const FLOCK_BIN = "/usr/bin/flock";
+const FLOCK_CONFLICT_CODE = 75;
+const FLOCK_STDERR_CAP = 4096;
+
 export const ALL_PROVIDERS = Object.freeze([
   "antigravity",
   "codex",
@@ -34,161 +39,253 @@ export const ALL_PROVIDERS = Object.freeze([
   "openrouter",
 ]);
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const inProcessMutexes = new Map();
 
-function isProcessAlive(pid) {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
-    return false;
+function acquireInProcessMutex(mutexKey, timeoutMs) {
+  let state = inProcessMutexes.get(mutexKey);
+  if (!state) {
+    state = { locked: false, waiters: [] };
+    inProcessMutexes.set(mutexKey, state);
   }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
 
-function readLockMetadata(lockPath) {
-  let st;
-  try {
-    st = fs.lstatSync(lockPath);
-  } catch (err) {
-    if (err?.code === "ENOENT") return { missing: true };
-    throw err;
-  }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error(`Refusing unsafe or symlinked collect lock: ${lockPath}`);
-  }
-  let raw = "";
-  try {
-    raw = fs.readFileSync(lockPath, "utf8");
-  } catch (err) {
-    if (err?.code === "ENOENT") return { missing: true };
-    throw err;
-  }
-  let parsed = null;
-  if (raw.trim()) {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-  }
-  return {
-    missing: false,
-    mtimeMs: st.mtimeMs,
-    raw,
-    parsed,
+  const makeRelease = () => {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      while (state.waiters.length > 0) {
+        const next = state.waiters.shift();
+        if (!next.cancelled) {
+          next.wake();
+          return;
+        }
+      }
+      state.locked = false;
+      if (inProcessMutexes.get(mutexKey) === state && state.waiters.length === 0) {
+        inProcessMutexes.delete(mutexKey);
+      }
+    };
   };
+
+  if (!state.locked) {
+    state.locked = true;
+    return Promise.resolve({
+      waited: false,
+      releaseLocal: makeRelease(),
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const entry = {
+      cancelled: false,
+      timer: null,
+      wake() {
+        if (entry.timer) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        resolve({
+          waited: true,
+          releaseLocal: makeRelease(),
+        });
+      },
+    };
+
+    entry.timer = setTimeout(() => {
+      entry.cancelled = true;
+      const idx = state.waiters.indexOf(entry);
+      if (idx !== -1) state.waiters.splice(idx, 1);
+      if (!state.locked && state.waiters.length === 0 && inProcessMutexes.get(mutexKey) === state) {
+        inProcessMutexes.delete(mutexKey);
+      }
+      reject(
+        new Error(
+          `Timed out waiting for single-flight lock after ${timeoutMs}ms: ${mutexKey}`
+        )
+      );
+    }, timeoutMs);
+    entry.timer.unref?.();
+
+    state.waiters.push(entry);
+  });
 }
 
-function tryUnlinkIfUnchanged(lockPath, expectedRaw) {
-  try {
-    const cur = fs.lstatSync(lockPath);
-    if (cur.isSymbolicLink() || !cur.isFile()) return false;
-    const content = fs.readFileSync(lockPath, "utf8");
-    if (content !== expectedRaw) return false;
-    fs.unlinkSync(lockPath);
-    return true;
-  } catch {
-    return false;
-  }
+function runFlock(fd, args, { killAfterMs = null } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(FLOCK_BIN, args, {
+        stdio: ["ignore", "ignore", "pipe", fd],
+      });
+    } catch (spawnError) {
+      resolve({ code: null, signal: null, stderr: "", spawnError });
+      return;
+    }
+
+    const stderrChunks = [];
+    let stderrBytes = 0;
+    let settled = false;
+    let killTimer = null;
+
+    if (typeof killAfterMs === "number" && Number.isFinite(killAfterMs) && killAfterMs > 0) {
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }, killAfterMs);
+      killTimer.unref?.();
+    }
+
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      child.stderr?.removeAllListeners();
+      child.removeAllListeners();
+      resolve(res);
+    };
+
+    child.stderr?.on("data", (chunk) => {
+      if (stderrBytes >= FLOCK_STDERR_CAP) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const slice = buf.subarray(0, FLOCK_STDERR_CAP - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+
+    child.on("error", (spawnError) => {
+      finish({ code: null, signal: null, stderr: "", spawnError });
+    });
+
+    child.on("close", (code, signal) => {
+      finish({
+        code,
+        signal,
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        spawnError: null,
+      });
+    });
+  });
 }
 
 /**
- * Acquire an atomic O_CREAT|O_EXCL single-flight lock with stale-lock recovery.
+ * Acquire a kernel-held `flock(2)` single-flight lock on `collect.lock`.
+ * Never unlinks `collect.lock` and never preempts a live lock holder; when a holder
+ * crashes (`SIGKILL`), the kernel closes its file descriptor and releases `flock`.
  */
 export async function acquireSingleFlightLock(
   lockPath,
   {
     now = Date.now,
-    staleLockMs = DEFAULT_STALE_LOCK_MS,
     timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
-    pollMs = DEFAULT_LOCK_POLL_MS,
   } = {}
 ) {
+  const parentDir = ensureSafeStateDir(path.dirname(lockPath));
+  const resolvedLockPath = path.join(fs.realpathSync(parentDir), path.basename(lockPath));
+  assertSafeRegularPath(resolvedLockPath, "collect lock");
+
   const token = crypto.randomUUID();
   const wallStartMs = Date.now();
-  let waited = false;
+  const local = await acquireInProcessMutex(resolvedLockPath, timeoutMs);
+  let waited = local.waited;
+  let fd = null;
+
   const openFlags =
+    fs.constants.O_RDWR |
     fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    fs.constants.O_WRONLY |
     (fs.constants.O_NOFOLLOW ?? 0);
 
-  while (true) {
-    assertSafeRegularPath(lockPath, "collect lock");
-    let fd = null;
-    try {
-      fd = fs.openSync(lockPath, openFlags, 0o600);
-      const payload = JSON.stringify({
-        pid: process.pid,
-        token,
-        createdAtMs: now(),
-      });
-      fs.writeSync(fd, payload, 0, "utf8");
-      fs.closeSync(fd);
-      fd = null;
+  try {
+    assertSafeRegularPath(resolvedLockPath, "collect lock");
+    fd = fs.openSync(resolvedLockPath, openFlags, 0o600);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing non-regular collect lock: ${resolvedLockPath}`);
+    }
 
-      let released = false;
-      return {
-        waited,
-        release() {
-          if (released) return;
-          released = true;
-          try {
-            const info = readLockMetadata(lockPath);
-            if (!info.missing && info.parsed?.token === token) {
-              fs.unlinkSync(lockPath);
-            }
-          } catch {
-            // Best-effort cleanup if lock already removed or inaccessible.
-          }
-        },
-      };
-    } catch (err) {
-      if (fd !== null) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // Ignore close error.
-        }
-      }
-      if (err?.code !== "EEXIST") {
-        throw err;
-      }
+    const nb = await runFlock(fd, [
+      "-x",
+      "-n",
+      "-E",
+      String(FLOCK_CONFLICT_CODE),
+      "3",
+    ]);
+    if (nb.spawnError) {
+      throw new Error(`Failed to execute ${FLOCK_BIN}: ${nb.spawnError.message}`);
+    }
 
+    if (nb.code === FLOCK_CONFLICT_CODE) {
       waited = true;
-      const meta = readLockMetadata(lockPath);
-      if (meta.missing) {
-        continue;
-      }
-
-      const ageMs = meta.parsed?.createdAtMs
-        ? now() - Number(meta.parsed.createdAtMs)
-        : Date.now() - meta.mtimeMs;
-      const ownerDead =
-        meta.parsed && typeof meta.parsed.pid === "number"
-          ? !isProcessAlive(meta.parsed.pid)
-          : Date.now() - meta.mtimeMs > 500;
-      const expired = Number.isFinite(ageMs) && ageMs > staleLockMs;
-
-      if (ownerDead || expired) {
-        if (tryUnlinkIfUnchanged(lockPath, meta.raw)) {
-          continue;
-        }
-      }
-
-      if (Date.now() - wallStartMs >= timeoutMs) {
+      const remainingMs = timeoutMs - (Date.now() - wallStartMs);
+      if (remainingMs <= 0) {
         throw new Error(
-          `Timed out waiting for single-flight lock after ${timeoutMs}ms: ${lockPath}`
+          `Timed out waiting for single-flight lock after ${timeoutMs}ms: ${resolvedLockPath}`
         );
       }
-
-      await sleep(pollMs);
+      const waitSecs = Math.max(0.05, remainingMs / 1000).toFixed(3);
+      const blk = await runFlock(
+        fd,
+        ["-x", "-w", waitSecs, "-E", String(FLOCK_CONFLICT_CODE), "3"],
+        { killAfterMs: remainingMs + 2_000 }
+      );
+      if (blk.spawnError) {
+        throw new Error(`Failed to execute ${FLOCK_BIN}: ${blk.spawnError.message}`);
+      }
+      if (blk.code === FLOCK_CONFLICT_CODE || blk.signal === "SIGKILL") {
+        throw new Error(
+          `Timed out waiting for single-flight lock after ${timeoutMs}ms: ${resolvedLockPath}`
+        );
+      }
+      if (blk.code !== 0) {
+        throw new Error(
+          `flock failed with exit code ${blk.code}: ${blk.stderr.trim()}`
+        );
+      }
+    } else if (nb.code !== 0) {
+      throw new Error(
+        `flock failed with exit code ${nb.code}: ${nb.stderr.trim()}`
+      );
     }
+
+    const payload = JSON.stringify({
+      pid: process.pid,
+      token,
+      createdAtMs: now(),
+    });
+    fs.ftruncateSync(fd, 0);
+    fs.writeSync(fd, payload, 0, "utf8");
+
+    let released = false;
+    const heldFd = fd;
+    fd = null;
+
+    return {
+      waited,
+      release() {
+        if (released) return;
+        released = true;
+        try {
+          fs.closeSync(heldFd);
+        } catch {
+          // Best-effort fd close if already closed.
+        } finally {
+          local.releaseLocal();
+        }
+      },
+    };
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error on cleanup path.
+      }
+    }
+    local.releaseLocal();
+    throw err;
   }
 }
 

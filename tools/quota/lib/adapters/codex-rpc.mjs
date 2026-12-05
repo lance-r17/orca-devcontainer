@@ -12,10 +12,11 @@ import {
 
 export const CODEX_INIT_TIMEOUT_MS = 5_000;
 export const CODEX_RPC_TIMEOUT_MS = 8_000;
+export const CODEX_RPC_MAX_STDOUT_BYTES = 512 * 1024;
+export const CODEX_RPC_MAX_STDERR_BYTES = 64 * 1024;
 const CODEX_SESSION_WINDOW_MINS = 300;
 const CODEX_WEEKLY_WINDOW_MINS = 10080;
 const CODEX_DURATION_TOLERANCE_MINS = 1;
-const MAX_DIAGNOSTIC_BYTES = 64 * 1024;
 
 /**
  * Thrown/classified when Codex is configured with an API key rather than ChatGPT OAuth.
@@ -279,6 +280,8 @@ export async function collectCodexRpc({
   spawnFn = spawn,
   initTimeoutMs = CODEX_INIT_TIMEOUT_MS,
   rpcTimeoutMs = CODEX_RPC_TIMEOUT_MS,
+  maxStdoutBytes = CODEX_RPC_MAX_STDOUT_BYTES,
+  maxStderrBytes = CODEX_RPC_MAX_STDERR_BYTES,
   killGraceMs = 500,
   now = Date.now,
   previousFailures = 0,
@@ -302,6 +305,9 @@ export async function collectCodexRpc({
   return await new Promise((resolve) => {
     let buffer = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let phase = "init"; // strict one-way: "init" -> "rate_limits" -> "done"
     let settled = false;
     let timer = null;
     let rpcId = 0;
@@ -315,19 +321,29 @@ export async function collectCodexRpc({
       }
     };
 
-    const cleanup = () => {
+    const noopStreamError = () => {};
+
+    const cleanup = ({ destroyStreams = false } = {}) => {
       clearTimer();
       child.stdin?.off("error", onStreamError);
       child.stdout?.off("data", onStdout);
       child.stderr?.off("data", onStderr);
       child.off("error", onChildError);
       child.off("close", onClose);
+      if (destroyStreams) {
+        for (const stream of [child.stdin, child.stdout, child.stderr]) {
+          if (!stream) continue;
+          stream.on?.("error", noopStreamError);
+          stream.destroy?.();
+        }
+      }
     };
 
     const finish = (outcome, { kill = false } = {}) => {
       if (settled) return;
       settled = true;
-      cleanup();
+      phase = "done";
+      cleanup({ destroyStreams: kill });
       if (kill) {
         void terminateChildProcess(child, killGraceMs).then(
           () => resolve(outcome),
@@ -382,10 +398,12 @@ export async function collectCodexRpc({
     };
 
     const onStderr = (chunk) => {
-      stderr += chunk.toString("utf8");
-      if (stderr.length > MAX_DIAGNOSTIC_BYTES) {
-        stderr = stderr.slice(-MAX_DIAGNOSTIC_BYTES);
-      }
+      if (settled || stderrBytes >= maxStderrBytes) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = maxStderrBytes - stderrBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      stderr += slice.toString("utf8");
+      stderrBytes += slice.length;
     };
 
     const onClose = (code, signal) => {
@@ -414,7 +432,23 @@ export async function collectCodexRpc({
     };
 
     const onStdout = (chunk) => {
-      buffer += chunk.toString("utf8");
+      if (settled || phase === "done") return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxStdoutBytes) {
+        buffer = "";
+        finish(
+          buildFailureResult({
+            status: "error",
+            message: `Codex app-server stdout exceeded ${maxStdoutBytes} byte cap`,
+            nowMs: now(),
+          }),
+          { kill: true }
+        );
+        return;
+      }
+
+      buffer += buf.toString("utf8");
       let idx;
       while ((idx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, idx).trim();
@@ -431,7 +465,10 @@ export async function collectCodexRpc({
           continue;
         }
 
-        if (msg.id === initId) {
+        if (phase === "init") {
+          if (msg.id !== initId) {
+            continue;
+          }
           if (msg.error) {
             const errText = msg.error.message || JSON.stringify(msg.error);
             if (isCodexApiKeyAuthError(errText, stderr)) {
@@ -456,6 +493,7 @@ export async function collectCodexRpc({
             return;
           }
 
+          phase = "rate_limits";
           armTimer(rpcTimeoutMs, "rateLimits/read");
           try {
             sendJson({ jsonrpc: "2.0", method: "initialized", params: {} });
@@ -472,7 +510,11 @@ export async function collectCodexRpc({
           continue;
         }
 
-        if (rateLimitsId !== null && msg.id === rateLimitsId) {
+        if (phase === "rate_limits") {
+          // Ignore duplicate initialize responses or unrelated IDs; never extend rpcTimeoutMs.
+          if (rateLimitsId === null || msg.id !== rateLimitsId) {
+            continue;
+          }
           if (msg.error) {
             const errText = msg.error.message || JSON.stringify(msg.error);
             if (isCodexApiKeyAuthError(errText, stderr)) {

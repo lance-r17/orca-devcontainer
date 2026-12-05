@@ -12,6 +12,7 @@ import {
 
 export const COPILOT_GH_ARGS = Object.freeze([
   "api",
+  "--include",
   "--hostname",
   "github.com",
   "/copilot_internal/user",
@@ -68,22 +69,122 @@ function computeRemainingPct(snap) {
   return null;
 }
 
+function parseHeaderLines(blockText) {
+  const headers = new Map();
+  const lines = blockText.split(/\r?\n/);
+  const statusLine = lines.shift() || "";
+  const statusMatch = statusLine.match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})\b/i);
+  const httpStatus = statusMatch ? Number(statusMatch[1]) : null;
+  for (const line of lines) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const val = line.slice(colon + 1).trim();
+    if (key) headers.set(key, val);
+  }
+  return { httpStatus, headers };
+}
+
+/**
+ * Parse `gh api --include` stdout, handling 100 Continue / redirects and `\r\n\r\n` or `\n\n`.
+ */
+export function parseHttpIncludeOutput(rawStdout) {
+  let remaining = String(rawStdout ?? "");
+  let httpStatus = null;
+  let headers = new Map();
+  let hasHeaders = false;
+
+  while (/^HTTP\/\d+(?:\.\d+)?\s+\d{3}\b/i.test(remaining)) {
+    const match = /\r?\n\r?\n/.exec(remaining);
+    if (!match) {
+      const parsedOnly = parseHeaderLines(remaining);
+      if (parsedOnly.httpStatus !== null) {
+        hasHeaders = true;
+        httpStatus = parsedOnly.httpStatus;
+        headers = parsedOnly.headers;
+        remaining = "";
+      }
+      break;
+    }
+    const block = remaining.slice(0, match.index);
+    const parsedBlock = parseHeaderLines(block);
+    if (parsedBlock.httpStatus === null) {
+      break;
+    }
+    hasHeaders = true;
+    httpStatus = parsedBlock.httpStatus;
+    headers = parsedBlock.headers;
+    remaining = remaining.slice(match.index + match[0].length);
+  }
+
+  return {
+    hasHeaders,
+    httpStatus,
+    headers,
+    body: remaining.trim(),
+  };
+}
+
 function extractJsonBody(stdout) {
-  const trimmed = String(stdout ?? "").trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("{")) {
-    return JSON.parse(trimmed);
+  const parsed = parseHttpIncludeOutput(stdout);
+  const body = parsed.body;
+  if (!body) return null;
+  if (body.startsWith("{")) {
+    return JSON.parse(body);
   }
-  const splitIdx = trimmed.search(/\r?\n\r?\n\{/);
-  if (splitIdx !== -1) {
-    const jsonPart = trimmed.slice(splitIdx).trim();
-    return JSON.parse(jsonPart);
-  }
-  const braceIdx = trimmed.indexOf("{");
+  const braceIdx = body.indexOf("{");
   if (braceIdx !== -1) {
-    return JSON.parse(trimmed.slice(braceIdx));
+    return JSON.parse(body.slice(braceIdx));
   }
   return null;
+}
+
+function extractRetryAfterRaw(parsedHttp, stdout, stderr) {
+  const fromHeaders = parsedHttp?.headers?.get("retry-after");
+  if (fromHeaders) {
+    return fromHeaders;
+  }
+
+  for (const text of [stdout, stderr]) {
+    if (!text) continue;
+    const lineMatch = String(text).match(/^retry[-_ ]after\s*:\s*([^\r\n]+)$/im);
+    if (lineMatch) {
+      return lineMatch[1].replace(/^["']|["']$/g, "").trim();
+    }
+  }
+
+  if (parsedHttp?.body) {
+    try {
+      const bodyJson = JSON.parse(parsedHttp.body);
+      if (bodyJson && bodyJson.retry_after !== undefined && bodyJson.retry_after !== null) {
+        return String(bodyJson.retry_after);
+      }
+    } catch {
+      // Non-JSON error body; fall through to pattern scan.
+    }
+  }
+
+  const combined = `${stderr || ""}\n${stdout || ""}`;
+  const fallbackMatch = combined.match(
+    /retry[-_ ]after\s*[:=]\s*("[^"]+"|'[^']+'|[A-Za-z]{3},\s*[^;\r\n]+|\d+(?:\.\d+)?)/i
+  );
+  if (fallbackMatch) {
+    return fallbackMatch[1].replace(/^["']|["']$/g, "").trim();
+  }
+  return null;
+}
+
+function extractDiagnosticBodyMessage(parsedHttp) {
+  if (!parsedHttp?.body) return "";
+  try {
+    const obj = JSON.parse(parsedHttp.body);
+    if (typeof obj?.message === "string" && obj.message.trim()) {
+      return obj.message.trim();
+    }
+  } catch {
+    // Plain text error body.
+  }
+  return parsedHttp.body;
 }
 
 /**
@@ -168,18 +269,20 @@ export function parseCopilotUserPayload(payload) {
 }
 
 /**
- * Classify `gh api` error output for HTTP 401/403/404/429 and Retry-After headers.
+ * Classify `gh api --include` error output for HTTP 401/403/404/429 and Retry-After headers.
  */
 export function classifyGhHttpError(stderr, stdout, nowMs = Date.now()) {
-  const combined = `${stderr || ""}\n${stdout || ""}`;
+  const parsedHttp = parseHttpIncludeOutput(stdout);
+  const combined = `${stderr || ""}\n${parsedHttp.body || stdout || ""}`;
   const statusMatch = combined.match(/\b(?:HTTP(?:\s+status)?\s*)?(401|403|404|429)\b/i);
-  const httpStatus = statusMatch ? Number(statusMatch[1]) : null;
+  const httpStatus =
+    parsedHttp.httpStatus !== null
+      ? parsedHttp.httpStatus
+      : statusMatch
+        ? Number(statusMatch[1])
+        : null;
 
-  let retryAfterRaw = null;
-  const headerMatch = combined.match(/retry[-_ ]after\s*[:=]\s*([^\r\n,}]+)/i);
-  if (headerMatch) {
-    retryAfterRaw = headerMatch[1].replace(/["']/g, "").trim();
-  }
+  const retryAfterRaw = extractRetryAfterRaw(parsedHttp, stdout, stderr);
   const retryAfterMs = parseRetryAfterMs(retryAfterRaw, nowMs);
 
   const isAuthMissing =
@@ -310,14 +413,18 @@ export async function collectCopilotGh({
     });
   }
 
-  if (res.code !== 0) {
+  const parsedHttp = parseHttpIncludeOutput(res.stdout);
+
+  if (res.code !== 0 || (parsedHttp.httpStatus !== null && parsedHttp.httpStatus >= 400)) {
     const cls = classifyGhHttpError(res.stderr, res.stdout, nowMs);
+    const bodyMsg = extractDiagnosticBodyMessage(parsedHttp);
+    const message =
+      res.stderr.trim() ||
+      bodyMsg ||
+      (cls.httpStatus ? `gh api returned HTTP ${cls.httpStatus}` : `gh api exited with code ${res.code}`);
     return buildErrorResult({
       status: cls.status,
-      message:
-        res.stderr.trim() ||
-        res.stdout.trim() ||
-        `gh api exited with code ${res.code}`,
+      message,
       nowMs,
       previousFailures,
       cooldown: cls.cooldown,
