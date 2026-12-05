@@ -10,39 +10,98 @@ interface Props {
 
 const {
 	pillars = MONOLITH_PILLARS,
-	width = 28,
-	height = 32,
+	width = 36,
+	height = 36,
 	class: className,
 } = Astro.props;
 
-const cx = 18;
-const rx = 13.5;
-const ry = 5.6;
-const stepY = 4.2;
-const topCenterY = 12.6;
-const edgeDrop = 1.3;
+const cx = 32;
+const rx = 20;
+const ry = 10;
+const topCenterY = 17;
+const stepY = 6.5;
+const bevelDepth = 3.5;
 
-// Build top-to-bottom from MONOLITH_PILLARS, then reverse so SVG painter's order draws base -> top.
+const fmt = (n: number): string => String(Number(n.toFixed(2)));
+
+// Top-to-bottom specs aligned with MONOLITH_PILLARS order (#38bdf8 -> #ff6b35).
+const LAYER_SPECS = [
+	{
+		layer: 1,
+		topFillOpacity: '0.44',
+		stroke: '#ffffff',
+		strokeWidth: '1',
+		leftBevelOpacity: '0.58',
+		rightBevelOpacity: '0.32',
+		delay: -2.4,
+		fanY: -4.5,
+	},
+	{
+		layer: 2,
+		topFillOpacity: '0.36',
+		stroke: '#60a5fa',
+		strokeWidth: '0.95',
+		leftBevelOpacity: '0.50',
+		rightBevelOpacity: '0.26',
+		delay: -1.8,
+		fanY: -2.2,
+	},
+	{
+		layer: 3,
+		topFillOpacity: '0.36',
+		stroke: '#818cf8',
+		strokeWidth: '0.95',
+		leftBevelOpacity: '0.48',
+		rightBevelOpacity: '0.26',
+		delay: -1.2,
+		fanY: 0,
+	},
+	{
+		layer: 4,
+		topFillOpacity: '0.32',
+		stroke: null,
+		strokeWidth: '0.9',
+		leftBevelOpacity: '0.46',
+		rightBevelOpacity: '0.24',
+		delay: -0.6,
+		fanY: 2.2,
+	},
+	{
+		layer: 5,
+		topFillOpacity: '0.34',
+		stroke: null,
+		strokeWidth: '0.9',
+		leftBevelOpacity: '0.48',
+		rightBevelOpacity: '0.26',
+		delay: 0,
+		fanY: 4.5,
+	},
+] as const;
+
+// Build top-to-bottom from MONOLITH_PILLARS, then reverse so SVG painter's order draws Layer 5 base -> Layer 1 top.
 const slabsPainterOrder = pillars
 	.map((pillar, index) => {
-		const cy = Number((topCenterY + index * stepY).toFixed(2));
-		const fanY = Number(((index - 2) * 1.4).toFixed(2));
-		const delay = Number((-(0.5 + index * 0.36)).toFixed(2));
-		const isTop = index === 0;
+		const spec = LAYER_SPECS[index] ?? LAYER_SPECS[LAYER_SPECS.length - 1];
+		const cy = topCenterY + index * stepY;
 
-		const facePoints = `${cx},${(cy - ry).toFixed(2)} ${(cx + rx).toFixed(2)},${cy} ${cx},${(cy + ry).toFixed(2)} ${(cx - rx).toFixed(2)},${cy}`;
-		const edgePoints = `${(cx - rx).toFixed(2)},${cy} ${cx},${(cy + ry).toFixed(2)} ${(cx + rx).toFixed(2)},${cy} ${(cx + rx).toFixed(2)},${(cy + edgeDrop).toFixed(2)} ${cx},${(cy + ry + edgeDrop).toFixed(2)} ${(cx - rx).toFixed(2)},${(cy + edgeDrop).toFixed(2)}`;
-		const rimPoints = `${(cx - rx + 0.6).toFixed(2)},${(cy + edgeDrop).toFixed(2)} ${cx},${(cy + ry + edgeDrop).toFixed(2)} ${(cx + rx - 0.6).toFixed(2)},${(cy + edgeDrop).toFixed(2)}`;
+		const facePoints = `${cx},${fmt(cy - ry)} ${cx + rx},${fmt(cy)} ${cx},${fmt(cy + ry)} ${cx - rx},${fmt(cy)}`;
+		const leftBevelPoints = `${cx - rx},${fmt(cy)} ${cx},${fmt(cy + ry)} ${cx},${fmt(cy + ry + bevelDepth)} ${cx - rx},${fmt(cy + bevelDepth)}`;
+		const rightBevelPoints = `${cx + rx},${fmt(cy)} ${cx},${fmt(cy + ry)} ${cx},${fmt(cy + ry + bevelDepth)} ${cx + rx},${fmt(cy + bevelDepth)}`;
 
 		return {
 			id: pillar.id,
+			layer: spec.layer,
 			accent: pillar.accent,
-			fanY,
-			delay,
-			isTop,
+			stroke: spec.stroke ?? pillar.accent,
+			strokeWidth: spec.strokeWidth,
+			topFillOpacity: spec.topFillOpacity,
+			leftBevelOpacity: spec.leftBevelOpacity,
+			rightBevelOpacity: spec.rightBevelOpacity,
+			delay: spec.delay,
+			fanY: spec.fanY,
 			facePoints,
-			edgePoints,
-			rimPoints,
+			leftBevelPoints,
+			rightBevelPoints,
 		};
 	})
 	.reverse();
@@ -52,42 +111,36 @@ const slabsPainterOrder = pillars
 	class:list={['vm-site-mark', className]}
 	width={width}
 	height={height}
-	viewBox="0 0 36 42"
+	viewBox="0 0 64 64"
 	fill="none"
+	shape-rendering="geometricPrecision"
 	aria-hidden="true"
 	focusable="false"
 >
 	{slabsPainterOrder.map((slab) => (
-		<g class="vm-slab-fan" style={`--slab-fan-y: ${slab.fanY}px;`}>
+		<g class="vm-slab-fan" data-layer={slab.layer} style={`--slab-fan-y: ${slab.fanY}px;`}>
 			<g class="vm-slab-breathe" style={`--slab-delay: ${slab.delay}s;`}>
 				<polygon
-					class="vm-slab-edge"
-					points={slab.edgePoints}
+					class="vm-slab-bevel-left"
+					points={slab.leftBevelPoints}
 					fill={slab.accent}
-					fill-opacity="0.46"
+					fill-opacity={slab.leftBevelOpacity}
+				/>
+				<polygon
+					class="vm-slab-bevel-right"
+					points={slab.rightBevelPoints}
+					fill={slab.accent}
+					fill-opacity={slab.rightBevelOpacity}
 				/>
 				<polygon
 					class="vm-slab-face"
 					points={slab.facePoints}
 					fill={slab.accent}
-					fill-opacity={slab.isTop ? '0.34' : '0.26'}
-					stroke={slab.isTop ? '#ffffff' : slab.accent}
-					stroke-opacity={slab.isTop ? '0.94' : '0.88'}
-					stroke-width={slab.isTop ? '1.25' : '1.1'}
+					fill-opacity={slab.topFillOpacity}
+					stroke={slab.stroke}
+					stroke-width={slab.strokeWidth}
 					stroke-linejoin="round"
 				/>
-				{slab.isTop && (
-					<polyline
-						class="vm-slab-rim-accent"
-						points={slab.rimPoints}
-						fill="none"
-						stroke={slab.accent}
-						stroke-opacity="0.95"
-						stroke-width="0.95"
-						stroke-linecap="round"
-						stroke-linejoin="round"
-					/>
-				)}
 			</g>
 		</g>
 	))}
@@ -102,32 +155,33 @@ const slabsPainterOrder = pillars
 
 	.vm-slab-fan {
 		transform: translateY(0px);
-		transition:
-			transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
-			filter 280ms ease;
+		transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1);
 	}
 
 	.vm-slab-breathe {
-		animation: vm-slab-breathe 4.5s ease-in-out var(--slab-delay, 0s) infinite;
-	}
-
-	.vm-slab-face,
-	.vm-slab-edge {
+		transform: translateY(0px);
+		opacity: 0.98;
 		transition:
-			fill-opacity 240ms ease,
-			stroke-opacity 240ms ease;
+			transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+			opacity 300ms ease;
+		animation: vm-slab-breathe 4.5s ease-in-out var(--slab-delay, 0s) infinite;
 	}
 
 	@keyframes vm-slab-breathe {
 		0%,
 		100% {
 			transform: translateY(0px);
-			opacity: 0.78;
+			opacity: 0.54;
 		}
 
-		50% {
-			transform: translateY(-2.8px);
+		26% {
+			transform: translateY(-2.4px);
 			opacity: 1;
+		}
+
+		52% {
+			transform: translateY(0px);
+			opacity: 0.62;
 		}
 	}
 
@@ -135,38 +189,32 @@ const slabsPainterOrder = pillars
 	:global(.vm-brand-link:focus-visible) .vm-slab-fan,
 	.vm-site-mark:hover .vm-slab-fan {
 		transform: translateY(var(--slab-fan-y, 0px));
-		filter: brightness(1.12);
 	}
 
-	:global(.vm-brand-link:hover) .vm-slab-face,
-	:global(.vm-brand-link:focus-visible) .vm-slab-face,
-	.vm-site-mark:hover .vm-slab-face {
-		fill-opacity: 0.46;
-		stroke-opacity: 1;
-	}
-
-	:global(.vm-brand-link:hover) .vm-slab-edge,
-	:global(.vm-brand-link:focus-visible) .vm-slab-edge,
-	.vm-site-mark:hover .vm-slab-edge {
-		fill-opacity: 0.72;
+	:global(.vm-brand-link:hover) .vm-slab-breathe,
+	:global(.vm-brand-link:focus-visible) .vm-slab-breathe,
+	.vm-site-mark:hover .vm-slab-breathe {
+		animation: none;
+		transform: translateY(0px);
+		opacity: 0.98;
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.vm-slab-breathe {
+		.vm-slab-breathe,
+		:global(.vm-brand-link:hover) .vm-slab-breathe,
+		:global(.vm-brand-link:focus-visible) .vm-slab-breathe,
+		.vm-site-mark:hover .vm-slab-breathe {
 			animation: none;
+			transition: none;
 			transform: none;
 			opacity: 0.92;
 		}
 
 		.vm-slab-fan,
-		.vm-slab-face,
-		.vm-slab-edge {
-			transition: none;
-		}
-
 		:global(.vm-brand-link:hover) .vm-slab-fan,
 		:global(.vm-brand-link:focus-visible) .vm-slab-fan,
 		.vm-site-mark:hover .vm-slab-fan {
+			transition: none;
 			transform: none;
 		}
 	}

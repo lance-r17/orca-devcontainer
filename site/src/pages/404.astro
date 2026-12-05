@@ -29,7 +29,7 @@ const faviconHref = withBaseAsset('/favicon.svg');
   <body class="vm-404-body">
     <header class="vm-404-header">
       <a href={enHomeHref} class="vm-404-brand vm-brand-link" translate="no">
-        <BrandMark pillars={MONOLITH_PILLARS} width={26} height={30} />
+        <BrandMark pillars={MONOLITH_PILLARS} width={36} height={36} />
         <span>ORCA DEVCONTAINER</span>
       </a>
       <nav class="vm-lang-switcher" data-vm-lang-switcher aria-label="Language switcher">
@@ -136,6 +136,13 @@ const faviconHref = withBaseAsset('/favicon.svg');
         outline: 1px solid #38bdf8;
         outline-offset: 3px;
         border-radius: 2px;
+      }
+
+      @media (max-width: 28rem) {
+        .vm-404-brand :global(.vm-site-mark) {
+          width: 28px;
+          height: 28px;
+        }
       }
 
       .vm-lang-switcher {
