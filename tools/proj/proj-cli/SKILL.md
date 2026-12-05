@@ -108,9 +108,9 @@ proj server restart --yes              # disconnects clients briefly
 
 ## Interactive TUI
 
-Running `proj` with no arguments launches the interactive TUI (humans only; requires a TTY). On startup it renders the `24×11` **5-Layer Translucent Stack** launch banner with a ~0.6s bottom-to-top ignition intro animation before handing control to `gum choose`, summarizing **Orca server**, Tailnet, **Manifest** skills, and **Category** project counts. Non-interactive CLI subcommands remain completely untouched and zero-delay.
+Running `proj` with no arguments launches the interactive TUI (humans only; requires a TTY). On startup it renders the `24×11` **5-Layer Translucent Stack** launch banner with a ~0.6s bottom-to-top ignition intro animation when the selected layout fits vertically (otherwise rendering the settled final frame statically) before handing control to `gum choose`, summarizing **Orca server**, Tailnet, **Manifest** skills, and **Category** project counts. Non-interactive CLI subcommands remain completely untouched and zero-delay.
 
-- **Color & width fallbacks**: Automatically selects 24-bit TrueColor (`COLORTERM=truecolor`/`24bit` or TrueColor `TERM`) or xterm-256 fallback, switches from side-by-side to stacked layout on narrow terminals, and emits plain text with zero ANSI escapes when `NO_COLOR` is set, `TERM=dumb`, or terminal width is below `36` columns.
+- **Color & width fallbacks**: Automatically selects 24-bit TrueColor (`COLORTERM=truecolor`/`24bit` or TrueColor `TERM`) or xterm-256 fallback, switches from side-by-side to stacked layout on narrow terminals, and emits plain text with zero ANSI escapes when `NO_COLOR` is nonempty, `TERM=dumb`, or terminal width is below `36` columns.
 - `PROJ_NO_ANIM=1`: Skip the ~0.6s ignition intro animation and render the settled final translucent stack frame immediately.
 - `PROJ_LOGO=orca`: Select the legacy static `34×11` Cargo Carrier whale banner instead of the 5-layer stack.
 

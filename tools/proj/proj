@@ -1216,11 +1216,14 @@ _banner_on_signal() {
 }
 
 launch_banner() {
-	local stty_sz="" rows="" cols=""
+	local stty_sz="" rows="" cols="" tty_fd=""
 	if [ -t 1 ]; then
-		stty_sz=$(stty size <&1 2>/dev/null || true)
+		if exec {tty_fd}>&1; then
+			stty_sz=$(stty size 2>/dev/null <&"$tty_fd" || true)
+			exec {tty_fd}>&- || true
+		fi
 		if [ -z "$stty_sz" ] || [ "$stty_sz" = "0 0" ]; then
-			stty_sz=$(stty size </dev/tty 2>/dev/null || true)
+			stty_sz=$({ stty size </dev/tty; } 2>/dev/null || true)
 		fi
 		if [[ "$stty_sz" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
 			rows="${BASH_REMATCH[1]}"
@@ -1230,7 +1233,7 @@ launch_banner() {
 		rows="${LINES:-}"
 		cols="${COLUMNS:-}"
 		if [ -z "$rows" ] || [ -z "$cols" ]; then
-			stty_sz=$(stty size </dev/tty 2>/dev/null || true)
+			stty_sz=$({ stty size </dev/tty; } 2>/dev/null || true)
 			if [[ "$stty_sz" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
 				[ -n "$rows" ] || rows="${BASH_REMATCH[1]}"
 				[ -n "$cols" ] || cols="${BASH_REMATCH[2]}"

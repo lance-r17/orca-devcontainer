@@ -2781,6 +2781,46 @@ def run_pty(rows, cols, extra_env):
     elapsed = time.monotonic() - t0
     return rc, b"".join(chunks), elapsed
 
+def run_pty_stdout_only(rows, cols, extra_env):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    t0 = time.monotonic()
+    proc = subprocess.Popen(
+        [proj_bin],
+        stdin=subprocess.DEVNULL,
+        stdout=slave,
+        stderr=subprocess.PIPE,
+        env=make_env(extra_env),
+        preexec_fn=os.setsid,
+        close_fds=True,
+    )
+    os.close(slave)
+    out_chunks = []
+    err_chunks = []
+    err_fd = proc.stderr.fileno()
+    open_fds = {master, err_fd}
+    while open_fds:
+        r, _, _ = select.select(list(open_fds), [], [], 5.0)
+        if not r:
+            proc.kill()
+            raise AssertionError("Stdout-only PTY read timed out")
+        for fd in r:
+            try:
+                data = os.read(fd, 8192)
+            except OSError:
+                data = b""
+            if not data:
+                open_fds.discard(fd)
+            elif fd == master:
+                out_chunks.append(data)
+            else:
+                err_chunks.append(data)
+    os.close(master)
+    proc.stderr.close()
+    rc = proc.wait(timeout=5)
+    elapsed = time.monotonic() - t0
+    return rc, b"".join(out_chunks), b"".join(err_chunks), elapsed
+
 def split_frames(raw, expected_n):
     assert raw.startswith(b"\x1b[?25l"), f"Missing leading cursor hide: {raw[:40]!r}"
     assert raw.endswith(b"\x1b[?25h"), f"Missing trailing cursor show: {raw[-40:]!r}"
@@ -2865,6 +2905,33 @@ txt_30 = raw_30.decode("utf-8").replace("\r\n", "\n")
 assert not any(c in txt_30 for c in half_blocks)
 lines_30 = [ln for ln in txt_30.splitlines() if ln]
 assert len(lines_30) == 6 and max(len(ln) for ln in lines_30) <= 30
+
+# 4b. Detached stdout-only PTY without TIOCSCTTY (stdin=/dev/null, stderr piped separately)
+rc, so_30, err_30, el_so_30 = run_pty_stdout_only(24, 30, {"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+assert rc == 0 and el_so_30 < 0.4
+assert err_30 == b"", f"30x24 stdout-only PTY leaked stderr: {err_30!r}"
+assert b"\x1b" not in so_30, f"30x24 stdout-only PTY emitted ANSI escapes: {so_30!r}"
+txt_so_30 = so_30.decode("utf-8").replace("\r\n", "\n")
+assert not any(c in txt_so_30 for c in half_blocks)
+lines_so_30 = [ln for ln in txt_so_30.splitlines() if ln]
+assert len(lines_so_30) == 6 and max(len(ln) for ln in lines_so_30) <= 30
+assert "proj · orca devcontainer" in txt_so_30
+
+rc, so_44, err_44, _ = run_pty_stdout_only(24, 44, {
+    "TERM": "xterm-256color",
+    "COLORTERM": "truecolor",
+    "PROJ_TEST_TS_DNS": "very-long-tailnet-node-hostname.example.invalid",
+})
+assert rc == 0
+assert err_44 == b"", f"44x24 stdout-only PTY leaked stderr: {err_44!r}"
+frames_so_44 = split_frames(so_44, 18)
+for fi, frame in enumerate(frames_so_44):
+    v = vis_lines(frame)
+    assert len(v) == 18, f"44x24 stdout-only frame {fi} height {len(v)} != 18"
+    assert all(len(ln) == 24 for ln in v[:11]), f"44x24 stdout-only frame {fi} sprite width != 24"
+    assert v[11] == ""
+    assert v[12].startswith("proj · orca devcontainer")
+    assert max(len(ln) for ln in v) <= 44, f"44x24 stdout-only frame {fi} wrapped"
 
 # 5. NO_COLOR=1 and TERM=dumb plain-text fallbacks (zero ANSI escapes)
 for plain_env in ({"TERM": "xterm-256color", "COLORTERM": "truecolor", "NO_COLOR": "1"}, {"TERM": "dumb"}):
