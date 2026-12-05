@@ -32,5 +32,8 @@ run_step "start-tailscale-healthcheck" 0 bash "$DEVCONTAINER_DIR/start-tailscale
 run_step "proj web autostart" 2 bash "$REPO_ROOT/tools/proj/proj" web autostart
 run_step "proj self install-skill" 0 bash "$REPO_ROOT/tools/proj/proj" self install-skill
 run_step "kb setup" 0 bash "$REPO_ROOT/tools/kb/kb" setup
+if [ -f "$REPO_ROOT/tools/quota/quota" ]; then
+	run_step "quota setup" 0 bash "$REPO_ROOT/tools/quota/quota" setup
+fi
 
 exit "$exit_rc"

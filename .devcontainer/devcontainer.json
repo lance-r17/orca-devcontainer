@@ -45,12 +45,12 @@
 	// volume ownership on first mount (fresh named volumes can be root-owned).
 	// The recursive chown of /home/node also covers the nested ~/.pi and
 	// ~/.config/orca volumes.
-	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces && bash .devcontainer/../tools/proj/proj self install-skill && bash .devcontainer/../tools/kb/kb setup --skip-web",
+	"postCreateCommand": "sudo chown -R node:node /home/node && sudo chown node:node /workspaces && bash .devcontainer/../tools/proj/proj self install-skill && bash .devcontainer/../tools/kb/kb setup --skip-web && bash .devcontainer/../tools/quota/quota setup --skip-web",
 
 	// Start the Orca server, the Antigravity remote-control daemon, tailscaled,
 	// the tailnet health check, registered web services, proj-cli skill refresh,
-	// and kb setup sequentially via post-start.sh so a proj web autostart port
-	// conflict warns without skipping skill refresh or kb setup.
+	// kb setup, and quota setup sequentially via post-start.sh so a proj web
+	// autostart port conflict warns without skipping skill refresh or tool setup.
 	"postStartCommand": "bash .devcontainer/post-start.sh",
 
 	// Address embedded in Orca pairing links. The container's own IP is not

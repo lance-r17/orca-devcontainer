@@ -1,38 +1,89 @@
-// CLI router for `quota` — Phase 1 unified LLM quota status and log telemetry sync.
+// CLI router for `quota` — unified LLM quota collector, SQLite ledger, P75 router,
+// stdio MCP server, and devcontainer setup.
 
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { syncSessionLogs } from "../lib/adapters/session-logs.mjs";
 import { ALL_PROVIDERS, collectQuota } from "../lib/cache.mjs";
+import { runStdioServer } from "../lib/mcp.mjs";
 import { sanitizeErrorMessage } from "../lib/normalize.mjs";
-import { defaultQuotaStateDir, withQuotaStore } from "../lib/store.mjs";
+import {
+  VALID_HISTORY_GROUPS,
+  VALID_RUN_OUTCOMES,
+  VALID_TASK_ROLES,
+  VALID_TASK_SIZES,
+  getQuotaHistory,
+  recommendQuota,
+  recordRunFinish,
+  recordRunStart,
+  validateHistoryGroup,
+  validateRunOutcome,
+  validateTaskRole,
+  validateTaskSize,
+} from "../lib/router.mjs";
+import { runSetup } from "../lib/setup.mjs";
+import {
+  defaultQuotaStateDir,
+  getQuotaConfigValue,
+  setQuotaConfigValue,
+  withQuotaStore,
+} from "../lib/store.mjs";
 
-export const USAGE = `quota — Unified LLM quota collector and SQLite ledger (Phase 1)
+export const USAGE = `quota — Unified LLM quota collector, P75 router, and SQLite ledger (Phase 2)
 
 Usage:
   quota status [--fresh] [--provider <name>] [--json]
   quota sync-logs [--json]
+  quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast [--preferred-agent <id>] [--allow-degrade] [--caller <bot>] [--fresh] [--json]
+  quota record start --run-id <id> --size S|M|L|XL --role <role> --pool <pool_id> --model <model_id> [--effort <lvl>] [--caller <bot>] [--json]
+  quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--json]
+  quota history [--days 30] [--group-by model|task_size|day] [--json]
+  quota config <get|set> [key] [val] [--json]
+  quota mcp
+  quota setup [--skip-web] [--port 6771] [--json]
   quota --help
 
 Providers:
   ${ALL_PROVIDERS.join(", ")}
 `;
 
-const FUTURE_SUBCOMMANDS = new Set([
-  "recommend",
-  "mcp",
-  "serve",
-  "record-run",
-  "budget",
-  "calibrate",
-]);
+const FUTURE_SUBCOMMANDS = new Set(["serve"]);
 
 class CliUsageError extends Error {
   constructor(message) {
     super(message);
     this.isUsageError = true;
   }
+}
+
+function readFlagValue(rest, idx, flagName, { allowEmpty = false } = {}) {
+  const arg = rest[idx];
+  const eqPrefix = `${flagName}=`;
+  if (arg.startsWith(eqPrefix)) {
+    const val = arg.slice(eqPrefix.length);
+    if (!allowEmpty && val === "") {
+      throw new CliUsageError(`Flag ${flagName} requires a value`);
+    }
+    return { val, nextIdx: idx };
+  }
+  const next = rest[idx + 1];
+  if (next === undefined || (!allowEmpty && next.startsWith("-"))) {
+    throw new CliUsageError(`Flag ${flagName} requires a value`);
+  }
+  return { val: next, nextIdx: idx + 1 };
+}
+
+function parseStrictInt(raw, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const text = String(raw ?? "").trim();
+  if (!/^-?\d+$/.test(text)) {
+    throw new CliUsageError(`Flag ${label} requires an integer`);
+  }
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new CliUsageError(`Flag ${label} must be between ${min} and ${max}`);
+  }
+  return n;
 }
 
 /**
@@ -70,18 +121,10 @@ export function parseQuotaArgs(argv) {
         flags.json = true;
       } else if (arg === "-h" || arg === "--help") {
         return { command: "help", flags: {} };
-      } else if (arg === "--provider") {
-        const val = rest[++i];
-        if (!val || val.startsWith("-")) {
-          throw new CliUsageError("Flag --provider requires a provider name");
-        }
+      } else if (arg === "--provider" || arg.startsWith("--provider=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--provider");
+        i = nextIdx;
         flags.provider = val.trim().toLowerCase();
-      } else if (arg.startsWith("--provider=")) {
-        const val = arg.slice("--provider=".length).trim().toLowerCase();
-        if (!val) {
-          throw new CliUsageError("Flag --provider requires a provider name");
-        }
-        flags.provider = val;
       } else {
         throw new CliUsageError(`Unknown argument for status: '${arg}'`);
       }
@@ -109,9 +152,277 @@ export function parseQuotaArgs(argv) {
     return { command, flags };
   }
 
+  if (command === "recommend") {
+    const flags = {
+      size: null,
+      role: null,
+      preferredAgent: null,
+      allowDegrade: undefined,
+      caller: null,
+      fresh: false,
+      json: false,
+    };
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--allow-degrade") {
+        flags.allowDegrade = true;
+      } else if (arg === "--fresh") {
+        flags.fresh = true;
+      } else if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--size" || arg.startsWith("--size=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--size");
+        i = nextIdx;
+        flags.size = val;
+      } else if (arg === "--role" || arg.startsWith("--role=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--role");
+        i = nextIdx;
+        flags.role = val;
+      } else if (
+        arg === "--preferred-agent" ||
+        arg.startsWith("--preferred-agent=")
+      ) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--preferred-agent");
+        i = nextIdx;
+        flags.preferredAgent = val.trim();
+      } else if (arg === "--caller" || arg.startsWith("--caller=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--caller");
+        i = nextIdx;
+        flags.caller = val.trim();
+      } else {
+        throw new CliUsageError(`Unknown argument for recommend: '${arg}'`);
+      }
+    }
+    if (!flags.size) {
+      throw new CliUsageError(
+        `recommend requires --size (${VALID_TASK_SIZES.join("|")})`
+      );
+    }
+    if (!flags.role) {
+      throw new CliUsageError(
+        `recommend requires --role (${VALID_TASK_ROLES.join("|")})`
+      );
+    }
+    flags.size = validateTaskSize(flags.size);
+    flags.role = validateTaskRole(flags.role);
+    return { command, flags };
+  }
+
+  if (command === "record") {
+    const sub = rest[0];
+    if (sub === "-h" || sub === "--help") {
+      return { command: "help", flags: {} };
+    }
+    if (sub !== "start" && sub !== "finish") {
+      throw new CliUsageError(
+        "Usage: quota record <start|finish> [flags...]"
+      );
+    }
+    const subRest = rest.slice(1);
+    if (sub === "start") {
+      const flags = {
+        phase: "start",
+        runId: null,
+        size: null,
+        role: null,
+        pool: null,
+        model: null,
+        effort: null,
+        caller: null,
+        json: false,
+      };
+      for (let i = 0; i < subRest.length; i++) {
+        const arg = subRest[i];
+        if (arg === "--json") {
+          flags.json = true;
+        } else if (arg === "-h" || arg === "--help") {
+          return { command: "help", flags: {} };
+        } else if (arg === "--run-id" || arg.startsWith("--run-id=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--run-id");
+          i = nextIdx;
+          flags.runId = val.trim();
+        } else if (arg === "--size" || arg.startsWith("--size=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--size");
+          i = nextIdx;
+          flags.size = val;
+        } else if (arg === "--role" || arg.startsWith("--role=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--role");
+          i = nextIdx;
+          flags.role = val;
+        } else if (arg === "--pool" || arg.startsWith("--pool=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--pool");
+          i = nextIdx;
+          flags.pool = val.trim();
+        } else if (arg === "--model" || arg.startsWith("--model=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--model");
+          i = nextIdx;
+          flags.model = val.trim();
+        } else if (arg === "--effort" || arg.startsWith("--effort=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--effort");
+          i = nextIdx;
+          flags.effort = val.trim();
+        } else if (arg === "--caller" || arg.startsWith("--caller=")) {
+          const { val, nextIdx } = readFlagValue(subRest, i, "--caller");
+          i = nextIdx;
+          flags.caller = val.trim();
+        } else {
+          throw new CliUsageError(
+            `Unknown argument for record start: '${arg}'`
+          );
+        }
+      }
+      if (!flags.runId || !flags.size || !flags.role || !flags.pool || !flags.model) {
+        throw new CliUsageError(
+          "Usage: quota record start --run-id <id> --size S|M|L|XL --role <role> --pool <pool_id> --model <model_id> [--effort <lvl>] [--caller <bot>] [--json]"
+        );
+      }
+      flags.size = validateTaskSize(flags.size);
+      flags.role = validateTaskRole(flags.role);
+      return { command: "record", flags };
+    }
+
+    // record finish
+    const flags = {
+      phase: "finish",
+      runId: null,
+      outcome: null,
+      totalTokens: null,
+      json: false,
+    };
+    for (let i = 0; i < subRest.length; i++) {
+      const arg = subRest[i];
+      if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--run-id" || arg.startsWith("--run-id=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--run-id");
+        i = nextIdx;
+        flags.runId = val.trim();
+      } else if (arg === "--outcome" || arg.startsWith("--outcome=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--outcome");
+        i = nextIdx;
+        flags.outcome = val;
+      } else if (arg === "--total-tokens" || arg.startsWith("--total-tokens=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--total-tokens");
+        i = nextIdx;
+        flags.totalTokens = parseStrictInt(val, "--total-tokens", { min: 0 });
+      } else {
+        throw new CliUsageError(
+          `Unknown argument for record finish: '${arg}'`
+        );
+      }
+    }
+    if (!flags.runId || !flags.outcome) {
+      throw new CliUsageError(
+        `Usage: quota record finish --run-id <id> --outcome ${VALID_RUN_OUTCOMES.join("|")} [--total-tokens N] [--json]`
+      );
+    }
+    flags.outcome = validateRunOutcome(flags.outcome);
+    return { command: "record", flags };
+  }
+
+  if (command === "history") {
+    const flags = {
+      days: 30,
+      groupBy: "model",
+      json: false,
+    };
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--days" || arg.startsWith("--days=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--days");
+        i = nextIdx;
+        flags.days = parseStrictInt(val, "--days", { min: 1, max: 365 });
+      } else if (arg === "--group-by" || arg.startsWith("--group-by=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--group-by");
+        i = nextIdx;
+        flags.groupBy = validateHistoryGroup(val);
+      } else {
+        throw new CliUsageError(`Unknown argument for history: '${arg}'`);
+      }
+    }
+    return { command, flags };
+  }
+
+  if (command === "config") {
+    const flags = { action: null, key: null, val: undefined, json: false };
+    const pos = [];
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--") {
+        pos.push(...rest.slice(i + 1));
+        break;
+      } else if (arg.startsWith("-")) {
+        throw new CliUsageError(`Unknown argument for config: '${arg}'`);
+      } else {
+        pos.push(arg);
+      }
+    }
+    const action = pos[0];
+    if (action !== "get" && action !== "set") {
+      throw new CliUsageError("Usage: quota config <get|set> [key] [val] [--json]");
+    }
+    flags.action = action;
+    if (action === "get") {
+      if (pos.length > 2) {
+        throw new CliUsageError("Usage: quota config get [key] [--json]");
+      }
+      flags.key = pos[1] ?? null;
+      return { command, flags };
+    }
+    if (pos.length !== 3) {
+      throw new CliUsageError("Usage: quota config set <key> <val> [--json]");
+    }
+    flags.key = pos[1];
+    flags.val = pos[2];
+    return { command, flags };
+  }
+
+  if (command === "mcp") {
+    for (const arg of rest) {
+      if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      }
+      throw new CliUsageError(`Unknown argument for mcp: '${arg}'`);
+    }
+    return { command, flags: {} };
+  }
+
+  if (command === "setup") {
+    const flags = { skipWeb: false, port: null, json: false };
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--skip-web") {
+        flags.skipWeb = true;
+      } else if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--port" || arg.startsWith("--port=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--port");
+        i = nextIdx;
+        flags.port = parseStrictInt(val, "--port", { min: 1, max: 65535 });
+      } else {
+        throw new CliUsageError(`Unknown argument for setup: '${arg}'`);
+      }
+    }
+    return { command, flags };
+  }
+
   if (FUTURE_SUBCOMMANDS.has(command)) {
     throw new CliUsageError(
-      `Subcommand '${command}' is not implemented in Phase 1 (available: status, sync-logs)`
+      `Subcommand '${command}' is not implemented in Phase 2 (planned for Phase 3)`
     );
   }
 
@@ -302,6 +613,122 @@ function formatSyncLogsHuman(summary) {
   ].join("\n");
 }
 
+function formatRecommendHuman(rec) {
+  const lines = [
+    `Decision: ${rec.action} (size=${rec.task_size}, role=${rec.task_role}${rec.borderline_near_reset ? ", borderline_near_reset" : ""})`,
+  ];
+  if (rec.selected) {
+    const s = rec.selected;
+    lines.push(
+      `Selected: ${s.pool_id} | model=${s.model} | effort=${s.effort} | score=${s.score}`
+    );
+    lines.push(
+      `Scores:   waste_urgency=${s.waste_urgency} capability_fit=${s.capability_fit} headroom_margin=${s.headroom_margin}`
+    );
+    lines.push(
+      `Remaining: 5h=${s.rem_pct.w5 ?? "-"}% 7d=${s.rem_pct.w7 ?? "-"}% 30d=${s.rem_pct.w30 ?? "-"}%`
+    );
+  } else {
+    lines.push(
+      `Defer:    next_safe_at=${rec.next_safe_at_iso || "unknown"} (delay_minutes=${rec.delay_minutes ?? "-"})`
+    );
+  }
+  if (rec.candidates.length > 1) {
+    const headers = ["POOL", "MODEL", "SCORE", "URGENCY", "FIT", "MARGIN", "GATE1"];
+    const rows = rec.candidates.map((c) => [
+      c.pool_id,
+      c.model,
+      c.score,
+      c.waste_urgency,
+      c.capability_fit,
+      c.headroom_margin,
+      c.gate1_status,
+    ]);
+    lines.push(renderAsciiTable(headers, rows));
+  }
+  if (rec.rejected.length > 0) {
+    lines.push("Rejected:");
+    for (const r of rec.rejected) {
+      lines.push(`- ${r.pool_id} [${r.gate1_status}]: ${(r.reasons || []).join("; ")}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatRecordHuman(res) {
+  const r = res.run;
+  if (res.phase === "start") {
+    return [
+      `Started run ${r.task_id} (${r.size_class}/${r.role}) on ${r.pool_id} [${r.model}]`,
+      `  pre: 5h=${r.pre_rem_5h_pct ?? "-"}% 7d=${r.pre_rem_7d_pct ?? "-"}% 30d=${r.pre_rem_30d_pct ?? "-"}%`,
+    ].join("\n");
+  }
+  return [
+    `Finished run ${r.task_id} (${r.outcome}, window_crossed=${r.window_crossed})`,
+    `  delta: 5h=${r.delta_5h_pct ?? "-"}% 7d=${r.delta_7d_pct ?? "-"}% 30d=${r.delta_30d_pct ?? "-"}%`,
+  ].join("\n");
+}
+
+function formatHistoryHuman(hist) {
+  const lines = [
+    `History (${hist.days}d, group_by=${hist.group_by}): runs=${hist.totals.runs} completed=${hist.totals.completed_runs} crossed=${hist.totals.crossed_runs} telemetry_rows=${hist.totals.telemetry_rows} est_usd=$${hist.totals.estimated_usd.toFixed(4)}`,
+  ];
+  if (hist.groups.length === 0) {
+    lines.push("No historical runs or telemetry recorded in this window.");
+    return lines.join("\n");
+  }
+  const headers = [
+    hist.group_by.toUpperCase(),
+    "RUNS",
+    "DONE",
+    "CROSSED",
+    "P75 5H",
+    "P75 7D",
+    "TOKENS",
+    "EST USD",
+  ];
+  const rows = hist.groups.map((g) => [
+    g.key,
+    g.runs,
+    g.completed_runs,
+    g.crossed_runs,
+    g.p75_delta_5h_pct ?? "-",
+    g.p75_delta_7d_pct ?? "-",
+    g.total_tokens || g.telemetry_tokens || 0,
+    `$${Number(g.estimated_usd || 0).toFixed(4)}`,
+  ]);
+  lines.push(renderAsciiTable(headers, rows));
+  return lines.join("\n");
+}
+
+function formatConfigHuman(res) {
+  if (res && typeof res === "object" && "key" in res && "value" in res) {
+    return `${res.key} = ${JSON.stringify(res.value)}`;
+  }
+  return JSON.stringify(res, null, 2);
+}
+
+function formatSetupHuman(res) {
+  return [
+    `State:     ${res.stateDir}`,
+    `CLI:       ${res.quotaBin}`,
+    `Skill:     ${res.skill.destDir}`,
+    `Manifest:  ${res.skill.manifestPath}`,
+    `MCP agy:   ${res.mcp.antigravity}`,
+    `MCP codex: ${res.mcp.codex}`,
+    `MCP pi:    ${res.mcp.pi}`,
+    `Web:       ${res.web.status} (port ${res.web.port})`,
+  ].join("\n");
+}
+
+function printOut(payload, asJson, formatter) {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${formatter(payload)}\n`);
+  }
+}
+
 export async function runCli(argv = process.argv.slice(2), env = process.env) {
   const parsed = parseQuotaArgs(argv);
 
@@ -319,11 +746,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       provider: parsed.flags.provider,
       env,
     });
-    if (parsed.flags.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else {
-      process.stdout.write(`${formatStatusTable(result)}\n`);
-    }
+    printOut(result, parsed.flags.json, formatStatusTable);
     return 0;
   }
 
@@ -332,11 +755,83 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       syncSessionLogs({ db, env })
     );
     const payload = { state_dir: stateDir, ...summary };
-    if (parsed.flags.json) {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      process.stdout.write(`${formatSyncLogsHuman(payload)}\n`);
-    }
+    printOut(payload, parsed.flags.json, formatSyncLogsHuman);
+    return 0;
+  }
+
+  if (parsed.command === "recommend") {
+    const rec = await recommendQuota({
+      stateDir,
+      task_size: parsed.flags.size,
+      task_role: parsed.flags.role,
+      preferred_agent: parsed.flags.preferredAgent,
+      allow_degrade: parsed.flags.allowDegrade,
+      caller: parsed.flags.caller,
+      fresh: parsed.flags.fresh,
+      env,
+    });
+    printOut(rec, parsed.flags.json, formatRecommendHuman);
+    return 0;
+  }
+
+  if (parsed.command === "record") {
+    const res =
+      parsed.flags.phase === "start"
+        ? await recordRunStart({
+            stateDir,
+            run_id: parsed.flags.runId,
+            task_size: parsed.flags.size,
+            task_role: parsed.flags.role,
+            pool_id: parsed.flags.pool,
+            model_id: parsed.flags.model,
+            effort: parsed.flags.effort,
+            caller: parsed.flags.caller,
+            env,
+          })
+        : await recordRunFinish({
+            stateDir,
+            run_id: parsed.flags.runId,
+            outcome: parsed.flags.outcome,
+            total_tokens: parsed.flags.totalTokens,
+            env,
+          });
+    printOut(res, parsed.flags.json, formatRecordHuman);
+    return 0;
+  }
+
+  if (parsed.command === "history") {
+    const hist = await getQuotaHistory({
+      stateDir,
+      days: parsed.flags.days,
+      group_by: parsed.flags.groupBy,
+      env,
+    });
+    printOut(hist, parsed.flags.json, formatHistoryHuman);
+    return 0;
+  }
+
+  if (parsed.command === "config") {
+    const res =
+      parsed.flags.action === "get"
+        ? getQuotaConfigValue(stateDir, parsed.flags.key)
+        : setQuotaConfigValue(stateDir, parsed.flags.key, parsed.flags.val);
+    printOut(res, parsed.flags.json, formatConfigHuman);
+    return 0;
+  }
+
+  if (parsed.command === "mcp") {
+    await runStdioServer({ stateDir, env });
+    return 0;
+  }
+
+  if (parsed.command === "setup") {
+    const res = runSetup({
+      stateDir,
+      skipWeb: parsed.flags.skipWeb,
+      port: parsed.flags.port,
+      env,
+    });
+    printOut(res, parsed.flags.json, formatSetupHuman);
     return 0;
   }
 

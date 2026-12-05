@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { DatabaseSync } from "node:sqlite";
 import { formatStatusTable, parseQuotaArgs } from "./bin/quota.mjs";
 import { collectAntigravity } from "./lib/adapters/antigravity.mjs";
 import {
@@ -28,9 +29,26 @@ import {
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
+  COLD_START_PRIORS,
+  SHRINKAGE_K,
+  calibratePoolTaskDelta,
+  computeP75,
+  evaluateGate1,
+  evaluateRecommendation,
+  getQuotaHistory,
+  recommendQuota,
+  recordRunFinish,
+  recordRunStart,
+  validateTaskRole,
+  validateTaskSize,
+} from "./lib/router.mjs";
+import { runSetup } from "./lib/setup.mjs";
+import {
   countTelemetryRows,
+  getQuotaConfigValue,
   insertTelemetryRows,
   openQuotaStore,
+  setQuotaConfigValue,
   withQuotaStore,
 } from "./lib/store.mjs";
 
@@ -64,6 +82,7 @@ async function withSandbox(fn) {
   const projState = path.join(sandbox, "proj-state");
   const projCache = path.join(sandbox, "proj-cache");
   const kbRoot = path.join(sandbox, "kb");
+  const sysBin = path.join(sandbox, "sys-bin", "quota");
 
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -104,6 +123,7 @@ async function withSandbox(fn) {
     PI_CODING_AGENT_DIR: path.join(homeDir, ".pi", "agent"),
     GH_CONFIG_DIR: path.join(homeDir, ".config", "gh"),
     QUOTA_STATE: stateDir,
+    QUOTA_SYS_BIN: sysBin,
     PROJ_ROOT: projRoot,
     PROJ_STATE: projState,
     PROJ_CACHE: projCache,
@@ -119,6 +139,7 @@ async function withSandbox(fn) {
     "PI_CODING_AGENT_DIR",
     "GH_CONFIG_DIR",
     "QUOTA_STATE",
+    "QUOTA_SYS_BIN",
     "PROJ_ROOT",
     "PROJ_STATE",
     "PROJ_CACHE",
@@ -142,6 +163,8 @@ async function withSandbox(fn) {
       homeDir,
       stateDir,
       binDir,
+      projState,
+      sysBin,
       env,
     });
   } finally {
@@ -1453,8 +1476,8 @@ exit 1
       });
       assert.match(helpOut, /quota status/);
 
-      assert.throws(() => parseQuotaArgs(["recommend"]), /not implemented in Phase 1/);
-      for (const badCmd of ["recommend", "unknown-cmd"]) {
+      assert.throws(() => parseQuotaArgs(["serve"]), /not implemented in Phase 2/);
+      for (const badCmd of ["serve", "unknown-cmd"]) {
         await assert.rejects(
           () => execFileAsync(QUOTA_BIN, [badCmd], { env }),
           (err) => err.code === 2
@@ -1697,6 +1720,1327 @@ exit 1
         adapters,
       });
       assert.equal(fetchCalls, 2);
+    });
+  });
+
+  // 9. Phase 2 empirical P75 shrinkage, Phase 1 DB migration, & window_crossed=1 exclusion
+  await runTest("calibration: P75 shrinkage, Phase 1 DB migration, and window_crossed exclusion", async () => {
+    await withSandbox(async ({ stateDir, env }) => {
+      // 9a. Phase 1 SQLite DB upgrades seamlessly to schema v2 without dropping rows
+      const dbPath = path.join(stateDir, "quota.sqlite");
+      const legacyDb = new DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE quota_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO quota_meta (key, value) VALUES ('schema_version', '1');
+        CREATE TABLE task_runs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT UNIQUE,
+          size_class TEXT,
+          role TEXT,
+          provider TEXT NOT NULL,
+          pool_id TEXT NOT NULL,
+          model TEXT,
+          started_at_ms INTEGER NOT NULL,
+          finished_at_ms INTEGER,
+          pre_rem_5h_pct REAL,
+          post_rem_5h_pct REAL,
+          pre_rem_7d_pct REAL,
+          post_rem_7d_pct REAL,
+          delta_5h_pct REAL,
+          delta_7d_pct REAL,
+          outcome TEXT,
+          estimated_usd REAL
+        );
+        INSERT INTO task_runs (
+          task_id, size_class, role, provider, pool_id, model,
+          started_at_ms, finished_at_ms, delta_5h_pct, delta_7d_pct, outcome
+        ) VALUES ('legacy-run-1', 'S', 'coding', 'codex', 'codex:default', 'gpt-5.3-codex', 1764000000000, 1764000060000, 4.0, 1.0, 'success');
+      `);
+      legacyDb.close();
+
+      const nowMs = 1764000060000 + 3600_000;
+      await withQuotaStore(stateDir, (db) => {
+        const ver = db.prepare("SELECT value FROM quota_meta WHERE key = 'schema_version'").get();
+        assert.equal(ver.value, "2");
+        const legacy = db.prepare("SELECT * FROM task_runs WHERE task_id = 'legacy-run-1'").get();
+        assert.equal(legacy.window_crossed, 0);
+        assert.equal(legacy.delta_5h_pct, 4.0);
+
+        // Cold-start priors (n = 0)
+        assert.deepEqual(COLD_START_PRIORS.S, { w5: 2.0, w7: 0.5, w30: 1.0 });
+        assert.deepEqual(COLD_START_PRIORS.M, { w5: 8.0, w7: 2.0, w30: 3.5 });
+        assert.deepEqual(COLD_START_PRIORS.L, { w5: 20.0, w7: 6.0, w30: 9.5 });
+        assert.deepEqual(COLD_START_PRIORS.XL, { w5: 40.0, w7: 12.0, w30: 18.0 });
+
+        const cold = calibratePoolTaskDelta(db, "antigravity:gemini", "M", nowMs);
+        assert.equal(cold.samples_total, 0);
+        assert.deepEqual(cold.est_delta, { w5: 8.0, w7: 2.0, w30: 3.5 });
+
+        // P75 math check
+        assert.equal(computeP75([1, 2, 3, 4, 5]), 4);
+        assert.equal(computeP75([10]), 10);
+        assert.equal(computeP75([]), null);
+
+        // Insert 5 non-crossed samples + 2 extreme window_crossed=1 outliers + 1 stale >30d sample
+        const insertStmt = db.prepare(`
+          INSERT INTO task_runs (
+            task_id, size_class, role, provider, pool_id, model,
+            started_at_ms, finished_at_ms, delta_5h_pct, delta_7d_pct, delta_30d_pct,
+            window_crossed, outcome
+          ) VALUES (?, 'M', 'coding', 'antigravity', 'antigravity:gemini', 'gemini-2.5-pro', ?, ?, ?, ?, NULL, ?, 'success')
+        `);
+        const samples5h = [10, 12, 14, 16, 20]; // P75 = 16
+        const samples7d = [2, 3, 4, 5, 6]; // P75 = 5
+        for (let i = 0; i < 5; i++) {
+          insertStmt.run(
+            `calib-ok-${i}`,
+            nowMs - (10 - i) * 60_000,
+            nowMs - (9 - i) * 60_000,
+            samples5h[i],
+            samples7d[i],
+            0
+          );
+        }
+        // Crossed window outliers MUST never enter P75
+        insertStmt.run("calib-crossed-1", nowMs - 30_000, nowMs - 20_000, 99.0, 99.0, 1);
+        insertStmt.run("calib-crossed-2", nowMs - 20_000, nowMs - 10_000, 88.0, 88.0, 1);
+        // Stale >30d run must not enter P75
+        const staleTs = nowMs - 35 * 86_400_000;
+        insertStmt.run("calib-stale", staleTs - 1000, staleTs, 95.0, 95.0, 0);
+
+        const cal = calibratePoolTaskDelta(db, "antigravity:gemini", "M", nowMs);
+        assert.equal(SHRINKAGE_K, 5);
+        assert.equal(cal.samples_total, 5);
+        assert.equal(cal.p75.w5, 16);
+        assert.equal(cal.p75.w7, 5);
+        // Shrinkage: (5 * 8 + 5 * 16) / 10 = 12; (5 * 2 + 5 * 5) / 10 = 3.5
+        assert.equal(cal.est_delta.w5, 12);
+        assert.equal(cal.est_delta.w7, 3.5);
+      });
+
+      // 9b. recordRunStart / recordRunFinish window_crossed detection (after > before AND reset advance AND idle activation)
+      let clock = 1764500000000;
+      let snap5h = 80;
+      let reset5h = clock + 3 * 3600_000;
+      let snap7d = 70;
+      let reset7d = clock + 5 * 86_400_000;
+      let inactive5h = 0;
+
+      const adapters = {
+        antigravity: async () => ({
+          status: "ok",
+          retryAtMs: 0,
+          retryReason: null,
+          snapshots: [
+            {
+              provider: "antigravity",
+              pool_id: "antigravity:gemini",
+              pool_label: "Gemini Models",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: inactive5h
+                ? { rem_pct: 100, reset_at_ms: null, inactive: 1 }
+                : { rem_pct: snap5h, reset_at_ms: reset5h, inactive: 0 },
+              w7: { rem_pct: snap7d, reset_at_ms: reset7d, inactive: 0 },
+              raw_status: "ok",
+            },
+          ],
+        }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      // Case 1: Normal run (after <= before, same reset timestamp) -> window_crossed = 0
+      await recordRunStart({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-normal",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "antigravity:gemini",
+        model_id: "gemini-2.5-pro",
+      });
+      clock += 60_000;
+      snap5h = 77;
+      snap7d = 69.5;
+      const finNormal = await recordRunFinish({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-normal",
+        outcome: "success",
+        total_tokens: 4500,
+      });
+      assert.equal(finNormal.window_crossed, 0);
+      assert.equal(finNormal.run.delta_5h_pct, 3);
+      assert.equal(finNormal.run.delta_7d_pct, 0.5);
+
+      // Case 2: after > before -> window_crossed = 1 and delta nullified
+      clock += 60_000;
+      await recordRunStart({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-crossed-up",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "antigravity:gemini",
+        model_id: "gemini-2.5-pro",
+      });
+      clock += 60_000;
+      snap5h = 100;
+      reset5h = clock + 5 * 3600_000;
+      const finUp = await recordRunFinish({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-crossed-up",
+        outcome: "success",
+      });
+      assert.equal(finUp.window_crossed, 1);
+      assert.equal(finUp.run.delta_5h_pct, null);
+
+      // Case 3: reset timestamp advanced even while after <= before -> window_crossed = 1
+      clock += 60_000;
+      snap5h = 90;
+      await recordRunStart({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-crossed-reset",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "antigravity:gemini",
+        model_id: "gemini-2.5-pro",
+      });
+      clock += 60_000;
+      snap5h = 85; // lower than pre, yet reset timestamp moved forward!
+      reset5h += 5 * 3600_000;
+      const finReset = await recordRunFinish({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-crossed-reset",
+        outcome: "success",
+      });
+      assert.equal(finReset.window_crossed, 1);
+      assert.equal(finReset.run.delta_5h_pct, null);
+
+      // Case 4: Idle 5h clock activation (pre reset null -> post reset active, after <= 100) -> window_crossed = 0
+      clock += 60_000;
+      inactive5h = 1;
+      await recordRunStart({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-idle-activate",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "antigravity:gemini",
+        model_id: "gemini-2.5-pro",
+      });
+      clock += 60_000;
+      inactive5h = 0;
+      snap5h = 96;
+      reset5h = clock + 5 * 3600_000;
+      const finActivate = await recordRunFinish({
+        stateDir,
+        env,
+        now: () => clock,
+        adapters,
+        run_id: "run-idle-activate",
+        outcome: "success",
+      });
+      assert.equal(finActivate.window_crossed, 0);
+      assert.equal(finActivate.run.delta_5h_pct, 4);
+    });
+  });
+
+  // 10. 5 Canonical routing replay scenarios, preferred-agent, and strict enum checks
+  await runTest("router: 5 canonical routing scenarios, borderline_near_reset, preferred-agent, and enum validation", async () => {
+    const nowMs = Date.parse("2026-12-05T18:00:00Z");
+    const H = 3600_000;
+    const D = 86_400_000;
+    const MIN = 60_000;
+
+    // Strict enum validation (exact canonical casing, no coercion, and pure evaluateRecommendation with omitted config)
+    assert.throws(() => validateTaskSize("XS"), /Invalid task_size/);
+    assert.throws(() => validateTaskSize("m"), /Invalid task_size/);
+    assert.throws(() => validateTaskSize(123), /Invalid task_size/);
+    assert.throws(() => validateTaskRole("planner"), /Invalid task_role/);
+    assert.throws(() => validateTaskRole("CODING"), /Invalid task_role/);
+    assert.throws(() => validateTaskRole(null), /Invalid task_role/);
+    assert.equal(evaluateRecommendation({ pools: [], task_size: "S", task_role: "fast", nowMs }).action, "defer");
+
+    // Scenario 1: All-full (win_5h_inactive == 1 preservation + frontier protection for S/fast)
+    {
+      const pools = [
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:claude_gpt",
+          pool_label: "Claude and GPT models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 1,
+          w5: { rem_pct: 100, reset_at_ms: null, window_mins: 300, inactive: 1 },
+          w7: { rem_pct: 100, reset_at_ms: nowMs + 7 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:gemini",
+          pool_label: "Gemini Models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 100, reset_at_ms: nowMs + 2 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 100, reset_at_ms: nowMs + 5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 1,
+          w5: { rem_pct: 100, reset_at_ms: null, window_mins: 300, inactive: 1 },
+          w7: { rem_pct: 100, reset_at_ms: nowMs + 7 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      const recFast = evaluateRecommendation({
+        pools,
+        task_size: "S",
+        task_role: "fast",
+        nowMs,
+      });
+      assert.equal(recFast.action, "proceed");
+      assert.equal(recFast.selected.pool_id, "antigravity:gemini");
+      const claudeEntry = recFast.candidates.find((c) => c.pool_id === "antigravity:claude_gpt");
+      assert.equal(claudeEntry.pressure_5h, 0.15);
+      assert.ok(claudeEntry.capability_fit < 0.35, "Frontier 7d pool penalized for trivial S/fast task");
+
+      const recCoding = evaluateRecommendation({
+        pools,
+        task_size: "M",
+        task_role: "coding",
+        nowMs,
+      });
+      assert.equal(recCoding.action, "proceed");
+      assert.equal(recCoding.selected.pool_id, "antigravity:gemini", "Unopened 5h rolling clock preserved");
+    }
+
+    // Scenario 2: Near-expiry 5h rush + borderline_near_reset exemption
+    {
+      const rushPools = [
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:gemini",
+          pool_label: "Gemini Models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 40, reset_at_ms: nowMs + 20 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 80, reset_at_ms: nowMs + 5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 95, reset_at_ms: nowMs + 4.5 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 95, reset_at_ms: nowMs + 6.5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      const recRush = evaluateRecommendation({
+        pools: rushPools,
+        task_size: "M",
+        task_role: "coding",
+        nowMs,
+      });
+      assert.equal(recRush.action, "proceed");
+      assert.equal(recRush.selected.pool_id, "antigravity:gemini");
+      assert.ok(recRush.selected.waste_urgency > 0.6);
+
+      // Borderline near-reset exemption: M requires 8*1.25=10%; pool has 8.5% with 10m to reset
+      const borderlinePools = [
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:gemini",
+          pool_label: "Gemini Models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 8.5, reset_at_ms: nowMs + 10 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 80, reset_at_ms: nowMs + 5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        // 0% exhausted pool near reset must STILL fail Gate 1
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 0, reset_at_ms: nowMs + 5 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 80, reset_at_ms: nowMs + 5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      const recBorder = evaluateRecommendation({
+        pools: borderlinePools,
+        task_size: "M",
+        task_role: "coding",
+        nowMs,
+      });
+      assert.equal(recBorder.action, "proceed");
+      assert.equal(recBorder.borderline_near_reset, true);
+      assert.equal(recBorder.selected.pool_id, "antigravity:gemini");
+      assert.equal(recBorder.selected.gate1_status, "borderline_near_reset");
+      assert.equal(recBorder.rejected.some((r) => r.pool_id === "codex:default"), true);
+
+      // Direct Gate 1 unit check when 7d fails -> exemption must NOT apply
+      const fail7d = evaluateGate1(
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:gemini",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 8.5, reset_at_ms: nowMs + 10 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 1.0, reset_at_ms: nowMs + 5 * D, window_mins: 10080, inactive: 0 },
+        },
+        COLD_START_PRIORS.M,
+        "M",
+        nowMs
+      );
+      assert.equal(fail7d.passed, false);
+      assert.equal(fail7d.borderline_near_reset, false);
+    }
+
+    // Scenario 3: Expiring 7d heavy dispatch
+    {
+      const pools = [
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:claude_gpt",
+          pool_label: "Claude and GPT models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 85, reset_at_ms: nowMs + 3 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 55, reset_at_ms: nowMs + 6 * H, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 95, reset_at_ms: nowMs + 4 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 95, reset_at_ms: nowMs + 6.5 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      const recHeavy = evaluateRecommendation({
+        pools,
+        task_size: "L",
+        task_role: "reasoning",
+        nowMs,
+      });
+      assert.equal(recHeavy.action, "proceed");
+      assert.equal(recHeavy.selected.pool_id, "antigravity:claude_gpt");
+
+      // --preferred-agent honors qualified pool (codex:default) without violating Gate 1
+      const recPref = evaluateRecommendation({
+        pools,
+        task_size: "L",
+        task_role: "reasoning",
+        preferred_agent: "codex",
+        nowMs,
+      });
+      assert.equal(recPref.action, "proceed");
+      assert.equal(recPref.selected.pool_id, "codex:default");
+      assert.equal(recPref.preferred_agent_honored, true);
+    }
+
+    // Scenario 4: Critical exhaustion -> downgrade, overflow_api opt-in & monthly budget cap enforcement
+    {
+      const borderlineLowSub = [
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 16, reset_at_ms: nowMs + 2 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 20, reset_at_ms: nowMs + 4 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      // L normally requires 20 * 1.35 = 27% 5h -> fails Level 0, passes Level 1 downgrade (~45% reduction)
+      const degraded = evaluateRecommendation({
+        pools: borderlineLowSub,
+        task_size: "L",
+        task_role: "coding",
+        allow_degrade: true,
+        nowMs,
+      });
+      assert.equal(degraded.action, "downgrade");
+      assert.equal(degraded.degrade_level, 1);
+      assert.equal(degraded.selected.pool_id, "codex:default");
+      assert.equal(degraded.selected.model, "gpt-5.1-codex-mini");
+      assert.equal(degraded.selected.effort, "low");
+
+      // Critical exhaustion (2% 5h) + DeepSeek API available
+      const criticalAndApi = [
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          w5: { rem_pct: 2, reset_at_ms: nowMs + 2 * H, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 30, reset_at_ms: nowMs + 4 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "deepseek",
+          pool_id: "deepseek:api",
+          pool_label: "DeepSeek API",
+          precision: "estimated",
+          source_tier: "manual_budget",
+          raw_status: "ok",
+          balance_amount: 15.0,
+          balance_currency: "USD",
+          w5: null,
+          w7: null,
+          w30: { rem_pct: 50, reset_at_ms: nowMs + 20 * D, window_mins: 43200, inactive: 0 },
+        },
+      ];
+
+      // Without opt-in, DeepSeek MUST NOT be selected -> defers cleanly
+      const noOptIn = evaluateRecommendation({
+        pools: criticalAndApi,
+        task_size: "M",
+        task_role: "coding",
+        allow_degrade: true,
+        config: {
+          monthly_budget_usd: 30,
+          overflow_api: { enabled: false, providers: ["deepseek", "openrouter"], monthly_budget_usd: null },
+          providers: {},
+        },
+        nowMs,
+      });
+      assert.equal(noOptIn.action, "defer");
+
+      // Even with preferred_agent="deepseek", un-opted-in overflow API MUST NOT be chosen
+      const prefNoOptIn = evaluateRecommendation({
+        pools: criticalAndApi,
+        task_size: "M",
+        task_role: "coding",
+        preferred_agent: "deepseek",
+        config: {
+          monthly_budget_usd: 30,
+          overflow_api: { enabled: false, providers: ["deepseek"], monthly_budget_usd: null },
+          providers: {},
+        },
+        nowMs,
+      });
+      assert.equal(prefNoOptIn.action, "defer");
+
+      // With opt-in and within monthly budget cap -> selects overflow_api
+      const optedIn = evaluateRecommendation({
+        pools: criticalAndApi,
+        task_size: "M",
+        task_role: "coding",
+        config: {
+          monthly_budget_usd: 30,
+          overflow_api: { enabled: true, providers: ["deepseek"], monthly_budget_usd: 30 },
+          providers: {},
+        },
+        monthlySpendByProvider: { deepseek: 5 },
+        nowMs,
+      });
+      assert.equal(optedIn.action, "overflow_api");
+      assert.equal(optedIn.degrade_level, 2);
+      assert.equal(optedIn.selected.pool_id, "deepseek:api");
+
+      // Budget cap exhausted ($30/$30 spent) -> refuses overflow_api and defers
+      const overCap = evaluateRecommendation({
+        pools: criticalAndApi,
+        task_size: "M",
+        task_role: "coding",
+        config: {
+          monthly_budget_usd: 30,
+          overflow_api: { enabled: true, providers: ["deepseek"], monthly_budget_usd: 30 },
+          providers: {},
+        },
+        monthlySpendByProvider: { deepseek: 30 },
+        nowMs,
+      });
+      assert.equal(overCap.action, "defer");
+    }
+
+    // Scenario 5: Universal exhaustion -> defer with exact next_safe_at_ms & delay_minutes
+    {
+      const exhaustedPools = [
+        {
+          provider: "antigravity",
+          pool_id: "antigravity:gemini",
+          pool_label: "Gemini Models",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          // Fails only 5h -> safe at now + 90m
+          w5: { rem_pct: 5, reset_at_ms: nowMs + 90 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 70, reset_at_ms: nowMs + 4 * D, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex (pro)",
+          precision: "exact",
+          source_tier: "tier1_native",
+          raw_status: "ok",
+          win_5h_inactive: 0,
+          // Fails BOTH 5h (20m) AND 7d (48h) -> safe only at max(20m, 48h) = 48h!
+          w5: { rem_pct: 1, reset_at_ms: nowMs + 20 * MIN, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 1, reset_at_ms: nowMs + 48 * H, window_mins: 10080, inactive: 0 },
+          w30: null,
+        },
+      ];
+      const deferred = evaluateRecommendation({
+        pools: exhaustedPools,
+        task_size: "L",
+        task_role: "coding",
+        preferred_agent: "codex", // must NOT override Gate 1
+        nowMs,
+      });
+      assert.equal(deferred.action, "defer");
+      assert.equal(deferred.degrade_level, 3);
+      assert.equal(deferred.selected, null);
+      assert.equal(deferred.preferred_agent_honored, false);
+      assert.equal(deferred.next_safe_at_ms, nowMs + 90 * MIN);
+      assert.equal(deferred.delay_minutes, 90);
+      assert.equal(deferred.next_safe_at_iso, new Date(nowMs + 90 * MIN).toISOString());
+    }
+  });
+
+  // 11. JSON-RPC 2.0 stdio MCP server roundtrips & error handling
+  await runTest("mcp: JSON-RPC 2.0 initialize, tools/list, all 4 tools/call roundtrips, and error handling", async () => {
+    await withSandbox(async ({ binDir, stateDir, env }) => {
+      const agySnapState = { w5Rem: 88, w7Rem: 70 };
+      const agyStateFile = path.join(stateDir, "mock-agy-state.json");
+      fs.writeFileSync(agyStateFile, JSON.stringify(agySnapState), "utf8");
+
+      writeExecutable(
+        path.join(binDir, "agy"),
+        `#!/usr/bin/env node
+import fs from "node:fs";
+if (process.argv[2] === "--version") { console.log("1.5.22"); process.exit(0); }
+const s = JSON.parse(fs.readFileSync(${JSON.stringify(agyStateFile)}, "utf8"));
+console.log(JSON.stringify({
+  status: "SUCCESS",
+  num_turns: 0,
+  conversation_id: "",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: s.w7Rem / 100, reset_time: "2026-12-10T16:00:00Z" },
+            { id: "gemini-5h", window: "5h", remaining_fraction: s.w5Rem / 100, reset_time: "2026-12-05T21:00:00Z" }
+          ]
+        }
+      ]
+    }
+  }
+}));
+`
+      );
+      writeExecutable(path.join(binDir, "codex"), "#!/bin/sh\nexit 1\n");
+      writeExecutable(path.join(binDir, "gh"), "#!/bin/sh\nexit 1\n");
+
+      const child = spawn(QUOTA_BIN, ["mcp"], {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const queue = [];
+      let waiter = null;
+
+      child.stderr.on("data", (d) => {
+        stderrBuf += d.toString("utf8");
+      });
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        let idx;
+        while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (waiter) {
+            const resolve = waiter;
+            waiter = null;
+            resolve(msg);
+          } else {
+            queue.push(msg);
+          }
+        }
+      });
+
+      const nextMsg = () =>
+        queue.length
+          ? Promise.resolve(queue.shift())
+          : new Promise((resolve, reject) => {
+              const t = setTimeout(
+                () => reject(new Error(`Timeout waiting for quota mcp reply; stderr=${stderrBuf}`)),
+                8000
+              );
+              waiter = (m) => {
+                clearTimeout(t);
+                resolve(m);
+              };
+            });
+
+      const rpc = async (obj) => {
+        child.stdin.write(JSON.stringify(obj) + "\n");
+        if (obj.id === undefined) return null;
+        return nextMsg();
+      };
+
+      try {
+        const initRes = await rpc({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", clientInfo: { name: "test", version: "1.0" } },
+        });
+        assert.equal(initRes.result.protocolVersion, "2025-03-26");
+        assert.equal(initRes.result.serverInfo.name, "orca-quota");
+
+        // Notification produces zero output
+        await rpc({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+        const listRes = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+        const toolNames = listRes.result.tools.map((t) => t.name);
+        assert.deepEqual(toolNames, [
+          "quota_status",
+          "quota_recommend",
+          "quota_record_run",
+          "quota_history",
+        ]);
+
+        // 1. quota_status
+        const statusRes = await rpc({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "quota_status", arguments: { fresh: true, provider: "antigravity" } },
+        });
+        assert.ok(!statusRes.result.isError);
+        const statusPayload = JSON.parse(statusRes.result.content[0].text);
+        assert.equal(statusPayload.pools[0].pool_id, "antigravity:gemini");
+        assert.equal(statusPayload.pools[0].w5.rem_pct, 88);
+
+        // 2. quota_recommend
+        const recRes = await rpc({
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: {
+            name: "quota_recommend",
+            arguments: { task_size: "M", task_role: "coding", caller: "infra-builder" },
+          },
+        });
+        assert.ok(!recRes.result.isError);
+        const recPayload = JSON.parse(recRes.result.content[0].text);
+        assert.equal(recPayload.action, "proceed");
+        assert.equal(recPayload.selected.pool_id, "antigravity:gemini");
+        assert.equal(recPayload.caller, "infra-builder");
+
+        // 3a. quota_record_run start
+        const startRes = await rpc({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "quota_record_run",
+            arguments: {
+              phase: "start",
+              run_id: "mcp-run-1",
+              task_size: "M",
+              task_role: "coding",
+              pool_id: "antigravity:gemini",
+              model_id: "gemini-2.5-pro",
+              effort: "medium",
+              caller: "infra-builder",
+            },
+          },
+        });
+        assert.ok(!startRes.result.isError);
+        const startPayload = JSON.parse(startRes.result.content[0].text);
+        assert.equal(startPayload.run.pre_rem_5h_pct, 88);
+
+        // Simulate consumption during run
+        fs.writeFileSync(agyStateFile, JSON.stringify({ w5Rem: 81, w7Rem: 68 }), "utf8");
+
+        // 3b. quota_record_run finish
+        const finishRes = await rpc({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "quota_record_run",
+            arguments: {
+              phase: "finish",
+              run_id: "mcp-run-1",
+              outcome: "success",
+              total_tokens: 18500,
+            },
+          },
+        });
+        assert.ok(!finishRes.result.isError);
+        const finishPayload = JSON.parse(finishRes.result.content[0].text);
+        assert.equal(finishPayload.window_crossed, 0);
+        assert.equal(finishPayload.run.delta_5h_pct, 7);
+        assert.equal(finishPayload.run.delta_7d_pct, 2);
+
+        // 4. quota_history
+        const histRes = await rpc({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "quota_history",
+            arguments: { days: 30, group_by: "model" },
+          },
+        });
+        assert.ok(!histRes.result.isError);
+        const histPayload = JSON.parse(histRes.result.content[0].text);
+        assert.equal(histPayload.totals.runs, 1);
+        assert.equal(histPayload.totals.completed_runs, 1);
+        assert.equal(histPayload.groups[0].key, "gemini-2.5-pro");
+        assert.equal(histPayload.groups[0].p75_delta_5h_pct, 7);
+
+        // Error handling: parse error (-32700), unknown method (-32601), unknown tool (-32601), bad tool args (isError)
+        child.stdin.write("{not-valid-json\n");
+        const parseErr = await nextMsg();
+        assert.equal(parseErr.error.code, -32700);
+
+        const unknownMethod = await rpc({ jsonrpc: "2.0", id: 8, method: "no/such/method" });
+        assert.equal(unknownMethod.error.code, -32601);
+
+        const unknownTool = await rpc({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: { name: "nonexistent_tool", arguments: {} },
+        });
+        assert.equal(unknownTool.error.code, -32601);
+
+        const badArgs = await rpc({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: { name: "quota_recommend", arguments: { task_size: "HUGE", task_role: "coding" } },
+        });
+        assert.equal(badArgs.result.isError, true);
+
+        await assert.rejects(
+          () => recordRunFinish({ stateDir, env, run_id: "r", outcome: "success", total_tokens: true }),
+          /non-negative integer/
+        );
+        await assert.rejects(
+          () => getQuotaHistory({ stateDir, env, days: true }),
+          /between 1 and 365/
+        );
+
+        // Oversized line (> 1 MiB cap) returns JSON-RPC -32600 without crashing or OOM
+        child.stdin.write(`${"x".repeat(1024 * 1024 + 64)}\n`);
+        const oversizeErr = await nextMsg();
+        assert.equal(oversizeErr.error.code, -32600);
+        assert.match(oversizeErr.error.message, /byte limit/);
+
+        child.stdin.end();
+        const exitCode = await new Promise((resolve) => child.once("close", resolve));
+        assert.equal(exitCode, 0);
+        assert.equal(stderrBuf, "");
+      } finally {
+        if (child.exitCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+
+      assertDbFreeOfStrings(stateDir, DECOY_SECRETS);
+    });
+  });
+
+  // 12. Idempotent setup.mjs (--skip-web and plain setup) preserving kb & manifest entries
+  await runTest("setup: idempotent --skip-web and plain setup preserve kb MCP & manifest without starting web daemons", async () => {
+    await withSandbox(async ({ sandbox, homeDir, stateDir, projState, sysBin, env }) => {
+      const setupBinDir = path.join(sandbox, "setup-bin");
+      fs.mkdirSync(setupBinDir, { recursive: true });
+      fs.symlinkSync(process.execPath, path.join(setupBinDir, "node"));
+      for (const cmd of ["bash", "git", "ln", "which"]) {
+        const real = execFileSync("which", [cmd], { encoding: "utf8" }).trim();
+        fs.symlinkSync(real, path.join(setupBinDir, cmd));
+      }
+
+      // Pre-seed unrelated mcp_config.json (kb) and installed.tsv (researcher)
+      const mcpCfgPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
+      fs.mkdirSync(path.dirname(mcpCfgPath), { recursive: true });
+      fs.writeFileSync(
+        mcpCfgPath,
+        JSON.stringify(
+          {
+            otherSetting: true,
+            mcpServers: {
+              kb: { command: "/usr/local/bin/kb", args: ["mcp"] },
+            },
+          },
+          null,
+          2
+        ) + "\n",
+        "utf8"
+      );
+
+      fs.mkdirSync(projState, { recursive: true });
+      const manifestPath = path.join(projState, "installed.tsv");
+      fs.writeFileSync(
+        manifestPath,
+        `researcher\tself\tuser\t${path.join(homeDir, ".agents", "skills", "researcher")}\tabc123\n`,
+        "utf8"
+      );
+
+      // Run 1 with minimal PATH (no codex, no pi)
+      const minimalEnv = { ...env, PATH: setupBinDir };
+      const r1 = runSetup({
+        stateDir,
+        skipWeb: true,
+        homeDir,
+        sysBin,
+        env: minimalEnv,
+      });
+      assert.equal(r1.sysLinked, true);
+      assert.equal(r1.quotaBin, sysBin);
+      assert.equal(fs.readlinkSync(sysBin), fs.realpathSync(QUOTA_BIN));
+      assert.equal(fs.readlinkSync(path.join(homeDir, ".local", "bin", "quota")), fs.realpathSync(QUOTA_BIN));
+      assert.ok(fs.existsSync(path.join(homeDir, ".agents", "skills", "quota-broker", "SKILL.md")));
+      assert.equal(r1.mcp.codex, "skipped (codex not found)");
+      assert.equal(r1.mcp.pi, "skipped (pi not found)");
+      assert.equal(r1.web.status, "skipped (--skip-web)");
+
+      const cfg1 = JSON.parse(fs.readFileSync(mcpCfgPath, "utf8"));
+      assert.equal(cfg1.otherSetting, true);
+      assert.deepEqual(cfg1.mcpServers.kb, { command: "/usr/local/bin/kb", args: ["mcp"] });
+      assert.deepEqual(cfg1.mcpServers.quota, { command: sysBin, args: ["mcp"] });
+
+      // Run 2 with mock codex and pi shims in setupBinDir
+      const codexStateFile = path.join(sandbox, "codex-mcp.json");
+      const piLogFile = path.join(sandbox, "pi-mcp.log");
+      writeExecutable(
+        path.join(setupBinDir, "codex"),
+        `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const f = ${JSON.stringify(codexStateFile)};
+const store = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {};
+if (args[0] === "mcp" && args[1] === "get") {
+  const name = args[2];
+  if (!store[name]) process.exit(1);
+  console.log(JSON.stringify({ name, transport: store[name] }));
+  process.exit(0);
+}
+if (args[0] === "mcp" && args[1] === "remove") {
+  delete store[args[2]];
+  fs.writeFileSync(f, JSON.stringify(store), "utf8");
+  process.exit(0);
+}
+if (args[0] === "mcp" && args[1] === "add") {
+  const sep = args.indexOf("--");
+  const cmd = args[sep + 1];
+  const cmdArgs = args.slice(sep + 2);
+  store[args[2]] = { type: "stdio", command: cmd, args: cmdArgs };
+  fs.writeFileSync(f, JSON.stringify(store), "utf8");
+  process.exit(0);
+}
+process.exit(1);
+`
+      );
+      writeExecutable(
+        path.join(setupBinDir, "pi"),
+        `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> ${JSON.stringify(piLogFile)}
+exit 0
+`
+      );
+
+      const r2 = runSetup({
+        stateDir,
+        skipWeb: true,
+        homeDir,
+        sysBin,
+        env: minimalEnv,
+      });
+      assert.equal(r2.mcp.codex, "configured");
+      assert.equal(r2.mcp.pi, "configured");
+      assert.match(fs.readFileSync(piLogFile, "utf8"), /mcp add quota --exposure deferred/);
+
+      // Run 3 (plain setup without --skip-web): codex reports already configured, no duplicate manifest rows, web safely deferred
+      const r3 = runSetup({
+        stateDir,
+        skipWeb: false,
+        homeDir,
+        sysBin,
+        env: minimalEnv,
+      });
+      assert.equal(r3.mcp.codex, "already configured");
+      assert.match(r3.web.status, /Phase 3/);
+
+      const manifestLines = fs
+        .readFileSync(manifestPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      assert.equal(manifestLines.length, 2);
+      assert.equal(manifestLines.filter((l) => l.startsWith("researcher\t")).length, 1);
+      assert.equal(manifestLines.filter((l) => l.startsWith("quota-broker\t")).length, 1);
+
+      // Symlinked mcp_config.json and symlinked .gemini/config directory fail closed
+      fs.unlinkSync(mcpCfgPath);
+      fs.symlinkSync(path.join(sandbox, "outside.json"), mcpCfgPath);
+      assert.throws(
+        () => runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: minimalEnv }),
+        /symlinked/i
+      );
+      fs.unlinkSync(mcpCfgPath);
+      fs.rmdirSync(path.dirname(mcpCfgPath));
+      fs.mkdirSync(path.join(sandbox, "outside-dir"), { recursive: true });
+      fs.symlinkSync(path.join(sandbox, "outside-dir"), path.dirname(mcpCfgPath));
+      assert.throws(
+        () => runSetup({ stateDir, skipWeb: true, homeDir, sysBin, env: minimalEnv }),
+        /symlinked/i
+      );
+    });
+  });
+
+  // 13. Phase 2 CLI end-to-end (recommend, record start/finish, history, config, setup)
+  await runTest("cli: Phase 2 recommend, record start/finish, history, config, and setup --skip-web", async () => {
+    await withSandbox(async ({ binDir, stateDir, homeDir, sysBin, env }) => {
+      const agySnapFile = path.join(stateDir, "cli-agy.json");
+      fs.writeFileSync(agySnapFile, JSON.stringify({ w5: 85, w7: 72 }), "utf8");
+      writeExecutable(
+        path.join(binDir, "agy"),
+        `#!/usr/bin/env node
+import fs from "node:fs";
+if (process.argv[2] === "--version") { console.log("1.5.22"); process.exit(0); }
+const s = JSON.parse(fs.readFileSync(${JSON.stringify(agySnapFile)}, "utf8"));
+console.log(JSON.stringify({
+  status: "SUCCESS",
+  num_turns: 0,
+  conversation_id: "",
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            { id: "gemini-weekly", window: "weekly", remaining_fraction: s.w7 / 100, reset_time: "2026-12-10T16:00:00Z" },
+            { id: "gemini-5h", window: "5h", remaining_fraction: s.w5 / 100, reset_time: "2026-12-05T21:00:00Z" }
+          ]
+        }
+      ]
+    }
+  }
+}));
+`
+      );
+      writeExecutable(path.join(binDir, "codex"), "#!/bin/sh\nexit 1\n");
+      writeExecutable(path.join(binDir, "gh"), "#!/bin/sh\nexit 1\n");
+
+      // config set / get & secret rejection
+      const setBudget = JSON.parse(
+        execFileSync(QUOTA_BIN, ["config", "set", "monthly_budget_usd", "45", "--json"], {
+          env,
+          encoding: "utf8",
+        })
+      );
+      assert.equal(setBudget.value, 45);
+      const getAll = JSON.parse(
+        execFileSync(QUOTA_BIN, ["config", "get", "--json"], { env, encoding: "utf8" })
+      );
+      assert.equal(getAll.monthly_budget_usd, 45);
+
+      assert.throws(() => setQuotaConfigValue(stateDir, "deepseek_api_key", "abc"), /Refusing secret-named/);
+      assert.throws(() => setQuotaConfigValue(stateDir, "preferred_agent", "sk-secret1234567890"), /secret-like/);
+      assert.throws(() => getQuotaConfigValue(stateDir, "api_token"), /Refusing secret-named/);
+      await assert.rejects(
+        () => execFileAsync(QUOTA_BIN, ["config", "set", "api_key", "nope"], { env }),
+        (err) => err.code === 2
+      );
+
+      // recommend JSON + human
+      const rec = JSON.parse(
+        execFileSync(
+          QUOTA_BIN,
+          ["recommend", "--size", "M", "--role", "coding", "--caller", "tester", "--json"],
+          { env, encoding: "utf8" }
+        )
+      );
+      assert.equal(rec.action, "proceed");
+      assert.equal(rec.selected.pool_id, "antigravity:gemini");
+
+      const recHuman = execFileSync(
+        QUOTA_BIN,
+        ["recommend", "--size", "M", "--role", "coding"],
+        { env, encoding: "utf8" }
+      );
+      assert.match(recHuman, /Decision: proceed/);
+      assert.equal(/\p{Extended_Pictographic}/u.test(recHuman), false);
+
+      // record start & finish
+      const startOut = JSON.parse(
+        execFileSync(
+          QUOTA_BIN,
+          [
+            "record",
+            "start",
+            "--run-id",
+            "cli-run-1",
+            "--size",
+            "M",
+            "--role",
+            "coding",
+            "--pool",
+            "antigravity:gemini",
+            "--model",
+            "gemini-2.5-pro",
+            "--effort",
+            "medium",
+            "--caller",
+            "tester",
+            "--json",
+          ],
+          { env, encoding: "utf8" }
+        )
+      );
+      assert.equal(startOut.phase, "start");
+      assert.equal(startOut.run.pre_rem_5h_pct, 85);
+
+      fs.writeFileSync(agySnapFile, JSON.stringify({ w5: 76, w7: 70 }), "utf8");
+      const finishOut = JSON.parse(
+        execFileSync(
+          QUOTA_BIN,
+          [
+            "record",
+            "finish",
+            "--run-id",
+            "cli-run-1",
+            "--outcome",
+            "success",
+            "--total-tokens",
+            "24000",
+            "--json",
+          ],
+          { env, encoding: "utf8" }
+        )
+      );
+      assert.equal(finishOut.phase, "finish");
+      assert.equal(finishOut.run.delta_5h_pct, 9);
+      assert.equal(finishOut.run.delta_7d_pct, 2);
+      assert.equal(finishOut.window_crossed, 0);
+
+      // history JSON + human
+      const histJson = JSON.parse(
+        execFileSync(
+          QUOTA_BIN,
+          ["history", "--days", "30", "--group-by", "task_size", "--json"],
+          { env, encoding: "utf8" }
+        )
+      );
+      assert.equal(histJson.totals.runs, 1);
+      assert.equal(histJson.groups[0].key, "M");
+      assert.equal(histJson.groups[0].p75_delta_5h_pct, 9);
+
+      const histHuman = execFileSync(
+        QUOTA_BIN,
+        ["history", "--days", "30", "--group-by", "model"],
+        { env, encoding: "utf8" }
+      );
+      assert.match(histHuman, /gemini-2\.5-pro/);
+      assert.equal(/\p{Extended_Pictographic}/u.test(histHuman), false);
+
+      // setup --skip-web via CLI with minimal PATH
+      const setupBin = path.join(stateDir, "s-bin");
+      fs.mkdirSync(setupBin, { recursive: true });
+      for (const cmd of ["node", "bash", "readlink", "dirname", "git", "ln", "which"]) {
+        const real = execFileSync("which", [cmd], { encoding: "utf8" }).trim();
+        fs.symlinkSync(real, path.join(setupBin, cmd));
+      }
+      const setupOut = JSON.parse(
+        execFileSync(QUOTA_BIN, ["setup", "--skip-web", "--json"], {
+          env: { ...env, PATH: setupBin },
+          encoding: "utf8",
+        })
+      );
+      assert.equal(setupOut.quotaBin, sysBin);
+      assert.ok(fs.existsSync(path.join(homeDir, ".agents", "skills", "quota-broker", "SKILL.md")));
+
+      assertDbFreeOfStrings(stateDir, DECOY_SECRETS);
+    });
+  });
+
+  // 14. Isolated 8-step .devcontainer/post-start.sh test (Coordinator Option A)
+  await runTest("devcontainer: post-start.sh runs all 8 steps including quota setup and degrades safely if absent", async () => {
+    await withSandbox(async ({ sandbox, env }) => {
+      const repoRoot = path.resolve(QUOTA_DIR, "..", "..");
+      const fakeRepo = path.join(sandbox, "fake-repo");
+      const trace = path.join(sandbox, "post-start.trace");
+      fs.mkdirSync(path.join(fakeRepo, ".devcontainer"), { recursive: true });
+      fs.mkdirSync(path.join(fakeRepo, "tools", "proj"), { recursive: true });
+      fs.mkdirSync(path.join(fakeRepo, "tools", "kb"), { recursive: true });
+      fs.mkdirSync(path.join(fakeRepo, "tools", "quota"), { recursive: true });
+
+      fs.copyFileSync(
+        path.join(repoRoot, ".devcontainer", "post-start.sh"),
+        path.join(fakeRepo, ".devcontainer", "post-start.sh")
+      );
+
+      for (const s of [
+        "start-orca-server.sh",
+        "start-agy-remote-control.sh",
+        "start-tailscaled.sh",
+        "start-tailscale-healthcheck.sh",
+      ]) {
+        writeExecutable(
+          path.join(fakeRepo, ".devcontainer", s),
+          `#!/usr/bin/env bash\necho ${JSON.stringify(s)} >> ${JSON.stringify(trace)}\n`
+        );
+      }
+
+      writeExecutable(
+        path.join(fakeRepo, "tools", "proj", "proj"),
+        `#!/usr/bin/env bash
+if [ "\${1:-}" = "web" ] && [ "\${2:-}" = "autostart" ]; then
+  echo "proj-web-autostart" >> ${JSON.stringify(trace)}
+  exit "\${STUB_AUTOSTART_RC:-0}"
+fi
+if [ "\${1:-}" = "self" ] && [ "\${2:-}" = "install-skill" ]; then
+  echo "proj-self-install-skill" >> ${JSON.stringify(trace)}
+  exit 0
+fi
+exit 2
+`
+      );
+      writeExecutable(
+        path.join(fakeRepo, "tools", "kb", "kb"),
+        `#!/usr/bin/env bash
+if [ "\${1:-}" = "setup" ]; then
+  echo "kb-setup" >> ${JSON.stringify(trace)}
+  exit 0
+fi
+exit 2
+`
+      );
+      const fakeQuota = path.join(fakeRepo, "tools", "quota", "quota");
+      writeExecutable(
+        fakeQuota,
+        `#!/usr/bin/env bash
+if [ "\${1:-}" = "setup" ]; then
+  echo "quota-setup" >> ${JSON.stringify(trace)}
+  exit "\${STUB_QUOTA_RC:-0}"
+fi
+exit 2
+`
+      );
+
+      // 14a. All 8 steps execute sequentially when autostart exits 2 (port conflict) and quota setup exits 0
+      const res1 = await execFileAsync(
+        "bash",
+        [path.join(fakeRepo, ".devcontainer", "post-start.sh")],
+        {
+          env: { ...env, STUB_AUTOSTART_RC: "2", STUB_QUOTA_RC: "0" },
+          encoding: "utf8",
+        }
+      );
+      assert.equal(res1.stdout, "");
+      assert.match(res1.stderr, /post-start warning: proj web autostart exited 2/);
+      const steps8 = fs.readFileSync(trace, "utf8").trim().split("\n");
+      assert.deepEqual(steps8, [
+        "start-orca-server.sh",
+        "start-agy-remote-control.sh",
+        "start-tailscaled.sh",
+        "start-tailscale-healthcheck.sh",
+        "proj-web-autostart",
+        "proj-self-install-skill",
+        "kb-setup",
+        "quota-setup",
+      ]);
+
+      // 14b. Non-zero exit in quota setup propagates exit 1 after running all 8 steps
+      fs.writeFileSync(trace, "", "utf8");
+      let failStderr = "";
+      await assert.rejects(
+        () =>
+          execFileAsync("bash", [path.join(fakeRepo, ".devcontainer", "post-start.sh")], {
+            env: { ...env, STUB_AUTOSTART_RC: "0", STUB_QUOTA_RC: "1" },
+          }).catch((err) => {
+            failStderr = err.stderr || "";
+            throw err;
+          }),
+        (err) => err.code !== 0
+      );
+      assert.match(failStderr, /post-start error: quota setup exited 1/);
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 8);
+
+      // 14c. When tools/quota/quota is absent, post-start.sh degrades safely with 7 steps and exit 0
+      fs.rmSync(fakeQuota);
+      fs.writeFileSync(trace, "", "utf8");
+      execFileSync("bash", [path.join(fakeRepo, ".devcontainer", "post-start.sh")], {
+        env: { ...env, STUB_AUTOSTART_RC: "0" },
+        encoding: "utf8",
+      });
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 7);
     });
   });
 
