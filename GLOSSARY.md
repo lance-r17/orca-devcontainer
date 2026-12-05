@@ -81,5 +81,6 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   numeric-only token/cost counters (`session_telemetry`, `task_runs`).
 - **`quota`** — the zero-dependency Node ESM CLI (`tools/quota/quota`, also
   invoked via `proj quota`) that collects **Quota pool** state under a
-  single-flight lock and syncs local session telemetry into the **Quota ledger**
-  without reading credentials or retaining prompt text.
+  kernel-held `flock(2)` single-flight lock (delegating live probe auth to each
+  official provider CLI without directly reading credential files) and syncs
+  local session telemetry into the **Quota ledger** without retaining prompt text.

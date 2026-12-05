@@ -118,7 +118,7 @@ proj quota sync-logs [--json]
 - `proj quota ...` delegates directly to the sibling `tools/quota/quota` executable, preserving arguments and exit codes without mutating `$PROJ_STATE`.
 - `status` queries `antigravity`, `codex`, `copilot`, and opt-in `deepseek` / `openrouter` (only when `DEEPSEEK_API_KEY` / `OPENROUTER_API_KEY` is set) using an atomic single-flight lock (`${QUOTA_STATE:-$HOME/.config/quota}/collect.lock`), a 60s TTL cache in `${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`, and strict `Retry-After` cooldown windows (`--fresh` never bypasses an active `retry_at_ms` cooldown).
 - `sync-logs` incrementally scans `~/.pi/agent/sessions/**/*.jsonl`, `~/.codex/sessions/**/*.jsonl`, and `~/.claude/projects/**/*.jsonl` using byte offsets in `log_cursors`, discarding prompts/contents/tool calls immediately and storing strictly numeric telemetry (`session_telemetry`).
-- Never reads or prints agent credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.env`, or `~/.config/orca`).
+- `tools/quota` itself never directly opens, reads, parses, copies, or prints agent credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.env`, or `~/.config/orca`). Live `quota status` probes delegate authentication to each installed official provider CLI (`agy`, `codex app-server`, `gh`), which reads its own local CLI auth state; dev/test runs isolate `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, and `QUOTA_STATE` inside fresh `mktemp -d` directories with offline mocks so no live credentials are touched.
 
 ## Interactive TUI
 
