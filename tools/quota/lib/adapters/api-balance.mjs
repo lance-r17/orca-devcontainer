@@ -171,13 +171,23 @@ function buildErrorResult({
     cleanMsg = cleanMsg.split(apiKey).join("[REDACTED]");
   }
   const safeMsg = sanitizeErrorMessage(cleanMsg);
-  const retryAtMs = cooldown
-    ? nowMs +
+  const hasRetryAfter =
+    typeof retryAfterMs === "number" &&
+    Number.isFinite(retryAfterMs) &&
+    retryAfterMs > 0;
+  let retryAtMs = 0;
+  let effectiveRetryReason = retryReason;
+  if (cooldown) {
+    retryAtMs =
+      nowMs +
       computeExponentialBackoffMs(previousFailures, {
         baseMs: 60_000,
         retryAfterMs,
-      })
-    : 0;
+      });
+  } else if (hasRetryAfter) {
+    retryAtMs = nowMs + Math.ceil(retryAfterMs);
+    effectiveRetryReason = retryReason || "retry_after";
+  }
 
   return {
     provider,
@@ -185,7 +195,7 @@ function buildErrorResult({
     status,
     error: safeMsg,
     retryAtMs,
-    retryReason,
+    retryReason: retryAtMs > 0 ? effectiveRetryReason : null,
     snapshots: [
       normalizeSnapshot({
         provider,
@@ -238,7 +248,6 @@ export async function collectApiBalanceProvider(
     };
   }
 
-  const nowMs = now();
   let response;
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   try {
@@ -252,6 +261,7 @@ export async function collectApiBalanceProvider(
       signal: timeoutSig,
     });
   } catch (err) {
+    const completedAtMs = now();
     const isTimeout = err?.name === "TimeoutError" || timeoutSig.aborted;
     return buildErrorResult({
       provider,
@@ -260,17 +270,23 @@ export async function collectApiBalanceProvider(
       message: isTimeout
         ? `${spec.poolLabel} balance request timed out`
         : `${spec.poolLabel} balance request failed: ${err?.message || "network error"}`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
       apiKey,
     });
   }
 
+  const completedAtMs = now();
+
   if (!response.ok) {
-    const retryAfterMs =
-      response.status === 429
-        ? parseRetryAfterMs(response.headers?.get?.("retry-after"), nowMs)
-        : null;
+    const retryAfterMs = parseRetryAfterMs(
+      response.headers?.get?.("retry-after"),
+      completedAtMs
+    );
+    const hasRetryAfter =
+      typeof retryAfterMs === "number" &&
+      Number.isFinite(retryAfterMs) &&
+      retryAfterMs > 0;
     await response.body?.cancel?.().catch(() => {});
 
     if (response.status === 401 || response.status === 403) {
@@ -279,9 +295,10 @@ export async function collectApiBalanceProvider(
         spec,
         status: "unavailable",
         message: `${spec.poolLabel} rejected API key (HTTP ${response.status})`,
-        nowMs,
+        nowMs: completedAtMs,
         previousFailures,
         cooldown: true,
+        retryAfterMs,
         retryReason: `http_${response.status}`,
         apiKey,
       });
@@ -292,7 +309,7 @@ export async function collectApiBalanceProvider(
         spec,
         status: "rate_limited",
         message: `${spec.poolLabel} balance request rate-limited (HTTP 429)`,
-        nowMs,
+        nowMs: completedAtMs,
         previousFailures,
         cooldown: true,
         retryAfterMs,
@@ -305,8 +322,10 @@ export async function collectApiBalanceProvider(
       spec,
       status: "error",
       message: `${spec.poolLabel} balance endpoint returned HTTP ${response.status}`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
+      retryAfterMs,
+      retryReason: hasRetryAfter ? `http_${response.status}_retry_after` : null,
       apiKey,
     });
   }
@@ -320,7 +339,7 @@ export async function collectApiBalanceProvider(
       spec,
       status: "error",
       message: `${spec.poolLabel} balance parse error: ${err.message}`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
       apiKey,
     });
@@ -337,7 +356,7 @@ export async function collectApiBalanceProvider(
       spec,
       status: "error",
       message: `${spec.poolLabel} returned an unexpected balance schema`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
       apiKey,
     });
@@ -347,13 +366,13 @@ export async function collectApiBalanceProvider(
     config?.providers?.[provider]?.monthly_budget_usd ??
     config?.monthly_budget_usd ??
     DEFAULT_MONTHLY_BUDGET_USD;
-  const monthlySpendUsd = db ? getMonthlySpendUsd(db, provider, nowMs) : 0;
+  const monthlySpendUsd = db ? getMonthlySpendUsd(db, provider, completedAtMs) : 0;
   const projection = projectMonthlyCapWindow({
     balanceAmount: parsed.balanceAmount,
     balanceCurrency: parsed.balanceCurrency,
     monthlyCapUsd,
     monthlySpendUsd,
-    nowMs,
+    nowMs: completedAtMs,
   });
 
   const snapshot = normalizeSnapshot({

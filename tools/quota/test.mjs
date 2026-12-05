@@ -1469,6 +1469,237 @@ exit 1
     });
   });
 
+  // 8. Advancing-clock completion anchoring & HTTP 503 Retry-After enforcement
+  await runTest("retry-after: anchors deadline to completion clock and honors HTTP 503 Retry-After under --fresh", async () => {
+    // 8a. Copilot HTTP 429 advancing-clock test (+7s request duration + Retry-After: 120)
+    await withSandbox(async ({ env, stateDir }) => {
+      const T0 = Date.parse("2026-12-05T17:00:00Z");
+      let clock = T0;
+      let upstreamCalls = 0;
+
+      const adapters = {
+        copilot: (ctx) =>
+          collectCopilotGh({
+            env: ctx.env,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            runCommand: async () => {
+              upstreamCalls++;
+              clock += 7_000;
+              return {
+                code: 1,
+                stdout:
+                  'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n{"message":"rate limited"}',
+                stderr: "",
+                timedOut: false,
+                stdoutOverflow: false,
+                spawnError: null,
+              };
+            },
+          }),
+      };
+
+      const first = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(first.pools[0].raw_status, "rate_limited");
+      assert.equal(first.pools[0].retry_at_ms, T0 + 127_000);
+
+      clock = T0 + 121_000;
+      const at121s = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(at121s.pools[0].cooldown_active, true);
+
+      clock = T0 + 126_999;
+      const at126s = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(at126s.pools[0].cooldown_active, true);
+
+      clock = T0 + 127_000;
+      await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 2);
+    });
+
+    // 8b. Copilot HTTP 503 advancing-clock test (+5s request duration + Retry-After: 120)
+    await withSandbox(async ({ env, stateDir }) => {
+      const T0 = Date.parse("2026-12-05T17:00:00Z");
+      let clock = T0;
+      let upstreamCalls = 0;
+
+      const adapters = {
+        copilot: (ctx) =>
+          collectCopilotGh({
+            env: ctx.env,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            runCommand: async () => {
+              upstreamCalls++;
+              clock += 5_000;
+              return {
+                code: 1,
+                stdout:
+                  'HTTP/2.0 503 Service Unavailable\r\nRetry-After: 120\r\n\r\n{"message":"Service Unavailable"}',
+                stderr: "",
+                timedOut: false,
+                stdoutOverflow: false,
+                spawnError: null,
+              };
+            },
+          }),
+      };
+
+      const first = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(first.pools[0].raw_status, "error");
+      assert.equal(first.pools[0].retry_at_ms, T0 + 125_000);
+      assert.equal(first.collectors.copilot.retry_reason, "http_503_retry_after");
+
+      clock = T0 + 6_000;
+      const at6s = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(at6s.pools[0].cooldown_active, true);
+
+      clock = T0 + 124_000;
+      const at124s = await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 1);
+      assert.equal(at124s.pools[0].cooldown_active, true);
+
+      clock = T0 + 125_000;
+      await collectQuota({
+        stateDir,
+        env,
+        fresh: true,
+        provider: "copilot",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(upstreamCalls, 2);
+    });
+
+    // 8c. API-balance HTTP 503 advancing-clock test (+4s fetch duration + Retry-After: 90)
+    await withSandbox(async ({ env, stateDir }) => {
+      const T0 = Date.parse("2026-12-05T17:00:00Z");
+      let clock = T0;
+      let fetchCalls = 0;
+      const dsEnv = { ...env, DEEPSEEK_API_KEY: "sk-deepseek-503-test-key" };
+
+      const adapters = {
+        deepseek: (ctx) =>
+          collectApiBalanceProvider("deepseek", {
+            env: ctx.env,
+            config: ctx.config,
+            db: ctx.db,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            fetchFn: async () => {
+              fetchCalls++;
+              clock += 4_000;
+              return new Response('{"error":"overloaded"}', {
+                status: 503,
+                headers: { "Retry-After": "90" },
+              });
+            },
+          }),
+      };
+
+      const first = await collectQuota({
+        stateDir,
+        env: dsEnv,
+        fresh: true,
+        provider: "deepseek",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(fetchCalls, 1);
+      assert.equal(first.pools[0].raw_status, "error");
+      assert.equal(first.pools[0].retry_at_ms, T0 + 94_000);
+      assert.equal(first.collectors.deepseek.retry_reason, "http_503_retry_after");
+
+      clock = T0 + 5_000;
+      const at5s = await collectQuota({
+        stateDir,
+        env: dsEnv,
+        fresh: true,
+        provider: "deepseek",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(fetchCalls, 1);
+      assert.equal(at5s.pools[0].cooldown_active, true);
+
+      clock = T0 + 93_999;
+      const at93s = await collectQuota({
+        stateDir,
+        env: dsEnv,
+        fresh: true,
+        provider: "deepseek",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(fetchCalls, 1);
+      assert.equal(at93s.pools[0].cooldown_active, true);
+
+      clock = T0 + 94_000;
+      await collectQuota({
+        stateDir,
+        env: dsEnv,
+        fresh: true,
+        provider: "deepseek",
+        now: () => clock,
+        adapters,
+      });
+      assert.equal(fetchCalls, 2);
+    });
+  });
+
   process.stdout.write("All tools/quota tests passed.\n");
 }
 

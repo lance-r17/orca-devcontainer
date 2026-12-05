@@ -274,7 +274,9 @@ export function parseCopilotUserPayload(payload) {
 export function classifyGhHttpError(stderr, stdout, nowMs = Date.now()) {
   const parsedHttp = parseHttpIncludeOutput(stdout);
   const combined = `${stderr || ""}\n${parsedHttp.body || stdout || ""}`;
-  const statusMatch = combined.match(/\b(?:HTTP(?:\s+status)?\s*)?(401|403|404|429)\b/i);
+  const statusMatch = combined.match(
+    /\b(?:HTTP(?:\s+status)?\s*)?(401|403|404|429|500|502|503|504)\b/i
+  );
   const httpStatus =
     parsedHttp.httpStatus !== null
       ? parsedHttp.httpStatus
@@ -284,6 +286,10 @@ export function classifyGhHttpError(stderr, stdout, nowMs = Date.now()) {
 
   const retryAfterRaw = extractRetryAfterRaw(parsedHttp, stdout, stderr);
   const retryAfterMs = parseRetryAfterMs(retryAfterRaw, nowMs);
+  const hasRetryAfter =
+    typeof retryAfterMs === "number" &&
+    Number.isFinite(retryAfterMs) &&
+    retryAfterMs > 0;
 
   const isAuthMissing =
     httpStatus === 401 ||
@@ -318,7 +324,11 @@ export function classifyGhHttpError(stderr, stdout, nowMs = Date.now()) {
     httpStatus,
     retryAfterMs,
     cooldown: false,
-    retryReason: null,
+    retryReason: hasRetryAfter
+      ? httpStatus
+        ? `http_${httpStatus}_retry_after`
+        : "retry_after"
+      : null,
   };
 }
 
@@ -332,20 +342,30 @@ function buildErrorResult({
   retryReason = null,
 }) {
   const safeMsg = sanitizeErrorMessage(message);
-  const retryAtMs = cooldown
-    ? nowMs +
+  const hasRetryAfter =
+    typeof retryAfterMs === "number" &&
+    Number.isFinite(retryAfterMs) &&
+    retryAfterMs > 0;
+  let retryAtMs = 0;
+  let effectiveRetryReason = retryReason;
+  if (cooldown) {
+    retryAtMs =
+      nowMs +
       computeExponentialBackoffMs(previousFailures, {
         baseMs: 60_000,
         retryAfterMs,
-      })
-    : 0;
+      });
+  } else if (hasRetryAfter) {
+    retryAtMs = nowMs + Math.ceil(retryAfterMs);
+    effectiveRetryReason = retryReason || "retry_after";
+  }
 
   return {
     provider: "copilot",
     status,
     error: safeMsg,
     retryAtMs,
-    retryReason,
+    retryReason: retryAtMs > 0 ? effectiveRetryReason : null,
     snapshots: [
       normalizeSnapshot({
         provider: "copilot",
@@ -376,12 +396,12 @@ export async function collectCopilotGh({
   maxStdoutBytes = COPILOT_GH_MAX_STDOUT_BYTES,
   previousFailures = 0,
 } = {}) {
-  const nowMs = now();
   const res = await runCommand(command, [...COPILOT_GH_ARGS], {
     env,
     timeoutMs,
     maxStdoutBytes,
   });
+  const completedAtMs = now();
 
   if (res.spawnError) {
     const isMissing = res.spawnError.code === "ENOENT";
@@ -390,7 +410,7 @@ export async function collectCopilotGh({
       message: isMissing
         ? "gh CLI not found in PATH"
         : `gh api failed: ${res.spawnError.message}`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
     });
   }
@@ -399,7 +419,7 @@ export async function collectCopilotGh({
     return buildErrorResult({
       status: "error",
       message: `gh api /copilot_internal/user timed out after ${timeoutMs}ms`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
     });
   }
@@ -408,7 +428,7 @@ export async function collectCopilotGh({
     return buildErrorResult({
       status: "error",
       message: "gh api /copilot_internal/user exceeded stdout cap",
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
     });
   }
@@ -416,7 +436,7 @@ export async function collectCopilotGh({
   const parsedHttp = parseHttpIncludeOutput(res.stdout);
 
   if (res.code !== 0 || (parsedHttp.httpStatus !== null && parsedHttp.httpStatus >= 400)) {
-    const cls = classifyGhHttpError(res.stderr, res.stdout, nowMs);
+    const cls = classifyGhHttpError(res.stderr, res.stdout, completedAtMs);
     const bodyMsg = extractDiagnosticBodyMessage(parsedHttp);
     const message =
       res.stderr.trim() ||
@@ -425,7 +445,7 @@ export async function collectCopilotGh({
     return buildErrorResult({
       status: cls.status,
       message,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
       cooldown: cls.cooldown,
       retryAfterMs: cls.retryAfterMs,
@@ -440,7 +460,7 @@ export async function collectCopilotGh({
     return buildErrorResult({
       status: "error",
       message: `Failed to parse Copilot JSON: ${err.message}`,
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
     });
   }
@@ -450,7 +470,7 @@ export async function collectCopilotGh({
     return buildErrorResult({
       status: "error",
       message: "Unexpected response from /copilot_internal/user",
-      nowMs,
+      nowMs: completedAtMs,
       previousFailures,
     });
   }
@@ -461,7 +481,7 @@ export async function collectCopilotGh({
       status: mapped.status,
       error: mapped.error,
       retryAtMs:
-        nowMs + computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 }),
+        completedAtMs + computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 }),
       retryReason: "no_allowance",
       snapshots: [mapped.snapshot],
     };
