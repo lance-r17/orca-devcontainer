@@ -85,9 +85,10 @@ proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|ex
 - Bot list MUST be explicitly declared via `--bots` (for example `--bots env-bot,notes-bot`), `$PROJ_BOT_SYNC_BOTS`, `<dir>/bots.tsv`, or `<dir>/bots/bots.txt`. Empty or undeclared bot sets fail closed.
 - Syncs **only** `SOUL.md` and `skills/` (excluding `.env`, `.git`, and secret files) plus the `.env-bot-managed` ownership marker. Never touches `AGENTS.md`, `CLAUDE.md`, `bot.json`, `MEMORY.md`, `memory/`, or `~/.config/orca`.
 - **Fail-closed ownership & containment**:
-  - Negative **Repo-managed bot** fences are ALWAYS active (even with `--adopt`): refuses bots matching `--exclude` / `$PROJ_BOT_SYNC_EXCLUDE` / `<dir>/bots/exclude.txt` / `$PROJ_STATE/bot-sync-exclude.txt` globs (for example `repo-*`), refuses symlinked `<dir>/bots` or per-bot symlink escapes (including cross-bot aliases under `SOUL.md` or `skills/`), refuses `.repo-managed` / `.proj-bot-ignore` marker files, refuses Git-tracked bot directories, and refuses `SOUL.md` / `bot.json` repo provenance headers/metadata.
+  - Negative **Repo-managed bot** fences are ALWAYS active (even with `--adopt`): refuses bots matching `--exclude` / `$PROJ_BOT_SYNC_EXCLUDE` / `<dir>/bots/exclude.txt` / `$PROJ_STATE/bot-sync-exclude.txt` globs (for example `repo-*`), refuses symlinked `<dir>/bots`, refuses any bot where `<bot-id>`, `SOUL.md`, `bot.json`, `.env-bot-managed`, `.repo-managed`, `.proj-bot-ignore`, `.git`, `skills/`, or any entry inside `skills/` is a symlink (including same-bot or cross-bot links) or unexpected file type, refuses Git-tracked bot directories, and refuses `SOUL.md` / `bot.json` repo provenance headers/metadata.
   - Positive **Environment bot** ownership is required fail-closed in both directions (`.env-bot-managed`, `<!-- env-bot-managed -->` / `proj-bot-owner: environment` in `SOUL.md`, `"managedBy": "environment"` in `bot.json`, or `<bot-id>\tenvironment` in `<dir>/bots.tsv` for fresh-volume restore). Unmarked bots without any negative fence are refused as `unverified-ownership` unless `--adopt` is explicitly passed.
-  - Skill scan or copy failures (`rsync` errors) fail closed and propagate in both human and `--json` output.
+  - `--adopt` writes `.env-bot-managed` onto the live bot directory (the **source** during `export` and the **destination** during `apply`), so `proj bot-sync export --adopt` is **not** a read-only backup. Passing `--dry-run` remains strictly read-only on both live and backup directories, even with `--adopt`.
+  - Skill scan or copy failures (`rsync` errors) fail closed and propagate in both human and `--json` output; skill sync uses symlink-free `rsync` flags (`--no-links`, omitting device/special files).
 
 ## Orca server
 
@@ -100,7 +101,7 @@ proj server restart --yes              # disconnects clients briefly
 ## Rules for agents
 
 - Parse output with `--json` on read commands, `manifest`, `bot-sync`, and `skill doctor`.
-- Preview `manifest apply` and `bot-sync` with `--dry-run --json` before applying changes; inspect `web.tsv` before passing `--include-web --trust-web-commands`, and only pass `--force` or `--adopt` when explicitly intended.
+- Preview `manifest apply` and `bot-sync` with `--dry-run --json` before applying changes; inspect `web.tsv` before passing `--include-web --trust-web-commands`, remember `bot-sync export --adopt` stamps `.env-bot-managed` onto the live bot directory (non-dry-run), and only pass `--force` or `--adopt` when explicitly intended.
 - Never bypass `bot-sync` **Repo-managed bot** exclusions or sync unverified bots without explicit adoption.
 - Never run `project delete`, `skill remove`, or `server restart` unless the user
   explicitly asked for that operation in this conversation.

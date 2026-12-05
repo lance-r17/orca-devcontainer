@@ -43,6 +43,7 @@ Recovery snapshots:
 
 Bot sync:
   proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--adopt] [--dry-run] [--json]
+    note: --adopt writes .env-bot-managed onto the live bot directory (so export --adopt mutates source); --dry-run is always read-only.
 
 Orca server:
   proj server status [--json]
@@ -152,7 +153,10 @@ cli_bot_sync() {
 			--adopt) adopt=1; shift ;;
 			--dry-run) dry_run=1; shift ;;
 			--json) json=1; shift ;;
-			-h|--help) cli_usage; return 0 ;;
+			-h|--help)
+				cli_usage
+				printf '\nbot-sync notes:\n  --adopt writes .env-bot-managed onto the live bot directory (so export --adopt is NOT read-only).\n  --dry-run performs zero writes on both live and backup directories, even with --adopt.\n'
+				return 0 ;;
 			--) shift; break ;;
 			-*) echo "unknown flag: $1" >&2; return 2 ;;
 			*)

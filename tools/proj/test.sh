@@ -888,6 +888,354 @@ from source")
 	assert_contains "$out" "--trust-web-commands" "help lists --trust-web-commands"
 	assert_contains "$out" "proj bot-sync" "help lists bot-sync"
 	assert_contains "$out" "--adopt" "help lists --adopt"
+	assert_contains "$out" "--adopt writes .env-bot-managed onto the live bot directory" "usage documents --adopt live-bot mutation"
+
+	out=$(run_proj "$sb2" bot-sync --help)
+	assert_contains "$out" "--adopt writes .env-bot-managed onto the live bot directory" "bot-sync --help documents live mutation of --adopt"
+	assert_contains "$out" "--dry-run performs zero writes" "bot-sync --help documents read-only --dry-run"
+}
+
+# ----------------------------------------------------------------------------
+test_error_redaction_no_secret_leaks() {
+	local sb bare_ok bare_matt snap mdir out canary bad_url
+	sb=$(make_sandbox)
+	bare_ok=$(make_bare_repo "$sb" "ok-app" "README.md" "ok")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: Offline starter skill
+---
+v1")
+	mkdir -p "$sb/projects/work" "$sb/state" "$sb/manifest-bad"
+	git clone "$bare_ok" "$sb/projects/work/ok-app" >/dev/null 2>&1
+	printf 'mattpocock\t%s\n' "$bare_matt" > "$sb/state/sources.tsv"
+
+	# 1. manifest export must NEVER echo rejected URL secrets/tokens or raw web commands (human or --json)
+	for bad_url in \
+		"https://github.com/example/ok-repo.git?token=CANARY_QUERY_SECRET_991" \
+		"https://github.com/example/ok-repo.git#CANARY_FRAG_SECRET_992" \
+		"ssh://git:CANARY_SSH_PASS_993@github.com/example/ok-repo.git" \
+		"https://ghp_CANARYPATHTOKEN994@github.com/example/ok-repo.git"; do
+		canary="${bad_url##*=}"
+		case "$bad_url" in
+			*CANARY_QUERY_SECRET_991*) canary="CANARY_QUERY_SECRET_991" ;;
+			*CANARY_FRAG_SECRET_992*) canary="CANARY_FRAG_SECRET_992" ;;
+			*CANARY_SSH_PASS_993*) canary="CANARY_SSH_PASS_993" ;;
+			*ghp_CANARYPATHTOKEN994*) canary="ghp_CANARYPATHTOKEN994" ;;
+		esac
+		git -C "$sb/projects/work/ok-app" remote set-url origin "$bad_url"
+		snap="$sb/snap-$canary"
+		if out=$(run_proj "$sb" manifest export "$snap" 2>&1); then
+			fail "expected human manifest export to fail for $canary"
+		fi
+		assert_not_contains "$out" "$canary" "human manifest export leaked $canary"
+		assert_contains "$out" "work/ok-app" "human manifest export should identify safe repo label"
+		[ ! -e "$snap/projects.tsv" ] || fail "failed human export must not write partial snapshot"
+
+		if out=$(run_proj "$sb" manifest export "$snap" --json 2>&1); then
+			fail "expected json manifest export to fail for $canary"
+		fi
+		assert_not_contains "$out" "$canary" "json manifest export leaked $canary"
+		assert_contains "$out" "work/ok-app" "json manifest export should identify safe repo label"
+		[ ! -e "$snap/projects.tsv" ] || fail "failed json export must not write partial snapshot"
+	done
+
+	# Also check userinfo-stripping warning on export does not echo secret password
+	git -C "$sb/projects/work/ok-app" remote set-url origin "https://deploy:CANARY_USERINFO_PASS_997@github.com/example/ok-repo.git"
+	snap="$sb/snap-warn"
+	out=$(run_proj "$sb" manifest export "$snap" 2>&1)
+	assert_not_contains "$out" "CANARY_USERINFO_PASS_997" "human export warning leaked userinfo password"
+	out=$(run_proj "$sb" manifest export "$snap-json" --json 2>&1)
+	assert_not_contains "$out" "CANARY_USERINFO_PASS_997" "json export warning leaked userinfo password"
+
+	# 2. manifest export --include-web must NOT echo rejected web commands/secrets
+	git -C "$sb/projects/work/ok-app" remote set-url origin "https://github.com/example/ok-repo.git"
+	printf 'badsvc\t8080\tAPI_TOKEN=CANARY_WEB_SECRET_995 python3 -m http.server 8080\n' > "$sb/state/web.tsv"
+	snap="$sb/snap-web"
+	if out=$(run_proj "$sb" manifest export "$snap" --include-web 2>&1); then
+		fail "expected human manifest export --include-web to fail on inline secret"
+	fi
+	assert_not_contains "$out" "CANARY_WEB_SECRET_995" "human export --include-web leaked web secret"
+	assert_contains "$out" "web/badsvc" "human export --include-web should identify web/badsvc"
+	[ ! -e "$snap/projects.tsv" ] || fail "failed web export must not commit partial projects.tsv"
+
+	if out=$(run_proj "$sb" manifest export "$snap" --include-web --json 2>&1); then
+		fail "expected json manifest export --include-web to fail on inline secret"
+	fi
+	assert_not_contains "$out" "CANARY_WEB_SECRET_995" "json export --include-web leaked web secret"
+	assert_contains "$out" "web/badsvc" "json export --include-web should identify web/badsvc"
+	[ ! -e "$snap/projects.tsv" ] || fail "failed json web export must not commit partial projects.tsv"
+	rm -f "$sb/state/web.tsv"
+
+	# 3. manifest apply (dry-run & real, human & --json) must NEVER echo rejected URLs or web secrets
+	mdir="$sb/manifest-bad"
+	for bad_url in \
+		"https://github.com/example/ok-repo.git?token=CANARY_QUERY_SECRET_991" \
+		"https://github.com/example/ok-repo.git#CANARY_FRAG_SECRET_992" \
+		"ssh://git:CANARY_SSH_PASS_993@github.com/example/ok-repo.git" \
+		"https://ghp_CANARYPATHTOKEN994@github.com/example/ok-repo.git"; do
+		case "$bad_url" in
+			*CANARY_QUERY_SECRET_991*) canary="CANARY_QUERY_SECRET_991" ;;
+			*CANARY_FRAG_SECRET_992*) canary="CANARY_FRAG_SECRET_992" ;;
+			*CANARY_SSH_PASS_993*) canary="CANARY_SSH_PASS_993" ;;
+			*ghp_CANARYPATHTOKEN994*) canary="ghp_CANARYPATHTOKEN994" ;;
+		esac
+		printf 'work\t%s\n' "$bad_url" > "$mdir/projects.tsv"
+		if out=$(run_proj "$sb" manifest apply "$mdir" --dry-run 2>&1); then
+			fail "expected human dry-run apply to fail on $canary"
+		fi
+		assert_not_contains "$out" "$canary" "human dry-run apply leaked $canary"
+		if out=$(run_proj "$sb" manifest apply "$mdir" --dry-run --json 2>&1); then
+			fail "expected json dry-run apply to fail on $canary"
+		fi
+		assert_not_contains "$out" "$canary" "json dry-run apply leaked $canary"
+		if out=$(run_proj "$sb" manifest apply "$mdir" 2>&1); then
+			fail "expected human apply to fail on $canary"
+		fi
+		assert_not_contains "$out" "$canary" "human apply leaked $canary"
+		rm -f "$mdir/projects.tsv"
+
+		printf 'mattpocock\t%s\nbadsrc\t%s\n' "$bare_matt" "$bad_url" > "$mdir/skills-sources.tsv"
+		if out=$(run_proj "$sb" manifest apply "$mdir" --dry-run --json 2>&1); then
+			fail "expected json dry-run apply to fail on bad skills-sources URL $canary"
+		fi
+		assert_not_contains "$out" "$canary" "apply leaked skills-sources $canary"
+		rm -f "$mdir/skills-sources.tsv"
+	done
+
+	printf 'work\t%s\n' "$bare_ok" > "$mdir/projects.tsv"
+	printf 'badsvc\t8080\tAPI_TOKEN=CANARY_WEB_SECRET_995 python3 -m http.server 8080\n' > "$mdir/web.tsv"
+	if out=$(run_proj "$sb" manifest apply "$mdir" --dry-run --include-web --trust-web-commands 2>&1); then
+		fail "expected human apply to fail on bad web.tsv command"
+	fi
+	assert_not_contains "$out" "CANARY_WEB_SECRET_995" "human apply leaked web secret"
+	if out=$(run_proj "$sb" manifest apply "$mdir" --include-web --trust-web-commands --json 2>&1); then
+		fail "expected json apply to fail on bad web.tsv command"
+	fi
+	assert_not_contains "$out" "CANARY_WEB_SECRET_995" "json apply leaked web secret"
+}
+
+# ----------------------------------------------------------------------------
+test_bot_sync_strict_non_symlink_and_adopt_dryrun() {
+	local sb backup outside out
+	sb=$(make_sandbox)
+	backup="$sb/backup"
+	outside="$sb/outside"
+	mkdir -p "$backup/bots" "$sb/orca-bots" "$outside"
+	printf 'OUTSIDE_SECRET\n' > "$outside/secret.txt"
+	printf '{"repo_managed":false}\n' > "$outside/fake-bot.json"
+
+	# 1. --adopt --dry-run must NEVER mutate live bot dir or backup dir (Finding #4)
+	mkdir -p "$sb/orca-bots/unmarked-live"
+	printf '# Unmarked Live\n' > "$sb/orca-bots/unmarked-live/SOUL.md"
+	out=$(run_proj "$sb" bot-sync export "$backup" --bots unmarked-live --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '.mode == "export" and .dry_run == true and .adopt == true and .synced == ["unmarked-live"]' >/dev/null
+	[ ! -e "$sb/orca-bots/unmarked-live/.env-bot-managed" ] || fail "export --adopt --dry-run must not write .env-bot-managed onto live bot"
+	[ ! -e "$backup/bots/unmarked-live" ] || fail "export --adopt --dry-run must not write backup dir"
+
+	mkdir -p "$backup/bots/unmarked-bak"
+	printf '# Unmarked Bak\n' > "$backup/bots/unmarked-bak/SOUL.md"
+	out=$(run_proj "$sb" bot-sync apply "$backup" --bots unmarked-bak --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '.mode == "apply" and .dry_run == true and .adopt == true and .synced == ["unmarked-bak"]' >/dev/null
+	[ ! -e "$sb/orca-bots/unmarked-bak" ] || fail "apply --adopt --dry-run must not create live bot dir"
+	[ ! -e "$backup/bots/unmarked-bak/.env-bot-managed" ] || fail "apply --adopt --dry-run must not write .env-bot-managed"
+
+	# 2. Same-bot SOUL.md -> MEMORY.md symlink MUST be rejected (never dereferenced or copied)
+	mkdir -p "$sb/orca-bots/same-soul"
+	touch "$sb/orca-bots/same-soul/.env-bot-managed"
+	printf 'PRIVATE_BOT_MEMORY_DATA\n' > "$sb/orca-bots/same-soul/MEMORY.md"
+	ln -s "MEMORY.md" "$sb/orca-bots/same-soul/SOUL.md"
+
+	mkdir -p "$backup/bots/apply-same-soul"
+	touch "$backup/bots/apply-same-soul/.env-bot-managed"
+	printf 'PRIVATE_BAK_MEMORY_DATA\n' > "$backup/bots/apply-same-soul/MEMORY.md"
+	ln -s "MEMORY.md" "$backup/bots/apply-same-soul/SOUL.md"
+
+	# 3. Symlinked bot.json MUST fail closed before provenance read even with --adopt
+	mkdir -p "$sb/orca-bots/sym-botjson"
+	touch "$sb/orca-bots/sym-botjson/.env-bot-managed"
+	printf '# Bot\n' > "$sb/orca-bots/sym-botjson/SOUL.md"
+	ln -s "$outside/fake-bot.json" "$sb/orca-bots/sym-botjson/bot.json"
+
+	# 4. Symlinked .env-bot-managed MUST fail closed (no spoof / no write-through with --adopt)
+	mkdir -p "$sb/orca-bots/sym-marker"
+	printf '# Marker Symlink Bot\n' > "$sb/orca-bots/sym-marker/SOUL.md"
+	ln -s "$outside/secret.txt" "$sb/orca-bots/sym-marker/.env-bot-managed"
+
+	# 5. Relative same-bot symlink inside skills/ MUST be rejected (both export and apply, dry-run and real)
+	mkdir -p "$sb/orca-bots/sym-skill-rel/skills/helper"
+	touch "$sb/orca-bots/sym-skill-rel/.env-bot-managed"
+	printf '# Skill Symlink Bot\n' > "$sb/orca-bots/sym-skill-rel/SOUL.md"
+	printf 'SKILL_LEAK_GUARD\n' > "$sb/orca-bots/sym-skill-rel/MEMORY.md"
+	ln -s "../../MEMORY.md" "$sb/orca-bots/sym-skill-rel/skills/helper/leak.md"
+
+	mkdir -p "$sb/orca-bots/sym-skills-root"
+	touch "$sb/orca-bots/sym-skills-root/.env-bot-managed"
+	printf '# Skills Dir Symlink Bot\n' > "$sb/orca-bots/sym-skills-root/SOUL.md"
+	ln -s "$outside" "$sb/orca-bots/sym-skills-root/skills"
+
+	# Export (--dry-run and real, with --adopt) refuses all 5 symlink cases
+	out=$(run_proj "$sb" bot-sync export "$backup" \
+		--bots "same-soul,sym-botjson,sym-marker,sym-skill-rel,sym-skills-root" \
+		--adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '(.synced | length == 0) and (.refused | sort == ["same-soul", "sym-botjson", "sym-marker", "sym-skill-rel", "sym-skills-root"])' >/dev/null
+
+	out=$(run_proj "$sb" bot-sync export "$backup" \
+		--bots "same-soul,sym-botjson,sym-marker,sym-skill-rel,sym-skills-root" \
+		--adopt --json)
+	printf '%s' "$out" | jq -e '(.synced | length == 0) and (.refused | sort == ["same-soul", "sym-botjson", "sym-marker", "sym-skill-rel", "sym-skills-root"])' >/dev/null
+
+	[ ! -e "$backup/bots/same-soul" ] || fail "same-bot SOUL.md symlink must not be exported"
+	[ ! -e "$backup/bots/sym-botjson" ] || fail "symlinked bot.json must not be exported"
+	[ ! -e "$backup/bots/sym-marker" ] || fail "symlinked .env-bot-managed must not be exported"
+	[ ! -e "$backup/bots/sym-skill-rel" ] || fail "relative symlink inside skills/ must not be exported"
+	[ ! -e "$backup/bots/sym-skills-root" ] || fail "symlinked skills/ dir must not be exported"
+	assert_eq "$(cat "$outside/secret.txt")" "OUTSIDE_SECRET" "symlinked .env-bot-managed must not be overwritten by --adopt"
+
+	# Apply (--dry-run and real) refuses symlinked source SOUL.md and symlinked destination .env-bot-managed/skills/
+	mkdir -p "$backup/bots/dst-sym-marker" "$sb/orca-bots/dst-sym-marker"
+	printf '# Safe Source\n' > "$backup/bots/dst-sym-marker/SOUL.md"
+	touch "$backup/bots/dst-sym-marker/.env-bot-managed"
+	ln -s "$outside/secret.txt" "$sb/orca-bots/dst-sym-marker/.env-bot-managed"
+
+	mkdir -p "$backup/bots/dst-sym-skill/skills" "$sb/orca-bots/dst-sym-skill/skills"
+	printf '# Safe Skill Source\n' > "$backup/bots/dst-sym-skill/SOUL.md"
+	touch "$backup/bots/dst-sym-skill/.env-bot-managed"
+	printf '# Safe\n' > "$backup/bots/dst-sym-skill/skills/ok.md"
+	touch "$sb/orca-bots/dst-sym-skill/.env-bot-managed"
+	printf '# Live\n' > "$sb/orca-bots/dst-sym-skill/SOUL.md"
+	ln -s "$outside/secret.txt" "$sb/orca-bots/dst-sym-skill/skills/ok.md"
+
+	out=$(run_proj "$sb" bot-sync apply "$backup" \
+		--bots "apply-same-soul,dst-sym-marker,dst-sym-skill" \
+		--adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '(.synced | length == 0) and (.refused | sort == ["apply-same-soul", "dst-sym-marker", "dst-sym-skill"])' >/dev/null
+
+	out=$(run_proj "$sb" bot-sync apply "$backup" \
+		--bots "apply-same-soul,dst-sym-marker,dst-sym-skill" \
+		--adopt --json)
+	printf '%s' "$out" | jq -e '(.synced | length == 0) and (.refused | sort == ["apply-same-soul", "dst-sym-marker", "dst-sym-skill"])' >/dev/null
+	[ ! -e "$sb/orca-bots/apply-same-soul" ] || fail "apply must refuse same-bot SOUL.md symlink"
+	assert_eq "$(cat "$outside/secret.txt")" "OUTSIDE_SECRET" "apply must not write through destination symlinks"
+}
+
+# ----------------------------------------------------------------------------
+test_live_state_preflight_temp_trap_and_cache_git() {
+	local sb outside bare_ok bare_matt bare_src snap out
+	sb=$(make_sandbox)
+	outside="$sb/outside"
+	mkdir -p "$outside/evil.git" "$sb/state" "$sb/cache/sources" "$sb/snap"
+	printf 'OUTSIDE_TRAP\n' > "$outside/trap.txt"
+	git init --bare -b main "$outside/evil.git" >/dev/null 2>&1
+
+	bare_ok=$(make_bare_repo "$sb" "state-app" "README.md" "ok")
+	bare_matt=$(make_bare_repo "$sb" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+v1")
+	bare_src=$(make_bare_repo "$sb" "state-src" "skills/s1/SKILL.md" "---
+name: s1
+description: s1
+---
+v1")
+
+	printf 'mattpocock\t%s\nstate-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/snap/skills-sources.tsv"
+	printf 'work\t%s\n' "$bare_ok" > "$sb/snap/projects.tsv"
+	printf 's1\tstate-src\tuser\t~/.agents/skills/s1\t\n' > "$sb/snap/skills-installed.tsv"
+
+	# 1. Symlinked or wrong-type live $PROJ_STATE paths rejected before writes (including --dry-run)
+	printf 'mattpocock\t%s\nstate-src\t%s\n' "$bare_matt" "$bare_src" > "$sb/state/sources.tsv"
+	ln -s "$outside/trap.txt" "$sb/state/installed.tsv"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlinked state/installed.tsv"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --json >/dev/null 2>&1; then
+		fail "expected apply to reject symlinked state/installed.tsv"
+	fi
+	if run_proj "$sb" skill install state-src s1 --scope user >/dev/null 2>&1; then
+		fail "expected skill install to reject symlinked state/installed.tsv"
+	fi
+	rm -f "$sb/state/installed.tsv"
+
+	mv "$sb/state/sources.tsv" "$sb/state/sources.tsv.ok"
+	ln -s "$outside/trap.txt" "$sb/state/sources.tsv"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlinked state/sources.tsv"
+	fi
+	if run_proj "$sb" manifest export "$sb/exp-fail" --json >/dev/null 2>&1; then
+		fail "expected manifest export to reject symlinked state/sources.tsv"
+	fi
+	rm -f "$sb/state/sources.tsv"
+	mv "$sb/state/sources.tsv.ok" "$sb/state/sources.tsv"
+
+	ln -s "$outside/trap.txt" "$sb/state/web.tsv"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlinked state/web.tsv"
+	fi
+	if run_proj "$sb" manifest export "$sb/exp-fail" --json >/dev/null 2>&1; then
+		fail "expected manifest export to reject symlinked state/web.tsv"
+	fi
+	rm -f "$sb/state/web.tsv"
+
+	ln -s "$outside" "$sb/state/presets"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlinked state/presets"
+	fi
+	rm -f "$sb/state/presets"
+
+	mkdir -p "$sb/state/installed.tsv"
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected rejection when state/installed.tsv is a directory"
+	fi
+	rmdir "$sb/state/installed.tsv"
+
+	# 2. Pre-existing *.tmp symlink trap must NOT be followed by atomic rewrites
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill sync state-src >/dev/null
+	ln -s "$outside/trap.txt" "$sb/state/installed.tsv.tmp"
+	ln -s "$outside/trap.txt" "$sb/state/sources.tsv.tmp"
+	run_proj "$sb" skill install state-src s1 --scope user >/dev/null
+	assert_eq "$(cat "$outside/trap.txt")" "OUTSIDE_TRAP" "skill install must not follow installed.tsv.tmp symlink"
+	[ -f "$sb/state/installed.tsv" ] && [ ! -L "$sb/state/installed.tsv" ] || fail "installed.tsv should be a regular file"
+
+	out=$(run_proj "$sb" manifest apply "$sb/snap" --json)
+	printf '%s' "$out" | jq -e '.dry_run == false and (.errors | length == 0)' >/dev/null
+	assert_eq "$(cat "$outside/trap.txt")" "OUTSIDE_TRAP" "manifest apply must not follow *.tmp symlinks"
+
+	# 3. Symlinked or redirected <cache_dir>/.git rejected on skill sync and manifest apply
+	# 3a: symlink inside .git/
+	mv "$sb/cache/sources/state-src/.git/config" "$sb/cache/sources/state-src/.git/config.orig"
+	ln -s "$outside/trap.txt" "$sb/cache/sources/state-src/.git/config"
+	if run_proj "$sb" skill sync state-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject symlink inside cache .git/"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlink inside cache .git/"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --json >/dev/null 2>&1; then
+		fail "expected apply to reject symlink inside cache .git/"
+	fi
+
+	# 3b: symlinked .git dir
+	rm -rf "$sb/cache/sources/state-src/.git"
+	ln -s "$outside/evil.git" "$sb/cache/sources/state-src/.git"
+	if run_proj "$sb" skill sync state-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject symlinked cache .git"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --dry-run --json >/dev/null 2>&1; then
+		fail "expected dry-run apply to reject symlinked cache .git"
+	fi
+
+	# 3c: regular .git gitdir redirect file
+	rm -f "$sb/cache/sources/state-src/.git"
+	printf 'gitdir: %s\n' "$outside/evil.git" > "$sb/cache/sources/state-src/.git"
+	if run_proj "$sb" skill sync state-src >/dev/null 2>&1; then
+		fail "expected skill sync to reject gitdir redirect file in cache"
+	fi
+	if run_proj "$sb" manifest apply "$sb/snap" --json >/dev/null 2>&1; then
+		fail "expected apply to reject gitdir redirect file in cache"
+	fi
+	assert_eq "$(cat "$outside/trap.txt")" "OUTSIDE_TRAP" "outside trap untouched after cache .git attacks"
 }
 
 # ----------------------------------------------------------------------------
@@ -902,5 +1250,8 @@ run_test "bot-sync safety fences against unmarked/repo-owned bots and cross-bot 
 run_test "bot-sync propagates rsync skill scan failures in --dry-run and real mode" test_bot_sync_scan_error_propagation
 run_test "skill doctor emits non-fatal category hygiene warnings without false positives" test_skill_doctor_category_hygiene
 run_test "CLI human output, flag ordering, untracked preservation, and help text" test_cli_human_modes_and_flags
+run_test "error redaction never leaks rejected URL secrets or web commands" test_error_redaction_no_secret_leaks
+run_test "bot-sync enforces strict non-symlink checks and read-only --adopt --dry-run" test_bot_sync_strict_non_symlink_and_adopt_dryrun
+run_test "live state preflight, atomic mktemp, and cache .git containment checks" test_live_state_preflight_temp_trap_and_cache_git
 
 printf 'All tools/proj tests passed.\n'
