@@ -32,7 +32,7 @@ proj web rm <name> --yes            # stop + drop the registration
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
 
-Managed `proj web` services persist runtime ownership metadata (`pid`, `pgid`, start time, and managed env identity) under `$PROJ_STATE/web-run/<name>.meta` and serialize registry updates and `start`/`stop`/`restart`/`rm`/`autostart` operations with an exclusive lock (`$PROJ_STATE/web.lock`). `stop`/`restart` verify process identity before sending any signal and never kill an unrelated process on PID reuse or `port-conflict`.
+Managed `proj web` **Managed services** persist runtime ownership metadata (`pid`, `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, and canonical `$PROJ_STATE`) under `$PROJ_STATE/web-run/<name>.meta` and serialize registry updates and `start`/`stop`/`restart`/`rm`/`autostart` operations with an exclusive lock (`$PROJ_STATE/web.lock`). `stop`/`restart` verify positive process ownership against `/proc` and deliver signals exclusively via kernel-bound `pidfd` handles on Linux (`pidfd_open` + `pidfd_send_signal`, failing closed without signaling where `pidfd`/`/proc` ownership binding is unavailable), never signaling an unrelated **Discovered listener** on PID reuse or **Port conflict** (`port-conflict`). `$PROJ_STATE` and `$PROJ_CACHE` must reside on trusted user-owned storage.
 
 ## Skills
 

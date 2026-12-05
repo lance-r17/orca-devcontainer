@@ -4,45 +4,126 @@ set -euo pipefail
 
 PROJ_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PROJ_BIN="$PROJ_DIR/proj"
+REAL_PYTHON3="$(command -v python3)"
 unset PROJ_BOT_SYNC_BOTS PROJ_BOT_SYNC_EXCLUDE
 
+export PROJ_TEST_RUN_ID="proj-test-$$-$("$REAL_PYTHON3" -c 'import secrets; print(secrets.token_hex(12))')"
 TEST_TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/proj-test-XXXXXX")
-declare -a TEST_CLEANUP_PIDS=()
-declare -a TEST_CLEANUP_SANDBOXES=()
+TEST_SANDBOX_LIST="$TEST_TMP_ROOT/.sandboxes.list"
+: > "$TEST_SANDBOX_LIST"
 
-register_cleanup_pid() {
-	TEST_CLEANUP_PIDS+=("$1")
-}
+_teardown_test_run_processes() {
+	local run_id="$1"
+	"$REAL_PYTHON3" -c '
+import os, select, signal, sys, time
 
-register_cleanup_sandbox() {
-	TEST_CLEANUP_SANDBOXES+=("$1")
+run_id = sys.argv[1]
+if not run_id:
+    sys.exit(0)
+
+my_uid = os.getuid()
+ancestors = {1, os.getpid()}
+cur = os.getpid()
+for _ in range(64):
+    try:
+        raw = open(f"/proc/{cur}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+        ppid = int(raw[raw.rfind(")") + 2:].split()[1])
+        if ppid <= 1 or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        cur = ppid
+    except (OSError, ValueError, IndexError):
+        break
+
+def fdinfo_pid(pfd):
+    try:
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    return int(val) if val.isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+def has_run_id(pid):
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != my_uid:
+            return False
+        data = open(f"/proc/{pid}/environ", "rb").read()
+    except OSError:
+        return False
+    target = b"PROJ_TEST_RUN_ID=" + run_id.encode("utf-8")
+    return target in data.split(b"\0")
+
+handles = {}
+try:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        if p in ancestors:
+            continue
+        if not has_run_id(p):
+            continue
+        try:
+            pfd = os.pidfd_open(p, 0)
+        except OSError:
+            continue
+        if fdinfo_pid(pfd) == p and has_run_id(p):
+            handles[p] = pfd
+        else:
+            os.close(pfd)
+
+    for pid, pfd in list(handles.items()):
+        try:
+            signal.pidfd_send_signal(pfd, signal.SIGTERM)
+        except ProcessLookupError:
+            os.close(handles.pop(pid))
+
+    deadline = time.monotonic() + 3.0
+    while handles:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        poller = select.poll()
+        fd_to_pid = {}
+        for pid, pfd in list(handles.items()):
+            fd_to_pid[pfd] = pid
+            poller.register(pfd, select.POLLIN)
+        for ev_fd, _ in poller.poll(min(100, max(1, int(rem * 1000)))):
+            pid = fd_to_pid.get(ev_fd)
+            if pid is not None and pid in handles:
+                os.close(handles.pop(pid))
+        for pid, pfd in list(handles.items()):
+            try:
+                signal.pidfd_send_signal(pfd, 0)
+            except ProcessLookupError:
+                os.close(handles.pop(pid))
+
+    for pid, pfd in list(handles.items()):
+        try:
+            signal.pidfd_send_signal(pfd, signal.SIGKILL)
+        except ProcessLookupError:
+            os.close(handles.pop(pid))
+finally:
+    for pfd in list(handles.values()):
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+' "$run_id"
 }
 
 cleanup() {
-	local pid sb meta_file mpid
-	for sb in "${TEST_CLEANUP_SANDBOXES[@]:-}"; do
-		[ -d "$sb/state/web-run" ] || continue
-		for meta_file in "$sb"/state/web-run/*.meta; do
-			[ -f "$meta_file" ] || continue
-			mpid=$(jq -r '.pid // empty' "$meta_file" 2>/dev/null || true)
-			if [[ "$mpid" =~ ^[0-9]+$ ]] && [ "$mpid" -gt 1 ]; then
-				kill -TERM "$mpid" 2>/dev/null || true
-			fi
-		done
-	done
-	for pid in "${TEST_CLEANUP_PIDS[@]:-}"; do
-		if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-			kill -TERM "$pid" 2>/dev/null || true
-		fi
-	done
-	sleep 0.1
-	for pid in "${TEST_CLEANUP_PIDS[@]:-}"; do
-		if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-			kill -KILL "$pid" 2>/dev/null || true
-		fi
-		wait "$pid" 2>/dev/null || true
-	done
-	rm -rf "$TEST_TMP_ROOT"
+	local sb
+	_teardown_test_run_processes "$PROJ_TEST_RUN_ID" || true
+	if [ -f "$TEST_SANDBOX_LIST" ]; then
+		while IFS= read -r sb || [ -n "${sb:-}" ]; do
+			[ -n "$sb" ] && rm -rf -- "$sb"
+		done < "$TEST_SANDBOX_LIST"
+	fi
+	rm -rf -- "$TEST_TMP_ROOT"
 }
 trap cleanup EXIT
 
@@ -98,7 +179,7 @@ make_sandbox() {
 	local sb
 	sb=$(mktemp -d "$TEST_TMP_ROOT/sb-XXXXXX")
 	mkdir -p "$sb/home" "$sb/bare"
-	register_cleanup_sandbox "$sb"
+	printf '%s\n' "$sb" >> "$TEST_SANDBOX_LIST"
 	printf '%s\n' "$sb"
 }
 
@@ -126,6 +207,7 @@ run_proj() {
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
 		PROJ_WEB_RUN="$sb/state/web-run" \
 		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -149,6 +231,7 @@ run_proj_timeout() {
 		PROJ_WEB_LOGS="$sb/state/web-logs" \
 		PROJ_WEB_RUN="$sb/state/web-run" \
 		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
 		ORCA_BOTS_DIR="$sb/orca-bots" \
 		KB_ROOT="$sb/kb" \
 		GIT_ALLOW_PROTOCOL=file \
@@ -1814,7 +1897,15 @@ test_devcontainer_ensure_env() {
 	if sh "$ensure_script" "$dc_sym" >/dev/null 2>&1; then
 		fail "ensure-env.sh must fail closed when .env is a directory"
 	fi
+	[ -z "$(ls -A "$dc_sym/.env")" ] || fail "ensure-env.sh must not create any file inside directory .env"
 	rmdir "$dc_sym/.env"
+
+	# FIFO at .env fails closed immediately without blocking
+	local fifo_rc=0
+	mkfifo "$dc_sym/.env"
+	timeout 5 sh "$ensure_script" "$dc_sym" >/dev/null 2>&1 || fifo_rc=$?
+	rm -f "$dc_sym/.env"
+	[ "$fifo_rc" -ne 0 ] && [ "$fifo_rc" -ne 124 ] || fail "ensure-env.sh on FIFO .env must fail closed immediately (rc=$fifo_rc)"
 
 	# (e) Symlinked .env.example fails closed
 	ln -s "$canary" "$dc_sym/.env.example.link"
@@ -1823,6 +1914,109 @@ test_devcontainer_ensure_env() {
 		fail "ensure-env.sh must fail closed on symlinked .env.example"
 	fi
 	[ ! -e "$dc_sym/.env" ] || fail ".env must not be created when .env.example is symlinked"
+
+	# (f) Simulated linkat EPERM: renameat2 succeeds cleanly; unsupported renameat2 fails closed with manual instructions & zero temp leftovers
+	local shim_link="$sb/shim-link" dc_ren="$sb/ren-env/.devcontainer" dc_fail="$sb/fail-env/.devcontainer" fail_out fail_rc=0
+	mkdir -p "$shim_link" "$dc_ren" "$dc_fail"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_ren/.env.example"
+	cp "$repo_root/.devcontainer/.env.example" "$dc_fail/.env.example"
+	cat > "$shim_link/python3" <<SHIM_LINK
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import ctypes.util, errno, os, sys
+def _no_link(*_a, **_kw):
+    raise OSError(errno.EPERM, "simulated EPERM")
+os.link = _no_link
+if os.environ.get("TEST_SIMULATE_NO_RENAMEAT2") == "1":
+    ctypes.util.find_library = lambda _n: None
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<ensure-env-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_LINK
+	chmod +x "$shim_link/python3"
+
+	PATH="$shim_link:$PATH" sh "$ensure_script" "$dc_ren"
+	[ -f "$dc_ren/.env" ] && [ ! -L "$dc_ren/.env" ] || fail "renameat2 fallback should create .env when linkat returns EPERM"
+	assert_eq "$(stat -c '%a' "$dc_ren/.env")" "600" "renameat2 fallback .env mode should be 0600"
+	cmp -s "$dc_ren/.env" "$dc_ren/.env.example" || fail "renameat2 fallback .env contents mismatch"
+	[ -z "$(find "$dc_ren" -maxdepth 1 -name '.env.bootstrap.*')" ] || fail "renameat2 fallback left temp files"
+
+	fail_out=$(PATH="$shim_link:$PATH" TEST_SIMULATE_NO_RENAMEAT2=1 sh "$ensure_script" "$dc_fail" 2>&1) || fail_rc=$?
+	[ "$fail_rc" -ne 0 ] || fail "ensure-env.sh must fail closed when neither linkat nor renameat2 is supported"
+	assert_contains "$fail_out" "cp .devcontainer/.env.example .devcontainer/.env && chmod 600 .devcontainer/.env" "missing manual instructions on unsupported atomic publish"
+	[ ! -e "$dc_fail/.env" ] || fail "failed ensure-env.sh must not leave .env behind"
+	[ -z "$(find "$dc_fail" -maxdepth 1 -name '.env.bootstrap.*')" ] || fail "failed ensure-env.sh must clean up bootstrap temp files"
+
+	# (g) Missing python3 fails closed with manual instructions
+	local empty_bin="$sb/empty-bin" miss_out miss_rc=0
+	mkdir -p "$empty_bin"
+	ln -s "$(command -v sh)" "$empty_bin/sh"
+	miss_out=$(PATH="$empty_bin" sh "$ensure_script" "$dc_fail" 2>&1) || miss_rc=$?
+	[ "$miss_rc" -ne 0 ] || fail "ensure-env.sh must fail closed when python3 is missing"
+	assert_contains "$miss_out" "cp .devcontainer/.env.example .devcontainer/.env && chmod 600 .devcontainer/.env" "missing manual instructions when python3 is absent"
+}
+
+# ----------------------------------------------------------------------------
+test_devcontainer_post_start_isolation() {
+	local sb repo_root fake_repo trace out rc=0
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+	fake_repo="$sb/fake-repo"
+	trace="$sb/post-start.trace"
+	mkdir -p "$fake_repo/.devcontainer" "$fake_repo/tools/proj" "$fake_repo/tools/kb"
+	cp "$repo_root/.devcontainer/post-start.sh" "$fake_repo/.devcontainer/post-start.sh"
+
+	local s
+	for s in start-orca-server.sh start-agy-remote-control.sh start-tailscaled.sh start-tailscale-healthcheck.sh; do
+		printf '#!/usr/bin/env bash\necho "%s" >> %q\n' "$s" "$trace" > "$fake_repo/.devcontainer/$s"
+		chmod +x "$fake_repo/.devcontainer/$s"
+	done
+
+	cat > "$fake_repo/tools/proj/proj" <<STUB_PROJ
+#!/usr/bin/env bash
+if [ "\$1" = "web" ] && [ "\$2" = "autostart" ]; then
+	echo "proj-web-autostart" >> $(printf '%q' "$trace")
+	echo "web autostart conflict: demo (port 8080 is held by unmanaged pid 1234)" >&2
+	exit "\${STUB_AUTOSTART_RC:-1}"
+fi
+if [ "\$1" = "self" ] && [ "\$2" = "install-skill" ]; then
+	echo "proj-self-install-skill" >> $(printf '%q' "$trace")
+	exit 0
+fi
+exit 2
+STUB_PROJ
+	chmod +x "$fake_repo/tools/proj/proj"
+
+	cat > "$fake_repo/tools/kb/kb" <<STUB_KB
+#!/usr/bin/env bash
+if [ "\$1" = "setup" ]; then
+	echo "kb-setup" >> $(printf '%q' "$trace")
+	exit "\${STUB_KB_RC:-0}"
+fi
+exit 2
+STUB_KB
+	chmod +x "$fake_repo/tools/kb/kb"
+
+	# 1. Nonzero proj web autostart (port-conflict) warns without skipping proj self install-skill or kb setup
+	out=$(STUB_AUTOSTART_RC=1 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	assert_eq "$rc" "0" "post-start.sh must exit 0 when only non-fatal web autostart reports a conflict"
+	assert_contains "$out" "post-start warning: proj web autostart exited 1" "post-start.sh should warn on autostart failure"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
+		"all 7 post-start steps must execute sequentially"
+
+	# 2. Failure in kb setup propagates non-zero exit while still running all steps
+	: > "$trace"
+	rc=0
+	out=$(STUB_AUTOSTART_RC=0 STUB_KB_RC=1 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when kb setup fails"
+	assert_contains "$out" "post-start error: kb setup exited 1" "post-start.sh should report fatal step error"
 }
 
 # ----------------------------------------------------------------------------
@@ -1942,6 +2136,140 @@ test_proj_web_lifecycle_ownership_and_port_conflict() {
 	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "web logs on FIFO must fail closed immediately without blocking (rc=$rc)"
 	rm -f "$sb/state/web-logs/fifo-log.log"
 
+	# Verify multi-process managed service (parent + descendant child) stops cleanly via verified pidfd handles
+	local mp_port mp_parent mp_child
+	mp_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mp-svc "$mp_port" -- \
+		'sleep 60 & child=$!; echo "CHILD_PID:$child"; wait'
+	for _ in $(seq 1 30); do
+		grep -q '^CHILD_PID:[0-9]\+' "$sb/state/web-logs/mp-svc.log" 2>/dev/null && break
+		sleep 0.05
+	done
+	mp_parent=$(run_proj "$sb" web status mp-svc --json | jq -r '.pid')
+	mp_child=$(sed -n 's/^CHILD_PID:\([0-9]*\).*/\1/p' "$sb/state/web-logs/mp-svc.log" | head -1)
+	[ -n "$mp_child" ] || fail "missing mp-svc child pid in log"
+	kill -0 "$mp_parent" 2>/dev/null || fail "mp-svc parent should be alive"
+	kill -0 "$mp_child" 2>/dev/null || fail "mp-svc child should be alive"
+	run_proj "$sb" web stop mp-svc
+	! kill -0 "$mp_parent" 2>/dev/null || fail "mp-svc parent should exit on pidfd stop"
+	! kill -0 "$mp_child" 2>/dev/null || fail "mp-svc child should exit on pidfd stop"
+	run_proj "$sb" web rm mp-svc --yes
+
+	# Simulated unavailable pidfd fails closed without signaling or deleting .meta
+	local shim_nopidfd="$sb/shim-nopidfd" nop_port nop_pid rc_nop out_nop
+	mkdir -p "$shim_nopidfd"
+	cat > "$shim_nopidfd/python3" <<SHIM_NOPIDFD
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import os, sys
+if hasattr(os, "pidfd_open"):
+    delattr(os, "pidfd_open")
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<nopidfd-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_NOPIDFD
+	chmod +x "$shim_nopidfd/python3"
+	nop_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start pidfd-req "$nop_port" -- sleep 60
+	nop_pid=$(run_proj "$sb" web status pidfd-req --json | jq -r '.pid')
+	rc_nop=0
+	out_nop=$(PATH="$shim_nopidfd:$PATH" run_proj "$sb" web stop pidfd-req 2>&1) || rc_nop=$?
+	[ "$rc_nop" -ne 0 ] || fail "web stop must fail closed when pidfd_open is unavailable"
+	assert_contains "$out_nop" "pidfd" "unavailable pidfd should print clear diagnostic"
+	kill -0 "$nop_pid" 2>/dev/null || fail "unavailable pidfd failure must not signal managed process"
+	[ -f "$sb/state/web-run/pidfd-req.meta" ] || fail "unavailable pidfd failure must preserve .meta"
+	run_proj "$sb" web rm pidfd-req --yes
+	! kill -0 "$nop_pid" 2>/dev/null || fail "web rm with real pidfd should stop pidfd-req"
+
+	# Mid-run abort teardown test: exiting non-zero cleans up spawned daemon + sandbox without reading .meta
+	local abort_run_id abort_sb
+	abort_run_id="proj-abort-$$-$("$REAL_PYTHON3" -c 'import secrets; print(secrets.token_hex(8))')"
+	abort_sb="$sb/abort-sb"
+	mkdir -p "$abort_sb/home" "$abort_sb/projects" "$abort_sb/state" "$abort_sb/cache"
+	set +e
+	PROJ_TEST_RUN_ID="$abort_run_id" bash -c '
+		set -euo pipefail
+		abort_sb="$1"
+		port="$2"
+		proj_bin="$3"
+		list_file="$abort_sb/.sandboxes.list"
+		printf "%s\n" "$abort_sb" > "$list_file"
+		cleanup_abort() {
+			local sb_line
+			"'"$REAL_PYTHON3"'" -c '\''
+import os, select, signal, sys, time
+run_id = sys.argv[1]
+my_uid = os.getuid()
+ancestors = {1, os.getpid()}
+cur = os.getpid()
+for _ in range(32):
+    try:
+        raw = open(f"/proc/{cur}/stat").read().strip()
+        ppid = int(raw[raw.rfind(")") + 2:].split()[1])
+        if ppid <= 1 or ppid in ancestors: break
+        ancestors.add(ppid); cur = ppid
+    except Exception: break
+handles = {}
+for entry in os.listdir("/proc"):
+    if not entry.isdigit(): continue
+    p = int(entry)
+    if p in ancestors: continue
+    try:
+        if os.stat(f"/proc/{p}").st_uid != my_uid: continue
+        if (b"PROJ_TEST_RUN_ID=" + run_id.encode()) not in open(f"/proc/{p}/environ", "rb").read().split(b"\0"): continue
+        pfd = os.pidfd_open(p, 0)
+        handles[p] = pfd
+    except OSError: continue
+for p, pfd in list(handles.items()):
+    try: signal.pidfd_send_signal(pfd, signal.SIGTERM)
+    except ProcessLookupError: os.close(handles.pop(p))
+deadline = time.monotonic() + 2.0
+while handles and time.monotonic() < deadline:
+    poller = select.poll()
+    fmap = {}
+    for p, pfd in list(handles.items()): fmap[pfd] = p; poller.register(pfd, select.POLLIN)
+    for ev_fd, _ in poller.poll(100):
+        p = fmap.get(ev_fd)
+        if p in handles: os.close(handles.pop(p))
+for p, pfd in list(handles.items()):
+    try: signal.pidfd_send_signal(pfd, signal.SIGKILL)
+    except ProcessLookupError: pass
+    os.close(pfd)
+'\'' "$PROJ_TEST_RUN_ID"
+			while IFS= read -r sb_line; do [ -n "$sb_line" ] && rm -rf -- "$sb_line"; done < "$list_file"
+		}
+		trap cleanup_abort EXIT
+		env HOME="$abort_sb/home" PROJ_ROOT="$abort_sb/projects" PROJ_STATE="$abort_sb/state" \
+			PROJ_CACHE="$abort_sb/cache" PROJ_SOURCES_FILE="$abort_sb/state/sources.tsv" \
+			PROJ_MANIFEST="$abort_sb/state/installed.tsv" PROJ_WEB_REGISTRY="$abort_sb/state/web.tsv" \
+			PROJ_WEB_LOGS="$abort_sb/state/web-logs" PROJ_WEB_RUN="$abort_sb/state/web-run" \
+			PROJ_WEB_LOCK="$abort_sb/state/web.lock" PROJ_WEB_START_WAIT_MS=0 \
+			"$proj_bin" web start abort-svc "$port" -- sleep 60 >/dev/null
+		exit 1
+	' _ "$abort_sb" "$mp_port" "$PROJ_BIN"
+	rc=$?
+	set -e
+	[ "$rc" -ne 0 ] || fail "abort test script should exit non-zero"
+	[ ! -e "$abort_sb" ] || fail "abort EXIT trap must remove sandbox directory"
+	"$REAL_PYTHON3" -c '
+import os, sys
+run_id = sys.argv[1].encode()
+for entry in os.listdir("/proc"):
+    if not entry.isdigit(): continue
+    try:
+        env = open(f"/proc/{entry}/environ", "rb").read().split(b"\0")
+        if b"PROJ_TEST_RUN_ID=" + run_id in env:
+            sys.exit(1)
+    except OSError:
+        continue
+' "$abort_run_id" || fail "abort EXIT trap left behind a PROJ_TEST_RUN_ID process"
+
 	run_proj "$sb" web stop demo
 	! kill -0 "$managed_pid" 2>/dev/null || fail "managed pid $managed_pid should have exited after stop"
 	[ ! -e "$sb/state/web-run/demo.meta" ] || fail "demo.meta should be cleaned up on stop"
@@ -1963,7 +2291,6 @@ test_proj_web_lifecycle_ownership_and_port_conflict() {
 	# 2. PID reuse / unrelated process protection (stale starttime & tampered starttime without PROJ_WEB env)
 	sleep 60 &
 	unrelated_pid=$!
-	register_cleanup_pid "$unrelated_pid"
 
 	mkdir -p "$sb/state/web-run"
 	printf 'stale-svc\t%s\tsleep 60\n' "$port" > "$sb/state/web.tsv"
@@ -2013,7 +2340,6 @@ while True:
     time.sleep(1)
 ' "$port" &
 	busy_pid=$!
-	register_cleanup_pid "$busy_pid"
 	for _ in $(seq 1 30); do
 		ss -tlnH 2>/dev/null | grep -q ":${port}\b" && break
 		sleep 0.1
@@ -2195,6 +2521,7 @@ run_test "live state preflight, atomic mktemp, and cache .git containment checks
 run_test "manifest apply sanitizes inherited git env overrides during refresh" test_manifest_apply_sanitized_git_env_overrides
 run_test "cache upstream validation blocks rogue remotes, insteadOf rewrites, unsafe merge refs, and detached HEAD" test_cache_upstream_remote_mismatch_and_insteadof_guards
 run_test "devcontainer ensure-env.sh creates 0600 .env idempotently and rejects symlinks" test_devcontainer_ensure_env
+run_test "devcontainer post-start.sh isolates autostart conflicts without skipping skill or kb setup" test_devcontainer_post_start_isolation
 run_test "skill source-remove enforces strict identifier, registry membership, and PROJ_CACHE containment" test_skill_source_remove_containment
 run_test "proj web persists/verifies process ownership and blocks signaling unrelated PIDs or port listeners" test_proj_web_lifecycle_ownership_and_port_conflict
 run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences

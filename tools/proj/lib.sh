@@ -665,6 +665,7 @@ try:
     child_env = os.environ.copy()
     child_env.update({
         "PROJ_WEB_MANAGED": "1",
+        "PROJ_WEB_NAME": name,
         "PROJ_WEB_SERVICE": name,
         "PROJ_WEB_PORT": port_str,
         "PROJ_WEB_INSTANCE_ID": instance_id,
@@ -690,31 +691,18 @@ except OSError:
 
 starttime = ""
 stat_path = f"/proc/{pid}/stat"
-if os.path.exists(stat_path):
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="ignore") as fh:
-            raw = fh.read().strip()
-        rparen = raw.rfind(")")
-        if rparen != -1:
-            fields = raw[rparen + 2:].split()
-            if len(fields) > 19:
-                starttime = fields[19]
-                if fields[2].lstrip("-").isdigit():
-                    pgid = int(fields[2])
-    except OSError:
-        pass
-elif os.path.exists("/proc"):
+try:
+    with open(stat_path, "r", encoding="utf-8", errors="ignore") as fh:
+        raw = fh.read().strip()
+    rparen = raw.rfind(")")
+    if rparen != -1:
+        fields = raw[rparen + 2:].split()
+        if len(fields) > 19:
+            starttime = fields[19]
+            if fields[2].lstrip("-").isdigit():
+                pgid = int(fields[2])
+except OSError:
     pass
-else:
-    try:
-        ps_out = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5
-        )
-        if ps_out.returncode == 0:
-            starttime = ps_out.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
 
 meta = {
     "version": 1,
@@ -754,10 +742,20 @@ _web_inspect_service() {
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
 	local inspect_res
 	inspect_res=$(python3 -c '
-import errno, json, os, stat, subprocess, sys
+import errno, json, os, signal, stat, sys
 
 state_dir, meta_path, name = sys.argv[1:4]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
+
+if not (
+    hasattr(os, "pidfd_open")
+    and hasattr(signal, "pidfd_send_signal")
+    and os.path.exists("/proc/self/stat")
+    and os.path.exists("/proc/self/environ")
+    and os.path.exists("/proc/self/fdinfo")
+):
+    sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable; refusing unverified inspection\n")
+    sys.exit(3)
 
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 try:
@@ -787,112 +785,127 @@ if not isinstance(meta, dict) or meta.get("name") != name:
     print("stopped\t0\t\t1")
     sys.exit(0)
 
-has_proc_environ = os.path.exists("/proc/self/environ")
-has_proc_stat = os.path.exists("/proc/self/stat")
+def fdinfo_pid(pfd):
+    try:
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    return int(val) if val.isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
 
 def read_proc_stat(pid):
-    if has_proc_stat:
-        try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
-                raw = fh.read().strip()
-            rparen = raw.rfind(")")
-            if rparen == -1:
-                return None
-            fields = raw[rparen + 2:].split()
-            if len(fields) <= 19:
-                return None
-            state = fields[0]
-            if state in ("Z", "X", "x"):
-                return None
-            pgid = int(fields[2])
-            starttime = fields[19]
-            return (state, pgid, starttime)
-        except (OSError, ValueError):
-            return None
     try:
-        res = subprocess.run(
-            ["ps", "-o", "stat=,pgid=,lstart=", "-p", str(pid)],
-            capture_output=True, text=True, timeout=5
-        )
-        if res.returncode != 0 or not res.stdout.strip():
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1:
             return None
-        parts = res.stdout.strip().split(None, 2)
-        if len(parts) < 3 or parts[0].startswith("Z"):
+        fields = raw[rparen + 2:].split()
+        if len(fields) <= 19:
             return None
-        return (parts[0], int(parts[1]), parts[2].strip())
-    except (OSError, ValueError, subprocess.SubprocessError):
+        state = fields[0]
+        if state in ("Z", "X", "x"):
+            return None
+        pgid = int(fields[2])
+        starttime = fields[19]
+        return (state, pgid, starttime)
+    except (OSError, ValueError):
         return None
 
-def read_proc_environ(pid):
+def env_matches(pid):
     try:
         with open(f"/proc/{pid}/environ", "rb") as fh:
             data = fh.read()
     except OSError:
-        return None
+        return False
     env = {}
     for entry in data.split(b"\0"):
         if b"=" in entry:
             k, v = entry.split(b"=", 1)
             env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
-    return env
-
-def env_matches(pid):
-    if not has_proc_environ:
-        try:
-            res = subprocess.run(
-                ["ps", "-o", "args=", "-p", str(pid)],
-                capture_output=True, text=True, timeout=5
-            )
-            cmd = str(meta.get("command") or "")
-            return res.returncode == 0 and bool(cmd) and cmd in res.stdout
-        except (OSError, subprocess.SubprocessError):
-            return False
-    env = read_proc_environ(pid)
-    if env is None:
-        return False
     instance_id = str(meta.get("instance_id") or "")
     return (
         bool(instance_id)
         and env.get("PROJ_WEB_MANAGED") == "1"
+        and env.get("PROJ_WEB_NAME") == name
         and env.get("PROJ_WEB_SERVICE") == name
         and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
         and env.get("PROJ_WEB_STATE_DIR") == canon_state
     )
 
-verified_pids = []
 meta_pid = meta.get("pid")
 meta_pgid = meta.get("pgid")
 meta_start = str(meta.get("starttime") or "")
 
-if isinstance(meta_pid, int) and meta_pid > 1:
-    st = read_proc_stat(meta_pid)
-    if st is not None:
-        _, live_pgid, live_start = st
-        start_ok = bool(meta_start) and (live_start == meta_start)
-        pgid_ok = isinstance(meta_pgid, int) and (live_pgid == meta_pgid)
-        if start_ok and pgid_ok and env_matches(meta_pid):
-            verified_pids.append(meta_pid)
-
-if has_proc_environ and meta.get("instance_id"):
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        p = int(entry)
-        if p <= 1 or p in verified_pids:
-            continue
-        st = read_proc_stat(p)
+def open_verified_pidfd(pid, require_primary_stat=False):
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        pfd = os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+            sys.stderr.write("error: pidfd_open unsupported by kernel; refusing unverified inspection\n")
+            sys.exit(3)
+        return None
+    try:
+        if fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        st = read_proc_stat(pid)
         if st is None:
-            continue
-        if env_matches(p):
-            verified_pids.append(p)
+            os.close(pfd)
+            return None
+        _, live_pgid, live_start = st
+        if require_primary_stat:
+            if not meta_start or live_start != meta_start:
+                os.close(pfd)
+                return None
+            if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
+                os.close(pfd)
+                return None
+        if not env_matches(pid) or fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        return pfd
+    except Exception:
+        os.close(pfd)
+        raise
 
-if verified_pids:
+handles = {}
+try:
+    if isinstance(meta_pid, int):
+        pfd = open_verified_pidfd(meta_pid, require_primary_stat=True)
+        if pfd is not None:
+            handles[meta_pid] = pfd
+
+    if meta.get("instance_id"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            p = int(entry)
+            if p in handles:
+                continue
+            pfd = open_verified_pidfd(p, require_primary_stat=False)
+            if pfd is not None:
+                handles[p] = pfd
+finally:
+    for pfd in handles.values():
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+
+if handles:
+    verified_pids = list(handles.keys())
     primary = verified_pids[0]
     pids_csv = ",".join(str(p) for p in verified_pids)
     print(f"running\t{primary}\t{pids_csv}\t0")
 else:
     print("stopped\t0\t\t1")
-' "$PROJ_STATE" "$meta_path" "$name") || return 1
+' "$PROJ_STATE" "$meta_path" "$name") || return $?
 
 	local status primary_pid pids_csv stale_meta busy_pid
 	IFS=$'\t' read -r status primary_pid pids_csv stale_meta <<< "$inspect_res"
@@ -907,127 +920,227 @@ else:
 	printf 'stopped\t0\t\t%s\n' "${stale_meta:-0}"
 }
 
-_web_signal_verified_pids() {
-	local name="${1:-}" pids_csv="${2:-}"
+# _web_stop_verified_service <name>
+# Exit codes:
+#   0  = verified managed process(es) stopped via pidfd_send_signal
+#   10 = not running / stale or missing metadata (never signaled)
+#   1/2/3 = fail closed (unsafe meta or pidfd/proc ownership verification unavailable)
+_web_stop_verified_service() {
+	local name="${1:-}"
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
 	python3 -c '
-import json, os, signal, stat, subprocess, sys, time
+import errno, json, os, select, signal, stat, sys, time
 
-state_dir, meta_path, name, pids_csv = sys.argv[1:5]
+state_dir, meta_path, name = sys.argv[1:4]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
-pids = [int(p) for p in pids_csv.split(",") if p.strip().isdigit()]
-if not pids:
-    sys.exit(0)
+
+if not (
+    hasattr(os, "pidfd_open")
+    and hasattr(signal, "pidfd_send_signal")
+    and os.path.exists("/proc/self/stat")
+    and os.path.exists("/proc/self/environ")
+    and os.path.exists("/proc/self/fdinfo")
+):
+    sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable; refusing to signal any process\n")
+    sys.exit(3)
 
 flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 fd = None
 try:
     fd = os.open(meta_path, flags)
+except OSError as exc:
+    if exc.errno == errno.ENOENT:
+        sys.exit(10)
+    sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+    sys.exit(2)
+
+try:
     mst = os.fstat(fd)
     if not stat.S_ISREG(mst.st_mode):
         sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
-        sys.exit(1)
+        sys.exit(2)
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
         fd = None
         meta = json.load(fh)
 except Exception:
     if fd is not None:
         os.close(fd)
-    sys.exit(1)
+    sys.exit(10)
 
 if not isinstance(meta, dict) or meta.get("name") != name:
-    sys.exit(1)
+    sys.exit(10)
 
-has_proc_environ = os.path.exists("/proc/self/environ")
-has_proc_stat = os.path.exists("/proc/self/stat")
 meta_pid = meta.get("pid")
 meta_pgid = meta.get("pgid")
 meta_start = str(meta.get("starttime") or "")
 instance_id = str(meta.get("instance_id") or "")
 
-def is_verified_target(pid):
-    if pid <= 1:
-        return False
-    if has_proc_stat:
-        try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
-                raw = fh.read().strip()
-            rparen = raw.rfind(")")
-            if rparen == -1:
-                return False
-            fields = raw[rparen + 2:].split()
-            if len(fields) <= 19 or fields[0] in ("Z", "X", "x"):
-                return False
-            live_pgid = int(fields[2])
-            live_start = fields[19]
-            if pid == meta_pid:
-                if not meta_start or live_start != meta_start:
-                    return False
-                if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
-                    return False
-        except (OSError, ValueError):
-            return False
-    if has_proc_environ:
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as fh:
-                data = fh.read()
-        except OSError:
-            return False
-        env = {}
-        for entry in data.split(b"\0"):
-            if b"=" in entry:
-                k, v = entry.split(b"=", 1)
-                env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
-        return (
-            bool(instance_id)
-            and env.get("PROJ_WEB_MANAGED") == "1"
-            and env.get("PROJ_WEB_SERVICE") == name
-            and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
-            and env.get("PROJ_WEB_STATE_DIR") == canon_state
-        )
+def fdinfo_pid(pfd):
     try:
-        res = subprocess.run(["ps", "-o", "stat=,pgid=,lstart=,args=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-        if res.returncode != 0 or not res.stdout.strip():
-            return False
-        line = res.stdout.strip()
-        parts = line.split(None, 2)
-        if len(parts) < 3 or parts[0].startswith("Z") or not parts[1].isdigit():
-            return False
-        if pid == meta_pid and isinstance(meta_pgid, int) and int(parts[1]) != meta_pgid:
-            return False
-        if pid == meta_pid and (not meta_start or meta_start not in parts[2]):
-            return False
-        cmd = str(meta.get("command") or "")
-        return bool(cmd) and cmd in parts[2]
-    except (OSError, ValueError, subprocess.SubprocessError):
+        with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Pid:"):
+                    val = line.split(":", 1)[1].strip()
+                    return int(val) if val.isdigit() else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+def read_proc_stat(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return None
+        fields = raw[rparen + 2:].split()
+        if len(fields) <= 19 or fields[0] in ("Z", "X", "x"):
+            return None
+        return (fields[0], int(fields[2]), fields[19])
+    except (OSError, ValueError):
+        return None
+
+def env_matches(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            data = fh.read()
+    except OSError:
         return False
+    env = {}
+    for entry in data.split(b"\0"):
+        if b"=" in entry:
+            k, v = entry.split(b"=", 1)
+            env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
+    return (
+        bool(instance_id)
+        and env.get("PROJ_WEB_MANAGED") == "1"
+        and env.get("PROJ_WEB_NAME") == name
+        and env.get("PROJ_WEB_SERVICE") == name
+        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
+        and env.get("PROJ_WEB_STATE_DIR") == canon_state
+    )
 
-for pid in pids:
-    if is_verified_target(pid):
+def open_verified_pidfd(pid, require_primary_stat=False):
+    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return None
+    try:
+        pfd = os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+            sys.stderr.write("error: pidfd_open unsupported by kernel; refusing to signal any process\n")
+            sys.exit(3)
+        return None
+    try:
+        if fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        st = read_proc_stat(pid)
+        if st is None:
+            os.close(pfd)
+            return None
+        _, live_pgid, live_start = st
+        if require_primary_stat:
+            if not meta_start or live_start != meta_start:
+                os.close(pfd)
+                return None
+            if not isinstance(meta_pgid, int) or live_pgid != meta_pgid:
+                os.close(pfd)
+                return None
+        if not env_matches(pid) or fdinfo_pid(pfd) != pid:
+            os.close(pfd)
+            return None
+        return pfd
+    except Exception:
+        os.close(pfd)
+        raise
+
+def collect_descendants(handles):
+    added = []
+    if not instance_id:
+        return added
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        p = int(entry)
+        if p in handles:
+            continue
+        pfd = open_verified_pidfd(p, require_primary_stat=False)
+        if pfd is not None:
+            handles[p] = pfd
+            added.append(p)
+    return added
+
+def send_sig_fd(pfd, sig):
+    try:
+        signal.pidfd_send_signal(pfd, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+            sys.stderr.write("error: pidfd_send_signal unsupported by kernel; refusing unverified signal delivery\n")
+            sys.exit(3)
+        raise
+
+def wait_handles(handles, timeout_sec):
+    deadline = time.monotonic() + timeout_sec
+    while handles:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        poller = select.poll()
+        fd_to_pid = {}
+        for pid, pfd in list(handles.items()):
+            fd_to_pid[pfd] = pid
+            poller.register(pfd, select.POLLIN)
+        events = poller.poll(min(100, max(1, int(rem * 1000))))
+        for ev_fd, _ in events:
+            pid = fd_to_pid.get(ev_fd)
+            if pid is not None and pid in handles:
+                os.close(handles.pop(pid))
+        for pid, pfd in list(handles.items()):
+            try:
+                signal.pidfd_send_signal(pfd, 0)
+            except ProcessLookupError:
+                os.close(handles.pop(pid))
+
+handles = {}
+try:
+    if isinstance(meta_pid, int):
+        pfd = open_verified_pidfd(meta_pid, require_primary_stat=True)
+        if pfd is not None:
+            handles[meta_pid] = pfd
+    collect_descendants(handles)
+    if not handles:
+        sys.exit(10)
+
+    for pid, pfd in list(handles.items()):
+        if not send_sig_fd(pfd, signal.SIGTERM):
+            os.close(handles.pop(pid))
+
+    wait_handles(handles, 5.0)
+
+    if handles:
+        newly_found = collect_descendants(handles)
+        for p in newly_found:
+            if not send_sig_fd(handles[p], signal.SIGTERM):
+                os.close(handles.pop(p))
+        if newly_found:
+            wait_handles(handles, 0.5)
+
+    for pid, pfd in list(handles.items()):
+        if not send_sig_fd(pfd, signal.SIGKILL):
+            os.close(handles.pop(pid))
+
+    if handles:
+        wait_handles(handles, 1.0)
+finally:
+    for pfd in list(handles.values()):
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+            os.close(pfd)
+        except OSError:
             pass
-
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    if not any(is_verified_target(pid) for pid in pids):
-        sys.exit(0)
-    time.sleep(0.05)
-
-for pid in pids:
-    if is_verified_target(pid):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-deadline = time.monotonic() + 1.0
-while time.monotonic() < deadline:
-    if not any(is_verified_target(pid) for pid in pids):
-        sys.exit(0)
-    time.sleep(0.05)
-' "$PROJ_STATE" "$meta_path" "$name" "$pids_csv"
+' "$PROJ_STATE" "$meta_path" "$name"
 }
 
 _web_wait_for_bind_or_exit() {
@@ -1037,7 +1150,15 @@ _web_wait_for_bind_or_exit() {
 		if _web_port_in_use "$port" >/dev/null 2>&1; then
 			return 0
 		fi
-		if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+		if [ -n "$pid" ] && ! python3 -c '
+import os, sys
+try:
+    raw = open(f"/proc/{sys.argv[1]}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+    st = raw[raw.rfind(")") + 2:].split()[0]
+    sys.exit(1 if st in ("Z", "X", "x") else 0)
+except Exception:
+    sys.exit(1)
+' "$pid"; then
 			return 1
 		fi
 		sleep 0.1
@@ -1139,7 +1260,7 @@ _web_start_locked() {
 		cat "$PROJ_WEB_REGISTRY"
 		printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
 	} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
-		_web_signal_verified_pids "$name" "$pid" >/dev/null 2>&1 || true
+		_web_stop_verified_service "$name" >/dev/null 2>&1 || true
 		_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
 		return 1
 	fi
@@ -1157,25 +1278,26 @@ web_start() {
 }
 
 _web_stop_locked() {
-	local name="${1:-}" row port inspect_out status primary_pid pids_csv _stale
+	local name="${1:-}" row port stop_rc=0 busy_pid
 	_web_validate_service_paths "$name" || return 1
 	row=$(_web_registry_row "$name") || { echo "not registered: $name" >&2; return 1; }
 	port=$(printf '%s' "$row" | cut -f2)
 	_web_validate_port "$port" || return 1
-	inspect_out=$(_web_inspect_service "$name" "$port") || return 1
-	IFS=$'\t' read -r status primary_pid pids_csv _stale <<< "$inspect_out"
-	case "$status" in
-		running)
-			_web_signal_verified_pids "$name" "$pids_csv" || return 1
+	_web_stop_verified_service "$name" || stop_rc=$?
+	case "$stop_rc" in
+		0)
 			_web_remove_meta_safe "$name" || return 1
 			return 0 ;;
-		port-conflict)
+		10)
+			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+				_web_remove_meta_safe "$name" || return 1
+				echo "refusing to signal unmanaged process (pid ${busy_pid:-unknown}) listening on port $port for service '$name'" >&2
+				return 2
+			fi
 			_web_remove_meta_safe "$name" || return 1
-			echo "refusing to signal unmanaged process (pid ${pids_csv:-unknown}) listening on port $port for service '$name'" >&2
-			return 2 ;;
+			return 0 ;;
 		*)
-			_web_remove_meta_safe "$name" || return 1
-			return 0 ;;
+			return 1 ;;
 	esac
 }
 
@@ -1324,74 +1446,107 @@ _web_registry_row_readonly() { # <name> → registry row without mutating state,
 # ----------------------------------------------------------------- skills ---
 
 _safe_rm_source_cache_dir() {
-	local name="${1:-}" canon_target
+	local name="${1:-}"
 	if [ -z "$name" ] || _has_control_chars "$name" || ! _is_safe_name "$name"; then
 		echo "invalid source name: $name" >&2
 		return 1
 	fi
 	_validate_live_state_paths || return 1
-	canon_target=$(python3 -c '
-import os, stat, sys
+	python3 -c '
+import errno, os, stat, sys
 
 cache_root, name = sys.argv[1], sys.argv[2]
 abs_cache = os.path.abspath(cache_root)
 abs_sources = os.path.join(abs_cache, "sources")
 abs_target = os.path.join(abs_sources, name)
 
-if os.path.lexists(abs_cache):
-    cst = os.lstat(abs_cache)
-    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+cache_fd = None
+sources_fd = None
+try:
+    try:
+        cache_fd = os.open(abs_cache, dir_flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
         sys.stderr.write(f"unsafe or symlinked PROJ_CACHE directory: {abs_cache}\n")
         sys.exit(1)
 
-if os.path.lexists(abs_sources):
-    sst = os.lstat(abs_sources)
-    if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+    try:
+        sources_fd = os.open("sources", dir_flags, dir_fd=cache_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
         sys.stderr.write(f"unsafe or symlinked source cache directory: {abs_sources}\n")
         sys.exit(1)
 
-if not os.path.lexists(abs_target):
-    sys.exit(0)
+    canon_cache = os.path.realpath(abs_cache)
+    canon_sources = os.path.realpath(abs_sources)
+    canon_target = os.path.realpath(abs_target)
 
-if not os.path.isdir(abs_cache) or not os.path.isdir(abs_sources):
-    sys.stderr.write(f"missing source cache root: {abs_sources}\n")
-    sys.exit(1)
-
-tst = os.lstat(abs_target)
-if stat.S_ISLNK(tst.st_mode):
-    sys.stderr.write(f"refusing symlinked source cache target: {abs_target}\n")
-    sys.exit(1)
-if not stat.S_ISDIR(tst.st_mode):
-    sys.stderr.write(f"refusing non-directory source cache target: {abs_target}\n")
-    sys.exit(1)
-
-canon_cache = os.path.realpath(abs_cache)
-canon_sources = os.path.realpath(abs_sources)
-canon_target = os.path.realpath(abs_target)
-
-try:
-    if os.path.commonpath([canon_cache, canon_sources]) != canon_cache or canon_sources != os.path.join(canon_cache, "sources"):
-        sys.stderr.write(f"source cache root outside PROJ_CACHE: {canon_sources}\n")
+    try:
+        if os.path.commonpath([canon_cache, canon_sources]) != canon_cache or canon_sources != os.path.join(canon_cache, "sources"):
+            sys.stderr.write(f"source cache root outside PROJ_CACHE: {canon_sources}\n")
+            sys.exit(1)
+        if os.path.commonpath([canon_cache, canon_target]) != canon_cache or canon_target == canon_cache or not canon_target.startswith(canon_cache + os.sep):
+            sys.stderr.write(f"source cache target outside canonical PROJ_CACHE: {canon_target}\n")
+            sys.exit(1)
+        if os.path.commonpath([canon_sources, canon_target]) != canon_sources or canon_target == canon_sources or not canon_target.startswith(canon_sources + os.sep):
+            sys.stderr.write(f"source cache target outside canonical sources dir: {canon_target}\n")
+            sys.exit(1)
+    except ValueError:
+        sys.stderr.write(f"source cache path containment error: {abs_target}\n")
         sys.exit(1)
-    if os.path.commonpath([canon_cache, canon_target]) != canon_cache or canon_target == canon_cache or not canon_target.startswith(canon_cache + os.sep):
-        sys.stderr.write(f"source cache target outside canonical PROJ_CACHE: {canon_target}\n")
-        sys.exit(1)
-    if os.path.commonpath([canon_sources, canon_target]) != canon_sources or canon_target == canon_sources or not canon_target.startswith(canon_sources + os.sep):
-        sys.stderr.write(f"source cache target outside canonical sources dir: {canon_target}\n")
-        sys.exit(1)
-except ValueError:
-    sys.stderr.write(f"source cache path containment error: {abs_target}\n")
-    sys.exit(1)
 
-if os.path.dirname(canon_target) != canon_sources or os.path.basename(canon_target) != name:
-    sys.stderr.write(f"source cache path containment mismatch: {canon_target}\n")
-    sys.exit(1)
+    if os.path.dirname(canon_target) != canon_sources or os.path.basename(canon_target) != name:
+        sys.stderr.write(f"source cache path containment mismatch: {canon_target}\n")
+        sys.exit(1)
 
-print(canon_target)
-' "$PROJ_CACHE" "$name") || return 1
-	if [ -n "$canon_target" ]; then
-		rm -rf -- "$canon_target"
-	fi
+    try:
+        tst = os.lstat(name, dir_fd=sources_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            sys.exit(0)
+        sys.stderr.write(f"cannot inspect source cache target ({abs_target}): {exc.strerror or exc}\n")
+        sys.exit(1)
+
+    if stat.S_ISLNK(tst.st_mode):
+        sys.stderr.write(f"refusing symlinked source cache target: {abs_target}\n")
+        sys.exit(1)
+    if not stat.S_ISDIR(tst.st_mode):
+        sys.stderr.write(f"refusing non-directory source cache target: {abs_target}\n")
+        sys.exit(1)
+
+    def rmtree_fd(dfd):
+        for entry in os.listdir(dfd):
+            est = os.lstat(entry, dir_fd=dfd)
+            if stat.S_ISDIR(est.st_mode) and not stat.S_ISLNK(est.st_mode):
+                child_fd = os.open(entry, dir_flags, dir_fd=dfd)
+                try:
+                    if (est.st_mode & 0o700) != 0o700:
+                        os.fchmod(child_fd, (est.st_mode & 0o777) | 0o700)
+                    rmtree_fd(child_fd)
+                finally:
+                    os.close(child_fd)
+                os.rmdir(entry, dir_fd=dfd)
+            else:
+                os.unlink(entry, dir_fd=dfd)
+
+    target_fd = os.open(name, dir_flags, dir_fd=sources_fd)
+    try:
+        if (tst.st_mode & 0o700) != 0o700:
+            os.fchmod(target_fd, (tst.st_mode & 0o777) | 0o700)
+        rmtree_fd(target_fd)
+    finally:
+        os.close(target_fd)
+    os.rmdir(name, dir_fd=sources_fd)
+finally:
+    if sources_fd is not None:
+        os.close(sources_fd)
+    if cache_fd is not None:
+        os.close(cache_fd)
+' "$PROJ_CACHE" "$name"
 }
 
 skill_source_add() { # <name> <git-url>
