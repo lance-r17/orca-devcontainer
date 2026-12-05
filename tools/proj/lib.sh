@@ -14,41 +14,55 @@
 export PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
 export PROJ_CACHE="${PROJ_CACHE:-$HOME/.cache/proj}"
 export PROJ_STATE="${PROJ_STATE:-$HOME/.config/proj}"
-export PROJ_SOURCES_FILE="$PROJ_STATE/sources.tsv"
-export PROJ_MANIFEST="$PROJ_STATE/installed.tsv"
+export PROJ_SOURCES_FILE="${PROJ_SOURCES_FILE:-$PROJ_STATE/sources.tsv}"
+export PROJ_MANIFEST="${PROJ_MANIFEST:-$PROJ_STATE/installed.tsv}"
 
 proj_init() {
-	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE/presets"
-	touch "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST"
-	grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null || \
-		printf 'mattpocock\thttps://github.com/mattpocock/skills.git\n' >> "$PROJ_SOURCES_FILE"
+	_validate_live_state_paths || return 1
+	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE/presets" || return 1
+	if [ ! -e "$PROJ_SOURCES_FILE" ]; then
+		_atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" < /dev/null || return 1
+	fi
+	if [ ! -e "$PROJ_MANIFEST" ]; then
+		_atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")" < /dev/null || return 1
+	fi
+	if ! grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null; then
+		{
+			cat "$PROJ_SOURCES_FILE"
+			printf 'mattpocock\thttps://github.com/mattpocock/skills.git\n'
+		} | _atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" || return 1
+	fi
 	# seed recommended presets for known sources (user-editable; never overwritten)
-	[ -f "$PROJ_STATE/presets/mattpocock.txt" ] || cat > "$PROJ_STATE/presets/mattpocock.txt" <<'EOF'
-# Recommended starter set for mattpocock/skills (README guidance).
-# One skill name per line; edit freely. Install via:
-#   proj → Skills → Browse & install → mattpocock → Install recommended set
-setup-matt-pocock-skills
-ask-matt
-grill-me
-grill-with-docs
-improve-codebase-architecture
-tdd
-EOF
-	[ -f "$PROJ_STATE/presets/pstack.txt" ] || cat > "$PROJ_STATE/presets/pstack.txt" <<'EOF'
-# Recommended starter set for backnotprop/pstack (README "works alone" list,
-# plus the teach dependency chain teach → how, why). Edit freely.
-# NOTE: pstack's tdd collides with mattpocock's tdd — intentionally skipped.
-figure-it-out
-interrogate
-how
-why
-unslop
-bro
-arena
-sharpen
-reflect
-teach
-EOF
+	if [ ! -f "$PROJ_STATE/presets/mattpocock.txt" ]; then
+		printf '%s\n' \
+			"# Recommended starter set for mattpocock/skills (README guidance)." \
+			"# One skill name per line; edit freely. Install via:" \
+			"#   proj → Skills → Browse & install → mattpocock → Install recommended set" \
+			"setup-matt-pocock-skills" \
+			"ask-matt" \
+			"grill-me" \
+			"grill-with-docs" \
+			"improve-codebase-architecture" \
+			"tdd" \
+			| _atomic_write_file "$PROJ_STATE/presets" "mattpocock.txt" || return 1
+	fi
+	if [ ! -f "$PROJ_STATE/presets/pstack.txt" ]; then
+		printf '%s\n' \
+			"# Recommended starter set for backnotprop/pstack (README \"works alone\" list," \
+			"# plus the teach dependency chain teach → how, why). Edit freely." \
+			"# NOTE: pstack's tdd collides with mattpocock's tdd — intentionally skipped." \
+			"figure-it-out" \
+			"interrogate" \
+			"how" \
+			"why" \
+			"unslop" \
+			"bro" \
+			"arena" \
+			"sharpen" \
+			"reflect" \
+			"teach" \
+			| _atomic_write_file "$PROJ_STATE/presets" "pstack.txt" || return 1
+	fi
 }
 
 # ---------------------------------------------------------------- projects ---
@@ -191,14 +205,29 @@ gh_issue_close() { # <owner/repo> <number>
 	gh issue close "$2" --repo "$1"
 }
 
+_is_github_repo_ref() {
+	local ref="$1"
+	case "$ref" in
+		/* | ./* | ../* | file://*) return 1 ;;
+	esac
+	if [[ "$ref" == *github.com* ]] || [[ "$ref" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+(\.git)?$ ]]; then
+		return 0
+	fi
+	return 1
+}
+
 # proj_clone <category> <owner/name | git-url> — category may be "root"
 proj_clone() {
 	local category="$1" repo="$2" name dest
-	name=$(basename "$repo" .git)
+	name=$(basename "${repo%/}" .git)
 	if [ "$category" = "root" ]; then
 		dest="$PROJ_ROOT/$name"
 	else
 		dest="$PROJ_ROOT/$category/$name"
+	fi
+	if ! _assert_path_contained "$PROJ_ROOT" "$dest" --no-symlinks; then
+		echo "refusing clone outside canonical PROJ_ROOT or through symlink: $dest" >&2
+		return 1
 	fi
 	if [ -e "$dest" ]; then
 		echo "already exists: $dest" >&2
@@ -206,10 +235,10 @@ proj_clone() {
 	fi
 	mkdir -p "$(dirname "$dest")"
 	# route GitHub repos through gh so auth is handled; plain git clone for
-	# other hosts (with terminal prompts off, so private repos fail fast
-	# instead of hanging on a credential prompt)
-	if command -v gh >/dev/null 2>&1 && [[ "$repo" != *//* || "$repo" == *github.com* ]]; then
-		gh repo clone "$repo" "$dest"
+	# local paths and other hosts (with terminal prompts off, so private repos
+	# fail fast instead of hanging on a credential prompt)
+	if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$repo"; then
+		GIT_TERMINAL_PROMPT=0 gh repo clone "$repo" "$dest"
 	else
 		GIT_TERMINAL_PROMPT=0 git clone --progress "$repo" "$dest"
 	fi
@@ -251,10 +280,10 @@ proj_move() {
 	# reports it for later cleanup
 	ln -s "$dest" "$src"
 	# rewrite project-scope manifest rows pointing into the old path
-	tmp="$PROJ_MANIFEST.tmp"
+	_validate_live_state_paths || return 1
 	awk -F'\t' -v old="$src/" -v new="$dest/" 'BEGIN{OFS="\t"}
 		{ if (index($4, old) == 1) $4 = new substr($4, length(old)+1); print }' \
-		"$PROJ_MANIFEST" > "$tmp" && mv "$tmp" "$PROJ_MANIFEST"
+		"$PROJ_MANIFEST" | _atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")"
 }
 
 # proj_delete <name> — refuses anything outside $PROJ_ROOT.
@@ -348,8 +377,8 @@ web_qr() {
 
 # ---- web service registry (issue #5, increment 2: managed services) ----
 
-PROJ_WEB_REGISTRY="$PROJ_STATE/web.tsv"   # name <TAB> port <TAB> command
-PROJ_WEB_LOGS="$PROJ_STATE/web-logs"
+export PROJ_WEB_REGISTRY="${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}"   # name <TAB> port <TAB> command
+export PROJ_WEB_LOGS="${PROJ_WEB_LOGS:-$PROJ_STATE/web-logs}"
 
 # web_port_pid <port> → pid of the process listening on that port, or empty
 web_port_pid() {
@@ -372,7 +401,13 @@ web_registered() {
 	done < "$PROJ_WEB_REGISTRY"
 }
 
-_web_registry_touch() { mkdir -p "$PROJ_STATE" && touch "$PROJ_WEB_REGISTRY"; }
+_web_registry_touch() {
+	_validate_live_state_paths || return 1
+	mkdir -p "$PROJ_STATE"
+	if [ ! -e "$PROJ_WEB_REGISTRY" ]; then
+		_atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")" < /dev/null
+	fi
+}
 
 # web_start <name> <port> <command...> — register and launch as a daemon.
 web_start() {
@@ -422,10 +457,10 @@ web_restart() {
 
 # web_rm <name> — stop if running and drop the registration
 web_rm() {
-	_web_registry_touch
+	_web_registry_touch || return 1
 	web_stop "$1" >/dev/null 2>&1
-	awk -F'\t' -v n="$1" '$1!=n' "$PROJ_WEB_REGISTRY" > "$PROJ_WEB_REGISTRY.tmp"
-	mv "$PROJ_WEB_REGISTRY.tmp" "$PROJ_WEB_REGISTRY"
+	awk -F'\t' -v n="$1" '$1!=n' "$PROJ_WEB_REGISTRY" \
+		| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
 }
 
 # web_logs <name> — print the service log
@@ -479,14 +514,20 @@ skill_sources() { # → name <TAB> url
 
 # skill_source_remove <name> — removes the registry row and cached clone
 skill_source_remove() {
-	grep -v -F "$1	" "$PROJ_SOURCES_FILE" > "$PROJ_SOURCES_FILE.tmp" || true
-	mv "$PROJ_SOURCES_FILE.tmp" "$PROJ_SOURCES_FILE"
-	rm -rf "$PROJ_CACHE/sources/$1"
+	_validate_live_state_paths || return 1
+	if [ -f "$PROJ_SOURCES_FILE" ]; then
+		{ grep -v -F "$1	" "$PROJ_SOURCES_FILE" || true; } \
+			| _atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" || return 1
+	fi
+	if _validate_cache_git_dir "$PROJ_CACHE/sources/$1"; then
+		rm -rf "$PROJ_CACHE/sources/$1"
+	fi
 }
 
 # skill_sync <name> — clone or fast-forward the cached source repo
 skill_sync() {
 	[ "$1" = "self" ] && return 0   # the devcontainer repo is always present
+	_validate_live_state_paths || return 1
 	local name="$1" url dir
 	url=$(awk -F'\t' -v n="$name" '$1==n{print $2}' "$PROJ_SOURCES_FILE")
 	if [ -z "$url" ]; then
@@ -494,11 +535,16 @@ skill_sync() {
 		return 1
 	fi
 	dir="$PROJ_CACHE/sources/$name"
+	_manifest_validate_url "$url" "source/$name" --reject-userinfo >/dev/null || return 1
 	if [ -d "$dir/.git" ]; then
-		git -C "$dir" pull --ff-only --quiet
-	else
-		git clone --depth 1 --quiet "$url" "$dir"
+		_proj_refresh_source_cache "$dir" "$name"
+		return $?
 	fi
+	if ! _validate_cache_git_dir "$dir"; then
+		echo "refusing unsafe source cache or git metadata path (source/$name)" >&2
+		return 1
+	fi
+	_proj_git_clean - clone --depth 1 --quiet -- "$url" "$dir"
 }
 
 # skill_list_rows <source> → path <TAB> category <TAB> skill <TAB> status <TAB> description
@@ -566,38 +612,77 @@ _skill_scope_dir() { # <user|project> [project-name]
 
 # skill_install_dir <source> <skill-dir> <user|project> [project-name]
 skill_install_dir() {
+	_validate_live_state_paths || return 1
 	local src="$1" sdir="$2" scope="${3:-user}" proj="${4:-}"
-	local skill dest_root
+	local skill dest_root sroot
 	skill=$(basename "$sdir")
+	if ! _is_safe_name "$skill"; then
+		echo "invalid skill name: $skill" >&2
+		return 1
+	fi
+	if [ "$scope" != "user" ] && [ "$scope" != "project" ]; then
+		echo "invalid install scope: $scope" >&2
+		return 1
+	fi
 	if [ ! -f "$sdir/SKILL.md" ]; then
-			echo "no SKILL.md in $sdir" >&2
+		echo "no SKILL.md in $sdir" >&2
+		return 1
+	fi
+	sroot=$(_source_repo_dir "$src")
+	if [ "$src" != "self" ] && ! _validate_cache_git_dir "$sroot"; then
+		echo "refusing skill install from unsafe source cache: $sroot" >&2
+		return 1
+	fi
+	if ! _assert_path_contained "$sroot" "$sdir" || ! _assert_tree_contained "$sroot" "$sdir"; then
+		echo "refusing skill install from non-contained source path: $sdir" >&2
+		return 1
+	fi
+	if [ "$scope" = "project" ]; then
+		if [ -z "$proj" ] || [ ! -d "$PROJ_ROOT/$proj" ] || [ -L "$PROJ_ROOT/$proj" ]; then
+			echo "no such project: $proj" >&2
 			return 1
+		fi
+	fi
+	dest_root=$(_skill_scope_dir "$scope" "$proj")
+	local dest_skill="$dest_root/$skill"
+	if [ "$scope" = "user" ]; then
+		if ! _assert_path_contained "$HOME" "$dest_skill" --no-symlinks; then
+			echo "refusing user skill install outside canonical HOME or through symlink: $dest_skill" >&2
+			return 1
+		fi
+	else
+		if ! _assert_path_contained "$PROJ_ROOT" "$dest_skill" --no-symlinks; then
+			echo "refusing project skill install outside canonical PROJ_ROOT or through symlink: $dest_skill" >&2
+			return 1
+		fi
 	fi
 	# warn when this name is already installed from a different source
-	# (manifest identity is name+scope: the same skill may exist per scope)
-	local existing_src
-	existing_src=$(awk -F'\t' -v s="$skill" -v sc="$scope" '$1==s && $3==sc{print $2}' "$PROJ_MANIFEST")
+	# (manifest identity is name+scope for user, name+scope+dest for project)
+	local existing_src=""
+	if [ -f "$PROJ_MANIFEST" ]; then
+		existing_src=$(awk -F'\t' -v s="$skill" -v sc="$scope" -v d="$dest_skill" \
+			'$1==s && $3==sc && (sc=="user" || $4==d){print $2; exit}' "$PROJ_MANIFEST")
+	fi
 	if [ -n "$existing_src" ] && [ "$existing_src" != "$src" ]; then
 		echo "warning: '$skill' is installed from '$existing_src'; overwriting with '$src' version" >&2
 	fi
-	dest_root=$(_skill_scope_dir "$scope" "$proj")
-	if [ "$scope" = "project" ] && [ ! -d "$PROJ_ROOT/$proj" ]; then
-		echo "no such project: $proj" >&2
-		return 1
-	fi
-	mkdir -p "$dest_root"
+	mkdir -p "$dest_root" || return 1
 	rm -rf "${dest_root:?}/$skill"
-	cp -R "$sdir" "$dest_root/$skill"
+	cp -R "$sdir" "$dest_root/$skill" || return 1
 	# record the last commit touching this skill's directory, so we can
 	# detect later whether the source moved the skill forward
-	local rel sha sroot
-	sroot=$(_source_repo_dir "$src")
+	local rel sha
 	rel=$(realpath --relative-to="$sroot" "$sdir")
-	sha=$(git -C "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
-	# upsert manifest row (identity = name+scope)
-	awk -F'\t' -v s="$skill" -v sc="$scope" '!($1==s && $3==sc)' "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp"
-	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
-	printf '%s\t%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_root/$skill" "$sha" >> "$PROJ_MANIFEST"
+	sha=$(_proj_git_clean "$sroot" log -1 --format=%H -- "$rel" 2>/dev/null)
+	# upsert manifest row atomically (identity = name+scope for user, name+scope+dest for project)
+	mkdir -p "$(dirname "$PROJ_MANIFEST")" || return 1
+	{
+		if [ -f "$PROJ_MANIFEST" ]; then
+			awk -F'\t' -v s="$skill" -v sc="$scope" -v d="$dest_skill" \
+				'!($1==s && $3==sc && (sc=="user" || $4==d))' "$PROJ_MANIFEST"
+		fi
+		printf '%s\t%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest_skill" "$sha"
+	} | _atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")"
 }
 
 # skill_install <source> <skill> <user|project> [project-name]
@@ -612,7 +697,8 @@ skill_install() {
 }
 
 skill_remove() { # <skill> [scope] — removes matching installs and rows
-	local rows found=0 s src scope dest sha
+	_validate_live_state_paths || return 1
+	local rows s src scope dest sha
 	rows=$(awk -F'\t' -v s="$1" -v sc="${2:-}" '$1==s && (sc=="" || $3==sc)' "$PROJ_MANIFEST")
 	if [ -z "$rows" ]; then
 		echo "not installed: $1${2:+ (scope $2)}" >&2
@@ -621,10 +707,9 @@ skill_remove() { # <skill> [scope] — removes matching installs and rows
 	while IFS=$'\t' read -r s src scope dest sha; do
 		[ -n "$s" ] || continue
 		[ -n "$dest" ] && rm -rf "$dest"
-		found=1
 	done <<< "$rows"
-	awk -F'\t' -v s="$1" -v sc="${2:-}" '!($1==s && (sc=="" || $3==sc))' "$PROJ_MANIFEST" > "$PROJ_MANIFEST.tmp"
-	mv "$PROJ_MANIFEST.tmp" "$PROJ_MANIFEST"
+	awk -F'\t' -v s="$1" -v sc="${2:-}" '!($1==s && (sc=="" || $3==sc))' "$PROJ_MANIFEST" \
+		| _atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")"
 }
 
 skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest <TAB> sha
@@ -637,12 +722,16 @@ skill_installed() { # → skill <TAB> source <TAB> scope <TAB> dest <TAB> sha
 skill_status() {
 	local src="$1" sha="$2" skill="$3" dir sdir rel head
 	dir=$(_source_repo_dir "$src")
+	if [ "$src" != "self" ] && ! _validate_cache_git_dir "$dir" 2>/dev/null; then
+		echo unknown
+		return
+	fi
 	[ -d "$dir/.git" ] || { echo unknown; return; }
 	sdir=$(_skill_dir_in_source "$src" "$skill")
 	[ -n "$sdir" ] || { echo gone-from-source; return; }
 	[ -n "$sha" ] || { echo unknown; return; }
 	rel=$(realpath --relative-to="$dir" "$sdir")
-	head=$(git -C "$dir" log -1 --format=%H -- "$rel" 2>/dev/null)
+	head=$(_proj_git_clean "$dir" log -1 --format=%H -- "$rel" 2>/dev/null)
 	if [ "$sha" = "$head" ]; then echo current; else echo outdated; fi
 }
 
@@ -776,6 +865,25 @@ skill_doctor() {
 				"${d#"$PROJ_ROOT"/}" "$(readlink "${d%/}")"
 		fi
 	done
+	# stray .agents/skills/* directly under category directories (not git repos)
+	local cat_dir cat_name stray stray_name
+	for cat_dir in "$PROJ_ROOT"/*/; do
+		[ -d "$cat_dir" ] || continue
+		cat_dir="${cat_dir%/}"
+		[ -L "$cat_dir" ] && continue
+		[ -e "$cat_dir/.git" ] && continue
+		[ -d "$cat_dir/.agents/skills" ] || continue
+		cat_name=$(basename "$cat_dir")
+		for stray in "$cat_dir/.agents/skills"/*; do
+			[ -e "$stray" ] || [ -L "$stray" ] || continue
+			stray_name=$(basename "$stray")
+			if [ -f "$PROJ_MANIFEST" ] && awk -F'\t' -v d="$stray" '$4==d{f=1} END{exit !f}' "$PROJ_MANIFEST" 2>/dev/null; then
+				continue
+			fi
+			printf 'category-skill-warning\t%s/%s\tWARNING: untracked skill in category dir %s (not a git repo; move to user scope or a project repo)\n' \
+				"$cat_name" "$stray_name" "$stray"
+		done
+	done
 	return 0
 }
 
@@ -895,4 +1003,2119 @@ server_status() {
 	else
 		echo "orca-ide serve: not running"
 	fi
+}
+
+# --------------------------------------------------------------- manifest ---
+
+_has_control_chars() {
+	local s="$1" orig_len clean_len
+	orig_len=$(printf '%s' "$s" | LC_ALL=C wc -c | tr -d ' ')
+	clean_len=$(printf '%s' "$s" | LC_ALL=C tr -d '\001-\037\177' | wc -c | tr -d ' ')
+	[ "$orig_len" != "$clean_len" ]
+}
+
+_validate_regular_text_file() {
+	python3 -c '
+import errno, os, stat, sys
+
+path = sys.argv[1]
+label = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else os.path.basename(path)
+try:
+    st = os.lstat(path)
+except OSError as exc:
+    sys.stderr.write(f"cannot stat {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+mode = st.st_mode
+if stat.S_ISLNK(mode):
+    sys.stderr.write(f"refusing symlinked file (non-regular): {label}\n")
+    sys.exit(1)
+if not stat.S_ISREG(mode):
+    if stat.S_ISFIFO(mode):
+        kind = "fifo"
+    elif stat.S_ISDIR(mode):
+        kind = "directory"
+    elif stat.S_ISSOCK(mode):
+        kind = "socket"
+    elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        kind = "device"
+    else:
+        kind = "non-regular"
+    sys.stderr.write(f"refusing non-regular file ({kind}): {label}\n")
+    sys.exit(1)
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(path, flags)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlinked file (non-regular): {label}\n")
+    else:
+        sys.stderr.write(f"failed to read {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.stderr.write(f"refusing non-regular file after open: {label}\n")
+        sys.exit(1)
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        for b in chunk:
+            if b == 0x7F or (b < 0x20 and b not in (0x09, 0x0A)):
+                sys.stderr.write(f"unsafe control or NUL byte in {label}\n")
+                sys.exit(1)
+except OSError as exc:
+    sys.stderr.write(f"failed to read {label}: {exc.strerror or exc}\n")
+    sys.exit(1)
+finally:
+    os.close(fd)
+' "$1" "${2:-}"
+}
+
+_is_safe_name() {
+	[[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+_path_has_unsafe_segments() {
+	local p="$1"
+	[ -n "$p" ] || return 1
+	case "$p" in
+		/*) return 0 ;;
+		.. | ../* | */.. | */../*) return 0 ;;
+	esac
+	[[ "$p" =~ [[:space:]] ]] && return 0
+	return 1
+}
+
+_url_has_traversal() {
+	local u="$1"
+	case "$u" in
+		.. | ../* | */.. | */../*) return 0 ;;
+	esac
+	return 1
+}
+
+_assert_path_contained() {
+	python3 -c '
+import os, sys
+
+args = sys.argv[1:]
+allow_root = False
+no_symlinks = False
+pos = []
+for a in args:
+    if a == "--allow-root":
+        allow_root = True
+    elif a == "--no-symlinks":
+        no_symlinks = True
+    else:
+        pos.append(a)
+if len(pos) != 2:
+    sys.exit(2)
+root, target = pos
+abs_root = os.path.abspath(root)
+abs_target = os.path.abspath(target)
+canon_root = os.path.realpath(abs_root)
+canon_target = os.path.realpath(abs_target)
+if os.path.islink(abs_target) and not os.path.exists(abs_target):
+    sys.exit(1)
+try:
+    common = os.path.commonpath([canon_root, canon_target])
+except ValueError:
+    sys.exit(1)
+if common != canon_root:
+    sys.exit(1)
+if not allow_root and canon_target == canon_root:
+    sys.exit(1)
+rel = os.path.relpath(abs_target, abs_root)
+if rel == ".." or rel.startswith(".." + os.sep):
+    sys.exit(1)
+if not allow_root and rel == ".":
+    sys.exit(1)
+if no_symlinks:
+    if os.path.islink(abs_target):
+        sys.exit(1)
+    cur = abs_root
+    for part in ([] if rel == "." else rel.split(os.sep)):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            sys.exit(1)
+' "$@"
+}
+
+_assert_tree_contained() {
+	python3 -c '
+import os, sys
+
+root, target = sys.argv[1], sys.argv[2]
+canon_root = os.path.realpath(root)
+canon_target = os.path.realpath(target)
+if os.path.islink(target) or not os.path.isdir(target):
+    sys.exit(1)
+try:
+    if os.path.commonpath([canon_root, canon_target]) != canon_root or canon_target == canon_root:
+        sys.exit(1)
+except ValueError:
+    sys.exit(1)
+for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+    for name in dirnames + filenames:
+        p = os.path.join(dirpath, name)
+        if os.path.islink(p):
+            if not os.path.exists(p):
+                sys.exit(1)
+            real_p = os.path.realpath(p)
+            try:
+                if os.path.commonpath([canon_root, real_p]) != canon_root:
+                    sys.exit(1)
+            except ValueError:
+                sys.exit(1)
+' "$1" "$2"
+}
+
+_canonical_path() {
+	python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+_validate_live_state_paths() {
+	python3 -c '
+import os, stat, sys
+
+state_dir, cache_dir, src_file, manifest_file, web_file = sys.argv[1:6]
+
+def check_dir_target(root_dir, target_dir, allow_self=False):
+    abs_root = os.path.abspath(root_dir)
+    abs_target = os.path.abspath(target_dir)
+    canon_root = os.path.realpath(abs_root)
+    canon_target = os.path.realpath(abs_target)
+    if os.path.lexists(abs_root):
+        rst = os.lstat(abs_root)
+        if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+            return False
+    rel = os.path.relpath(abs_target, abs_root)
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return False
+    if not allow_self and rel == ".":
+        return False
+    try:
+        if os.path.commonpath([canon_root, canon_target]) != canon_root:
+            return False
+    except ValueError:
+        return False
+    if not allow_self and canon_target == canon_root:
+        return False
+    cur = abs_root
+    for part in ([] if rel == "." else rel.split(os.sep)):
+        cur = os.path.join(cur, part)
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return False
+    return True
+
+def check_file_target(root_dir, target_file):
+    abs_root = os.path.abspath(root_dir)
+    abs_target = os.path.abspath(target_file)
+    canon_root = os.path.realpath(abs_root)
+    canon_target = os.path.realpath(abs_target)
+    if os.path.lexists(abs_root):
+        rst = os.lstat(abs_root)
+        if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+            return False
+    rel = os.path.relpath(abs_target, abs_root)
+    if rel == ".." or rel.startswith(".." + os.sep) or rel == ".":
+        return False
+    try:
+        if os.path.commonpath([canon_root, canon_target]) != canon_root or canon_target == canon_root:
+            return False
+    except ValueError:
+        return False
+    parts = rel.split(os.sep)
+    cur = abs_root
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return False
+    if os.path.lexists(abs_target):
+        st = os.lstat(abs_target)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+    return True
+
+if not check_dir_target(state_dir, state_dir, allow_self=True):
+    sys.stderr.write("unsafe or symlinked PROJ_STATE directory\n")
+    sys.exit(1)
+
+for sub in ("presets", "web-logs"):
+    if not check_dir_target(state_dir, os.path.join(state_dir, sub)):
+        sys.stderr.write(f"unsafe or symlinked state subdirectory: {sub}\n")
+        sys.exit(1)
+
+for fpath in (
+    os.path.join(state_dir, "sources.tsv"),
+    os.path.join(state_dir, "installed.tsv"),
+    os.path.join(state_dir, "web.tsv"),
+    src_file,
+    manifest_file,
+    web_file,
+):
+    if not check_file_target(state_dir, fpath):
+        sys.stderr.write(f"unsafe, symlinked, or non-regular state file: {os.path.basename(fpath)}\n")
+        sys.exit(1)
+
+presets_dir = os.path.join(state_dir, "presets")
+if os.path.isdir(presets_dir) and not os.path.islink(presets_dir):
+    for entry in os.listdir(presets_dir):
+        ep = os.path.join(presets_dir, entry)
+        if not check_file_target(state_dir, ep):
+            sys.stderr.write(f"unsafe or symlinked preset file: presets/{entry}\n")
+            sys.exit(1)
+
+if not check_dir_target(cache_dir, cache_dir, allow_self=True):
+    sys.stderr.write("unsafe or symlinked PROJ_CACHE directory\n")
+    sys.exit(1)
+if not check_dir_target(cache_dir, os.path.join(cache_dir, "sources")):
+    sys.stderr.write("unsafe or symlinked PROJ_CACHE/sources directory\n")
+    sys.exit(1)
+' "$PROJ_STATE" "$PROJ_CACHE" "$PROJ_SOURCES_FILE" "$PROJ_MANIFEST" "${PROJ_WEB_REGISTRY:-$PROJ_STATE/web.tsv}"
+}
+
+_proj_exec_clean_git_env() {
+	(
+		local v
+		unset \
+			GIT_DIR \
+			GIT_WORK_TREE \
+			GIT_COMMON_DIR \
+			GIT_INDEX_FILE \
+			GIT_OBJECT_DIRECTORY \
+			GIT_ALTERNATE_OBJECT_DIRECTORIES \
+			GIT_NAMESPACE \
+			GIT_GRAFT_FILE \
+			GIT_REPLACE_REF_BASE \
+			GIT_SHALLOW_FILE \
+			GIT_CONFIG \
+			GIT_CONFIG_PARAMETERS \
+			GIT_CONFIG_COUNT
+		for v in "${!GIT_CONFIG_KEY_@}" "${!GIT_CONFIG_VALUE_@}"; do
+			[ -n "$v" ] && unset "$v"
+		done
+		export GIT_TERMINAL_PROMPT=0
+		exec "$@"
+	)
+}
+
+# _proj_git_clean <dir|-> <git-args...>
+_proj_git_clean() {
+	local dir="$1"
+	shift
+	if [ "$dir" = "-" ]; then
+		_proj_exec_clean_git_env git "$@"
+	else
+		_proj_exec_clean_git_env git -C "$dir" "$@"
+	fi
+}
+
+_validate_cache_git_dir() {
+	local cache_dir="$1" rp_out
+	python3 -c '
+import os, stat, sys
+
+cache_root, cache_dir = sys.argv[1], sys.argv[2]
+abs_root = os.path.abspath(cache_root)
+abs_target = os.path.abspath(cache_dir)
+canon_root = os.path.realpath(abs_root)
+canon_target = os.path.realpath(abs_target)
+if os.path.lexists(abs_root):
+    rst = os.lstat(abs_root)
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        sys.exit(1)
+rel = os.path.relpath(abs_target, abs_root)
+if rel == ".." or rel.startswith(".." + os.sep) or rel == ".":
+    sys.exit(1)
+try:
+    if os.path.commonpath([canon_root, canon_target]) != canon_root or canon_target == canon_root:
+        sys.exit(1)
+except ValueError:
+    sys.exit(1)
+cur = abs_root
+for part in rel.split(os.sep):
+    cur = os.path.join(cur, part)
+    if os.path.lexists(cur):
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            sys.exit(1)
+
+if os.path.lexists(abs_target):
+    git_path = os.path.join(abs_target, ".git")
+    if os.path.lexists(git_path):
+        gst = os.lstat(git_path)
+        if stat.S_ISLNK(gst.st_mode) or not stat.S_ISDIR(gst.st_mode):
+            sys.exit(1)
+        for meta_name in ("commondir", "gitdir"):
+            if os.path.lexists(os.path.join(git_path, meta_name)):
+                sys.exit(1)
+        for dirpath, dirnames, filenames in os.walk(git_path, followlinks=False):
+            for name in dirnames + filenames:
+                p = os.path.join(dirpath, name)
+                pst = os.lstat(p)
+                if stat.S_ISLNK(pst.st_mode):
+                    sys.exit(1)
+                if not (stat.S_ISREG(pst.st_mode) or stat.S_ISDIR(pst.st_mode)):
+                    sys.exit(1)
+        if not os.path.isfile(os.path.join(git_path, "config")):
+            sys.exit(1)
+' "$PROJ_CACHE" "$cache_dir" || return 1
+
+	[ -d "$cache_dir/.git" ] || return 0
+
+	(
+		set -o pipefail
+		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+			_proj_git_clean - config --file "$cache_dir/.git/config" --no-includes --list --name-only -z 2>/dev/null \
+			| python3 -c '
+import sys
+
+banned_keys = {
+    "core.worktree",
+    "core.hookspath",
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.gitproxy",
+    "core.askpass",
+    "include.path",
+}
+data = sys.stdin.buffer.read()
+for raw in data.split(b"\0"):
+    if not raw:
+        continue
+    kl = raw.decode("utf-8", errors="surrogateescape").strip().lower()
+    if not kl:
+        continue
+    if (
+        kl in banned_keys
+        or kl.startswith("include.")
+        or kl.startswith("includeif.")
+        or (kl.startswith("url.") and (kl.endswith(".insteadof") or kl.endswith(".pushinsteadof")))
+    ):
+        sys.exit(1)
+'
+	) || return 1
+
+	rp_out=$(_proj_git_clean "$cache_dir" -c core.fsmonitor=false rev-parse --path-format=absolute \
+		--git-dir --git-common-dir --show-toplevel --is-inside-work-tree --is-bare-repository 2>/dev/null) || return 1
+
+	python3 -c '
+import os, sys
+
+cache_dir, rp_out = sys.argv[1], sys.argv[2]
+lines = [ln.rstrip("\r\n") for ln in rp_out.splitlines()]
+if len(lines) != 5:
+    sys.exit(1)
+git_dir_out, common_dir_out, toplevel_out, inside_wt, is_bare = lines
+canon_git_path = os.path.realpath(os.path.join(cache_dir, ".git"))
+canon_target = os.path.realpath(cache_dir)
+if os.path.realpath(git_dir_out) != canon_git_path:
+    sys.exit(1)
+if os.path.realpath(common_dir_out) != canon_git_path:
+    sys.exit(1)
+if os.path.realpath(toplevel_out) != canon_target:
+    sys.exit(1)
+if inside_wt != "true" or is_bare != "false":
+    sys.exit(1)
+' "$cache_dir" "$rp_out"
+}
+
+_proj_is_safe_git_branch() {
+	local b="${1:-}"
+	python3 -c '
+import sys
+
+b = sys.argv[1]
+if not b:
+    sys.exit(1)
+if b.startswith(("-", "/")) or b.endswith(("/", ".", ".lock")):
+    sys.exit(1)
+if ".." in b or "//" in b or "@{" in b:
+    sys.exit(1)
+if any(ord(c) <= 0x20 or ord(c) == 0x7F or c.isspace() or c in "~^:?*[\\" for c in b):
+    sys.exit(1)
+' "$b" || return 1
+	_proj_git_clean - check-ref-format "refs/heads/$b" >/dev/null 2>&1
+}
+
+_proj_resolve_cache_upstream() {
+	local cache_dir="$1" name="$2"
+	local local_origin live_origin branch cfg_remotes rem_rc cfg_merges merge_rc upstream_branch
+	if ! _validate_cache_git_dir "$cache_dir"; then
+		echo "refusing unsafe source cache or git metadata path (source/$name)" >&2
+		return 1
+	fi
+	[ -d "$cache_dir/.git" ] || return 0
+
+	local_origin=$(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+		_proj_git_clean "$cache_dir" config --local --get remote.origin.url 2>/dev/null || true)
+	live_origin=$(_proj_git_clean "$cache_dir" remote get-url origin 2>/dev/null || true)
+	if [ -z "$local_origin" ] || [ -z "$live_origin" ]; then
+		echo "missing origin remote in cached source (source/$name)" >&2
+		return 1
+	fi
+	_manifest_validate_url "$local_origin" "source/$name" --reject-userinfo >/dev/null || return 1
+	_manifest_validate_url "$live_origin" "source/$name" --reject-userinfo >/dev/null || return 1
+
+	branch=$(_proj_git_clean "$cache_dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+	if ! _proj_is_safe_git_branch "$branch"; then
+		echo "cannot resolve safe current branch in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	rem_rc=0
+	cfg_remotes=$(_proj_git_clean "$cache_dir" config --get-all "branch.$branch.remote" 2>/dev/null) || rem_rc=$?
+	if [ "$rem_rc" -eq 0 ]; then
+		if [ "$cfg_remotes" != "origin" ]; then
+			echo "refusing upstream remote mismatch in cached source (source/$name)" >&2
+			return 1
+		fi
+	elif [ "$rem_rc" -ne 1 ]; then
+		echo "failed to read upstream remote config in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	merge_rc=0
+	cfg_merges=$(_proj_git_clean "$cache_dir" config --get-all "branch.$branch.merge" 2>/dev/null) || merge_rc=$?
+	if [ "$merge_rc" -eq 1 ]; then
+		upstream_branch="$branch"
+	elif [ "$merge_rc" -eq 0 ]; then
+		case "$cfg_merges" in
+			*$'\n'*)
+				echo "refusing ambiguous upstream merge config in cached source (source/$name)" >&2
+				return 1 ;;
+			refs/heads/*)
+				upstream_branch="${cfg_merges#refs/heads/}"
+				if ! _proj_is_safe_git_branch "$upstream_branch"; then
+					echo "refusing unsafe upstream branch ref in cached source (source/$name)" >&2
+					return 1
+				fi ;;
+			*)
+				echo "refusing non-branch upstream merge ref in cached source (source/$name)" >&2
+				return 1 ;;
+		esac
+	else
+		echo "failed to read upstream branch config in cached source (source/$name)" >&2
+		return 1
+	fi
+
+	printf '%s\n' "$upstream_branch"
+}
+
+_proj_refresh_source_cache() {
+	local cache_dir="$1" name="$2" upstream_branch rc=0
+	upstream_branch=$(_proj_resolve_cache_upstream "$cache_dir" "$name") || return 2
+	_proj_git_clean "$cache_dir" pull --ff-only --quiet -- origin "$upstream_branch" || rc=$?
+	return "$rc"
+}
+
+_manifest_validate_url() {
+	python3 -c '
+import re, sys, urllib.parse
+
+raw = sys.argv[1] if len(sys.argv) > 1 else ""
+label = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "entry"
+reject_userinfo = len(sys.argv) > 3 and sys.argv[3] == "--reject-userinfo"
+if not raw:
+    sys.stderr.write(f"empty URL ({label})\n")
+    sys.exit(1)
+if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
+    sys.stderr.write(f"whitespace or control character in URL ({label})\n")
+    sys.exit(1)
+
+if re.search(r"(?:ghp_|gho_|github_pat_|glpat-|orca://pair|x-access-token|oauth2:|(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-|[A-Za-z0-9_-]{8,}))", raw, re.IGNORECASE):
+    sys.stderr.write(f"disallowed secret or token pattern in URL ({label})\n")
+    sys.exit(1)
+
+if "?" in raw:
+    sys.stderr.write(f"query string not allowed in URL ({label})\n")
+    sys.exit(1)
+if "#" in raw:
+    sys.stderr.write(f"fragment not allowed in URL ({label})\n")
+    sys.exit(1)
+
+def has_dotdot(path_str):
+    return any(seg == ".." for seg in path_str.split("/"))
+
+if raw.startswith("/"):
+    if has_dotdot(raw):
+        sys.stderr.write(f"path traversal not allowed in local path ({label})\n")
+        sys.exit(1)
+    print(f"{raw}\t")
+    sys.exit(0)
+
+scp = re.match(r"^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):([^?#\s]+)$", raw)
+if scp:
+    if has_dotdot(scp.group(3)):
+        sys.stderr.write(f"path traversal not allowed in SCP URL ({label})\n")
+        sys.exit(1)
+    print(f"{raw}\t")
+    sys.exit(0)
+
+parsed = urllib.parse.urlsplit(raw)
+scheme = parsed.scheme.lower()
+if scheme not in ("http", "https", "ssh", "file"):
+    sys.stderr.write(f"unsupported or ambiguous URL scheme ({label})\n")
+    sys.exit(1)
+
+if has_dotdot(parsed.path or ""):
+    sys.stderr.write(f"path traversal not allowed in URL ({label})\n")
+    sys.exit(1)
+
+if scheme == "file":
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        sys.stderr.write(f"userinfo not allowed in file:// URL ({label})\n")
+        sys.exit(1)
+    if parsed.netloc not in ("", "localhost") or not parsed.path:
+        sys.stderr.write(f"invalid file:// URL ({label})\n")
+        sys.exit(1)
+    print(f"{raw}\t")
+    sys.exit(0)
+
+if not parsed.hostname or not parsed.path or parsed.path == "/":
+    sys.stderr.write(f"incomplete URL host or path ({label})\n")
+    sys.exit(1)
+
+if scheme == "ssh":
+    if parsed.password is not None:
+        sys.stderr.write(f"SSH password userinfo not allowed in URL ({label})\n")
+        sys.exit(1)
+    print(f"{raw}\t")
+    sys.exit(0)
+
+warn = ""
+clean = raw
+if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+    if reject_userinfo:
+        sys.stderr.write(f"embedded credentials or userinfo not allowed in URL ({label})\n")
+        sys.exit(1)
+    host = parsed.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    clean = urllib.parse.urlunsplit((scheme, netloc, parsed.path, "", ""))
+    warn = f"stripped http(s) userinfo ({label})"
+print(f"{clean}\t{warn}")
+' "$1" "${2:-entry}" "${3:-}"
+}
+
+_manifest_validate_web_cmd() {
+	python3 -c '
+import re, sys
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+label = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "web command"
+if not cmd or any(ord(c) < 0x20 or ord(c) == 0x7F for c in cmd):
+    sys.stderr.write(f"empty or control-character web command ({label})\n")
+    sys.exit(1)
+
+if re.search(r"(?:ghp_|gho_|github_pat_|glpat-|orca://pair|x-access-token|oauth2:|(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-|[A-Za-z0-9_-]{8,}))", cmd, re.IGNORECASE):
+    sys.stderr.write(f"refusing web command containing disallowed token pattern ({label})\n")
+    sys.exit(1)
+
+if re.search(r"(?:https?|ssh|git)://[^/\s]+@", cmd, re.IGNORECASE) or re.search(r"(?:^|\s)[^\s:@]+:[^\s@]+@[^\s/:]+:", cmd):
+    sys.stderr.write(f"refusing web command containing embedded URL credentials ({label})\n")
+    sys.exit(1)
+
+if re.search(r"(?:^|\s)[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|AUTH|CREDENTIAL|BEARER)[A-Za-z0-9_]*=", cmd, re.IGNORECASE):
+    sys.stderr.write(f"refusing web command containing inline secret environment assignment ({label})\n")
+    sys.exit(1)
+
+if re.search(r"(?:^|\s)--?(?:token|secret|password|passwd|api[-_]?key|access[-_]?key|auth[-_]?token|client[-_]?secret|private[-_]?key|bearer)(?:=|\s|$)", cmd, re.IGNORECASE):
+    sys.stderr.write(f"refusing web command containing secret CLI flag ({label})\n")
+    sys.exit(1)
+
+if re.search(r"\bBearer\s+\S+", cmd, re.IGNORECASE):
+    sys.stderr.write(f"refusing web command containing Bearer credential ({label})\n")
+    sys.exit(1)
+' "$1" "${2:-web command}"
+}
+
+_atomic_write_file() {
+	local dir="$1" filename="$2" tmp
+	if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+		echo "refusing atomic write to invalid or symlinked directory: $dir" >&2
+		return 1
+	fi
+	if [ -L "$dir/$filename" ] || ! _assert_path_contained "$dir" "$dir/$filename" --no-symlinks; then
+		echo "refusing atomic write to symlink or uncontained path: $dir/$filename" >&2
+		return 1
+	fi
+	if [ -e "$dir/$filename" ] && [ ! -f "$dir/$filename" ]; then
+		echo "refusing atomic write over non-regular target: $dir/$filename" >&2
+		return 1
+	fi
+	tmp=$(mktemp "$dir/.${filename}.tmp.XXXXXX") || return 1
+	if cat > "$tmp" && mv -f "$tmp" "$dir/$filename"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
+_manifest_git_clone() {
+	local url="$1" dest="$2"
+	if ! _assert_path_contained "$PROJ_ROOT" "$dest" --no-symlinks; then
+		echo "refusing clone outside canonical PROJ_ROOT or through symlink" >&2
+		return 1
+	fi
+	mkdir -p "$(dirname "$dest")"
+	if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$url"; then
+		_proj_exec_clean_git_env gh repo clone "$url" "$dest"
+	else
+		_proj_git_clean - clone --quiet -- "$url" "$dest"
+	fi
+}
+
+_jq_string_array() {
+	if [ $# -eq 0 ]; then
+		printf '[]'
+	else
+		printf '%s\0' "$@" | jq -Rs 'split("\u0000")[:-1]'
+	fi
+}
+
+_jq_object_array() {
+	if [ $# -eq 0 ]; then
+		printf '[]'
+	else
+		printf '%s\n' "$@" | jq -s '.'
+	fi
+}
+
+_tsv_upsert_two_col() {
+	_validate_live_state_paths || return 1
+	local file="$1" key="$2" val="$3" dir base
+	dir=$(dirname "$file")
+	base=$(basename "$file")
+	mkdir -p "$dir" || return 1
+	[ -f "$file" ] || _atomic_write_file "$dir" "$base" < /dev/null || return 1
+	{
+		awk -F'\t' -v k="$key" '$1 != k' "$file"
+		printf '%s\t%s\n' "$key" "$val"
+	} | _atomic_write_file "$dir" "$base"
+}
+
+_tsv_upsert_three_col() {
+	_validate_live_state_paths || return 1
+	local file="$1" c1="$2" c2="$3" c3="$4" dir base
+	dir=$(dirname "$file")
+	base=$(basename "$file")
+	mkdir -p "$dir" || return 1
+	[ -f "$file" ] || _atomic_write_file "$dir" "$base" < /dev/null || return 1
+	{
+		awk -F'\t' -v k="$c1" '$1 != k' "$file"
+		printf '%s\t%s\t%s\n' "$c1" "$c2" "$c3"
+	} | _atomic_write_file "$dir" "$base"
+}
+
+# manifest_export <dir> [include_web=0] [json=0]
+manifest_export() {
+	local dir="${1:-}" include_web="${2:-0}" json="${3:-0}"
+	if [ -z "$dir" ] || _has_control_chars "$dir"; then
+		echo "invalid manifest export directory" >&2
+		return 1
+	fi
+	if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+		echo "manifest target is not a directory: $dir" >&2
+		return 1
+	fi
+	_validate_live_state_paths || return 1
+	local abs_dir
+	abs_dir=$(_canonical_path "$dir") || return 1
+
+	# Check existing targets are not symlinks before doing any work
+	local target_name
+	for target_name in projects.tsv skills-sources.tsv skills-installed.tsv; do
+		if [ -e "$abs_dir/$target_name" ] || [ -L "$abs_dir/$target_name" ]; then
+			if ! _assert_path_contained "$abs_dir" "$abs_dir/$target_name" --no-symlinks; then
+				echo "refusing export over symlink or uncontained target: $abs_dir/$target_name" >&2
+				return 1
+			fi
+		fi
+	done
+	if [ "$include_web" = "1" ]; then
+		if [ -e "$abs_dir/web.tsv" ] || [ -L "$abs_dir/web.tsv" ]; then
+			if ! _assert_path_contained "$abs_dir" "$abs_dir/web.tsv" --no-symlinks; then
+				echo "refusing export over symlink or uncontained target: $abs_dir/web.tsv" >&2
+				return 1
+			fi
+		fi
+	fi
+
+	local -a warnings=()
+	local d sub cat repo_dir repo_name url val_res clean_url url_warn proj_rows=""
+
+	if [ -d "$PROJ_ROOT" ]; then
+		for d in "$PROJ_ROOT"/*/; do
+			[ -L "${d%/}" ] && continue
+			[ -d "$d" ] || continue
+			d="${d%/}"
+			if [ -d "$d/.git" ]; then
+				repo_name=$(basename "$d")
+				url=$(git -C "$d" remote get-url origin 2>/dev/null || true)
+				if [ -z "$url" ]; then
+					warnings+=("skipped repo without origin remote: root/$repo_name")
+					[ "$json" = "0" ] && echo "warning: skipped repo without origin remote: root/$repo_name" >&2
+				else
+					val_res=$(_manifest_validate_url "$url" "root/$repo_name") || return 1
+					clean_url="${val_res%%$'\t'*}"
+					url_warn="${val_res#*$'\t'}"
+					if [ -n "$url_warn" ]; then
+						warnings+=("$url_warn")
+						[ "$json" = "0" ] && echo "warning: $url_warn" >&2
+					fi
+					proj_rows+="$(printf 'root\t%s\n' "$clean_url")"$'\n'
+				fi
+			else
+				cat=$(basename "$d")
+				for sub in "$d"/*/; do
+					[ -L "${sub%/}" ] && continue
+					[ -d "$sub/.git" ] || continue
+					repo_dir="${sub%/}"
+					repo_name=$(basename "$repo_dir")
+					url=$(git -C "$repo_dir" remote get-url origin 2>/dev/null || true)
+					if [ -z "$url" ]; then
+						warnings+=("skipped repo without origin remote: $cat/$repo_name")
+						[ "$json" = "0" ] && echo "warning: skipped repo without origin remote: $cat/$repo_name" >&2
+					else
+						val_res=$(_manifest_validate_url "$url" "$cat/$repo_name") || return 1
+						clean_url="${val_res%%$'\t'*}"
+						url_warn="${val_res#*$'\t'}"
+						if [ -n "$url_warn" ]; then
+							warnings+=("$url_warn")
+							[ "$json" = "0" ] && echo "warning: $url_warn" >&2
+						fi
+						proj_rows+="$(printf '%s\t%s\n' "$cat" "$clean_url")"$'\n'
+					fi
+				done
+			fi
+		done
+	fi
+
+	local src_rows="" sname surl
+	if [ -f "$PROJ_SOURCES_FILE" ]; then
+		while IFS=$'\t' read -r sname surl || [ -n "${sname:-}" ]; do
+			[ -n "${sname:-}" ] || continue
+			if ! _is_safe_name "$sname"; then
+				echo "invalid source name in $PROJ_SOURCES_FILE: $sname" >&2
+				return 1
+			fi
+			val_res=$(_manifest_validate_url "${surl:-}" "source/$sname") || return 1
+			clean_url="${val_res%%$'\t'*}"
+			url_warn="${val_res#*$'\t'}"
+			if [ -n "$url_warn" ]; then
+				warnings+=("$url_warn")
+				[ "$json" = "0" ] && echo "warning: $url_warn" >&2
+			fi
+			src_rows+="$(printf '%s\t%s\n' "$sname" "$clean_url")"$'\n'
+		done < "$PROJ_SOURCES_FILE"
+	fi
+
+	local norm_proj_root norm_home inst_rows="" skill src scope dest sha norm_dest
+	norm_proj_root=$(realpath -m "$PROJ_ROOT")
+	norm_home=$(realpath -m "$HOME")
+	if [ -f "$PROJ_MANIFEST" ]; then
+		while IFS=$'\t' read -r skill src scope dest sha || [ -n "${skill:-}" ]; do
+			[ -n "${skill:-}" ] || continue
+			if [ "$scope" = "project" ]; then
+				case "$dest" in
+					"${PROJ_ROOT%/}"/*) dest="${dest#"${PROJ_ROOT%/}/"}" ;;
+					"${norm_proj_root%/}"/*) dest="${dest#"${norm_proj_root%/}/"}" ;;
+					/*)
+						norm_dest=$(realpath -m "$dest")
+						case "$norm_dest" in
+							"${norm_proj_root%/}"/*) dest="${norm_dest#"${norm_proj_root%/}/"}" ;;
+							*)
+								warnings+=("skipped non-portable project-scope skill outside PROJ_ROOT: $skill ($dest)")
+								[ "$json" = "0" ] && echo "warning: skipped non-portable project-scope skill outside PROJ_ROOT: $skill ($dest)" >&2
+								continue ;;
+						esac ;;
+				esac
+			else
+				case "$dest" in
+					"${HOME%/}"/*) dest="~/${dest#"${HOME%/}/"}" ;;
+					"${norm_home%/}"/*) dest="~/${dest#"${norm_home%/}/"}" ;;
+					"") dest="~/.agents/skills/$skill" ;;
+				esac
+			fi
+			inst_rows+="$(printf '%s\t%s\t%s\t%s\t%s\n' "$skill" "$src" "$scope" "$dest" "${sha:-}")"$'\n'
+		done < "$PROJ_MANIFEST"
+	fi
+
+	local web_rows="" web_count=0
+	if [ "$include_web" = "1" ]; then
+		local wname wport wcmd
+		if [ -f "$PROJ_WEB_REGISTRY" ]; then
+			while IFS=$'\t' read -r wname wport wcmd || [ -n "${wname:-}" ]; do
+				[ -n "${wname:-}" ] || continue
+				if ! _is_safe_name "$wname"; then
+					echo "invalid web service name in $PROJ_WEB_REGISTRY: $wname" >&2
+					return 1
+				fi
+				if ! [[ "$wport" =~ ^[0-9]+$ ]] || [ "$wport" -lt 1 ] || [ "$wport" -gt 65535 ]; then
+					echo "invalid web port in $PROJ_WEB_REGISTRY for $wname: $wport" >&2
+					return 1
+				fi
+				_manifest_validate_web_cmd "${wcmd:-}" "web/$wname" || return 1
+				web_rows+="$(printf '%s\t%s\t%s\n' "$wname" "$wport" "$wcmd")"$'\n'
+			done < "$PROJ_WEB_REGISTRY"
+		fi
+		warnings+=("web.tsv contains executable autostart commands; review every entry before sharing or applying with --trust-web-commands")
+		[ "$json" = "0" ] && echo "warning: web.tsv contains executable autostart commands; review before sharing or applying" >&2
+	fi
+
+	# All rows validated: create target dir and atomically commit snapshot files
+	mkdir -p "$abs_dir" || return 1
+	printf '%s' "$proj_rows" | LC_ALL=C sort | _atomic_write_file "$abs_dir" "projects.tsv" || return 1
+	printf '%s' "$src_rows" | LC_ALL=C sort | _atomic_write_file "$abs_dir" "skills-sources.tsv" || return 1
+	printf '%s' "$inst_rows" | LC_ALL=C sort | _atomic_write_file "$abs_dir" "skills-installed.tsv" || return 1
+	if [ "$include_web" = "1" ]; then
+		{
+			printf '# WARNING: executable autostart configuration — review every command before sharing or applying (requires --trust-web-commands on apply).\n'
+			printf '%s' "$web_rows" | LC_ALL=C sort
+		} | _atomic_write_file "$abs_dir" "web.tsv" || return 1
+		web_count=$(awk 'NF>0 && $0 !~ /^[[:space:]]*#/{c++} END{print c+0}' "$abs_dir/web.tsv")
+	fi
+
+	local proj_count src_count inst_count
+	proj_count=$(wc -l < "$abs_dir/projects.tsv" | tr -d ' ')
+	src_count=$(wc -l < "$abs_dir/skills-sources.tsv" | tr -d ' ')
+	inst_count=$(wc -l < "$abs_dir/skills-installed.tsv" | tr -d ' ')
+
+	if [ "$json" = "1" ]; then
+		local jq_warnings
+		if [ "${#warnings[@]}" -eq 0 ]; then
+			jq_warnings="[]"
+		else
+			jq_warnings=$(_jq_string_array "${warnings[@]}")
+		fi
+		jq -n \
+			--arg dir "$abs_dir" \
+			--argjson include_web "$( [ "$include_web" = "1" ] && echo true || echo false )" \
+			--argjson web_executable_config "$( [ "$include_web" = "1" ] && echo true || echo false )" \
+			--arg proj_file "$abs_dir/projects.tsv" \
+			--arg src_file "$abs_dir/skills-sources.tsv" \
+			--arg inst_file "$abs_dir/skills-installed.tsv" \
+			--arg web_file "$abs_dir/web.tsv" \
+			--argjson proj_count "$proj_count" \
+			--argjson src_count "$src_count" \
+			--argjson inst_count "$inst_count" \
+			--argjson web_count "$web_count" \
+			--argjson warnings "$jq_warnings" \
+			'{
+				dir: $dir,
+				include_web: $include_web,
+				web_executable_config: $web_executable_config,
+				files: (
+					{projects: $proj_file, skills_sources: $src_file, skills_installed: $inst_file}
+					+ (if $include_web then {web: $web_file} else {} end)
+				),
+				counts: (
+					{projects: $proj_count, skills_sources: $src_count, skills_installed: $inst_count}
+					+ (if $include_web then {web: $web_count} else {} end)
+				),
+				warnings: $warnings
+			}'
+	else
+		echo "exported projects.tsv ($proj_count)"
+		echo "exported skills-sources.tsv ($src_count)"
+		echo "exported skills-installed.tsv ($inst_count)"
+		[ "$include_web" = "1" ] && echo "exported web.tsv ($web_count; executable autostart config)"
+	fi
+	return 0
+}
+
+_manifest_validate_files() {
+	local abs_dir="$1" include_web="$2" f row_num
+
+	_validate_live_state_paths || return 1
+
+	for f in "$abs_dir/skills-sources.tsv" "$abs_dir/projects.tsv" "$abs_dir/skills-installed.tsv"; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		if ! _assert_path_contained "$abs_dir" "$f" --no-symlinks; then
+			echo "unsafe manifest file escaping snapshot directory: $(basename "$f")" >&2
+			return 1
+		fi
+		_validate_regular_text_file "$f" "$(basename "$f")" || return 1
+	done
+	if [ "$include_web" = "1" ] && { [ -e "$abs_dir/web.tsv" ] || [ -L "$abs_dir/web.tsv" ]; }; then
+		if ! _assert_path_contained "$abs_dir" "$abs_dir/web.tsv" --no-symlinks; then
+			echo "unsafe web.tsv escaping snapshot directory" >&2
+			return 1
+		fi
+		_validate_regular_text_file "$abs_dir/web.tsv" "web.tsv" || return 1
+	fi
+
+	if [ -f "$abs_dir/skills-sources.tsv" ]; then
+		if ! awk -F'\t' 'NF>0 && (NF!=2 || $1=="" || $2==""){exit 1}' "$abs_dir/skills-sources.tsv"; then
+			echo "malformed row in skills-sources.tsv" >&2
+			return 1
+		fi
+		local sname surl extra val_res
+		row_num=0
+		while IFS=$'\t' read -r sname surl extra || [ -n "${sname:-}" ]; do
+			row_num=$((row_num + 1))
+			[ -n "${sname:-}" ] || continue
+			if [ -n "${extra:-}" ] || ! _is_safe_name "$sname"; then
+				echo "invalid source name at skills-sources.tsv:$row_num" >&2
+				return 1
+			fi
+			val_res=$(_manifest_validate_url "${surl:-}" "skills-sources.tsv:$row_num") || return 1
+			if ! _validate_cache_git_dir "$PROJ_CACHE/sources/$sname"; then
+				echo "unsafe or symlinked source cache/git path (source/$sname)" >&2
+				return 1
+			fi
+			if [ -d "$PROJ_CACHE/sources/$sname/.git" ]; then
+				_proj_resolve_cache_upstream "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null || return 1
+			fi
+		done < "$abs_dir/skills-sources.tsv"
+	fi
+
+	if [ -f "$abs_dir/projects.tsv" ]; then
+		if ! awk -F'\t' 'NF>0 && (NF!=2 || $1=="" || $2==""){exit 1}' "$abs_dir/projects.tsv"; then
+			echo "malformed row in projects.tsv" >&2
+			return 1
+		fi
+		local cat url repo_name extra clean_url dest_proj
+		row_num=0
+		while IFS=$'\t' read -r cat url extra || [ -n "${cat:-}" ]; do
+			row_num=$((row_num + 1))
+			[ -n "${cat:-}" ] || continue
+			if [ -n "${extra:-}" ] || ! _is_safe_name "$cat"; then
+				echo "invalid category at projects.tsv:$row_num" >&2
+				return 1
+			fi
+			val_res=$(_manifest_validate_url "${url:-}" "projects.tsv:$row_num") || return 1
+			clean_url="${val_res%%$'\t'*}"
+			repo_name=$(basename "${clean_url%/}" .git)
+			if ! _is_safe_name "$repo_name"; then
+				echo "invalid derived repo name at projects.tsv:$row_num" >&2
+				return 1
+			fi
+			if [ "$cat" = "root" ]; then
+				dest_proj="$PROJ_ROOT/$repo_name"
+			else
+				dest_proj="$PROJ_ROOT/$cat/$repo_name"
+			fi
+			if ! _assert_path_contained "$PROJ_ROOT" "$dest_proj" --no-symlinks; then
+				echo "unsafe or symlinked project target path at projects.tsv:$row_num" >&2
+				return 1
+			fi
+		done < "$abs_dir/projects.tsv"
+	fi
+
+	if [ -f "$abs_dir/skills-installed.tsv" ]; then
+		if ! awk -F'\t' 'NF>0 && ((NF!=4 && NF!=5) || $1=="" || $2=="" || $3=="" || $4==""){exit 1}' "$abs_dir/skills-installed.tsv"; then
+			echo "malformed row in skills-installed.tsv" >&2
+			return 1
+		fi
+		local skill src scope dest sha extra projrel pcat prepo
+		row_num=0
+		while IFS=$'\t' read -r skill src scope dest sha extra || [ -n "${skill:-}" ]; do
+			row_num=$((row_num + 1))
+			[ -n "${skill:-}" ] || continue
+			if [ -n "${extra:-}" ] || ! _is_safe_name "$skill" || ! _is_safe_name "$src"; then
+				echo "invalid skill/source at skills-installed.tsv:$row_num" >&2
+				return 1
+			fi
+			if [ "$scope" != "user" ] && [ "$scope" != "project" ]; then
+				echo "invalid scope at skills-installed.tsv:$row_num" >&2
+				return 1
+			fi
+			if _path_has_unsafe_segments "$dest"; then
+				echo "unsafe destination path at skills-installed.tsv:$row_num" >&2
+				return 1
+			fi
+			if [ "$scope" = "user" ]; then
+				if [ "$dest" != "~/.agents/skills/$skill" ] && [ "$dest" != ".agents/skills/$skill" ]; then
+					echo "unsafe user-scope destination at skills-installed.tsv:$row_num" >&2
+					return 1
+				fi
+				if ! _assert_path_contained "$HOME" "$HOME/.agents/skills/$skill" --no-symlinks; then
+					echo "unsafe or symlinked user skill path for $skill" >&2
+					return 1
+				fi
+			else
+				if [[ "$dest" == ~* ]] || [[ "$dest" != */.agents/skills/"$skill" ]]; then
+					echo "invalid project-scope destination at skills-installed.tsv:$row_num" >&2
+					return 1
+				fi
+				projrel="${dest%/.agents/skills/$skill}"
+				if [[ "$projrel" == */* ]]; then
+					pcat="${projrel%%/*}"
+					prepo="${projrel#*/}"
+					if [[ "$prepo" == */* ]] || ! _is_safe_name "$pcat" || ! _is_safe_name "$prepo"; then
+						echo "unsafe project path at skills-installed.tsv:$row_num" >&2
+						return 1
+					fi
+				else
+					if ! _is_safe_name "$projrel"; then
+						echo "unsafe project path at skills-installed.tsv:$row_num" >&2
+						return 1
+					fi
+				fi
+				if ! _assert_path_contained "$PROJ_ROOT" "$PROJ_ROOT/$projrel/.agents/skills/$skill" --no-symlinks; then
+					echo "unsafe or symlinked project skill path for $skill" >&2
+					return 1
+				fi
+			fi
+			if [ -n "${sha:-}" ] && ! [[ "$sha" =~ ^[A-Za-z0-9._-]+$ ]]; then
+				echo "invalid sha at skills-installed.tsv:$row_num" >&2
+				return 1
+			fi
+		done < "$abs_dir/skills-installed.tsv"
+	fi
+
+	if [ "$include_web" = "1" ] && [ -f "$abs_dir/web.tsv" ]; then
+		if ! awk -F'\t' 'NF>0 && $0 !~ /^[[:space:]]*#/ && (NF!=3 || $1=="" || $2=="" || $3==""){exit 1}' "$abs_dir/web.tsv"; then
+			echo "malformed row in web.tsv" >&2
+			return 1
+		fi
+		local wname wport wcmd
+		row_num=0
+		while IFS=$'\t' read -r wname wport wcmd || [ -n "${wname:-}" ]; do
+			row_num=$((row_num + 1))
+			case "$wname" in ""|\#*) continue ;; esac
+			if ! _is_safe_name "$wname"; then
+				echo "invalid web service name at web.tsv:$row_num" >&2
+				return 1
+			fi
+			if ! [[ "$wport" =~ ^[0-9]+$ ]] || [ "$wport" -lt 1 ] || [ "$wport" -gt 65535 ]; then
+				echo "invalid web port at web.tsv:$row_num ($wname)" >&2
+				return 1
+			fi
+			if [ -z "${wcmd:-}" ]; then
+				echo "missing command at web.tsv:$row_num ($wname)" >&2
+				return 1
+			fi
+			_manifest_validate_web_cmd "$wcmd" "web.tsv:$row_num ($wname)" || return 1
+		done < "$abs_dir/web.tsv"
+	fi
+	return 0
+}
+
+# manifest_apply <dir> [dry_run=0] [include_web=0] [force=0] [json=0] [trust_web_commands=0]
+manifest_apply() {
+	local dir="${1:-}" dry_run="${2:-0}" include_web="${3:-0}" force="${4:-0}" json="${5:-0}" trust_web_commands="${6:-0}"
+	if [ -z "$dir" ] || _has_control_chars "$dir"; then
+		echo "invalid manifest directory" >&2
+		return 1
+	fi
+	if [ ! -d "$dir" ]; then
+		echo "manifest directory does not exist: $dir" >&2
+		return 1
+	fi
+	if [ "$include_web" = "1" ] && [ "$dry_run" = "0" ] && [ "$trust_web_commands" != "1" ]; then
+		echo "refusing to register executable web.tsv commands without --trust-web-commands; preview first with: proj manifest apply $dir --include-web --dry-run" >&2
+		return 1
+	fi
+	local abs_dir
+	abs_dir=$(_canonical_path "$dir") || return 1
+
+	_manifest_validate_files "$abs_dir" "$include_web" || return 1
+
+	local had_mattpocock=0
+	if [ -f "$PROJ_SOURCES_FILE" ] && awk -F'\t' '$1=="mattpocock"{f=1} END{exit !f}' "$PROJ_SOURCES_FILE" 2>/dev/null; then
+		had_mattpocock=1
+	fi
+
+	if [ "$dry_run" = "0" ]; then
+		proj_init >/dev/null || return 1
+	fi
+
+	local -a src_items=() proj_items=() skill_items=() web_items=()
+	local -a planned_project_rels=() errors=()
+	local planned_changes=0 applied_changes=0
+
+	# 1. Skill sources
+	if [ -f "$abs_dir/skills-sources.tsv" ]; then
+		local sname surl val_res existing_url action detail sync_rc before_sha after_sha
+		while IFS=$'\t' read -r sname surl || [ -n "${sname:-}" ]; do
+			[ -n "${sname:-}" ] || continue
+			val_res=$(_manifest_validate_url "$surl" "source/$sname") || return 1
+			surl="${val_res%%$'\t'*}"
+			existing_url=""
+			if [ -f "$PROJ_SOURCES_FILE" ]; then
+				existing_url=$(awk -F'\t' -v n="$sname" '$1==n{print $2; exit}' "$PROJ_SOURCES_FILE" 2>/dev/null || true)
+			fi
+			if [ "$dry_run" = "0" ] && [ "$sname" = "mattpocock" ] && [ "$had_mattpocock" = "0" ]; then
+				existing_url=""
+			fi
+			action=""
+			detail=""
+			if [ -z "$existing_url" ]; then
+				action="add"
+				detail="missing"
+				planned_changes=$((planned_changes + 1))
+				if [ "$dry_run" = "0" ]; then
+					_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
+					rm -rf "${PROJ_CACHE:?}/sources/$sname"
+					sync_rc=0
+					skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
+					if [ "$sync_rc" -eq 0 ]; then
+						detail="added and synced"
+						applied_changes=$((applied_changes + 1))
+					else
+						action="failed"
+						detail="sync-failed"
+						errors+=("source add failed (source $sname): git clone exited $sync_rc")
+					fi
+				fi
+			elif [ "$existing_url" != "$surl" ]; then
+				if [ "$force" = "1" ]; then
+					action="update"
+					detail="url-differs-force"
+					planned_changes=$((planned_changes + 1))
+					if [ "$dry_run" = "0" ]; then
+						_tsv_upsert_two_col "$PROJ_SOURCES_FILE" "$sname" "$surl"
+						rm -rf "${PROJ_CACHE:?}/sources/$sname"
+						sync_rc=0
+						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -eq 0 ]; then
+							detail="updated and synced"
+							applied_changes=$((applied_changes + 1))
+						else
+							action="failed"
+							detail="sync-failed"
+							errors+=("source update failed (source $sname): git clone exited $sync_rc")
+						fi
+					fi
+				else
+					action="skip"
+					detail="exists-different-url"
+				fi
+			else
+				if [ ! -e "$PROJ_CACHE/sources/$sname/.git" ] && [ ! -L "$PROJ_CACHE/sources/$sname/.git" ]; then
+					action="sync"
+					detail="cache-missing"
+					planned_changes=$((planned_changes + 1))
+					if [ "$dry_run" = "0" ]; then
+						sync_rc=0
+						skill_sync "$sname" >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -eq 0 ]; then
+							detail="synced"
+							applied_changes=$((applied_changes + 1))
+						else
+							action="failed"
+							detail="sync-failed"
+							errors+=("source sync failed (source $sname): git clone exited $sync_rc")
+						fi
+					fi
+				else
+					if ! _validate_cache_git_dir "$PROJ_CACHE/sources/$sname"; then
+						action="failed"
+						detail="unsafe-cache-git"
+						errors+=("source refresh failed (source $sname): unsafe cache git directory")
+					elif ! _proj_resolve_cache_upstream "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1; then
+						action="failed"
+						detail="unsafe-origin-url"
+						errors+=("source refresh failed (source $sname): unsafe cache git configuration or upstream")
+					elif [ "$dry_run" = "0" ]; then
+						before_sha=$(_proj_git_clean "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+						sync_rc=0
+						_proj_refresh_source_cache "$PROJ_CACHE/sources/$sname" "$sname" >/dev/null 2>&1 || sync_rc=$?
+						if [ "$sync_rc" -ne 0 ]; then
+							action="failed"
+							detail="refresh-failed"
+							errors+=("source refresh failed (source $sname): git pull exited $sync_rc")
+						else
+							after_sha=$(_proj_git_clean "$PROJ_CACHE/sources/$sname" rev-parse HEAD 2>/dev/null || true)
+							if [ "$before_sha" != "$after_sha" ]; then
+								action="updated"
+								detail="refreshed (${before_sha:0:7}..${after_sha:0:7})"
+								planned_changes=$((planned_changes + 1))
+								applied_changes=$((applied_changes + 1))
+							else
+								action="noop"
+								detail="already registered and cached"
+							fi
+						fi
+					else
+						action="noop"
+						detail="already registered and cached"
+					fi
+				fi
+			fi
+			if [ "$action" = "failed" ]; then
+				src_items+=("$(jq -cn --arg name "$sname" --arg action "$action" --arg detail "$detail" '{name:$name, action:$action, detail:$detail}')")
+			else
+				src_items+=("$(jq -cn --arg name "$sname" --arg url "$surl" --arg action "$action" --arg detail "$detail" '{name:$name, url:$url, action:$action, detail:$detail}')")
+			fi
+		done < "$abs_dir/skills-sources.tsv"
+	fi
+
+	# 2. Projects
+	if [ -f "$abs_dir/projects.tsv" ]; then
+		local cat url clean_url val_res repo_name rel dest clone_tool clone_rc
+		while IFS=$'\t' read -r cat url || [ -n "${cat:-}" ]; do
+			[ -n "${cat:-}" ] || continue
+			val_res=$(_manifest_validate_url "$url" "project/$cat") || return 1
+			clean_url="${val_res%%$'\t'*}"
+			repo_name=$(basename "${clean_url%/}" .git)
+			if [ "$cat" = "root" ]; then
+				rel="$repo_name"
+				dest="$PROJ_ROOT/$repo_name"
+			else
+				rel="$cat/$repo_name"
+				dest="$PROJ_ROOT/$cat/$repo_name"
+			fi
+			if [ -e "$dest" ] || [ -L "$dest" ]; then
+				action="noop"
+				detail="already present"
+			else
+				action="clone"
+				detail="missing"
+				planned_changes=$((planned_changes + 1))
+				planned_project_rels+=("$rel")
+				if [ "$dry_run" = "0" ]; then
+					clone_tool="git clone"
+					if command -v gh >/dev/null 2>&1 && _is_github_repo_ref "$clean_url"; then
+						clone_tool="gh repo clone"
+					fi
+					clone_rc=0
+					_manifest_git_clone "$clean_url" "$dest" >/dev/null 2>&1 || clone_rc=$?
+					if [ "$clone_rc" -eq 0 ]; then
+						detail="cloned"
+						applied_changes=$((applied_changes + 1))
+					else
+						action="failed"
+						detail="clone-failed"
+						errors+=("project clone failed ($rel): $clone_tool exited $clone_rc")
+					fi
+				fi
+			fi
+			if [ "$action" = "failed" ]; then
+				proj_items+=("$(jq -cn --arg category "$cat" --arg repo "$repo_name" --arg rel "$rel" --arg action "$action" --arg detail "$detail" '{category:$category, repo:$repo, path:$rel, action:$action, detail:$detail}')")
+			else
+				proj_items+=("$(jq -cn --arg category "$cat" --arg repo "$repo_name" --arg rel "$rel" --arg url "$clean_url" --arg action "$action" --arg detail "$detail" '{category:$category, repo:$repo, path:$rel, url:$url, action:$action, detail:$detail}')")
+			fi
+		done < "$abs_dir/projects.tsv"
+	fi
+
+	# 3. Installed skills
+	if [ -f "$abs_dir/skills-installed.tsv" ]; then
+		local skill src scope dest sha projrel target_dir live_row live_src live_sha
+		local status src_repo sdir rel_in_src head_sha inst_rc proj_planned p
+		while IFS=$'\t' read -r skill src scope dest sha || [ -n "${skill:-}" ]; do
+			[ -n "${skill:-}" ] || continue
+			if [ "$scope" = "user" ]; then
+				projrel=""
+				target_dir="$HOME/.agents/skills/$skill"
+			else
+				projrel="${dest%/.agents/skills/$skill}"
+				target_dir="$PROJ_ROOT/$projrel/.agents/skills/$skill"
+			fi
+
+			if [ "$scope" = "project" ] && [ ! -d "$PROJ_ROOT/$projrel" ]; then
+				proj_planned=0
+				if [ "$dry_run" = "1" ] && [ "${#planned_project_rels[@]}" -gt 0 ]; then
+					for p in "${planned_project_rels[@]}"; do
+						if [ "$p" = "$projrel" ]; then
+							proj_planned=1
+							break
+						fi
+					done
+				fi
+				if [ "$proj_planned" = "0" ]; then
+					action="failed"
+					detail="project-missing"
+					errors+=("project missing for skill $skill: $projrel")
+					skill_items+=("$(jq -cn --arg skill "$skill" --arg source "$src" --arg scope "$scope" --arg dest "$dest" --arg action "$action" --arg detail "$detail" '{skill:$skill, source:$source, scope:$scope, dest:$dest, action:$action, detail:$detail}')")
+					continue
+				fi
+			fi
+
+			live_row=""
+			live_src=""
+			live_sha=""
+			if [ -f "$PROJ_MANIFEST" ]; then
+				live_row=$(awk -F'\t' -v s="$skill" -v sc="$scope" -v d="$target_dir" \
+					'$1==s && $3==sc && (sc=="user" || $4==d){print $0; exit}' "$PROJ_MANIFEST" 2>/dev/null || true)
+			fi
+			if [ -n "$live_row" ]; then
+				live_src=$(printf '%s' "$live_row" | cut -f2)
+				live_sha=$(printf '%s' "$live_row" | cut -f5)
+			fi
+
+			action=""
+			detail=""
+			if [ -z "$live_row" ]; then
+				if [ -f "$target_dir/SKILL.md" ] && [ "$force" != "1" ]; then
+					action="skip"
+					detail="untracked-local-exists"
+				elif [ -f "$target_dir/SKILL.md" ] && [ "$force" = "1" ]; then
+					action="reinstall"
+					detail="force"
+				else
+					action="install"
+					detail="missing"
+				fi
+			elif [ ! -f "$target_dir/SKILL.md" ]; then
+				action="install"
+				detail="missing-files"
+			elif [ "$force" = "1" ]; then
+				action="reinstall"
+				detail="force"
+			else
+				status=$(skill_status "$live_src" "$live_sha" "$skill")
+				src_repo=$(_source_repo_dir "$live_src")
+				if [ "$live_src" != "$src" ]; then
+					action="skip"
+					detail="installed-from-other-source"
+				elif [ "$status" = "current" ]; then
+					if [ -n "${sha:-}" ] && [ -n "$live_sha" ] && [ "$live_sha" != "$sha" ]; then
+						if _proj_git_clean "$src_repo" cat-file -e "$sha^{commit}" 2>/dev/null; then
+							if _proj_git_clean "$src_repo" merge-base --is-ancestor "$sha" "$live_sha" 2>/dev/null; then
+								action="noop"
+								detail="local-newer"
+							elif _proj_git_clean "$src_repo" merge-base --is-ancestor "$live_sha" "$sha" 2>/dev/null; then
+								action="upgrade"
+								detail="stale-vs-manifest"
+							else
+								action="noop"
+								detail="up-to-date"
+							fi
+						elif [ "$dry_run" = "1" ]; then
+							action="upgrade"
+							detail="manifest-sha-differs"
+						else
+							action="noop"
+							detail="up-to-date"
+						fi
+					else
+						action="noop"
+						detail="up-to-date"
+					fi
+				elif [ "$status" = "outdated" ]; then
+					sdir=$(_skill_dir_in_source "$live_src" "$skill" || true)
+					head_sha=""
+					if [ -n "$sdir" ] && [ -d "$src_repo/.git" ]; then
+						rel_in_src=$(realpath --relative-to="$src_repo" "$sdir")
+						head_sha=$(_proj_git_clean "$src_repo" log -1 --format=%H -- "$rel_in_src" 2>/dev/null || true)
+					fi
+					if [ -n "$head_sha" ] && [ -n "$live_sha" ] \
+						&& _proj_git_clean "$src_repo" cat-file -e "$live_sha^{commit}" 2>/dev/null \
+						&& _proj_git_clean "$src_repo" merge-base --is-ancestor "$head_sha" "$live_sha" 2>/dev/null; then
+						action="noop"
+						detail="local-newer"
+					else
+						action="upgrade"
+						detail="outdated"
+					fi
+				elif [ "$status" = "unknown" ]; then
+					if [ -z "$live_sha" ]; then
+						action="upgrade"
+						detail="no-recorded-sha"
+					elif [ ! -d "$src_repo/.git" ]; then
+						if [ -n "${sha:-}" ] && [ "$live_sha" != "$sha" ]; then
+							action="upgrade"
+							detail="source-sha-differs"
+						else
+							action="noop"
+							detail="up-to-date"
+						fi
+					else
+						action="skip"
+						detail="unknown"
+					fi
+				else
+					action="skip"
+					detail="$status"
+				fi
+			fi
+
+			if [ "$action" = "install" ] || [ "$action" = "upgrade" ] || [ "$action" = "reinstall" ]; then
+				planned_changes=$((planned_changes + 1))
+				if [ "$dry_run" = "0" ]; then
+					inst_rc=0
+					skill_install "$src" "$skill" "$scope" "$projrel" >/dev/null 2>&1 || inst_rc=$?
+					if [ "$inst_rc" -eq 0 ]; then
+						applied_changes=$((applied_changes + 1))
+					else
+						action="failed"
+						detail="install-failed"
+						errors+=("skill install failed (skill $src/$skill [$scope]): skill_install exited $inst_rc")
+					fi
+				fi
+			fi
+
+			skill_items+=("$(jq -cn --arg skill "$skill" --arg source "$src" --arg scope "$scope" --arg dest "$dest" --arg action "$action" --arg detail "$detail" '{skill:$skill, source:$source, scope:$scope, dest:$dest, action:$action, detail:$detail}')")
+		done < "$abs_dir/skills-installed.tsv"
+	fi
+
+	# 4. Web registry (ONLY when --include-web is passed; never starts daemons)
+	if [ "$include_web" = "1" ] && [ -f "$abs_dir/web.tsv" ]; then
+		local wname wport wcmd existing_web existing_port existing_cmd web_rc
+		while IFS=$'\t' read -r wname wport wcmd || [ -n "${wname:-}" ]; do
+			case "$wname" in ""|\#*) continue ;; esac
+			existing_web=""
+			if [ -f "$PROJ_WEB_REGISTRY" ]; then
+				existing_web=$(awk -F'\t' -v n="$wname" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY" 2>/dev/null || true)
+			fi
+			if [ -z "$existing_web" ]; then
+				action="register"
+				detail="missing"
+				planned_changes=$((planned_changes + 1))
+				if [ "$dry_run" = "0" ]; then
+					web_rc=0
+					_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+					if [ "$web_rc" -eq 0 ]; then
+						detail="registered"
+						applied_changes=$((applied_changes + 1))
+					else
+						action="failed"
+						detail="register-failed"
+						errors+=("web register failed (web $wname): registry update exited $web_rc")
+					fi
+				fi
+			else
+				existing_port=$(printf '%s' "$existing_web" | cut -f2)
+				existing_cmd=$(printf '%s' "$existing_web" | cut -f3-)
+				if [ "$existing_port" = "$wport" ] && [ "$existing_cmd" = "$wcmd" ]; then
+					action="noop"
+					detail="already registered"
+				elif [ "$force" = "1" ]; then
+					action="update"
+					detail="config-differs-force"
+					planned_changes=$((planned_changes + 1))
+					if [ "$dry_run" = "0" ]; then
+						web_rc=0
+						_tsv_upsert_three_col "$PROJ_WEB_REGISTRY" "$wname" "$wport" "$wcmd" >/dev/null 2>&1 || web_rc=$?
+						if [ "$web_rc" -eq 0 ]; then
+							detail="updated"
+							applied_changes=$((applied_changes + 1))
+						else
+							action="failed"
+							detail="register-failed"
+							errors+=("web register failed (web $wname): registry update exited $web_rc")
+						fi
+					fi
+				else
+					action="skip"
+					detail="exists-different-config"
+				fi
+			fi
+			web_items+=("$(jq -cn --arg name "$wname" --arg port "$wport" --arg command "$wcmd" --arg action "$action" --arg detail "$detail" '{name:$name, port:($port|tonumber), command:$command, action:$action, detail:$detail}')")
+		done < "$abs_dir/web.tsv"
+	fi
+
+	local noop=false
+	if [ "$planned_changes" -eq 0 ] && [ "${#errors[@]}" -eq 0 ]; then
+		noop=true
+	fi
+
+	if [ "$json" = "1" ]; then
+		local jq_src jq_proj jq_skill jq_web jq_err
+		jq_src=$(_jq_object_array "${src_items[@]}")
+		jq_proj=$(_jq_object_array "${proj_items[@]}")
+		jq_skill=$(_jq_object_array "${skill_items[@]}")
+		jq_web=$(_jq_object_array "${web_items[@]}")
+		jq_err=$(_jq_string_array "${errors[@]}")
+		jq -n \
+			--arg dir "$abs_dir" \
+			--argjson dry_run "$( [ "$dry_run" = "1" ] && echo true || echo false )" \
+			--argjson include_web "$( [ "$include_web" = "1" ] && echo true || echo false )" \
+			--argjson trust_web_commands "$( [ "$trust_web_commands" = "1" ] && echo true || echo false )" \
+			--argjson force "$( [ "$force" = "1" ] && echo true || echo false )" \
+			--argjson noop "$noop" \
+			--argjson planned_changes "$planned_changes" \
+			--argjson applied_changes "$applied_changes" \
+			--argjson sources "$jq_src" \
+			--argjson projects "$jq_proj" \
+			--argjson skills "$jq_skill" \
+			--argjson web "$jq_web" \
+			--argjson errors "$jq_err" \
+			'{
+				dir: $dir,
+				dry_run: $dry_run,
+				include_web: $include_web,
+				trust_web_commands: $trust_web_commands,
+				force: $force,
+				noop: $noop,
+				planned_changes: $planned_changes,
+				applied_changes: $applied_changes,
+				sources: $sources,
+				projects: $projects,
+				skills: $skills,
+				web: $web,
+				errors: $errors
+			}'
+	else
+		local prefix=""
+		[ "$dry_run" = "1" ] && prefix="[dry-run] "
+		if [ "$noop" = "true" ]; then
+			echo "${prefix}manifest apply: no changes needed"
+		else
+			local item
+			for item in "${src_items[@]}"; do
+				echo "${prefix}source $(printf '%s' "$item" | jq -r '"\(.name): \(.action) (\(.detail))"')"
+			done
+			for item in "${proj_items[@]}"; do
+				echo "${prefix}project $(printf '%s' "$item" | jq -r '"\(.path): \(.action) (\(.detail))"')"
+			done
+			for item in "${skill_items[@]}"; do
+				echo "${prefix}skill $(printf '%s' "$item" | jq -r '"\(.skill) [\(.scope)]: \(.action) (\(.detail))"')"
+			done
+			for item in "${web_items[@]}"; do
+				echo "${prefix}web $(printf '%s' "$item" | jq -r '"\(.name): \(.action) (\(.detail))"')"
+			done
+		fi
+		for item in "${errors[@]}"; do
+			echo "error: $item" >&2
+		done
+	fi
+
+	[ "${#errors[@]}" -eq 0 ]
+}
+
+# --------------------------------------------------------------- bot-sync ---
+
+_trim_ws() {
+	local s="$1"
+	s="${s#"${s%%[![:space:]]*}"}"
+	s="${s%"${s##*[![:space:]]}"}"
+	printf '%s' "$s"
+}
+
+_bot_check_per_bot_containment() {
+	python3 -c '
+import os, stat, sys
+
+root, bot_id = sys.argv[1], sys.argv[2]
+abs_root = os.path.abspath(root)
+canon_root = os.path.realpath(abs_root)
+bot_dir = os.path.join(abs_root, bot_id)
+if not os.path.lexists(bot_dir):
+    sys.exit(0)
+bst = os.lstat(bot_dir)
+if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+    sys.exit(1)
+canon_bot = os.path.realpath(bot_dir)
+try:
+    if os.path.commonpath([canon_root, canon_bot]) != canon_root or canon_bot == canon_root:
+        sys.exit(1)
+except ValueError:
+    sys.exit(1)
+
+for entry in ("SOUL.md", "bot.json", ".env-bot-managed"):
+    p = os.path.join(bot_dir, entry)
+    if os.path.lexists(p):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            sys.exit(1)
+
+for entry in (".repo-managed", ".proj-bot-ignore", ".git"):
+    p = os.path.join(bot_dir, entry)
+    if os.path.lexists(p):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            sys.exit(1)
+
+skills_dir = os.path.join(bot_dir, "skills")
+if os.path.lexists(skills_dir):
+    sst = os.lstat(skills_dir)
+    if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+        sys.exit(1)
+    for dirpath, dirnames, filenames in os.walk(skills_dir, followlinks=False):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            pst = os.lstat(p)
+            if stat.S_ISLNK(pst.st_mode):
+                sys.exit(1)
+            if not (stat.S_ISREG(pst.st_mode) or stat.S_ISDIR(pst.st_mode)):
+                sys.exit(1)
+' "$1" "$2"
+}
+
+_bot_check_repo_managed() {
+	local bot_dir="$1" is_live="${2:-0}"
+	if [ -e "$bot_dir/.repo-managed" ] || [ -e "$bot_dir/.proj-bot-ignore" ]; then
+		echo "repo-managed-marker"
+		return 0
+	fi
+	if [ -e "$bot_dir/.git" ]; then
+		echo "repo-managed-git"
+		return 0
+	fi
+	if [ "$is_live" = "1" ] && [ -d "$bot_dir" ]; then
+		if git -C "$bot_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			echo "repo-managed-git"
+			return 0
+		fi
+	fi
+	if [ -f "$bot_dir/SOUL.md" ] && [ ! -L "$bot_dir/SOUL.md" ]; then
+		if grep -qiE \
+			-e '<!--[[:space:]]*repo-managed([^A-Za-z0-9_-]|$)' \
+			-e '^[[:space:]]*repo[_-]managed[[:space:]]*:[[:space:]]*true([^A-Za-z0-9_-]|$)' \
+			-e '^[[:space:]]*(<!--)?[[:space:]]*(managed|synced|owned)[[:space:]]+by[[:space:]]+repo([^A-Za-z0-9_-]|$)' \
+			-e '^[[:space:]]*(repo[_-]sync[_-]source|source[_-]repo)[[:space:]]*:' \
+			-e '<!--[[:space:]]*(sync-source|managed-by):' \
+			-e '(do not edit.*managed by.*repo|auto-generated from.*repo)' \
+			"$bot_dir/SOUL.md" 2>/dev/null; then
+			echo "repo-managed-soul"
+			return 0
+		fi
+	fi
+	if [ -f "$bot_dir/bot.json" ] && [ ! -L "$bot_dir/bot.json" ]; then
+		if jq -e '
+			(.repo_managed == true) or
+			(.repoManaged == true) or
+			(((.managed_by // .managedBy // .owner // .ownership // "") | tostring) | test("^(repo|repository)([-_].*)?$"; "i")) or
+			((.provenance.repo_managed // .provenance.repoManaged // false) == true) or
+			(((.provenance.source // .provenance.repo // .sync_source // .syncSource // "") | tostring | length) > 0)
+		' "$bot_dir/bot.json" >/dev/null 2>&1; then
+			echo "repo-managed-bot-json"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+_bot_has_env_ownership() {
+	local bot_dir="$1" tsv_owner="${2:-}"
+	if [ -f "$bot_dir/.env-bot-managed" ] && [ ! -L "$bot_dir/.env-bot-managed" ]; then
+		return 0
+	fi
+	if [ "$tsv_owner" = "environment" ]; then
+		return 0
+	fi
+	if [ -f "$bot_dir/SOUL.md" ] && [ ! -L "$bot_dir/SOUL.md" ]; then
+		if grep -qiE \
+			-e '<!--[[:space:]]*env-bot-managed[[:space:]]*-->' \
+			-e '^[[:space:]]*proj-bot-owner[[:space:]]*:[[:space:]]*environment([^A-Za-z0-9_-]|$)' \
+			"$bot_dir/SOUL.md" 2>/dev/null; then
+			return 0
+		fi
+	fi
+	if [ -f "$bot_dir/bot.json" ] && [ ! -L "$bot_dir/bot.json" ]; then
+		if jq -e '((.managedBy // .managed_by // .owner // .ownership // "") | tostring | ascii_downcase) == "environment"' "$bot_dir/bot.json" >/dev/null 2>&1; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# bot_sync <mode: apply|export> <dir> [bots_csv] [exclude_csv] [dry_run=0] [json=0] [adopt=0]
+bot_sync() {
+	local mode="${1:-apply}" dir="${2:-}" bots_csv="${3:-}" exclude_csv="${4:-}" dry_run="${5:-0}" json="${6:-0}" adopt="${7:-0}"
+	if [ "$mode" != "apply" ] && [ "$mode" != "export" ]; then
+		echo "invalid bot-sync mode: $mode (expected apply or export)" >&2
+		return 1
+	fi
+	if [ -z "$dir" ] || _has_control_chars "$dir"; then
+		echo "invalid bot-sync directory" >&2
+		return 1
+	fi
+	if [ "$mode" = "apply" ]; then
+		if [ ! -d "$dir" ]; then
+			echo "bot-sync directory does not exist: $dir" >&2
+			return 1
+		fi
+	else
+		if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+			echo "bot-sync target is not a directory: $dir" >&2
+			return 1
+		fi
+	fi
+
+	local bots_root="${ORCA_BOTS_DIR:-$HOME/.orca/bots}"
+	local abs_dir backup_root
+	abs_dir=$(_canonical_path "$dir") || return 1
+	backup_root="$abs_dir/bots"
+
+	if [ -e "$backup_root" ] || [ -L "$backup_root" ]; then
+		if ! _assert_path_contained "$abs_dir" "$backup_root" --no-symlinks; then
+			echo "refusing symlinked or uncontained backup bots directory: $backup_root" >&2
+			return 1
+		fi
+	fi
+	if [ "$mode" = "apply" ] && [ ! -d "$backup_root" ]; then
+		echo "bot-sync backup directory does not exist: $backup_root" >&2
+		return 1
+	fi
+
+	# Validate metadata files before reading (must be regular non-symlink text files)
+	local meta_f
+	for meta_f in "$abs_dir/bots.tsv" "$backup_root/bots.txt" "$backup_root/exclude.txt"; do
+		if [ -e "$meta_f" ] || [ -L "$meta_f" ]; then
+			if ! _assert_path_contained "$abs_dir" "$meta_f" --no-symlinks; then
+				echo "refusing symlinked or uncontained bot-sync metadata file: $(basename "$meta_f")" >&2
+				return 1
+			fi
+			_validate_regular_text_file "$meta_f" "$(basename "$meta_f")" || return 1
+		fi
+	done
+	local state_exclude="$PROJ_STATE/bot-sync-exclude.txt"
+	if [ -e "$state_exclude" ] || [ -L "$state_exclude" ]; then
+		if ! _assert_path_contained "$PROJ_STATE" "$state_exclude" --no-symlinks; then
+			echo "refusing symlinked or uncontained state exclude file: $(basename "$state_exclude")" >&2
+			return 1
+		fi
+		_validate_regular_text_file "$state_exclude" "$(basename "$state_exclude")" || return 1
+	fi
+
+	# Parse per-bot explicit ownership metadata from <dir>/bots.tsv if present
+	local -A tsv_owners=()
+	local token line trimmed rest
+	if [ -f "$abs_dir/bots.tsv" ]; then
+		local col1 col2
+		while IFS=$'\t' read -r col1 col2 _rest || [ -n "${col1:-}" ]; do
+			trimmed=$(_trim_ws "${col1:-}")
+			[ -n "$trimmed" ] || continue
+			case "$trimmed" in \#*) continue ;; esac
+			col2=$(_trim_ws "${col2:-}")
+			[ -n "$col2" ] && tsv_owners["$trimmed"]="$col2"
+		done < "$abs_dir/bots.tsv"
+	fi
+
+	# Resolve explicit bot list: --bots > $PROJ_BOT_SYNC_BOTS > <dir>/bots.tsv > <dir>/bots/bots.txt
+	local -a raw_bots=()
+	local effective_bots_csv="${bots_csv:-${PROJ_BOT_SYNC_BOTS:-}}"
+	if [ -n "$effective_bots_csv" ]; then
+		rest="$effective_bots_csv"
+		while [ -n "$rest" ]; do
+			if [[ "$rest" == *,* ]]; then
+				token="${rest%%,*}"
+				rest="${rest#*,}"
+			else
+				token="$rest"
+				rest=""
+			fi
+			trimmed=$(_trim_ws "$token")
+			[ -n "$trimmed" ] && raw_bots+=("$trimmed")
+		done
+	else
+		local list_file=""
+		if [ -f "$abs_dir/bots.tsv" ]; then
+			list_file="$abs_dir/bots.tsv"
+		elif [ -f "$backup_root/bots.txt" ]; then
+			list_file="$backup_root/bots.txt"
+		fi
+		if [ -n "$list_file" ]; then
+			while IFS= read -r line || [ -n "${line:-}" ]; do
+				trimmed=$(_trim_ws "$line")
+				[ -n "$trimmed" ] || continue
+				case "$trimmed" in \#*) continue ;; esac
+				token=$(_trim_ws "${trimmed%%$'\t'*}")
+				[ -n "$token" ] && raw_bots+=("$token")
+			done < "$list_file"
+		fi
+	fi
+
+	if [ "${#raw_bots[@]}" -eq 0 ]; then
+		echo "no environment bots declared (pass --bots csv, set PROJ_BOT_SYNC_BOTS, or provide $abs_dir/bots.tsv or $backup_root/bots.txt)" >&2
+		return 1
+	fi
+
+	# Validate every declared bot ID before performing any sync
+	local b
+	for b in "${raw_bots[@]}"; do
+		if ! _is_safe_name "$b"; then
+			echo "invalid bot id '$b' (must match ^[A-Za-z0-9][A-Za-z0-9._-]*$)" >&2
+			return 1
+		fi
+	done
+
+	local -a bots=()
+	while IFS= read -r b; do
+		[ -n "$b" ] && bots+=("$b")
+	done < <(printf '%s\n' "${raw_bots[@]}" | LC_ALL=C sort -u)
+
+	# Collect exclusion globs from --exclude, $PROJ_BOT_SYNC_EXCLUDE, <dir>/bots/exclude.txt, and $PROJ_STATE/bot-sync-exclude.txt
+	local -a exclude_globs=()
+	local ex_csv ex_file
+	for ex_csv in "$exclude_csv" "${PROJ_BOT_SYNC_EXCLUDE:-}"; do
+		[ -n "$ex_csv" ] || continue
+		rest="$ex_csv"
+		while [ -n "$rest" ]; do
+			if [[ "$rest" == *,* ]]; then
+				token="${rest%%,*}"
+				rest="${rest#*,}"
+			else
+				token="$rest"
+				rest=""
+			fi
+			trimmed=$(_trim_ws "$token")
+			[ -n "$trimmed" ] && exclude_globs+=("$trimmed")
+		done
+	done
+	for ex_file in "$backup_root/exclude.txt" "$state_exclude"; do
+		[ -f "$ex_file" ] || continue
+		while IFS= read -r line || [ -n "${line:-}" ]; do
+			trimmed=$(_trim_ws "$line")
+			[ -n "$trimmed" ] || continue
+			case "$trimmed" in \#*) continue ;; esac
+			exclude_globs+=("$trimmed")
+		done < "$ex_file"
+	done
+
+	local -a secret_excludes=(
+		"--exclude=.env" "--exclude=.env.*" "--exclude=.git"
+		"--exclude=*.pem" "--exclude=*.key" "--exclude=*.p12" "--exclude=*.pfx"
+		"--exclude=credentials.json" "--exclude=secrets.json" "--exclude=secrets.env"
+		"--exclude=*.secret" "--exclude=*.secrets" "--exclude=.netrc"
+		"--exclude=.npmrc" "--exclude=.pypirc"
+		"--exclude=id_rsa" "--exclude=id_rsa.*"
+		"--exclude=id_ed25519" "--exclude=id_ed25519.*"
+	)
+
+	local -a bot_items=() synced_bots=() refused_bots=() skipped_bots=() unchanged_bots=() errors=()
+	local planned_changes=0 applied_changes=0
+	local src_bot dst_bot live_bot backup_bot pat excluded_pat reason tsv_owner
+	local soul_needs_sync skills_needs_sync stamp_dst stamp_src rsync_diff rsync_err empty_tmp rsync_rc
+
+	for b in "${bots[@]}"; do
+		live_bot="$bots_root/$b"
+		backup_bot="$backup_root/$b"
+		if [ "$mode" = "apply" ]; then
+			src_bot="$backup_bot"
+			dst_bot="$live_bot"
+		else
+			src_bot="$live_bot"
+			dst_bot="$backup_bot"
+		fi
+		tsv_owner="${tsv_owners[$b]:-}"
+
+		# 1. Exclusion pattern match (always active, even with --adopt)
+		excluded_pat=""
+		if [ "${#exclude_globs[@]}" -gt 0 ]; then
+			for pat in "${exclude_globs[@]}"; do
+				# shellcheck disable=SC2053
+				if [[ "$b" == $pat ]]; then
+					excluded_pat="$pat"
+					break
+				fi
+			done
+		fi
+		if [ -n "$excluded_pat" ]; then
+			refused_bots+=("$b")
+			bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "excluded-by-pattern:$excluded_pat" '{id:$id, action:$action, reason:$reason, items:[]}')")
+			continue
+		fi
+
+		# 2. Per-bot containment fence on both backup and live bot directories (always active)
+		if ! _bot_check_per_bot_containment "$backup_root" "$b" || ! _bot_check_per_bot_containment "$bots_root" "$b"; then
+			refused_bots+=("$b")
+			bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "symlink-escape" '{id:$id, action:$action, reason:$reason, items:[]}')")
+			continue
+		fi
+
+		# 3. Negative repo-owned marker/git/header/metadata fence (always active, even with --adopt)
+		reason=""
+		if [ -d "$live_bot" ]; then
+			reason=$(_bot_check_repo_managed "$live_bot" 1 || true)
+		fi
+		if [ -z "$reason" ] && [ -d "$backup_bot" ]; then
+			reason=$(_bot_check_repo_managed "$backup_bot" 0 || true)
+		fi
+		if [ -n "$reason" ]; then
+			refused_bots+=("$b")
+			bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "$reason" '{id:$id, action:$action, reason:$reason, items:[]}')")
+			continue
+		fi
+
+		# 4. Source directory existence
+		if [ ! -d "$src_bot" ]; then
+			skipped_bots+=("$b")
+			bot_items+=("$(jq -cn --arg id "$b" --arg action "skipped" --arg reason "source-missing" '{id:$id, action:$action, reason:$reason, items:[]}')")
+			continue
+		fi
+
+		# 5. Positive environment-ownership verification (fail-closed unless --adopt)
+		if [ "$mode" = "export" ]; then
+			if ! _bot_has_env_ownership "$live_bot" "" && [ "$adopt" != "1" ]; then
+				refused_bots+=("$b")
+				bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "unverified-ownership" '{id:$id, action:$action, reason:$reason, items:[]}')")
+				continue
+			fi
+		else
+			if [ -d "$live_bot" ] && [ -n "$(ls -A "$live_bot" 2>/dev/null)" ]; then
+				if ! _bot_has_env_ownership "$live_bot" "" && [ "$adopt" != "1" ]; then
+					refused_bots+=("$b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "unverified-ownership" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			else
+				if ! _bot_has_env_ownership "$backup_bot" "$tsv_owner" && [ "$adopt" != "1" ]; then
+					refused_bots+=("$b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "refused" --arg reason "unverified-ownership" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			fi
+		fi
+
+		# 6. Diff allowlisted files only: SOUL.md + skills/ + ownership marker
+		local -a items_changed=()
+		soul_needs_sync=0
+		skills_needs_sync=0
+		stamp_dst=0
+		stamp_src=0
+
+		if [ -f "$src_bot/SOUL.md" ]; then
+			if [ ! -f "$dst_bot/SOUL.md" ] || ! cmp -s "$src_bot/SOUL.md" "$dst_bot/SOUL.md"; then
+				soul_needs_sync=1
+				items_changed+=("SOUL.md")
+			fi
+		fi
+
+		if [ -d "$src_bot/skills" ]; then
+			if ! command -v rsync >/dev/null 2>&1; then
+				errors+=("rsync not found while scanning skills for $b")
+				bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "rsync-missing" '{id:$id, action:$action, reason:$reason, items:[]}')")
+				continue
+			fi
+			rsync_diff=""
+			rsync_rc=0
+			if [ -d "$dst_bot/skills" ]; then
+				rsync_diff=$(rsync -rtic --perms --no-links --delete --omit-dir-times "${secret_excludes[@]}" \
+					"$src_bot/skills/" "$dst_bot/skills/" 2>&1) || rsync_rc=$?
+			else
+				empty_tmp=$(mktemp -d)
+				rsync_diff=$(rsync -rtic --perms --no-links --omit-dir-times "${secret_excludes[@]}" \
+					"$src_bot/skills/" "$empty_tmp/" 2>&1) || rsync_rc=$?
+				rmdir "$empty_tmp" 2>/dev/null || rm -rf "$empty_tmp"
+			fi
+			if [ "$rsync_rc" -ne 0 ]; then
+				errors+=("skills scan failed for $b (rsync exit $rsync_rc): $rsync_diff")
+				bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "skills-scan-failed" '{id:$id, action:$action, reason:$reason, items:[]}')")
+				continue
+			fi
+			rsync_diff=$(printf '%s\n' "$rsync_diff" | grep -E '^(>|<|c|\*deleting|cd)' || true)
+			if [ -n "$rsync_diff" ]; then
+				skills_needs_sync=1
+				items_changed+=("skills/")
+			fi
+		fi
+
+		if [ ! -f "$dst_bot/.env-bot-managed" ]; then
+			stamp_dst=1
+			items_changed+=(".env-bot-managed")
+		fi
+		if [ "$adopt" = "1" ] && [ ! -f "$src_bot/.env-bot-managed" ]; then
+			stamp_src=1
+			if [ "$stamp_dst" = "0" ]; then
+				items_changed+=(".env-bot-managed")
+			fi
+		fi
+
+		if [ "${#items_changed[@]}" -eq 0 ]; then
+			unchanged_bots+=("$b")
+			bot_items+=("$(jq -cn --arg id "$b" --arg action "noop" --arg reason "up-to-date" '{id:$id, action:$action, reason:$reason, items:[]}')")
+			continue
+		fi
+
+		planned_changes=$((planned_changes + 1))
+		if [ "$dry_run" = "0" ]; then
+			mkdir -p "$dst_bot" || { errors+=("mkdir failed: $dst_bot"); continue; }
+			if [ "$soul_needs_sync" = "1" ]; then
+				if ! _atomic_write_file "$dst_bot" "SOUL.md" < "$src_bot/SOUL.md"; then
+					errors+=("failed copying SOUL.md for $b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "copy-soul-failed" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			fi
+			if [ "$skills_needs_sync" = "1" ]; then
+				if ! command -v rsync >/dev/null 2>&1; then
+					errors+=("rsync not found while copying skills for $b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "rsync-missing" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+				mkdir -p "$dst_bot/skills" || { errors+=("mkdir failed: $dst_bot/skills"); continue; }
+				rsync_rc=0
+				rsync_err=$(rsync -rtc --perms --no-links --delete "${secret_excludes[@]}" "$src_bot/skills/" "$dst_bot/skills/" 2>&1) || rsync_rc=$?
+				if [ "$rsync_rc" -ne 0 ]; then
+					errors+=("rsync failed for $b/skills/ (exit $rsync_rc): $rsync_err")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "skills-copy-failed" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			fi
+			if [ "$stamp_dst" = "1" ]; then
+				if ! printf 'proj-bot-owner: environment\n' | _atomic_write_file "$dst_bot" ".env-bot-managed"; then
+					errors+=("failed writing ownership marker for $b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "marker-write-failed" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			fi
+			if [ "$stamp_src" = "1" ]; then
+				if ! printf 'proj-bot-owner: environment\n' | _atomic_write_file "$src_bot" ".env-bot-managed"; then
+					errors+=("failed writing source ownership marker for $b")
+					bot_items+=("$(jq -cn --arg id "$b" --arg action "failed" --arg reason "marker-write-failed" '{id:$id, action:$action, reason:$reason, items:[]}')")
+					continue
+				fi
+			fi
+			applied_changes=$((applied_changes + 1))
+		fi
+		synced_bots+=("$b")
+		local jq_items_changed
+		jq_items_changed=$(_jq_string_array "${items_changed[@]}")
+		bot_items+=("$(jq -cn --arg id "$b" --arg action "sync" --argjson items "$jq_items_changed" '{id:$id, action:$action, reason:"", items:$items}')")
+	done
+
+	local noop=false
+	if [ "$planned_changes" -eq 0 ] && [ "${#errors[@]}" -eq 0 ]; then
+		noop=true
+	fi
+
+	if [ "$json" = "1" ]; then
+		local jq_bots jq_synced jq_refused jq_skipped jq_unchanged jq_err
+		jq_bots=$(_jq_object_array "${bot_items[@]}")
+		jq_synced=$(_jq_string_array "${synced_bots[@]}")
+		jq_refused=$(_jq_string_array "${refused_bots[@]}")
+		jq_skipped=$(_jq_string_array "${skipped_bots[@]}")
+		jq_unchanged=$(_jq_string_array "${unchanged_bots[@]}")
+		jq_err=$(_jq_string_array "${errors[@]}")
+		jq -n \
+			--arg mode "$mode" \
+			--arg dir "$abs_dir" \
+			--arg bots_dir "$bots_root" \
+			--argjson dry_run "$( [ "$dry_run" = "1" ] && echo true || echo false )" \
+			--argjson adopt "$( [ "$adopt" = "1" ] && echo true || echo false )" \
+			--argjson noop "$noop" \
+			--argjson planned_changes "$planned_changes" \
+			--argjson applied_changes "$applied_changes" \
+			--argjson synced "$jq_synced" \
+			--argjson refused "$jq_refused" \
+			--argjson skipped "$jq_skipped" \
+			--argjson unchanged "$jq_unchanged" \
+			--argjson bots "$jq_bots" \
+			--argjson errors "$jq_err" \
+			'{
+				mode: $mode,
+				dir: $dir,
+				bots_dir: $bots_dir,
+				dry_run: $dry_run,
+				adopt: $adopt,
+				noop: $noop,
+				planned_changes: $planned_changes,
+				applied_changes: $applied_changes,
+				synced: $synced,
+				refused: $refused,
+				skipped: $skipped,
+				unchanged: $unchanged,
+				bots: $bots,
+				errors: $errors
+			}'
+	else
+		local prefix="" item
+		[ "$dry_run" = "1" ] && prefix="[dry-run] "
+		for item in "${bot_items[@]}"; do
+			echo "${prefix}$(printf '%s' "$item" | jq -r 'if .action == "sync" then "\(.id): sync [\(.items | join(", "))]" else "\(.id): \(.action) (\(.reason))" end')"
+		done
+		for item in "${errors[@]}"; do
+			echo "error: $item" >&2
+		done
+	fi
+
+	[ "${#errors[@]}" -eq 0 ]
 }
