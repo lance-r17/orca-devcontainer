@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { defaultKbRoot, initVault } from "./store.mjs";
+import { defaultKbRoot, initVault, reindexVault } from "./store.mjs";
 
 const KB_TOOL_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -243,6 +243,94 @@ function configureProjWeb(homeDir, kbCmd, port) {
   return { status: "restarted", port };
 }
 
+function isGitHubShorthand(remote) {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+(?:\.git)?$/.test(remote) &&
+    !fs.existsSync(remote)
+  );
+}
+
+function isGitHubRemote(remote) {
+  return (
+    isGitHubShorthand(remote) ||
+    /^git@github\.com:[^/\s]+\/[^/\s]+(?:\.git)?\/?$/i.test(remote) ||
+    /^(?:https?:\/\/|ssh:\/\/git@)github\.com\/[^/\s]+\/[^/\s]+(?:\.git)?\/?$/i.test(
+      remote
+    )
+  );
+}
+
+function isGhAuthenticated(env) {
+  if (!commandExists("gh")) return false;
+  try {
+    execFileSync("gh", ["auth", "status"], { env, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clone KB_REMOTE into an absent or empty target directory before initVault
+ * so existing vault history and files are preserved without an orphan commit.
+ */
+function cloneVaultIfNeeded(kbRoot, kbRemote) {
+  const remote = String(kbRemote || "").trim();
+  if (!remote) return false;
+
+  const root = path.resolve(kbRoot);
+  if (fs.existsSync(path.join(root, ".git"))) {
+    return false;
+  }
+
+  const existed = fs.existsSync(root);
+  if (existed) {
+    if (!fs.statSync(root).isDirectory()) {
+      throw new Error(`Cannot clone KB_REMOTE (${remote}): ${root} is not a directory`);
+    }
+    if (fs.readdirSync(root).length > 0) {
+      throw new Error(
+        `Cannot clone KB_REMOTE (${remote}) into non-empty directory without .git: ${root}`
+      );
+    }
+  } else {
+    fs.mkdirSync(path.dirname(root), { recursive: true });
+  }
+
+  const cloneEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GH_PROMPT_DISABLED: "1",
+  };
+
+  try {
+    if (isGitHubRemote(remote) && isGhAuthenticated(cloneEnv)) {
+      execFileSync("gh", ["repo", "clone", remote, root], {
+        env: cloneEnv,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return true;
+    }
+
+    const gitTarget = isGitHubShorthand(remote)
+      ? `https://github.com/${remote}`
+      : remote;
+    execFileSync("git", ["clone", "--", gitTarget, root], {
+      env: cloneEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return true;
+  } catch (err) {
+    if (!existed && fs.existsSync(root)) {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    const detail = err.stderr?.toString().trim() || err.message;
+    throw new Error(`Failed to clone KB_REMOTE (${remote}) into ${root}: ${detail}`);
+  }
+}
+
 /**
  * Idempotently bootstrap the Knowledge Base, symlinks, researcher skill,
  * agent MCP registrations (agy, codex, pi), and proj web daemon.
@@ -251,20 +339,26 @@ export function runSetup({
   kbRoot = defaultKbRoot(),
   skipWeb = false,
   port = Number(process.env.KB_PORT || 6770),
+  kbRemote = process.env.KB_REMOTE || "",
+  homeDir = os.homedir(),
+  sysBin = "/usr/local/bin/kb",
 } = {}) {
-  const homeDir = os.homedir();
+  const cloned = cloneVaultIfNeeded(kbRoot, kbRemote);
   const vault = initVault(kbRoot);
+  if (cloned) {
+    reindexVault(vault);
+  }
 
   const selfBin = fs.realpathSync(path.join(KB_TOOL_DIR, "kb"));
   fs.chmodSync(selfBin, 0o755);
 
-  const sysLinked = symlinkForce(selfBin, "/usr/local/bin/kb", {
+  const sysLinked = symlinkForce(selfBin, sysBin, {
     allowSudo: true,
   });
   const localBin = path.join(homeDir, ".local", "bin", "kb");
   symlinkForce(selfBin, localBin);
 
-  const kbCmd = fs.existsSync("/usr/local/bin/kb") ? "/usr/local/bin/kb" : selfBin;
+  const kbCmd = fs.existsSync(sysBin) ? sysBin : selfBin;
   const skill = installResearcherSkill(homeDir);
   const antigravity = configureAntigravityMcp(homeDir, kbCmd);
   const codex = configureCodexMcp(kbCmd);
