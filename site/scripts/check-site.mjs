@@ -346,22 +346,29 @@ function assertPainterOrderHexColors(sourceLower, painterOrderHex, contextLabel,
   }
 }
 
+function findMatchingBrace(text, openBraceIndex) {
+  let depth = 0;
+  for (let i = openBraceIndex; i < text.length; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 function extractBalancedBlocks(css, headerRe) {
   const blocks = [];
   const flags = headerRe.flags.includes('g') ? headerRe.flags : `${headerRe.flags}g`;
   const re = new RegExp(headerRe.source, flags);
   let match;
   while ((match = re.exec(css)) !== null) {
-    let depth = 1;
-    let i = match.index + match[0].length;
-    const bodyStart = i;
-    while (i < css.length && depth > 0) {
-      if (css[i] === '{') depth++;
-      else if (css[i] === '}') depth--;
-      i++;
-    }
-    if (depth === 0) {
-      blocks.push(css.slice(bodyStart, i - 1));
+    const openIdx = match.index + match[0].length - 1;
+    if (css[openIdx] !== '{') continue;
+    const closeIdx = findMatchingBrace(css, openIdx);
+    if (closeIdx !== -1) {
+      blocks.push(css.slice(openIdx + 1, closeIdx));
     }
   }
   return blocks;
@@ -374,22 +381,20 @@ function parseFlatCssRules(cssText) {
   while (i < clean.length) {
     const openIdx = clean.indexOf('{', i);
     if (openIdx === -1) break;
-    const selector = clean.slice(i, openIdx).trim();
-    let depth = 1;
-    let j = openIdx + 1;
-    while (j < clean.length && depth > 0) {
-      if (clean[j] === '{') depth++;
-      else if (clean[j] === '}') depth--;
-      j++;
-    }
-    if (depth !== 0) break;
-    const body = clean.slice(openIdx + 1, j - 1);
+    const lastSemi = clean.lastIndexOf(';', openIdx);
+    const selectorStart = lastSemi >= i ? lastSemi + 1 : i;
+    const selector = clean.slice(selectorStart, openIdx).trim();
+    const closeIdx = findMatchingBrace(clean, openIdx);
+    if (closeIdx === -1) break;
+    const body = clean.slice(openIdx + 1, closeIdx);
     if (selector.startsWith('@')) {
-      rules.push(...parseFlatCssRules(body));
+      if (/^@layer\b/i.test(selector)) {
+        rules.push(...parseFlatCssRules(body));
+      }
     } else {
       rules.push({ selector, body });
     }
-    i = j;
+    i = closeIdx + 1;
   }
   return rules;
 }
@@ -572,14 +577,52 @@ function checkBrandMarkAndFavicon() {
     errors.push('Built CSS missing overflow: visible on .vm-site-mark');
   }
 
-  const hasPulseAnimation = topRules.some(
+  const requiredProperties = [
+    {
+      name: '--vm-breathe-y',
+      syntaxRe: /\bsyntax\s*:\s*["']<length>["']/i,
+      initialRe: /\binitial-value\s*:\s*0(?:px)?\b/i,
+    },
+    {
+      name: '--vm-breathe-opacity',
+      syntaxRe: /\bsyntax\s*:\s*["']<number>["']/i,
+      initialRe: /\binitial-value\s*:\s*0?\.54\b/i,
+    },
+    {
+      name: '--vm-pulse-mix',
+      syntaxRe: /\bsyntax\s*:\s*["']<number>["']/i,
+      initialRe: /\binitial-value\s*:\s*1(?:\.0+)?\b/i,
+    },
+  ];
+
+  for (const prop of requiredProperties) {
+    const propBlocks = extractBalancedBlocks(combinedCss, new RegExp(`@property\\s+${prop.name}\\s*\\{`, 'gi'));
+    const valid = propBlocks.some(
+      (b) => prop.syntaxRe.test(b) && /\binherits\s*:\s*false\b/i.test(b) && prop.initialRe.test(b),
+    );
+    if (!valid) {
+      errors.push(`Built CSS missing valid @property ${prop.name} declaration`);
+    }
+  }
+
+  const hasPulseBaseRule = topRules.some(
     (r) =>
       /\.vm-slab-breathe\b/i.test(r.selector) &&
       !/hover|focus-visible/i.test(r.selector) &&
-      /\banimation(?:-name|-duration)?\s*:[^;]*(?:4\.5s[^;]*vm-slab-breathe|vm-slab-breathe[^;]*4\.5s)/i.test(r.body),
+      /\banimation(?:-name|-duration)?\s*:[^;]*(?:4\.5s[^;]*vm-slab-breathe|vm-slab-breathe[^;]*4\.5s)/i.test(r.body) &&
+      /--vm-pulse-mix\s*:\s*1\b/i.test(r.body) &&
+      /\btransform\s*:\s*translateY\(\s*calc\(\s*var\(\s*--vm-breathe-y\s*\)\s*\*\s*var\(\s*--vm-pulse-mix\s*\)\s*\)\s*\)/i.test(
+        r.body,
+      ) &&
+      /\bopacity\s*:\s*calc\([^;]*--vm-breathe-opacity[^;]*--vm-pulse-mix/i.test(r.body) &&
+      /\btransition\s*:[^;]*--vm-pulse-mix\s+(?:300ms|0?\.3s)\s+cubic-bezier\(\s*0?\.22\s*,\s*1\s*,\s*0?\.36\s*,\s*1\s*\)/i.test(
+        r.body,
+      ),
   );
-  if (!hasPulseAnimation) {
-    errors.push('Built CSS missing 4.5s vm-slab-breathe pulse animation on .vm-slab-breathe');
+  if (!hasPulseBaseRule) {
+    errors.push(
+      'Built CSS missing .vm-slab-breathe base pulse + --vm-pulse-mix calc/transition rules (4.5s + 300ms cubic-bezier(0.22, 1, 0.36, 1))',
+    );
   }
 
   const keyframeBlocks = extractBalancedBlocks(combinedCss, /@keyframes\s+vm-slab-breathe\s*\{/gi);
@@ -590,30 +633,30 @@ function checkBrandMarkAndFavicon() {
     const hasStartRest = kfRules.some(
       (r) =>
         /(?:^|,)\s*(?:0%|from)\s*(?:,|$)/i.test(r.selector) &&
-        /translateY\(\s*0(?:px)?\s*\)/i.test(r.body) &&
-        /\bopacity\s*:\s*0?\.54\b/i.test(r.body),
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.54\b/i.test(r.body),
     );
     const hasEndRest = kfRules.some(
       (r) =>
         /(?:^|,)\s*(?:100%|to)\s*(?:,|$)/i.test(r.selector) &&
-        /translateY\(\s*0(?:px)?\s*\)/i.test(r.body) &&
-        /\bopacity\s*:\s*0?\.54\b/i.test(r.body),
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.54\b/i.test(r.body),
     );
     const hasPeak26 = kfRules.some(
       (r) =>
         /(?:^|,)\s*26%\s*(?:,|$)/i.test(r.selector) &&
-        /translateY\(\s*-2\.4px\s*\)/i.test(r.body) &&
-        /\bopacity\s*:\s*1(?:\.0+)?\b/i.test(r.body),
+        /--vm-breathe-y\s*:\s*-2\.4px\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*1(?:\.0+)?\b/i.test(r.body),
     );
     const hasReturn52 = kfRules.some(
       (r) =>
         /(?:^|,)\s*52%\s*(?:,|$)/i.test(r.selector) &&
-        /translateY\(\s*0(?:px)?\s*\)/i.test(r.body) &&
-        /\bopacity\s*:\s*0?\.62\b/i.test(r.body),
+        /--vm-breathe-y\s*:\s*0(?:px)?\b/i.test(r.body) &&
+        /--vm-breathe-opacity\s*:\s*0?\.62\b/i.test(r.body),
     );
     if (!hasStartRest || !hasEndRest || !hasPeak26 || !hasReturn52) {
       errors.push(
-        'Built @keyframes vm-slab-breathe missing asymmetric pulse stops (0%/100% 0px/0.54, 26% -2.4px/1, 52% 0px/0.62)',
+        'Built @keyframes vm-slab-breathe missing asymmetric custom-property pulse stops (0%/100% 0px/0.54, 26% -2.4px/1, 52% 0px/0.62)',
       );
     }
   }
@@ -644,11 +687,22 @@ function checkBrandMarkAndFavicon() {
     (r) =>
       /:hover[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
       /:focus-visible[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
-      /\banimation\s*:\s*none\b/i.test(r.body) &&
-      /\bopacity\s*:\s*(?:0?\.9[5-9]|1(?:\.0+)?)\b/i.test(r.body),
+      /\banimation-play-state\s*:\s*paused\b/i.test(r.body) &&
+      /--vm-pulse-mix\s*:\s*0\b/i.test(r.body),
   );
   if (!hasHoverSettleRule) {
-    errors.push('Built CSS missing :hover/:focus-visible animation: none settle + high opacity rule on .vm-slab-breathe');
+    errors.push(
+      'Built CSS missing :hover/:focus-visible animation-play-state: paused + --vm-pulse-mix: 0 settle rule on .vm-slab-breathe',
+    );
+  }
+
+  const hasSnapAnimationNoneOnHover = topRules.some(
+    (r) =>
+      /(?:hover|focus-visible)[^,]*\.vm-slab-breathe\b/i.test(r.selector) &&
+      /\banimation(?:-name)?\s*:\s*none\b/i.test(r.body),
+  );
+  if (hasSnapAnimationNoneOnHover) {
+    errors.push('Built CSS must not snap .vm-slab-breathe with animation: none on :hover/:focus-visible outside reduced motion');
   }
 
   const reducedMotionBlocks = extractBalancedBlocks(
