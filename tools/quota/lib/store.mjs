@@ -1,5 +1,6 @@
-// SQLite WAL ledger, collector cooldown state, incremental log cursors, and config helpers.
+// SQLite WAL ledger, schema v2 migration, task run tracking, log cursors, and safe config helpers.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +12,84 @@ import {
 } from "./normalize.mjs";
 
 const DEFAULT_MONTHLY_BUDGET_USD = 30;
+const MAX_MONTHLY_BUDGET_USD = 100_000;
+const DEFAULT_CACHE_TTL_MS = 60_000;
+const MIN_CACHE_TTL_MS = 1_000;
+const MAX_CACHE_TTL_MS = 3_600_000;
 const MAX_CONFIG_BYTES = 64 * 1024;
+const MS_PER_DAY = 86_400_000;
+
+export const ALLOWED_CONFIG_PROVIDERS = Object.freeze([
+  "antigravity",
+  "codex",
+  "copilot",
+  "deepseek",
+  "openrouter",
+]);
+
+export const OVERFLOW_API_PROVIDERS = Object.freeze([
+  "deepseek",
+  "openrouter",
+]);
+
+export const ALLOWED_PREFERRED_AGENTS = Object.freeze([
+  "antigravity",
+  "codex",
+  "copilot",
+  "claude",
+  "deepseek",
+  "openrouter",
+  "antigravity:gemini",
+  "antigravity:claude_gpt",
+  "codex:default",
+  "copilot:premium",
+  "claude:default",
+  "deepseek:api",
+  "openrouter:api",
+  "agy",
+  "gemini",
+  "claude-gpt",
+  "claude_gpt",
+  "openai",
+  "github-copilot",
+  "gh",
+]);
+
+const TASK_RUNS_PHASE2_COLUMNS = Object.freeze([
+  { name: "effort", ddl: "TEXT" },
+  { name: "caller", ddl: "TEXT" },
+  { name: "total_tokens", ddl: "INTEGER" },
+  { name: "pre_rem_30d_pct", ddl: "REAL" },
+  { name: "post_rem_30d_pct", ddl: "REAL" },
+  { name: "delta_30d_pct", ddl: "REAL" },
+  { name: "pre_reset_5h_at_ms", ddl: "INTEGER" },
+  { name: "post_reset_5h_at_ms", ddl: "INTEGER" },
+  { name: "pre_reset_7d_at_ms", ddl: "INTEGER" },
+  { name: "post_reset_7d_at_ms", ddl: "INTEGER" },
+  { name: "pre_reset_30d_at_ms", ddl: "INTEGER" },
+  { name: "post_reset_30d_at_ms", ddl: "INTEGER" },
+  { name: "window_crossed", ddl: "INTEGER NOT NULL DEFAULT 0" },
+]);
+
+const SECRET_KEY_RE =
+  /(?:^|[._-])(api[_-]?key|key|token|secret|password|passwd|credential|auth)(?:$|[._-])/i;
+
+const SECRET_VALUE_PATTERNS = [
+  /\bsk-[A-Za-z0-9._-]{8,}/,
+  /\bgh[pousr]_[A-Za-z0-9_]+/,
+  /\bgithub_pat_[A-Za-z0-9_]+/,
+  /\bglpat-[A-Za-z0-9_-]+/,
+  /Bearer\s+\S+/i,
+  /x-access-token:[^\s]+/i,
+  /oauth2:[^\s@]+/i,
+  /[\x00-\x1f\x7f]/,
+];
+
+function usageError(message) {
+  const err = new Error(message);
+  err.isUsageError = true;
+  return err;
+}
 
 /**
  * Resolve the quota state directory from QUOTA_STATE or ~/.config/quota.
@@ -166,14 +244,27 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
       provider TEXT NOT NULL,
       pool_id TEXT NOT NULL,
       model TEXT,
+      effort TEXT,
+      caller TEXT,
       started_at_ms INTEGER NOT NULL,
       finished_at_ms INTEGER,
+      total_tokens INTEGER,
       pre_rem_5h_pct REAL,
       post_rem_5h_pct REAL,
       pre_rem_7d_pct REAL,
       post_rem_7d_pct REAL,
+      pre_rem_30d_pct REAL,
+      post_rem_30d_pct REAL,
       delta_5h_pct REAL,
       delta_7d_pct REAL,
+      delta_30d_pct REAL,
+      pre_reset_5h_at_ms INTEGER,
+      post_reset_5h_at_ms INTEGER,
+      pre_reset_7d_at_ms INTEGER,
+      post_reset_7d_at_ms INTEGER,
+      pre_reset_30d_at_ms INTEGER,
+      post_reset_30d_at_ms INTEGER,
+      window_crossed INTEGER NOT NULL DEFAULT 0,
       outcome TEXT,
       estimated_usd REAL
     );
@@ -189,8 +280,32 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
     );
   `);
 
+  // Backward-compatible schema migration for Phase 1 task_runs databases.
+  const existingCols = new Set(
+    db
+      .prepare("PRAGMA table_info(task_runs)")
+      .all()
+      .map((col) => col.name)
+  );
+  for (const col of TASK_RUNS_PHASE2_COLUMNS) {
+    if (!existingCols.has(col.name)) {
+      db.exec(`ALTER TABLE task_runs ADD COLUMN ${col.name} ${col.ddl}`);
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_task_runs_calib
+      ON task_runs (pool_id, size_class, finished_at_ms DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_task_runs_started
+      ON task_runs (started_at_ms DESC);
+  `);
+
   db.prepare(
-    "INSERT OR IGNORE INTO quota_meta (key, value) VALUES ('schema_version', '1')"
+    `
+    INSERT INTO quota_meta (key, value) VALUES ('schema_version', '2')
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `
   ).run();
 
   return db;
@@ -596,14 +711,196 @@ export function countTelemetryRows(db) {
   return Number(row?.cnt ?? 0);
 }
 
+function parsePositiveBudget(value, label) {
+  if (typeof value !== "number" && typeof value !== "string") {
+    throw usageError(
+      `Invalid ${label}: expected positive number <= ${MAX_MONTHLY_BUDGET_USD}`
+    );
+  }
+  const text = typeof value === "string" ? value.trim() : null;
+  if (text !== null && text === "") {
+    throw usageError(
+      `Invalid ${label}: expected positive number <= ${MAX_MONTHLY_BUDGET_USD}`
+    );
+  }
+  const num = typeof value === "number" ? value : Number(text);
+  if (!Number.isFinite(num) || num <= 0 || num > MAX_MONTHLY_BUDGET_USD) {
+    throw usageError(
+      `Invalid ${label}: expected positive number <= ${MAX_MONTHLY_BUDGET_USD}`
+    );
+  }
+  return Math.round(num * 10000) / 10000;
+}
+
+function parseBooleanValue(value, label) {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") {
+    throw usageError(`Invalid ${label}: expected boolean (true|false)`);
+  }
+  const text = value.trim().toLowerCase();
+  if (text === "true" || text === "1") return true;
+  if (text === "false" || text === "0") return false;
+  throw usageError(`Invalid ${label}: expected boolean (true|false)`);
+}
+
+function parseOverflowProvidersValue(value) {
+  const rawList = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : null;
+  if (rawList === null) {
+    throw usageError(
+      `Invalid overflow_api.providers: expected comma-separated list or array of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+    );
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (typeof item !== "string") {
+      throw usageError(
+        `Invalid overflow_api.providers entry. Expected subset of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+      );
+    }
+    const norm = item.trim().toLowerCase();
+    if (!OVERFLOW_API_PROVIDERS.includes(norm)) {
+      throw usageError(
+        `Invalid overflow_api.providers entry. Expected subset of: ${OVERFLOW_API_PROVIDERS.join(", ")}`
+      );
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function assertSafeConfigString(value, label) {
+  if (typeof value !== "string") return;
+  for (const pat of SECRET_VALUE_PATTERNS) {
+    if (pat.test(value)) {
+      throw usageError(
+        `Refusing to store secret-like or control-character value in ${label}`
+      );
+    }
+  }
+}
+
+function normalizeQuotaConfig(parsed) {
+  const budget =
+    typeof parsed?.monthly_budget_usd === "number" &&
+    Number.isFinite(parsed.monthly_budget_usd) &&
+    parsed.monthly_budget_usd > 0 &&
+    parsed.monthly_budget_usd <= MAX_MONTHLY_BUDGET_USD
+      ? Math.round(parsed.monthly_budget_usd * 10000) / 10000
+      : DEFAULT_MONTHLY_BUDGET_USD;
+
+  const rawOverflow =
+    parsed?.overflow_api &&
+    typeof parsed.overflow_api === "object" &&
+    !Array.isArray(parsed.overflow_api)
+      ? parsed.overflow_api
+      : {};
+
+  let overflowProviders = [...OVERFLOW_API_PROVIDERS];
+  if (Array.isArray(rawOverflow.providers)) {
+    const filtered = [];
+    const seen = new Set();
+    for (const item of rawOverflow.providers) {
+      const norm = String(item ?? "").trim().toLowerCase();
+      if (OVERFLOW_API_PROVIDERS.includes(norm) && !seen.has(norm)) {
+        seen.add(norm);
+        filtered.push(norm);
+      }
+    }
+    overflowProviders = filtered;
+  }
+
+  const overflowBudget =
+    typeof rawOverflow.monthly_budget_usd === "number" &&
+    Number.isFinite(rawOverflow.monthly_budget_usd) &&
+    rawOverflow.monthly_budget_usd > 0 &&
+    rawOverflow.monthly_budget_usd <= MAX_MONTHLY_BUDGET_USD
+      ? Math.round(rawOverflow.monthly_budget_usd * 10000) / 10000
+      : null;
+
+  let preferredAgent = null;
+  if (typeof parsed?.preferred_agent === "string") {
+    const candidate = parsed.preferred_agent.trim().toLowerCase();
+    if (ALLOWED_PREFERRED_AGENTS.includes(candidate)) {
+      preferredAgent = candidate;
+    }
+  }
+
+  const cacheTtlMs =
+    typeof parsed?.cache_ttl_ms === "number" &&
+    Number.isInteger(parsed.cache_ttl_ms) &&
+    parsed.cache_ttl_ms >= MIN_CACHE_TTL_MS &&
+    parsed.cache_ttl_ms <= MAX_CACHE_TTL_MS
+      ? parsed.cache_ttl_ms
+      : DEFAULT_CACHE_TTL_MS;
+
+  const providers = {};
+  if (
+    parsed?.providers &&
+    typeof parsed.providers === "object" &&
+    !Array.isArray(parsed.providers)
+  ) {
+    for (const [key, val] of Object.entries(parsed.providers)) {
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const normProvider = key.trim().toLowerCase();
+      if (!ALLOWED_CONFIG_PROVIDERS.includes(normProvider)) continue;
+      const entry = {};
+      if (
+        typeof val.monthly_budget_usd === "number" &&
+        Number.isFinite(val.monthly_budget_usd) &&
+        val.monthly_budget_usd > 0 &&
+        val.monthly_budget_usd <= MAX_MONTHLY_BUDGET_USD
+      ) {
+        entry.monthly_budget_usd = Math.round(val.monthly_budget_usd * 10000) / 10000;
+      }
+      if (
+        OVERFLOW_API_PROVIDERS.includes(normProvider) &&
+        typeof val.overflow_enabled === "boolean"
+      ) {
+        entry.overflow_enabled = val.overflow_enabled;
+      }
+      if (Object.keys(entry).length > 0) {
+        providers[normProvider] = entry;
+      }
+    }
+  }
+
+  return {
+    monthly_budget_usd: budget,
+    overflow_api: {
+      enabled: rawOverflow.enabled === true,
+      providers: overflowProviders,
+      monthly_budget_usd: overflowBudget,
+    },
+    default_allow_degrade: parsed?.default_allow_degrade === true,
+    preferred_agent: preferredAgent,
+    cache_ttl_ms: cacheTtlMs,
+    providers,
+  };
+}
+
 /**
- * Safely read optional monthly budget configuration from $QUOTA_STATE/config.json.
+ * Return default quota configuration without touching the filesystem.
+ */
+export function defaultQuotaConfig() {
+  return normalizeQuotaConfig({});
+}
+
+/**
+ * Safely read quota configuration from $QUOTA_STATE/config.json (allowlisted fields only).
  */
 export function readQuotaConfig(stateDir = defaultQuotaStateDir()) {
-  const defaults = {
-    monthly_budget_usd: DEFAULT_MONTHLY_BUDGET_USD,
-    providers: {},
-  };
+  const defaults = defaultQuotaConfig();
   const configPath = path.join(path.resolve(stateDir), "config.json");
   if (!assertSafeRegularPath(configPath, "quota config.json")) {
     return defaults;
@@ -615,42 +912,459 @@ export function readQuotaConfig(stateDir = defaultQuotaStateDir()) {
   let parsed;
   try {
     parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch (err) {
-    throw new Error(`Invalid quota config.json: ${err.message}`);
+  } catch {
+    throw new Error("Invalid quota config.json: malformed JSON");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid quota config.json: root must be an object");
   }
+  return normalizeQuotaConfig(parsed);
+}
 
-  const budget =
-    typeof parsed.monthly_budget_usd === "number" &&
-    Number.isFinite(parsed.monthly_budget_usd) &&
-    parsed.monthly_budget_usd > 0
-      ? parsed.monthly_budget_usd
-      : DEFAULT_MONTHLY_BUDGET_USD;
+/**
+ * Resolve the single unified effective monthly budget cap in USD for a provider.
+ * Priority: per-provider override > overflow_api override (for overflow providers) > global > default.
+ */
+export function resolveEffectiveMonthlyCapUsd(
+  config,
+  provider,
+  defaultCapUsd = DEFAULT_MONTHLY_BUDGET_USD
+) {
+  const normProvider = String(provider || "").trim().toLowerCase();
+  const providerCap = config?.providers?.[normProvider]?.monthly_budget_usd;
+  if (typeof providerCap === "number" && Number.isFinite(providerCap) && providerCap > 0) {
+    return providerCap;
+  }
+  if (OVERFLOW_API_PROVIDERS.includes(normProvider)) {
+    const overflowCap = config?.overflow_api?.monthly_budget_usd;
+    if (typeof overflowCap === "number" && Number.isFinite(overflowCap) && overflowCap > 0) {
+      return overflowCap;
+    }
+  }
+  const globalCap = config?.monthly_budget_usd;
+  if (typeof globalCap === "number" && Number.isFinite(globalCap) && globalCap > 0) {
+    return globalCap;
+  }
+  return defaultCapUsd;
+}
 
-  const providers = {};
-  if (
-    parsed.providers &&
-    typeof parsed.providers === "object" &&
-    !Array.isArray(parsed.providers)
-  ) {
-    for (const [key, val] of Object.entries(parsed.providers)) {
-      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
-      const cap =
-        typeof val.monthly_budget_usd === "number" &&
-        Number.isFinite(val.monthly_budget_usd) &&
-        val.monthly_budget_usd > 0
-          ? val.monthly_budget_usd
-          : null;
-      if (cap !== null) {
-        providers[key.trim().toLowerCase()] = { monthly_budget_usd: cap };
+/**
+ * Atomically write sanitized quota configuration to $QUOTA_STATE/config.json,
+ * preserving existing restrictive file permissions or defaulting to 0600 for new files.
+ */
+export function writeQuotaConfig(stateDir = defaultQuotaStateDir(), config) {
+  const dir = ensureSafeStateDir(stateDir);
+  const configPath = path.join(dir, "config.json");
+  const exists = assertSafeRegularPath(configPath, "quota config.json");
+  const targetMode = exists ? (fs.statSync(configPath).mode & 0o777) : 0o600;
+
+  const clean = normalizeQuotaConfig(config || {});
+  const body = JSON.stringify(clean, null, 2) + "\n";
+  if (Buffer.byteLength(body, "utf8") > MAX_CONFIG_BYTES) {
+    throw new Error(`quota config.json exceeds ${MAX_CONFIG_BYTES} byte limit`);
+  }
+
+  const tmpPath = path.join(
+    dir,
+    `config.json.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
+  );
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, flags, 0o600);
+    fs.writeFileSync(fd, body, "utf8");
+    fs.fchmodSync(fd, targetMode);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, configPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error on cleanup path.
       }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp file cleanup error.
+    }
+    throw err;
+  }
+
+  return clean;
+}
+
+function validateAndParseConfigKey(key) {
+  if (typeof key !== "string" || !key.trim()) {
+    throw usageError("Config key must be a non-empty string");
+  }
+  const normKey = key.trim();
+  if (SECRET_KEY_RE.test(normKey)) {
+    throw usageError(
+      "Refusing secret-named config key: API keys and tokens must be passed via environment or official provider CLIs, never stored in config.json"
+    );
+  }
+
+  if (
+    normKey === "monthly_budget_usd" ||
+    normKey === "overflow_api.enabled" ||
+    normKey === "overflow_api.providers" ||
+    normKey === "overflow_api.monthly_budget_usd" ||
+    normKey === "default_allow_degrade" ||
+    normKey === "preferred_agent" ||
+    normKey === "cache_ttl_ms"
+  ) {
+    return { kind: "top", key: normKey };
+  }
+
+  const providerBudgetMatch = normKey.match(
+    /^providers\.([a-z0-9_-]+)\.monthly_budget_usd$/i
+  );
+  if (providerBudgetMatch) {
+    const provider = providerBudgetMatch[1].toLowerCase();
+    if (!ALLOWED_CONFIG_PROVIDERS.includes(provider)) {
+      throw usageError(
+        `Unknown config provider. Allowed: ${ALLOWED_CONFIG_PROVIDERS.join(", ")}`
+      );
+    }
+    return {
+      kind: "provider",
+      provider,
+      field: "monthly_budget_usd",
+      key: `providers.${provider}.monthly_budget_usd`,
+    };
+  }
+
+  const providerOverflowMatch = normKey.match(
+    /^providers\.([a-z0-9_-]+)\.overflow_enabled$/i
+  );
+  if (providerOverflowMatch) {
+    const provider = providerOverflowMatch[1].toLowerCase();
+    if (!OVERFLOW_API_PROVIDERS.includes(provider)) {
+      throw usageError(
+        `Provider does not support overflow_enabled (allowed: ${OVERFLOW_API_PROVIDERS.join(", ")})`
+      );
+    }
+    return {
+      kind: "provider",
+      provider,
+      field: "overflow_enabled",
+      key: `providers.${provider}.overflow_enabled`,
+    };
+  }
+
+  throw usageError(
+    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
+  );
+}
+
+/**
+ * Read either the full config object or a single allowlisted config key.
+ */
+export function getQuotaConfigValue(stateDir = defaultQuotaStateDir(), key = null) {
+  const cfg = readQuotaConfig(stateDir);
+  if (key === null || key === undefined || String(key).trim() === "") {
+    return cfg;
+  }
+  const spec = validateAndParseConfigKey(key);
+  if (spec.kind === "provider") {
+    return {
+      key: spec.key,
+      value: cfg.providers[spec.provider]?.[spec.field] ?? null,
+    };
+  }
+  if (spec.key.startsWith("overflow_api.")) {
+    const field = spec.key.slice("overflow_api.".length);
+    return {
+      key: spec.key,
+      value: cfg.overflow_api[field],
+    };
+  }
+  return {
+    key: spec.key,
+    value: cfg[spec.key],
+  };
+}
+
+/**
+ * Validate and persist a single allowlisted config key in $QUOTA_STATE/config.json.
+ */
+export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawVal) {
+  const spec = validateAndParseConfigKey(key);
+  if (rawVal === undefined) {
+    throw usageError(`Config key '${spec.key}' requires a value`);
+  }
+  if (typeof rawVal === "string") {
+    assertSafeConfigString(rawVal, spec.key);
+  } else if (Array.isArray(rawVal)) {
+    for (const item of rawVal) {
+      if (typeof item === "string") assertSafeConfigString(item, spec.key);
     }
   }
 
+  const current = readQuotaConfig(stateDir);
+  const next = structuredClone(current);
+  let assignedValue;
+
+  if (spec.kind === "provider") {
+    const entry = { ...(next.providers[spec.provider] || {}) };
+    if (spec.field === "monthly_budget_usd") {
+      if (rawVal === null || rawVal === "" || rawVal === "null") {
+        delete entry.monthly_budget_usd;
+        assignedValue = null;
+      } else {
+        entry.monthly_budget_usd = parsePositiveBudget(rawVal, spec.key);
+        assignedValue = entry.monthly_budget_usd;
+      }
+    } else {
+      entry.overflow_enabled = parseBooleanValue(rawVal, spec.key);
+      assignedValue = entry.overflow_enabled;
+    }
+    if (Object.keys(entry).length > 0) {
+      next.providers[spec.provider] = entry;
+    } else {
+      delete next.providers[spec.provider];
+    }
+  } else if (spec.key === "monthly_budget_usd") {
+    next.monthly_budget_usd = parsePositiveBudget(rawVal, spec.key);
+    assignedValue = next.monthly_budget_usd;
+  } else if (spec.key === "overflow_api.enabled") {
+    next.overflow_api.enabled = parseBooleanValue(rawVal, spec.key);
+    assignedValue = next.overflow_api.enabled;
+  } else if (spec.key === "overflow_api.providers") {
+    next.overflow_api.providers = parseOverflowProvidersValue(rawVal);
+    assignedValue = next.overflow_api.providers;
+  } else if (spec.key === "overflow_api.monthly_budget_usd") {
+    if (rawVal === null || rawVal === "" || rawVal === "null") {
+      next.overflow_api.monthly_budget_usd = null;
+      assignedValue = null;
+    } else {
+      next.overflow_api.monthly_budget_usd = parsePositiveBudget(rawVal, spec.key);
+      assignedValue = next.overflow_api.monthly_budget_usd;
+    }
+  } else if (spec.key === "default_allow_degrade") {
+    next.default_allow_degrade = parseBooleanValue(rawVal, spec.key);
+    assignedValue = next.default_allow_degrade;
+  } else if (spec.key === "preferred_agent") {
+    if (
+      rawVal === null ||
+      rawVal === "" ||
+      (typeof rawVal === "string" && ["", "null"].includes(rawVal.trim().toLowerCase()))
+    ) {
+      next.preferred_agent = null;
+      assignedValue = null;
+    } else if (typeof rawVal !== "string") {
+      throw usageError(
+        `Invalid preferred_agent: expected null or one of: ${ALLOWED_PREFERRED_AGENTS.join(", ")}`
+      );
+    } else {
+      const cleaned = rawVal.trim().toLowerCase();
+      if (!ALLOWED_PREFERRED_AGENTS.includes(cleaned)) {
+        throw usageError(
+          `Invalid preferred_agent: expected null or one of: ${ALLOWED_PREFERRED_AGENTS.join(", ")}`
+        );
+      }
+      next.preferred_agent = cleaned;
+      assignedValue = cleaned;
+    }
+  } else if (spec.key === "cache_ttl_ms") {
+    let num = NaN;
+    if (typeof rawVal === "number") {
+      num = rawVal;
+    } else if (typeof rawVal === "string" && /^\d+$/.test(rawVal.trim())) {
+      num = Number(rawVal.trim());
+    }
+    if (
+      !Number.isInteger(num) ||
+      num < MIN_CACHE_TTL_MS ||
+      num > MAX_CACHE_TTL_MS
+    ) {
+      throw usageError(
+        `Invalid cache_ttl_ms: expected integer between ${MIN_CACHE_TTL_MS} and ${MAX_CACHE_TTL_MS}`
+      );
+    }
+    next.cache_ttl_ms = num;
+    assignedValue = num;
+  }
+
+  const saved = writeQuotaConfig(stateDir, next);
   return {
-    monthly_budget_usd: budget,
-    providers,
+    key: spec.key,
+    value: assignedValue,
+    config: saved,
   };
+}
+
+/**
+ * Fetch up to `limit` completed non-crossed calibration runs for `(pool_id, size_class)`
+ * within the last `days` days (including success, usage_limited, and failed outcomes).
+ */
+export function getCalibrationSamples(
+  db,
+  poolId,
+  sizeClass,
+  { nowMs = Date.now(), days = 30, limit = 30 } = {}
+) {
+  const cutoffMs = Math.trunc(nowMs) - Math.max(1, Math.trunc(days)) * MS_PER_DAY;
+  const maxRows = Math.max(1, Math.trunc(limit));
+  return db
+    .prepare(
+      `
+      SELECT *
+      FROM task_runs
+      WHERE pool_id = ?
+        AND size_class = ?
+        AND finished_at_ms IS NOT NULL
+        AND finished_at_ms >= ?
+        AND COALESCE(window_crossed, 0) = 0
+        AND (outcome IS NULL OR outcome IN ('success', 'usage_limited', 'failed'))
+      ORDER BY finished_at_ms DESC, id DESC
+      LIMIT ?
+    `
+    )
+    .all(String(poolId), String(sizeClass), cutoffMs, maxRows);
+}
+
+
+/**
+ * Read a single task_runs record by `task_id`.
+ */
+export function getTaskRun(db, runId) {
+  return (
+    db.prepare("SELECT * FROM task_runs WHERE task_id = ?").get(String(runId)) || null
+  );
+}
+
+/**
+ * Insert the start record of a task run (fails cleanly on duplicate run_id).
+ */
+export function insertTaskRunStart(db, row) {
+  const taskId = String(row.task_id ?? "").trim();
+  if (!taskId) {
+    throw usageError("run_id is required");
+  }
+  if (getTaskRun(db, taskId)) {
+    throw usageError(`Task run '${taskId}' already exists`);
+  }
+
+  db.prepare(
+    `
+    INSERT INTO task_runs (
+      task_id, size_class, role, provider, pool_id, model, effort, caller,
+      started_at_ms, pre_rem_5h_pct, pre_rem_7d_pct, pre_rem_30d_pct,
+      pre_reset_5h_at_ms, pre_reset_7d_at_ms, pre_reset_30d_at_ms,
+      window_crossed
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+  `
+  ).run(
+    taskId,
+    row.size_class ?? null,
+    row.role ?? null,
+    String(row.provider),
+    String(row.pool_id),
+    row.model ?? null,
+    row.effort ?? null,
+    row.caller ?? null,
+    Math.trunc(row.started_at_ms),
+    row.pre_rem_5h_pct ?? null,
+    row.pre_rem_7d_pct ?? null,
+    row.pre_rem_30d_pct ?? null,
+    row.pre_reset_5h_at_ms ?? null,
+    row.pre_reset_7d_at_ms ?? null,
+    row.pre_reset_30d_at_ms ?? null
+  );
+
+  return getTaskRun(db, taskId);
+}
+
+/**
+ * Complete an existing task run with post-run snapshots, deltas, and crossed-window flag.
+ */
+export function updateTaskRunFinish(db, runId, fields) {
+  const taskId = String(runId ?? "").trim();
+  const existing = getTaskRun(db, taskId);
+  if (!existing) {
+    throw usageError(`Unknown run_id '${taskId}'`);
+  }
+  if (existing.finished_at_ms !== null && existing.finished_at_ms !== undefined) {
+    throw usageError(`Task run '${taskId}' is already finished`);
+  }
+
+  db.prepare(
+    `
+    UPDATE task_runs
+    SET finished_at_ms = ?,
+        total_tokens = ?,
+        post_rem_5h_pct = ?,
+        post_rem_7d_pct = ?,
+        post_rem_30d_pct = ?,
+        delta_5h_pct = ?,
+        delta_7d_pct = ?,
+        delta_30d_pct = ?,
+        post_reset_5h_at_ms = ?,
+        post_reset_7d_at_ms = ?,
+        post_reset_30d_at_ms = ?,
+        window_crossed = ?,
+        outcome = ?,
+        estimated_usd = ?
+    WHERE task_id = ?
+  `
+  ).run(
+    Math.trunc(fields.finished_at_ms),
+    fields.total_tokens ?? null,
+    fields.post_rem_5h_pct ?? null,
+    fields.post_rem_7d_pct ?? null,
+    fields.post_rem_30d_pct ?? null,
+    fields.delta_5h_pct ?? null,
+    fields.delta_7d_pct ?? null,
+    fields.delta_30d_pct ?? null,
+    fields.post_reset_5h_at_ms ?? null,
+    fields.post_reset_7d_at_ms ?? null,
+    fields.post_reset_30d_at_ms ?? null,
+    fields.window_crossed ? 1 : 0,
+    fields.outcome ?? null,
+    fields.estimated_usd ?? null,
+    taskId
+  );
+
+  return getTaskRun(db, taskId);
+}
+
+/**
+ * List task runs started on or after `sinceMs`, newest first.
+ */
+export function listTaskRunsSince(db, sinceMs) {
+  return db
+    .prepare(
+      `
+      SELECT *
+      FROM task_runs
+      WHERE started_at_ms >= ?
+      ORDER BY started_at_ms DESC, id DESC
+    `
+    )
+    .all(Math.trunc(sinceMs));
+}
+
+/**
+ * List session telemetry rows recorded on or after `sinceMs`, newest first.
+ */
+export function listTelemetrySince(db, sinceMs) {
+  return db
+    .prepare(
+      `
+      SELECT *
+      FROM session_telemetry
+      WHERE timestamp_ms >= ?
+      ORDER BY timestamp_ms DESC, id DESC
+    `
+    )
+    .all(Math.trunc(sinceMs));
 }

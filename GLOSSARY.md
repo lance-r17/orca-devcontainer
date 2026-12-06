@@ -84,3 +84,9 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   kernel-held `flock(2)` single-flight lock (delegating live probe auth to each
   official provider CLI without directly reading credential files) and syncs
   local session telemetry into the **Quota ledger** without retaining prompt text.
+- **`quota-broker`** — the agent skill installed from
+  `tools/quota/skills/quota-broker/` into `~/.agents/skills/quota-broker` (and
+  recorded in the **Manifest**) that documents `S/M/L/XL` `P75` empirical-shrinkage
+  calibration, Hard Headroom Gate checks, expiry-aware anti-waste routing,
+  3-level degradation (`downgrade` / opt-in `overflow_api` / `defer`), and
+  before/after run recording via `quota` CLI or stdio MCP.

@@ -1,0 +1,90 @@
+---
+name: quota-broker
+description: >-
+  Check container-local LLM subscription and API Quota pools, calibrate S/M/L/XL
+  task burn with empirical P75 shrinkage, select the optimal model/pool via
+  expiry-aware anti-waste routing, and record before/after execution deltas into
+  the SQLite Quota ledger. Use before launching coding/reasoning/audit/design/fast
+  tasks or autonomous crons, and around task runs via quota CLI or quota_* MCP tools.
+---
+
+# Quota Broker (`quota` & `quota-broker`)
+
+Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota` and the stdio MCP server `quota mcp`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
+
+---
+
+## Core Concepts & Calibration Rules
+
+1. **Discrete Task Profiles (no freeform LLM token guessing)**:
+   - **`task_size`**: `"S" | "M" | "L" | "XL"`
+   - **`task_role`**: `"coding" | "reasoning" | "audit" | "design" | "fast"`
+   - **Cold-start priors (`n = 0`)**:
+     - `S`: `5h = 2.0%`, `7d = 0.5%`, `30d = 1.0%`
+     - `M`: `5h = 8.0%`, `7d = 2.0%`, `30d = 3.5%`
+     - `L`: `5h = 20.0%`, `7d = 6.0%`, `30d = 9.5%`
+     - `XL`: `5h = 40.0%`, `7d = 12.0%`, `30d = 18.0%`
+2. **Empirical `P75` Shrinkage (`k = 5`)**:
+   - Selects a single cohort of up to 30 recent completed (`finished_at_ms IS NOT NULL`, `outcome` is `NULL` or in `success`, `usage_limited`, `failed`), non-crossed (`window_crossed = 0`) runs in `task_runs` over the last 30 days for `(pool_id, task_size)`, then computes each window's (`5h`, `7d`, `30d`) empirical `P75_w` strictly from the non-null measured deltas within that cohort and blends:
+     `est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)`.
+   - Unfinished runs are excluded because they lack a finish timestamp (`finished_at_ms IS NULL`); separately, runs that cross a quota reset boundary (`after > before` or reset timestamp advance) are flagged `window_crossed = 1` and excluded from `P75`.
+3. **Two-Gate Pre-Flight Decision**:
+   - **Gate 1 — Hard Headroom Gate**: requires `rem_pct >= est_delta_w * multiplier` across every active window (`5h`: `1.25x` for `S/M`, `1.35x` for `L/XL`; `7d`: `1.25x`; `30d`: `1.15x`). A narrow `5h` miss — where the `5h` window fails `rem_5h_pct < required_5h` while active, `rem_5h_pct > 0`, `rem_5h_pct >= 0.5 * est_delta_5h`, `0 < reset_5h_at_ms - now <= 15m`, and all active `7d`/`30d` headroom passes — passes marked `borderline_near_reset`.
+   - **Gate 2 — Expiry-Aware Anti-Waste Scoring (`[0, 1]`)**:
+     - `waste_urgency`: inactive `5h` windows (`win_5h_inactive == 1`) default to `0.15` to preserve unopened rolling clocks unless `7d` is urgent; active windows compute `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2`. Dual-window pools combine `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)`; single-window pools (e.g., `30d`-only Copilot/API pools or `5h`-only pools) use that sole active window's pressure directly within `[0, 1]`.
+     - `capability_fit`: per-`task_role` pool capability matrix protecting scarce `7d` frontier pools from trivial `S`/`fast` tasks (honoring `--preferred-agent` only when Gate 1 passes).
+     - `headroom_margin`: `min_w clip((rem_pct - required_pct) / 50, 0, 1)`.
+     - `score = 0.45 * waste_urgency + 0.35 * capability_fit + 0.20 * headroom_margin`.
+4. **3-Level Degradation**:
+   - `"downgrade"` (`--allow-degrade`): switch to lower effort / sub-model (~40–50% lower burn) and re-check headroom.
+   - `"overflow_api"`: opt-in DeepSeek / OpenRouter API pools only when explicitly enabled in `$QUOTA_STATE/config.json` and within the configured monthly USD cap.
+   - `"defer"`: when all pools fail Gate 1, returns earliest safe `next_safe_at_ms` and `delay_minutes` so callers pause cleanly.
+
+---
+
+## CLI Reference
+
+```bash
+# Inspect normalized quota snapshots (60s TTL cache + flock(2) single-flight lock)
+quota status [--fresh] [--provider antigravity|codex|copilot|deepseek|openrouter] [--json]
+
+# Sync incremental local JSONL session telemetry (numeric counters only; zero prompts)
+quota sync-logs [--json]
+
+# Pre-flight routing decision
+quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast \
+  [--preferred-agent <id>] [--allow-degrade] [--caller <bot>] [--fresh] [--json]
+
+# Record execution start & finish for empirical P75 calibration
+quota record start --run-id <id> --size S|M|L|XL --role <role> \
+  --pool <pool_id> --model <model_id> [--effort <lvl>] [--caller <bot>] [--json]
+quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--json]
+
+# Inspect historical runs & spend
+quota history [--days 30] [--group-by model|task_size|day] [--json]
+
+# Manage allowlisted routing/budget config (never stores API keys or tokens)
+quota config get [key] [--json]
+quota config set <key> <val> [--json]
+
+# Run pure JSON-RPC 2.0 stdio MCP server or idempotent setup
+quota mcp
+quota setup [--skip-web] [--port 6771] [--json]
+```
+
+---
+
+## MCP Tools (`quota mcp`)
+
+1. `quota_status` — `{ fresh?: boolean, provider?: string }`
+2. `quota_recommend` — `{ task_size: "S"|"M"|"L"|"XL", task_role: "coding"|"reasoning"|"audit"|"design"|"fast", preferred_agent?: string, allow_degrade?: boolean, caller?: string }`
+3. `quota_record_run` — `{ phase: "start"|"finish", run_id: string, task_size?, task_role?, pool_id?, model_id?, effort?, caller?, outcome?, total_tokens? }`
+4. `quota_history` — `{ days?: integer, group_by?: "model"|"task_size"|"day" }`
+
+---
+
+## Auth Boundary & Hermetic Testing Rules
+
+- **Owner-approved provider-CLI auth boundary**: Official provider CLIs (`agy`, `codex app-server`, `gh`) manage and read their own local auth during live probes. `tools/quota` itself **never** opens, parses, copies, or logs credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, `~/.config/orca`), and `quota config set` refuses secret-named keys and token-like values.
+- **Zero prompt retention**: `session_telemetry` and `task_runs` in the **Quota ledger** store strictly numeric counters and categorical labels (`size_class`, `role`, `pool_id`, `model`, `outcome`) — never prompts, message text, or tool payloads.
+- **Test isolation**: Always run tests and CLI sanity checks inside fresh `mktemp -d` directories overriding `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, `QUOTA_STATE`, `QUOTA_SYS_BIN`, `PROJ_ROOT`, `PROJ_STATE`, `PROJ_CACHE`, `KB_ROOT`, and `GIT_TERMINAL_PROMPT=0` so live container state is untouched.
