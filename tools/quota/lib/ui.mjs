@@ -342,6 +342,29 @@ button:focus-visible {
   white-space: nowrap;
 }
 .ev-lang-opt.is-active { color: #FFFFFF; }
+.ev-signout-btn {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: #17181C;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #E2E4EC;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+.ev-signout-btn:hover {
+  background: #2D2F39;
+  border-color: rgba(255, 107, 87, 0.6);
+  color: #FFFFFF;
+}
+.ev-signout-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 .ev-icon-circle {
   width: 36px;
   height: 36px;
@@ -1467,6 +1490,7 @@ button:focus-visible {
   .ev-wordmark { font-size: 0.78rem; letter-spacing: 0.06em; }
   .ev-icon-circle { width: 32px; height: 32px; }
   .ev-lang-btn { height: 32px; padding: 0 8px; }
+  .ev-signout-btn { height: 32px; padding: 0 8px; font-size: 0.7rem; }
 }
 @media (max-width: 540px) {
   .ev-role-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1487,6 +1511,7 @@ button:focus-visible {
   .ev-wordmark { font-size: 0.72rem; letter-spacing: 0.04em; max-width: 102px; }
   .ev-tier-pill-btn { height: 30px; padding: 0 7px; font-size: 0.72rem; gap: 4px; }
   .ev-lang-btn { height: 30px; padding: 0 6px; font-size: 0.69rem; gap: 3px; }
+  .ev-signout-btn { height: 30px; padding: 0 7px; font-size: 0.67rem; }
   .ev-icon-circle { width: 30px; height: 30px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1575,6 +1600,13 @@ const CLIENT_SCRIPT = String.raw`
         return code
           ? ("Live refresh failed (HTTP " + code + "). Showing last known snapshot.")
           : "Live refresh failed (network error). Showing last known snapshot.";
+      },
+      signOut: "SIGN OUT",
+      signOutFailed: "Sign out failed",
+      signOutFailedDetail: function (code) {
+        return code
+          ? ("Sign out failed (HTTP " + code + "). Your session may still be active; retry sign out.")
+          : "Sign out failed (network error). Your session may still be active; retry sign out.";
       }
     },
     zh: {
@@ -1638,6 +1670,13 @@ const CLIENT_SCRIPT = String.raw`
         return code
           ? ("实时刷新失败 (HTTP " + code + ")，当前展示上次快照。")
           : "实时刷新失败（网络错误），当前展示上次快照。";
+      },
+      signOut: "退出登录",
+      signOutFailed: "退出失败",
+      signOutFailedDetail: function (code) {
+        return code
+          ? ("退出登录失败 (HTTP " + code + ")，当前会话可能仍有效，请重试。")
+          : "退出登录失败（网络错误），当前会话可能仍有效，请重试。";
       }
     }
   };
@@ -1669,6 +1708,7 @@ const CLIENT_SCRIPT = String.raw`
 
   var appState = {
     server: BOOT,
+    authEnabled: Boolean(BOOT.auth_enabled),
     lang: "en",
     size: (BOOT.active_size && PRIORS[BOOT.active_size]) ? BOOT.active_size : "M",
     role: (BOOT.active_role && I18N.en.roles[BOOT.active_role]) ? BOOT.active_role : "coding",
@@ -1681,6 +1721,7 @@ const CLIENT_SCRIPT = String.raw`
     popoverOpen: false,
     refreshing: false,
     refreshError: null,
+    signOutError: null,
     capAnim: {}
   };
 
@@ -2439,11 +2480,15 @@ const CLIENT_SCRIPT = String.raw`
       item.querySelector(".ev-pop-burn").textContent = t.tiers[psz].burn;
     }
 
-    // Header sync / lang / stress & visible refresh error banner
+    // Header sync / lang / stress & visible refresh/sign-out error banner
     var syncMeta = document.getElementById("ev-sync-meta");
     if (syncMeta) {
       var dot = syncMeta.querySelector(".ev-sync-dot");
-      if (appState.refreshError) {
+      if (appState.signOutError) {
+        syncMeta.classList.add("is-err");
+        dot.className = "ev-sync-dot is-crit";
+        syncMeta.querySelector(".ev-sync-txt").textContent = t.signOutFailed;
+      } else if (appState.refreshError) {
         var errCode = appState.refreshError.status;
         syncMeta.classList.add("is-err");
         dot.className = "ev-sync-dot is-crit";
@@ -2462,7 +2507,10 @@ const CLIENT_SCRIPT = String.raw`
     var alertBar = document.getElementById("ev-refresh-alert");
     var alertTxt = document.getElementById("ev-refresh-alert-txt");
     if (alertBar && alertTxt) {
-      if (appState.refreshError) {
+      if (appState.signOutError) {
+        alertBar.classList.add("is-visible");
+        alertTxt.textContent = t.signOutFailedDetail(appState.signOutError.status);
+      } else if (appState.refreshError) {
         var code = appState.refreshError.status;
         alertBar.classList.add("is-visible");
         alertTxt.textContent = code === 401 ? t.authRequiredDetail : t.refreshFailedDetail(code);
@@ -2480,6 +2528,11 @@ const CLIENT_SCRIPT = String.raw`
       stressBtn.classList.toggle("is-stress-on", appState.stressDrill);
       stressBtn.setAttribute("aria-pressed", appState.stressDrill ? "true" : "false");
       stressBtn.setAttribute("data-tip", appState.stressDrill ? t.stressActive : t.stressIdle);
+    }
+    var signOutBtn = document.getElementById("ev-signout-btn");
+    if (signOutBtn) {
+      signOutBtn.textContent = t.signOut;
+      signOutBtn.setAttribute("aria-label", t.signOut);
     }
 
     // Focus / Hero card (persistent DOM update in place)
@@ -2742,6 +2795,10 @@ const CLIENT_SCRIPT = String.raw`
         cache: "no-store"
       })
         .then(function (r) {
+          if (r.status === 401) {
+            window.location.assign("/");
+            return null;
+          }
           if (!r.ok) {
             var httpErr = new Error("HTTP " + r.status);
             httpErr.httpStatus = r.status;
@@ -2750,10 +2807,12 @@ const CLIENT_SCRIPT = String.raw`
           return r.json();
         })
         .then(function (data) {
+          if (!data) return;
           appState.server = data;
           appState.simBurns = {};
           appState.stressDrill = false;
           appState.refreshError = null;
+          appState.signOutError = null;
           renderAll();
         })
         .catch(function (err) {
@@ -2766,6 +2825,33 @@ const CLIENT_SCRIPT = String.raw`
           btn.classList.remove("is-spinning");
         });
     });
+
+    var signOutBtnEl = document.getElementById("ev-signout-btn");
+    if (signOutBtnEl) {
+      signOutBtnEl.addEventListener("click", function () {
+        signOutBtnEl.disabled = true;
+        appState.signOutError = null;
+        fetch("/auth/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { Accept: "application/json" }
+        })
+          .then(function (r) {
+            if (!r.ok) {
+              var httpErr = new Error("HTTP " + r.status);
+              httpErr.httpStatus = r.status;
+              return Promise.reject(httpErr);
+            }
+            window.location.assign("/");
+          })
+          .catch(function (err) {
+            var code = err && typeof err.httpStatus === "number" ? err.httpStatus : 0;
+            appState.signOutError = { status: code };
+            signOutBtnEl.disabled = false;
+            renderAll();
+          });
+      });
+    }
 
     document.getElementById("ev-role-grid").addEventListener("click", function (e) {
       var btn = e.target.closest(".ev-role-btn");
@@ -2900,12 +2986,310 @@ function tierLoadSvgHtml(level, size = 15) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true">${bars}</svg>`;
 }
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const LOGIN_CSS_TEXT = `
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #232429;
+  color: #17181C;
+  font-family: ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+.ev-auth-wrap {
+  min-height: 100%;
+  padding: 40px 16px 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.ev-auth-shell {
+  width: 100%;
+  max-width: 440px;
+  background: #232429;
+  border-radius: 22px;
+  padding: 0 8px 8px;
+}
+.ev-auth-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 10px;
+  color: #FFFFFF;
+}
+.ev-auth-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.vm-site-mark {
+  flex-shrink: 0;
+  display: block;
+  overflow: visible;
+  width: 28px;
+  height: 32px;
+}
+.ev-wordmark {
+  font-size: 0.9rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #FFFFFF;
+  white-space: nowrap;
+}
+.ev-auth-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: #17181C;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #C7CBD8;
+  font-size: 0.71rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.ev-auth-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #7C82EB;
+}
+.ev-auth-card {
+  background: #FFFFFF;
+  border-radius: 18px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ev-auth-hero {
+  background: #7C82EB;
+  color: #FFFFFF;
+  border-radius: 16px;
+  padding: 16px 18px;
+}
+.ev-auth-hero h1 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.ev-auth-hero p {
+  margin: 6px 0 0;
+  font-size: 0.78rem;
+  color: rgba(255, 255, 255, 0.92);
+}
+.ev-auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ev-auth-label {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #2B2D38;
+  margin-bottom: 6px;
+}
+.ev-auth-input {
+  width: 100%;
+  height: 44px;
+  border-radius: 13px;
+  border: 1px solid #DCDDE5;
+  background: #F6F6F8;
+  color: #17181C;
+  padding: 0 14px;
+  font-family: inherit;
+  font-size: 0.92rem;
+  outline: none;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.ev-auth-input:focus {
+  border-color: #7C82EB;
+  background: #FFFFFF;
+}
+.ev-auth-submit {
+  height: 42px;
+  border-radius: 13px;
+  border: none;
+  background: #232429;
+  color: #FFFFFF;
+  font-family: inherit;
+  font-size: 0.86rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+.ev-auth-submit:hover { background: #111216; }
+.ev-auth-submit:disabled { opacity: 0.6; cursor: default; }
+.ev-auth-submit:focus-visible,
+.ev-auth-input:focus-visible {
+  outline: 2px solid #7C82EB;
+  outline-offset: 2px;
+}
+.ev-auth-error {
+  display: none;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 107, 87, 0.65);
+  background: #FFF5F5;
+  color: #991B1B;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+.ev-auth-error.is-visible { display: block; }
+.ev-auth-note {
+  margin: 0;
+  font-size: 0.72rem;
+  color: #666B7D;
+}
+`;
+
+const LOGIN_CLIENT_SCRIPT = String.raw`
+(function () {
+  var form = document.getElementById("ev-login-form");
+  var input = document.getElementById("ev-token-input");
+  var submitBtn = document.getElementById("ev-login-submit");
+  var errBox = document.getElementById("ev-login-error");
+  if (!form || !input || !submitBtn || !errBox) return;
+
+  function showError(msg) {
+    errBox.textContent = msg;
+    errBox.classList.add("is-visible");
+  }
+
+  function clearError() {
+    errBox.textContent = "";
+    errBox.classList.remove("is-visible");
+  }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    clearError();
+    var tok = input.value;
+    if (!tok || tok.length < 16) {
+      showError("Enter an access token of at least 16 characters.");
+      input.focus();
+      return;
+    }
+    submitBtn.disabled = true;
+    fetch("/auth/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({ token: tok })
+    })
+      .then(function (res) {
+        input.value = "";
+        if (res.ok) {
+          window.location.assign("/");
+          return;
+        }
+        if (res.status === 429) {
+          var retryAfter = res.headers.get("Retry-After");
+          return res.json().catch(function () { return {}; }).then(function (body) {
+            var secs = retryAfter || (body && body.retry_after_seconds) || "60";
+            showError("Too many failed attempts. Try again in " + secs + "s.");
+          });
+        }
+        showError("Invalid token. Access denied.");
+      })
+      .catch(function () {
+        input.value = "";
+        showError("Sign-in request failed. Check connection and retry.");
+      })
+      .finally(function () {
+        submitBtn.disabled = false;
+        input.focus();
+      });
+  });
+})();
+`;
+
+/**
+ * Render the standalone EduView Tactile Bento Token Sign-In page.
+ */
+export function renderLoginHtml({ error = "" } = {}) {
+  const brandMark = buildBrandMarkSvg();
+  const safeError = error ? escapeHtml(error) : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ORCA DEVCONTAINER — Token Sign-In</title>
+  <style>${LOGIN_CSS_TEXT}</style>
+</head>
+<body>
+  <div class="ev-auth-wrap">
+    <div class="ev-auth-shell">
+      <header class="ev-auth-top">
+        <div class="ev-auth-brand">
+          ${brandMark}
+          <span class="ev-wordmark">ORCA DEVCONTAINER</span>
+        </div>
+        <span class="ev-auth-pill"><span class="ev-auth-dot"></span><span>:6771 Quota Broker</span></span>
+      </header>
+      <main class="ev-auth-card">
+        <div class="ev-auth-hero">
+          <h1>Token Sign-In</h1>
+          <p>Authenticate to unlock the Quota Broker dashboard. Sessions issue an HttpOnly SameSite=Strict cookie for 8 hours.</p>
+        </div>
+        <form id="ev-login-form" class="ev-auth-form" method="post" action="/auth/login" novalidate>
+          <div>
+            <label class="ev-auth-label" for="ev-token-input">Access Token</label>
+            <input id="ev-token-input" class="ev-auth-input" name="token" type="password" minlength="16" required autocomplete="current-password" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="Enter QUOTA_HTTP_TOKEN">
+          </div>
+          <div id="ev-login-error" class="ev-auth-error${safeError ? " is-visible" : ""}" role="alert" aria-live="assertive">${safeError}</div>
+          <button id="ev-login-submit" class="ev-auth-submit" type="submit">Sign In</button>
+          <p class="ev-auth-note">Tokens are verified timing-safely via SHA-256 and never stored in browser storage or URLs.</p>
+        </form>
+      </main>
+    </div>
+  </div>
+  <script>${LOGIN_CLIENT_SCRIPT}</script>
+</body>
+</html>
+`;
+}
+
 /**
  * Render the complete standalone v8.3 EduView Tactile Bento HTML dashboard.
  */
-export function renderDashboardHtml(initialState = {}) {
-  const safeJson = serializeSafeJson(initialState);
+export function renderDashboardHtml(initialState = {}, { authEnabled } = {}) {
+  const isAuthEnabled = Boolean(
+    authEnabled ?? initialState?.auth_enabled ?? initialState?.authEnabled
+  );
+  const bootState =
+    initialState && typeof initialState === "object"
+      ? { ...initialState, auth_enabled: isAuthEnabled }
+      : { auth_enabled: isAuthEnabled };
+  delete bootState.token;
+  delete bootState.authToken;
+  delete bootState.authEnabled;
+  const safeJson = serializeSafeJson(bootState);
   const brandMark = buildBrandMarkSvg();
+  const signOutButtonHtml = isAuthEnabled
+    ? '\n        <button id="ev-signout-btn" class="ev-signout-btn" type="button" aria-label="SIGN OUT">SIGN OUT</button>'
+    : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -2955,7 +3339,7 @@ export function renderDashboardHtml(initialState = {}) {
         </button>
         <button id="ev-stress-btn" class="ev-icon-circle" type="button" aria-pressed="false" aria-label="Toggle Stress Drill">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12H7L10 5L14 19L17 12H21" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
+        </button>${signOutButtonHtml}
       </div>
     </header>
 

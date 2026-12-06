@@ -41,10 +41,15 @@ import {
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
+  AUTH_RATE_LIMIT_MAX_FAILURES,
+  AUTH_RATE_LIMIT_WINDOW_MS,
   DEFAULT_QUOTA_HOST,
+  MAX_AUTH_LOGIN_BODY_BYTES,
   MAX_MCP_HTTP_BODY_BYTES,
   MAX_STATUSLINE_BODY_BYTES,
   createHttpServer,
+  isAllowedHostHeader,
+  isAllowedOrigin,
   runHttpServer,
   sanitizeHttpMcpReply,
 } from "./lib/http.mjs";
@@ -80,7 +85,7 @@ import {
   setQuotaConfigValue,
   withQuotaStore,
 } from "./lib/store.mjs";
-import { renderDashboardHtml, serializeSafeJson } from "./lib/ui.mjs";
+import { renderDashboardHtml, renderLoginHtml, serializeSafeJson } from "./lib/ui.mjs";
 
 const execFileAsync = promisify(execFile);
 const QUOTA_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1627,6 +1632,8 @@ exit 1
         encoding: "utf8",
       });
       assert.match(helpOut, /quota status/);
+      assert.match(helpOut, /QUOTA_HTTP_TOKEN/);
+      assert.match(helpOut, /QUOTA_ALLOWED_HOSTS/);
 
       assert.deepEqual(parseQuotaArgs(["serve"]), {
         command: "serve",
@@ -5529,8 +5536,10 @@ exit 2
 
       let postCount = 0;
       const receivedBodies = [];
+      const receivedAuthHeaders = [];
       const srv = http.createServer((req, res) => {
         if (req.method === "POST" && req.url === "/statusline/claude") {
+          receivedAuthHeaders.push(req.headers.authorization || null);
           const chunks = [];
           req.on("data", (c) => chunks.push(c));
           req.on("end", () => {
@@ -5726,9 +5735,13 @@ exit 2
         }
         assert.equal(postCount, 1, "Failed stamp write (read-only 0500 stateDir) must abort without posting");
 
-        // Unreachable port writes 0600 stamp and exits 0 cleanly without stalling
+        // Unreachable dynamic ephemeral port writes 0600 stamp and exits 0 cleanly without stalling
+        const closedProbe = net.createServer();
+        await new Promise((r) => closedProbe.listen(0, "127.0.0.1", r));
+        const unreachablePort = closedProbe.address().port;
+        await new Promise((r) => closedProbe.close(r));
         const tStart = Date.now();
-        await runHookAsync(hookScript, ["--port", "65531"], env, sampleInput);
+        await runHookAsync(hookScript, ["--port", String(unreachablePort)], env, sampleInput);
         assert.ok(Date.now() - tStart < 2500, "Unreachable server hook must exit fast");
         assert.equal(postCount, 1);
         assert.equal(fs.statSync(stampPath).mode & 0o777, 0o600);
@@ -5796,6 +5809,33 @@ exit 2
           env,
         });
         assert.equal(noClaudeRes.claudeStatusLine.status, "skipped (claude not found)");
+
+        // Hook attaches Authorization: Bearer from QUOTA_HTTP_TOKEN in env (never argv) and ignores malformed tokens
+        const hookAuthSecret = "hook_bearer_secret_token_2026";
+        await runHookAsync(
+          hookScript,
+          ["--port", String(hookPort)],
+          { ...env, QUOTA_HTTP_TOKEN: hookAuthSecret },
+          sampleInput
+        );
+        assert.equal(postCount, 4);
+        assert.equal(receivedAuthHeaders[3], `Bearer ${hookAuthSecret}`);
+        assert.equal(
+          fs.readFileSync(path.join(stateDir, CLAUDE_STATUSLINE_FILENAME), "utf8").includes(hookAuthSecret),
+          false,
+          "StatusLine cache must never store QUOTA_HTTP_TOKEN"
+        );
+        fs.unlinkSync(stampPath);
+
+        await runHookAsync(
+          hookScript,
+          ["--port", String(hookPort)],
+          { ...env, QUOTA_HTTP_TOKEN: "bad token\nwith-newline" },
+          sampleInput
+        );
+        assert.equal(postCount, 5);
+        assert.equal(receivedAuthHeaders[4], null);
+        fs.unlinkSync(stampPath);
       } finally {
         await new Promise((r) => srv.close(r));
         await new Promise((r) => proxySrv.close(r));
@@ -6023,6 +6063,1250 @@ exit 2
       const jsCheckPath = path.join(sandbox, "dashboard-client.js");
       fs.writeFileSync(jsCheckPath, jsScripts[0][1], "utf8");
       execFileSync(process.execPath, ["--check", jsCheckPath], { encoding: "utf8" });
+
+      // SIGN OUT button hidden when authEnabled is false, shown only when authEnabled is true (never leaks token)
+      assert.equal(html.includes('id="ev-signout-btn"'), false);
+      assert.equal(html.includes('class="ev-signout-btn"'), false);
+
+      const canaryDashboardToken = "dashboard_secret_canary_never_embed_2026";
+      const authedDashboardHtml = renderDashboardHtml(
+        {
+          service: "quota-mcp",
+          version: QUOTA_VERSION,
+          active_size: "M",
+          active_role: "coding",
+          token: canaryDashboardToken,
+          authToken: canaryDashboardToken,
+          pools: [],
+          calibrations: {},
+          ledger_summary: { runs: 0, completed_runs: 0, telemetry_rows: 0 },
+        },
+        { authEnabled: true }
+      );
+      assert.ok(authedDashboardHtml.includes('id="ev-signout-btn"'));
+      assert.ok(authedDashboardHtml.includes("SIGN OUT"));
+      assert.ok(authedDashboardHtml.includes("/auth/logout"));
+      assert.ok(authedDashboardHtml.includes("r.status === 401"));
+      assert.ok(authedDashboardHtml.includes("Your session may still be active; retry sign out."));
+      assert.ok(authedDashboardHtml.includes("appState.signOutError = { status: code }"));
+      assert.ok(authedDashboardHtml.includes("signOutBtnEl.disabled = false"));
+      assert.match(
+        authedDashboardHtml,
+        /fetch\("\/auth\/logout"[\s\S]*?if\s*\(!r\.ok\)[\s\S]*?window\.location\.assign\("\/"\)/
+      );
+      assert.equal(
+        /fetch\("\/auth\/logout"[\s\S]{0,400}\.finally\(/.test(authedDashboardHtml),
+        false,
+        "Logout must not blindly reload on .finally when /auth/logout fails"
+      );
+      assert.equal(authedDashboardHtml.includes(canaryDashboardToken), false);
+      assert.equal(authedDashboardHtml.includes(":root"), false);
+      assert.equal(authedDashboardHtml.includes("100vh"), false);
+      assert.equal(authedDashboardHtml.includes("monospace"), false);
+      assert.equal(authedDashboardHtml.includes(".ev-stage"), false);
+      assert.equal(/https?:\/\//i.test(authedDashboardHtml), false);
+      assert.equal(/\p{Extended_Pictographic}/u.test(authedDashboardHtml), false);
+      assert.equal(/[\u2190-\u21FF]/u.test(authedDashboardHtml), false);
+      assert.equal(/[\u2600-\u27BF\u2300-\u23FF]/u.test(authedDashboardHtml), false);
+      const authedScripts = [
+        ...authedDashboardHtml.matchAll(/<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/gi),
+      ].filter((m) => !/type="application\/json"/i.test(m[0]));
+      assert.equal(authedScripts.length, 1);
+      const authedJsPath = path.join(sandbox, "dashboard-authed-client.js");
+      fs.writeFileSync(authedJsPath, authedScripts[0][1], "utf8");
+      execFileSync(process.execPath, ["--check", authedJsPath], { encoding: "utf8" });
+
+      // Token Sign-In page invariants, XSS escaping, and client script syntax
+      const loginXssCanary = "</script><img src=x onerror=alert(1)>";
+      const loginHtml = renderLoginHtml({ error: loginXssCanary });
+      assert.ok(Buffer.byteLength(loginHtml, "utf8") < 128 * 1024);
+      assert.equal(loginHtml.includes(loginXssCanary), false);
+      assert.ok(loginHtml.includes("&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;"));
+      assert.ok(loginHtml.includes('type="password"'));
+      assert.ok(loginHtml.includes('minlength="16"'));
+      assert.ok(loginHtml.includes('autocomplete="current-password"'));
+      assert.ok(loginHtml.includes('action="/auth/login"'));
+      assert.ok(loginHtml.includes("Token Sign-In"));
+      assert.equal(loginHtml.includes(":root"), false);
+      assert.equal(loginHtml.includes("100vh"), false);
+      assert.equal(loginHtml.includes("monospace"), false);
+      assert.equal(loginHtml.includes(".ev-stage"), false);
+      assert.equal(
+        /#(?:7c3aed|6d28d9|8b5cf6|a855f7|9333ea|581c87|4c1d95|c084fc|d8b4fe|e9d5ff|f3e8ff)\b/i.test(
+          loginHtml
+        ),
+        false
+      );
+      assert.equal(/https?:\/\//i.test(loginHtml), false);
+      assert.equal(/\p{Extended_Pictographic}/u.test(loginHtml), false);
+      assert.equal(/[\u2190-\u21FF]/u.test(loginHtml), false);
+      assert.equal(/[\u2600-\u27BF\u2300-\u23FF]/u.test(loginHtml), false);
+      const loginScripts = [
+        ...loginHtml.matchAll(/<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/gi),
+      ].filter((m) => !/type="application\/json"/i.test(m[0]));
+      assert.equal(loginScripts.length, 1);
+      const loginJsPath = path.join(sandbox, "login-client.js");
+      fs.writeFileSync(loginJsPath, loginScripts[0][1], "utf8");
+      execFileSync(process.execPath, ["--check", loginJsPath], { encoding: "utf8" });
+    });
+  });
+
+  // 19. Tailscale Token Sign-In gate, fail-closed loopback QUOTA_ALLOWED_HOSTS, rate limiting, & hardened endpoints
+  await runTest("http: fail-closed loopback allowed hosts, browser Token Sign-In/logout, deterministic 429, and hardened /mcp & /statusline/claude", async () => {
+    const tailnetHost = "example-node.tailnet.ts.net";
+    const sendRawHttp = (portNum, { method = "GET", path: reqPath = "/", headers = {}, body = null } = {}) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: portNum,
+            path: reqPath,
+            method,
+            headers,
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+          }
+        );
+        req.on("error", reject);
+        if (body !== null) req.write(body);
+        req.end();
+      });
+
+    // 19a. Direct unit checks for isAllowedHostHeader fail-closed loopback behavior
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: "127.0.0.1:6771" } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: false }
+      ),
+      true
+    );
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: `${tailnetHost}:6771` } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: false }
+      ),
+      false,
+      "Loopback bind without auth MUST reject QUOTA_ALLOWED_HOSTS"
+    );
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: `${tailnetHost}:6771` } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: true }
+      ),
+      true
+    );
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: `${tailnetHost}:9999` } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: true }
+      ),
+      false
+    );
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: tailnetHost } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: true }
+      ),
+      false
+    );
+    assert.equal(
+      isAllowedHostHeader(
+        { headers: { host: "other-node.tailnet.ts.net:6771" } },
+        { bindHost: "127.0.0.1", boundPort: 6771, allowedHosts: [tailnetHost], authEnabled: true }
+      ),
+      false
+    );
+
+    // 19b. Loopback server WITHOUT auth token fails closed on QUOTA_ALLOWED_HOSTS and returns 404 for /auth/login & /auth/logout
+    await withSandbox(async ({ stateDir, env }) => {
+      const noAuthEnv = { ...env, QUOTA_ALLOWED_HOSTS: tailnetHost };
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env: noAuthEnv,
+        installSignalHandlers: false,
+      });
+      try {
+        const deniedHostRes = await sendRawHttp(port, {
+          path: "/",
+          headers: { Host: `${tailnetHost}:${port}`, Accept: "text/html" },
+        });
+        assert.equal(deniedHostRes.status, 403);
+
+        const deniedHealth = await sendRawHttp(port, {
+          path: "/health",
+          headers: { Host: `${tailnetHost}:${port}` },
+        });
+        assert.equal(deniedHealth.status, 403);
+
+        const okLoopback = await sendRawHttp(port, {
+          path: "/",
+          headers: { Host: `127.0.0.1:${port}`, Accept: "text/html" },
+        });
+        assert.equal(okLoopback.status, 200);
+        assert.equal(okLoopback.body.includes('id="ev-signout-btn"'), false);
+        assert.equal(okLoopback.body.includes('class="ev-signout-btn"'), false);
+
+        // Auth-disabled: ?token=... unconditionally rejected (401), and quota_session cookies rejected on /mcp & /statusline/claude
+        const noAuthTokenQueryRoot = await sendRawHttp(port, {
+          path: "/?token=leaked_query_canary_no_auth",
+          headers: { Host: `127.0.0.1:${port}`, Accept: "text/html" },
+        });
+        assert.equal(noAuthTokenQueryRoot.status, 401);
+        assert.equal(noAuthTokenQueryRoot.headers["cache-control"], "no-store");
+        assert.equal(noAuthTokenQueryRoot.headers["set-cookie"], undefined);
+        assert.equal(noAuthTokenQueryRoot.body.includes("leaked_query_canary_no_auth"), false);
+        assert.deepEqual(JSON.parse(noAuthTokenQueryRoot.body), {
+          error: "Query parameter tokens are not allowed",
+        });
+
+        const noAuthTokenQueryState = await sendRawHttp(port, {
+          path: "/api/state?TOKEN=leaked_query_canary_no_auth",
+          headers: { Host: `127.0.0.1:${port}`, Accept: "application/json" },
+        });
+        assert.equal(noAuthTokenQueryState.status, 401);
+        assert.equal(noAuthTokenQueryState.headers["cache-control"], "no-store");
+        assert.equal(noAuthTokenQueryState.headers["set-cookie"], undefined);
+        assert.equal(noAuthTokenQueryState.body.includes("leaked_query_canary_no_auth"), false);
+
+        for (const mcpMethod of ["POST", "DELETE"]) {
+          const noAuthCookieMcp = await sendRawHttp(port, {
+            method: mcpMethod,
+            path: "/mcp",
+            headers: {
+              Host: `127.0.0.1:${port}`,
+              Cookie: "quota_session=spoofed_cookie_value_12345678901234567890",
+              ...(mcpMethod === "POST" ? { "Content-Type": "application/json" } : {}),
+            },
+            body:
+              mcpMethod === "POST"
+                ? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+                : null,
+          });
+          assert.equal(noAuthCookieMcp.status, 401);
+        }
+
+        const noAuthCookieSl = await sendRawHttp(port, {
+          method: "POST",
+          path: "/statusline/claude",
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            Cookie: "quota_session=spoofed_cookie_value_12345678901234567890",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            rate_limits: { five_hour: { used_percentage: 10, resets_at: "2026-12-30T00:00:00Z" } },
+          }),
+        });
+        assert.equal(noAuthCookieSl.status, 401);
+
+        // Cookie-free local loopback POST /statusline/claude still succeeds (200) when auth is disabled
+        const noAuthLoopbackSl = await sendRawHttp(port, {
+          method: "POST",
+          path: "/statusline/claude",
+          headers: {
+            Host: `127.0.0.1:${port}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            rate_limits: { five_hour: { used_percentage: 10, resets_at: "2026-12-30T00:00:00Z" } },
+          }),
+        });
+        assert.equal(noAuthLoopbackSl.status, 200);
+
+        for (const authPath of ["/auth/login", "/auth/logout"]) {
+          assert.equal(
+            (await sendRawHttp(port, { method: "GET", path: authPath, headers: { Host: `127.0.0.1:${port}` } })).status,
+            404
+          );
+          assert.equal(
+            (
+              await sendRawHttp(port, {
+                method: "POST",
+                path: authPath,
+                headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
+                body: "{}",
+              })
+            ).status,
+            404
+          );
+        }
+      } finally {
+        await close();
+      }
+    });
+
+    // 19c. Loopback server WITH auth token + QUOTA_ALLOWED_HOSTS + deterministic clock
+    await withSandbox(async ({ stateDir, env }) => {
+      const secretToken = "tailnet_gate_secret_token_2026";
+      const T0 = Date.parse("2026-12-06T14:00:00Z");
+      let clockMs = T0;
+      const authEnv = {
+        ...env,
+        QUOTA_HTTP_TOKEN: secretToken,
+        QUOTA_ALLOWED_HOSTS: tailnetHost,
+      };
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env: authEnv,
+        now: () => clockMs,
+        installSignalHandlers: false,
+      });
+      const tailnetHostPort = `${tailnetHost}:${port}`;
+      const tailnetOrigin = `http://${tailnetHostPort}`;
+      const tailnetHttpsOrigin = `https://${tailnetHostPort}`;
+
+      try {
+        // Allowed Tailnet host works on /health; unlisted host or wrong port -> 403
+        assert.equal(
+          (await sendRawHttp(port, { path: "/health", headers: { Host: tailnetHostPort } })).status,
+          200
+        );
+        assert.equal(
+          (await sendRawHttp(port, { path: "/health", headers: { Host: `unlisted.tailnet.ts.net:${port}` } })).status,
+          403
+        );
+        assert.equal(
+          (await sendRawHttp(port, { path: "/health", headers: { Host: `${tailnetHost}:9999` } })).status,
+          403
+        );
+        assert.equal(
+          (await sendRawHttp(port, { path: "/health", headers: { Host: tailnetHost } })).status,
+          403
+        );
+
+        // Unauthenticated GET / content negotiation & ?token=... rejection
+        const loginPageRes = await sendRawHttp(port, {
+          path: "/",
+          headers: {
+            Host: tailnetHostPort,
+            Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+          },
+        });
+        assert.equal(loginPageRes.status, 401);
+        assert.equal(loginPageRes.headers["www-authenticate"], "Bearer");
+        assert.equal(loginPageRes.headers["cache-control"], "no-store");
+        assert.equal(loginPageRes.headers["x-content-type-options"], "nosniff");
+        assert.equal(loginPageRes.headers["referrer-policy"], "no-referrer");
+        assert.equal(loginPageRes.headers["x-frame-options"], "DENY");
+        assert.match(loginPageRes.headers["content-type"] || "", /^text\/html/);
+        assert.match(loginPageRes.headers["content-security-policy"] || "", /form-action 'self'/);
+        assert.ok(loginPageRes.body.includes("Token Sign-In"));
+        assert.ok(loginPageRes.body.includes('type="password"'));
+        assert.ok(loginPageRes.body.includes('minlength="16"'));
+        assert.ok(loginPageRes.body.includes('autocomplete="current-password"'));
+        assert.ok(loginPageRes.body.includes('action="/auth/login"'));
+        assert.equal(loginPageRes.body.includes(secretToken), false);
+
+        for (const nonHtmlAccept of ["*/*", "application/json", "text/html;q=0"]) {
+          const jsonUnauth = await sendRawHttp(port, {
+            path: "/",
+            headers: { Host: tailnetHostPort, Accept: nonHtmlAccept },
+          });
+          assert.equal(jsonUnauth.status, 401);
+          assert.equal(jsonUnauth.headers["www-authenticate"], "Bearer");
+          assert.deepEqual(JSON.parse(jsonUnauth.body), { error: "Unauthorized" });
+        }
+
+        for (const qReq of [
+          { path: `/?token=${encodeURIComponent(secretToken)}`, accept: "text/html" },
+          { path: `/?TOKEN=${encodeURIComponent(secretToken)}`, accept: "text/html" },
+          { path: `/?token=${encodeURIComponent(secretToken)}`, accept: "application/json" },
+          { path: `/api/state?token=${encodeURIComponent(secretToken)}`, accept: "application/json" },
+          {
+            path: `/?token=${encodeURIComponent(secretToken)}`,
+            accept: "text/html",
+            extraHeaders: { Authorization: `Bearer ${secretToken}` },
+          },
+          {
+            path: `/api/state?token=${encodeURIComponent(secretToken)}`,
+            accept: "application/json",
+            extraHeaders: { Authorization: `Bearer ${secretToken}` },
+          },
+        ]) {
+          const qRes = await sendRawHttp(port, {
+            path: qReq.path,
+            headers: {
+              Host: tailnetHostPort,
+              Accept: qReq.accept,
+              ...(qReq.extraHeaders || {}),
+            },
+          });
+          assert.equal(qRes.status, 401, `Query param token must be rejected on ${qReq.path}`);
+          assert.equal(qRes.headers["cache-control"], "no-store");
+          assert.equal(qRes.headers["www-authenticate"], "Bearer");
+          assert.equal(qRes.headers["set-cookie"], undefined);
+          assert.equal(qRes.body.includes(secretToken), false);
+          assert.deepEqual(JSON.parse(qRes.body), {
+            error: "Query parameter tokens are not allowed",
+          });
+        }
+
+        // Canonical scheme+host+port Origin checks (including scheme mismatches on plain HTTP & loopback X-Forwarded-Proto: https)
+        assert.equal(
+          isAllowedOrigin(
+            { headers: { host: tailnetHostPort, origin: tailnetHttpsOrigin }, socket: { remoteAddress: "127.0.0.1" } },
+            { hostContext: { bindHost: "127.0.0.1", boundPort: port, allowedHosts: [tailnetHost], authEnabled: true } }
+          ),
+          false,
+          "https:// Origin must be rejected on plain HTTP request"
+        );
+        assert.equal(
+          isAllowedOrigin(
+            {
+              headers: {
+                host: tailnetHostPort,
+                origin: tailnetOrigin,
+                "x-forwarded-proto": "https",
+              },
+              socket: { remoteAddress: "127.0.0.1" },
+            },
+            { hostContext: { bindHost: "127.0.0.1", boundPort: port, allowedHosts: [tailnetHost], authEnabled: true } }
+          ),
+          false,
+          "http:// Origin must be rejected when loopback X-Forwarded-Proto is https"
+        );
+        assert.equal(
+          isAllowedOrigin(
+            {
+              headers: {
+                host: tailnetHostPort,
+                origin: tailnetHttpsOrigin,
+                "x-forwarded-proto": "https",
+              },
+              socket: { remoteAddress: "127.0.0.1" },
+            },
+            { hostContext: { bindHost: "127.0.0.1", boundPort: port, allowedHosts: [tailnetHost], authEnabled: true } }
+          ),
+          true
+        );
+
+        for (const schemeEndpoint of [
+          { method: "GET", path: "/", headers: { Authorization: `Bearer ${secretToken}` } },
+          { method: "GET", path: "/api/state", headers: { Authorization: `Bearer ${secretToken}` } },
+          {
+            method: "POST",
+            path: "/mcp",
+            headers: {
+              Authorization: `Bearer ${secretToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 91, method: "ping" }),
+          },
+          {
+            method: "POST",
+            path: "/auth/login",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: secretToken }),
+          },
+          {
+            method: "POST",
+            path: "/auth/logout",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          },
+        ]) {
+          // Plain HTTP with https:// Origin -> 403
+          const plainHttpsOrigin = await sendRawHttp(port, {
+            method: schemeEndpoint.method,
+            path: schemeEndpoint.path,
+            headers: {
+              Host: tailnetHostPort,
+              Origin: tailnetHttpsOrigin,
+              ...schemeEndpoint.headers,
+            },
+            body: schemeEndpoint.body ?? null,
+          });
+          assert.equal(
+            plainHttpsOrigin.status,
+            403,
+            `Expected 403 for https:// Origin on plain HTTP ${schemeEndpoint.method} ${schemeEndpoint.path}`
+          );
+
+          // Loopback X-Forwarded-Proto: https with http:// Origin -> 403
+          const xfProtoHttpOrigin = await sendRawHttp(port, {
+            method: schemeEndpoint.method,
+            path: schemeEndpoint.path,
+            headers: {
+              Host: tailnetHostPort,
+              Origin: tailnetOrigin,
+              "X-Forwarded-Proto": "https",
+              ...schemeEndpoint.headers,
+            },
+            body: schemeEndpoint.body ?? null,
+          });
+          assert.equal(
+            xfProtoHttpOrigin.status,
+            403,
+            `Expected 403 for http:// Origin when X-Forwarded-Proto=https on ${schemeEndpoint.method} ${schemeEndpoint.path}`
+          );
+        }
+
+        // Explicit absent-Origin CSRF policy on POST /auth/login & POST /auth/logout (Referer & Sec-Fetch-Site)
+        for (const authEndpoint of [
+          { path: "/auth/login", body: JSON.stringify({ token: secretToken }) },
+          { path: "/auth/logout", body: "{}" },
+        ]) {
+          // Bad Referer scheme/host -> 403
+          for (const badReferer of [
+            `${tailnetHttpsOrigin}/login`,
+            "https://evil.example/login",
+            `http://127.0.0.1:${port}/login`,
+            "not-a-valid-url",
+          ]) {
+            const badRefRes = await sendRawHttp(port, {
+              method: "POST",
+              path: authEndpoint.path,
+              headers: {
+                Host: tailnetHostPort,
+                Referer: badReferer,
+                "Content-Type": "application/json",
+              },
+              body: authEndpoint.body,
+            });
+            assert.equal(
+              badRefRes.status,
+              403,
+              `Expected 403 for absent Origin + bad Referer '${badReferer}' on ${authEndpoint.path}`
+            );
+          }
+
+          // Absent Origin + non-same-origin Sec-Fetch-Site -> 403
+          for (const badFetchSite of ["cross-site", "same-site", "none", ""]) {
+            const badSiteRes = await sendRawHttp(port, {
+              method: "POST",
+              path: authEndpoint.path,
+              headers: {
+                Host: tailnetHostPort,
+                "Sec-Fetch-Site": badFetchSite,
+                "Content-Type": "application/json",
+              },
+              body: authEndpoint.body,
+            });
+            assert.equal(
+              badSiteRes.status,
+              403,
+              `Expected 403 for absent Origin + Sec-Fetch-Site='${badFetchSite}' on ${authEndpoint.path}`
+            );
+          }
+
+          // Absent Origin + matching Referer + Sec-Fetch-Site: same-origin -> 200
+          const goodAbsentOriginRes = await sendRawHttp(port, {
+            method: "POST",
+            path: authEndpoint.path,
+            headers: {
+              Host: tailnetHostPort,
+              Referer: `${tailnetOrigin}/`,
+              "Sec-Fetch-Site": "same-origin",
+              "Content-Type": "application/json",
+            },
+            body: authEndpoint.body,
+          });
+          assert.equal(goodAbsentOriginRes.status, 200);
+
+          // Non-browser CLI/API client omitting Origin, Referer, and Sec-Fetch-Site -> 200
+          const cliClientRes = await sendRawHttp(port, {
+            method: "POST",
+            path: authEndpoint.path,
+            headers: {
+              Host: tailnetHostPort,
+              "Content-Type": "application/json",
+            },
+            body: authEndpoint.body,
+          });
+          assert.equal(cliClientRes.status, 200);
+        }
+
+        // POST /auth/login method, CSRF, content-type, size limit, and malformed JSON checks
+        const loginGetRes = await sendRawHttp(port, {
+          method: "GET",
+          path: "/auth/login",
+          headers: { Host: tailnetHostPort },
+        });
+        assert.equal(loginGetRes.status, 405);
+        assert.equal(loginGetRes.headers.allow, "POST");
+
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: "https://evil.example",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ token: secretToken }),
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: `http://127.0.0.1:${port}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ token: secretToken }),
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: "null",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ token: secretToken }),
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: tailnetOrigin,
+                "Sec-Fetch-Site": "cross-site",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ token: secretToken }),
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: tailnetOrigin,
+                "Content-Type": "text/plain",
+              },
+              body: secretToken,
+            })
+          ).status,
+          415
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/login",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: tailnetOrigin,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ token: "x".repeat(MAX_AUTH_LOGIN_BODY_BYTES + 128) }),
+            })
+          ).status,
+          413
+        );
+        const badLoginJson = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Content-Type": "application/json",
+          },
+          body: '{"token":"CANARY_BAD_LOGIN_JSON',
+        });
+        assert.equal(badLoginJson.status, 400);
+        assert.equal(badLoginJson.body.includes("CANARY_BAD_LOGIN_JSON"), false);
+
+        // Valid JSON login on Tailnet host mints HttpOnly SameSite=Strict cookie & unlocks GET / and GET /api/state
+        const jsonLoginOk = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Sec-Fetch-Site": "same-origin",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(jsonLoginOk.status, 200);
+        assert.deepEqual(JSON.parse(jsonLoginOk.body), { ok: true });
+        const loginSetCookie = String(jsonLoginOk.headers["set-cookie"]?.[0] || "");
+        assert.match(loginSetCookie, /^quota_session=[A-Za-z0-9_-]{32,128};/);
+        assert.match(loginSetCookie, /HttpOnly/i);
+        assert.match(loginSetCookie, /SameSite=Strict/i);
+        assert.match(loginSetCookie, /Path=\//i);
+        assert.equal(loginSetCookie.includes(secretToken), false);
+        const sessionCookie = loginSetCookie.split(";")[0];
+
+        const authedDash = await sendRawHttp(port, {
+          path: "/",
+          headers: { Host: tailnetHostPort, Cookie: sessionCookie, Accept: "text/html" },
+        });
+        assert.equal(authedDash.status, 200);
+        assert.ok(authedDash.body.includes('id="ev-signout-btn"'));
+        assert.ok(authedDash.body.includes("SIGN OUT"));
+        assert.equal(authedDash.body.includes(secretToken), false);
+
+        const authedState = await sendRawHttp(port, {
+          path: "/api/state",
+          headers: { Host: tailnetHostPort, Cookie: sessionCookie },
+        });
+        assert.equal(authedState.status, 200);
+
+        // Session cookie also cannot bypass unconditional ?token=... rejection on GET / or GET /api/state
+        for (const cookieQPath of [
+          `/?token=${encodeURIComponent(secretToken)}`,
+          `/api/state?token=${encodeURIComponent(secretToken)}`,
+        ]) {
+          const cookieQRes = await sendRawHttp(port, {
+            path: cookieQPath,
+            headers: { Host: tailnetHostPort, Cookie: sessionCookie, Accept: "text/html" },
+          });
+          assert.equal(cookieQRes.status, 401);
+          assert.equal(cookieQRes.headers["set-cookie"], undefined);
+          assert.equal(cookieQRes.body.includes(secretToken), false);
+        }
+
+        // Hardened /mcp rejects session cookie (both cookie-only AND cookie+valid Bearer) on loopback & Tailnet hosts
+        for (const h of [`127.0.0.1:${port}`, tailnetHostPort]) {
+          for (const m of ["POST", "DELETE"]) {
+            const cookieMcp = await sendRawHttp(port, {
+              method: m,
+              path: "/mcp",
+              headers: {
+                Host: h,
+                Cookie: sessionCookie,
+                ...(m === "POST" ? { "Content-Type": "application/json" } : {}),
+              },
+              body: m === "POST" ? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) : null,
+            });
+            assert.equal(cookieMcp.status, 401, `/mcp ${m} on ${h} must reject cookie auth`);
+            assert.equal(cookieMcp.headers["www-authenticate"], "Bearer");
+
+            const cookiePlusBearerMcp = await sendRawHttp(port, {
+              method: m,
+              path: "/mcp",
+              headers: {
+                Host: h,
+                Cookie: sessionCookie,
+                Authorization: `Bearer ${secretToken}`,
+                ...(m === "POST" ? { "Content-Type": "application/json" } : {}),
+              },
+              body: m === "POST" ? JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" }) : null,
+            });
+            assert.equal(
+              cookiePlusBearerMcp.status,
+              401,
+              `/mcp ${m} on ${h} must reject cookie even alongside valid Bearer`
+            );
+            assert.equal(cookiePlusBearerMcp.headers["www-authenticate"], "Bearer");
+          }
+          const bearerMcp = await sendRawHttp(port, {
+            method: "POST",
+            path: "/mcp",
+            headers: {
+              Host: h,
+              Authorization: `Bearer ${secretToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+          });
+          assert.equal(bearerMcp.status, 200);
+        }
+
+        // Hardened /statusline/claude rejects quota_session cookie unconditionally (loopback/Tailnet, cookie+Bearer, invalid cookie)
+        // while preserving cookie-free local loopback POST /statusline/claude
+        const slBody = JSON.stringify({
+          rate_limits: { five_hour: { used_percentage: 20, resets_at: "2026-12-30T00:00:00Z" } },
+        });
+        for (const slHost of [`127.0.0.1:${port}`, tailnetHostPort]) {
+          for (const cookieVal of [sessionCookie, "quota_session=invalid"]) {
+            const slCookieOnly = await sendRawHttp(port, {
+              method: "POST",
+              path: "/statusline/claude",
+              headers: {
+                Host: slHost,
+                Cookie: cookieVal,
+                "Content-Type": "application/json",
+              },
+              body: slBody,
+            });
+            assert.equal(slCookieOnly.status, 401);
+            assert.equal(slCookieOnly.headers["www-authenticate"], "Bearer");
+
+            const slCookieWithBearer = await sendRawHttp(port, {
+              method: "POST",
+              path: "/statusline/claude",
+              headers: {
+                Host: slHost,
+                Cookie: cookieVal,
+                Authorization: `Bearer ${secretToken}`,
+                "Content-Type": "application/json",
+              },
+              body: slBody,
+            });
+            assert.equal(slCookieWithBearer.status, 401);
+            assert.equal(slCookieWithBearer.headers["www-authenticate"], "Bearer");
+          }
+        }
+
+        const slLoopbackClean = await sendRawHttp(port, {
+          method: "POST",
+          path: "/statusline/claude",
+          headers: { Host: `127.0.0.1:${port}`, "Content-Type": "application/json" },
+          body: slBody,
+        });
+        assert.equal(slLoopbackClean.status, 200);
+
+        const slTailnetNoAuth = await sendRawHttp(port, {
+          method: "POST",
+          path: "/statusline/claude",
+          headers: { Host: tailnetHostPort, "Content-Type": "application/json" },
+          body: slBody,
+        });
+        assert.equal(slTailnetNoAuth.status, 401);
+        assert.equal(slTailnetNoAuth.headers["www-authenticate"], "Bearer");
+
+        const slTailnetBearer = await sendRawHttp(port, {
+          method: "POST",
+          path: "/statusline/claude",
+          headers: {
+            Host: tailnetHostPort,
+            Authorization: `Bearer ${secretToken}`,
+            "Content-Type": "application/json",
+          },
+          body: slBody,
+        });
+        assert.equal(slTailnetBearer.status, 200);
+
+        // POST /auth/logout checks, session invalidation, and form 303 + Secure handling
+        const logoutGet = await sendRawHttp(port, {
+          method: "GET",
+          path: "/auth/logout",
+          headers: { Host: tailnetHostPort },
+        });
+        assert.equal(logoutGet.status, 405);
+        assert.equal(logoutGet.headers.allow, "POST");
+
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/logout",
+              headers: { Host: tailnetHostPort, Origin: "https://evil.example" },
+            })
+          ).status,
+          403
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              method: "POST",
+              path: "/auth/logout",
+              headers: {
+                Host: tailnetHostPort,
+                Origin: tailnetOrigin,
+                "Sec-Fetch-Site": "cross-site",
+              },
+            })
+          ).status,
+          403
+        );
+
+        const logoutJson = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/logout",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: sessionCookie,
+          },
+        });
+        assert.equal(logoutJson.status, 200);
+        assert.deepEqual(JSON.parse(logoutJson.body), { ok: true });
+        const clearedCookieHdr = String(logoutJson.headers["set-cookie"]?.[0] || "");
+        assert.match(clearedCookieHdr, /^quota_session=;/);
+        assert.match(clearedCookieHdr, /Max-Age=0/i);
+
+        // Old cookie is rejected after logout
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              path: "/",
+              headers: { Host: tailnetHostPort, Cookie: sessionCookie, Accept: "text/html" },
+            })
+          ).status,
+          401
+        );
+        assert.equal(
+          (
+            await sendRawHttp(port, {
+              path: "/api/state",
+              headers: { Host: tailnetHostPort, Cookie: sessionCookie },
+            })
+          ).status,
+          401
+        );
+
+        // Form-urlencoded login + X-Forwarded-Proto: https -> 303 Location: / + Secure cookie, followed by form logout 303
+        const formLogin = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetHttpsOrigin,
+            "X-Forwarded-Proto": "https",
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: `token=${encodeURIComponent(secretToken)}`,
+        });
+        assert.equal(formLogin.status, 303);
+        assert.equal(formLogin.headers.location, "/");
+        const formCookieHdr = String(formLogin.headers["set-cookie"]?.[0] || "");
+        assert.match(formCookieHdr, /;\s*Secure\b/i);
+        const formCookie = formCookieHdr.split(";")[0];
+
+        const formLogout = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/logout",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetHttpsOrigin,
+            "X-Forwarded-Proto": "https",
+            "Content-Type": "application/x-www-form-urlencoded",
+            Cookie: formCookie,
+          },
+          body: "",
+        });
+        assert.equal(formLogout.status, 303);
+        assert.equal(formLogout.headers.location, "/");
+        const formLogoutCookie = String(formLogout.headers["set-cookie"]?.[0] || "");
+        assert.match(formLogoutCookie, /Max-Age=0/i);
+        assert.match(formLogoutCookie, /;\s*Secure\b/i);
+
+        // Deterministic brute-force rate limiter (5 failures in 60s -> 429 + Retry-After, reset on expiry & success)
+        for (let attempt = 1; attempt <= AUTH_RATE_LIMIT_MAX_FAILURES; attempt++) {
+          const wrongToken = `wrong_canary_attempt_${attempt}_secret`;
+          const failRes = await sendRawHttp(port, {
+            method: "POST",
+            path: "/auth/login",
+            headers: {
+              Host: tailnetHostPort,
+              Origin: tailnetOrigin,
+              "Content-Type":
+                attempt === AUTH_RATE_LIMIT_MAX_FAILURES
+                  ? "application/x-www-form-urlencoded"
+                  : "application/json",
+              Accept: "text/html",
+            },
+            body:
+              attempt === AUTH_RATE_LIMIT_MAX_FAILURES
+                ? `token=${encodeURIComponent(wrongToken)}`
+                : JSON.stringify({ token: wrongToken }),
+          });
+          assert.equal(failRes.status, 401);
+          assert.equal(failRes.headers["www-authenticate"], "Bearer");
+          assert.equal(failRes.body.includes(wrongToken), false);
+          assert.equal(failRes.body.includes(secretToken), false);
+        }
+
+        // 6th attempt locked out even with valid token and spoofed X-Forwarded-For
+        const lockedRes = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "X-Forwarded-For": "203.0.113.99",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(lockedRes.status, 429);
+        assert.equal(lockedRes.headers["retry-after"], "60");
+
+        // Advance deterministic clock by 25s -> Retry-After: 35 (and test HTML 429 response)
+        clockMs += 25_000;
+        const lockedHtmlRes = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "text/html",
+          },
+          body: `token=${encodeURIComponent(secretToken)}`,
+        });
+        assert.equal(lockedHtmlRes.status, 429);
+        assert.equal(lockedHtmlRes.headers["retry-after"], "35");
+        assert.match(lockedHtmlRes.headers["content-type"] || "", /^text\/html/);
+        assert.ok(lockedHtmlRes.body.includes("Try again in 35s."));
+
+        // Advance past 60s window expiry -> valid login succeeds and clears counter
+        clockMs = T0 + AUTH_RATE_LIMIT_WINDOW_MS;
+        const unlockedRes = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(unlockedRes.status, 200);
+
+        // Reset on success: 3 failures -> 1 success -> 5 more failures allowed before 6th locks out
+        for (let i = 0; i < 3; i++) {
+          const r = await sendRawHttp(port, {
+            method: "POST",
+            path: "/auth/login",
+            headers: {
+              Host: tailnetHostPort,
+              Origin: tailnetOrigin,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ token: "wrong_before_success_reset_token" }),
+          });
+          assert.equal(r.status, 401);
+        }
+        const resetSuccess = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(resetSuccess.status, 200);
+
+        for (let i = 0; i < AUTH_RATE_LIMIT_MAX_FAILURES; i++) {
+          const r = await sendRawHttp(port, {
+            method: "POST",
+            path: "/auth/login",
+            headers: {
+              Host: tailnetHostPort,
+              Origin: tailnetOrigin,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ token: "wrong_after_success_reset_token" }),
+          });
+          assert.equal(r.status, 401);
+        }
+        const sixthAfterReset = await sendRawHttp(port, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: tailnetHostPort,
+            Origin: tailnetOrigin,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(sixthAfterReset.status, 429);
+      } finally {
+        await close();
+      }
+    });
+
+    // 19d. Bounded rate-limiter map size prevents unbounded memory growth across distinct peer addresses
+    await withSandbox(async ({ stateDir, env }) => {
+      const secretToken = "bounded_map_secret_token_2026";
+      const srv = createHttpServer({
+        stateDir,
+        port: 6771,
+        host: "127.0.0.1",
+        authToken: secretToken,
+        maxAuthRateLimitKeys: 3,
+        env,
+      });
+      const listener = srv.listeners("request")[0];
+      const invokeLogin = (remoteAddress, token = "wrong_bounded_test_token") =>
+        new Promise((resolve) => {
+          const mockReq = new PassThrough();
+          mockReq.method = "POST";
+          mockReq.url = "/auth/login";
+          mockReq.headers = {
+            host: "127.0.0.1:6771",
+            "content-type": "application/json",
+          };
+          mockReq.socket = { remoteAddress };
+          let statusCode = 0;
+          const mockRes = {
+            writeHead(code) {
+              statusCode = code;
+            },
+            end() {
+              resolve(statusCode);
+            },
+          };
+          listener(mockReq, mockRes);
+          mockReq.end(JSON.stringify({ token }));
+        });
+
+      for (let i = 1; i <= 5; i++) {
+        const st = await invokeLogin(`100.64.0.${i}`);
+        assert.equal(st, 401);
+      }
+      assert.equal(srv.getLoginFailuresSize(), 3);
+    });
+
+    // 19e. Concurrency-safe login rate limiter (concurrent PassThrough streams + live TCP concurrent burst)
+    await withSandbox(async ({ stateDir, env }) => {
+      const secretToken = "concurrent_rate_limit_secret_2026";
+      let clockMs = Date.parse("2026-12-06T15:00:00Z");
+      const srv = createHttpServer({
+        stateDir,
+        port: 6771,
+        host: "127.0.0.1",
+        authToken: secretToken,
+        now: () => clockMs,
+        env,
+      });
+      const listener = srv.listeners("request")[0];
+
+      // Start 8 concurrent POST /auth/login requests BEFORE any body finishes
+      const pending = [];
+      for (let i = 0; i < 8; i++) {
+        const mockReq = new PassThrough();
+        mockReq.method = "POST";
+        mockReq.url = "/auth/login";
+        mockReq.headers = {
+          host: "127.0.0.1:6771",
+          "content-type": "application/json",
+        };
+        mockReq.socket = { remoteAddress: "127.0.0.1" };
+        let statusCode = 0;
+        let resHeaders = {};
+        const done = new Promise((resolve) => {
+          const mockRes = {
+            writeHead(code, hdrs = {}) {
+              statusCode = code;
+              resHeaders = Object.fromEntries(
+                Object.entries(hdrs).map(([k, v]) => [k.toLowerCase(), v])
+              );
+            },
+            end() {
+              resolve({ statusCode, headers: resHeaders });
+            },
+          };
+          listener(mockReq, mockRes);
+        });
+        mockReq.write('{"token":');
+        pending.push({ mockReq, done });
+      }
+      // Flush async microtasks so all 8 handlers pass pre-await check and pause on readBoundedRawBody
+      await new Promise((r) => setTimeout(r, 20));
+
+      for (let i = 0; i < 7; i++) {
+        pending[i].mockReq.end(`"concurrent_wrong_${i}"}`);
+      }
+      pending[7].mockReq.end(`${JSON.stringify(secretToken)}}`);
+
+      const results = await Promise.all(pending.map((p) => p.done));
+      const unauthorizedCount = results.filter((r) => r.statusCode === 401).length;
+      const rateLimited = results.filter((r) => r.statusCode === 429);
+      assert.equal(unauthorizedCount, AUTH_RATE_LIMIT_MAX_FAILURES);
+      assert.equal(rateLimited.length, 3);
+      for (const rl of rateLimited) {
+        assert.equal(rl.headers["retry-after"], "60");
+      }
+
+      // Live TCP concurrent burst where >5 sockets start streaming before any completes
+      const { port: livePort, close: closeLive } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        authToken: secretToken,
+        now: () => clockMs,
+        installSignalHandlers: false,
+        env,
+      });
+      try {
+        const liveStreams = Array.from({ length: 8 }, (_, idx) => {
+          const fullBody = JSON.stringify({ token: `tcp_burst_wrong_${idx}` });
+          const req = http.request({
+            host: "127.0.0.1",
+            port: livePort,
+            path: "/auth/login",
+            method: "POST",
+            headers: {
+              Host: `127.0.0.1:${livePort}`,
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(fullBody),
+            },
+          });
+          const resPromise = new Promise((resolve, reject) => {
+            req.on("response", (res) => {
+              res.resume();
+              res.on("end", () =>
+                resolve({ status: res.statusCode, headers: res.headers })
+              );
+            });
+            req.on("error", reject);
+          });
+          req.write(fullBody.slice(0, 10));
+          return { req, fullBody, resPromise };
+        });
+
+        await new Promise((r) => setTimeout(r, 30));
+        for (const item of liveStreams) {
+          item.req.end(item.fullBody.slice(10));
+        }
+
+        const tcpResults = await Promise.all(liveStreams.map((s) => s.resPromise));
+        assert.equal(tcpResults.filter((r) => r.status === 401).length, 5);
+        const tcpLimited = tcpResults.filter((r) => r.status === 429);
+        assert.equal(tcpLimited.length, 3);
+        for (const rl of tcpLimited) {
+          assert.equal(rl.headers["retry-after"], "60");
+        }
+
+        // Valid token immediately after concurrent burst is also rejected with 429
+        const validAfterBurst = await sendRawHttp(livePort, {
+          method: "POST",
+          path: "/auth/login",
+          headers: {
+            Host: `127.0.0.1:${livePort}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ token: secretToken }),
+        });
+        assert.equal(validAfterBurst.status, 429);
+        assert.equal(validAfterBurst.headers["retry-after"], "60");
+      } finally {
+        await closeLive();
+      }
     });
   });
 
