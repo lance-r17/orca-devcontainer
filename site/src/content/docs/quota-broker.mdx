@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import QuotaSpecTable from '../../components/specs/QuotaSpecTable.astro';
 import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
 
-`quota` (`tools/quota/quota` → `tools/quota/bin/quota.mjs`, also invoked via `proj quota`) normalizes rate limits and balances across container LLM providers into a local SQLite WAL ledger (`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`), calibrates discrete `S`/`M`/`L`/`XL` task burn with `P75` empirical shrinkage, routes dispatches via expiry-aware anti-waste scoring, and exposes both `stdio` MCP (`quota mcp`) and the loopback-default `:6771` HTTP/MCP + dashboard daemon (`quota serve`). Replace uppercase placeholders (`PROVIDER`, `RUN_ID`, `POOL_ID`, `MODEL_ID`, `AGENT_ID`, `BOT_ID`, `YOUR_HTTP_TOKEN`, `YOUR_TAILNET`) with real values before running commands.
+`quota` (`tools/quota/quota` → `tools/quota/bin/quota.mjs`, also invoked via `proj quota`) normalizes rate limits and balances across container LLM providers into a local SQLite WAL ledger (`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`), calibrates discrete `S`/`M`/`L`/`XL` task burn with `P75` empirical shrinkage, routes dispatches via expiry-aware anti-waste scoring, and exposes both `stdio` MCP (`quota mcp`) and the loopback-default `:6771` HTTP/MCP + dashboard daemon (`quota serve`). Replace uppercase placeholders (`PROVIDER`, `RUN_ID`, `POOL_ID`, `MODEL_ID`, `AGENT_ID`, `BOT_ID`, `YOUR_HTTP_TOKEN`, `YOUR_TAILNET`, `YOUR_LAN_HOST`) with real values before running commands.
 
 ## Collector Tiers & Incremental Session Telemetry
 
@@ -120,16 +120,16 @@ Both `quota mcp` (`stdio` newline-delimited JSON-RPC 2.0 with 1 MiB line limit, 
 
 Because container userspace `tailscaled` forwards incoming Tailnet TCP directly onto `127.0.0.1:6771`, keep the supervised `quota-mcp` service bound to `127.0.0.1:6771` — no `0.0.0.0` wildcard bind and no port conflict with `quota setup`.
 
-To persist across container restarts/rebuilds, add both variables to `.devcontainer/.env` (bare `orca-devcontainer.YOUR_TAILNET.ts.net` without `:6771` is also accepted by `isAllowedHostHeader` for port `6771`):
+To persist credentials across container **creation or rebuild**, add both variables to `.devcontainer/.env` (bare `orca-devcontainer.YOUR_TAILNET.ts.net` without `:6771` is also accepted by `isAllowedHostHeader` for port `6771`):
 
 ```dotenv
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 ```
 
-Docker injects `.devcontainer/.env` via `--env-file` (`.devcontainer/devcontainer.json`), and `.devcontainer/post-start.sh` invokes `proj web autostart` and `quota setup` so `_web_launch_daemon` (`tools/proj/lib.sh`) propagates those variables into `quota-mcp`.
+Docker reads `.devcontainer/.env` via `--env-file` (`.devcontainer/devcontainer.json`) **only when creating or rebuilding** the container (after which `.devcontainer/post-start.sh` invokes `proj web autostart` and `quota setup` so `_web_launch_daemon` in `tools/proj/lib.sh` propagates those variables into `quota-mcp`). By contrast, **restarting or reopening an existing container** retains the environment captured when the container was created, so edits to `.devcontainer/.env` do **not** take effect until you rebuild or recreate the container.
 
-To apply credentials immediately in the **current** container session without rebuilding, restart `quota-mcp` with both variables set in your shell (note `proj web restart` inherits only the invoking shell's environment and does **not** re-read `.devcontainer/.env`; save them in `.devcontainer/.env` and rebuild/reopen to persist):
+To apply changes immediately inside an **existing** container session without rebuilding, restart `quota-mcp` with inline env vars (note `proj web restart` inherits only the invoking shell's environment and does **not** re-read `.devcontainer/.env`; also save them to `.devcontainer/.env` so the next rebuild/recreate persists them):
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
@@ -141,12 +141,12 @@ proj web restart quota-mcp
 
 ### Alternative Non-Loopback Setup (`--host 0.0.0.0` or LAN IP)
 
-Only use a non-loopback bind when intentionally serving over a controlled host firewall or private LAN/VLAN instead of userspace `tailscaled` loopback forwarding. Binding `:6771` conflicts with the managed `127.0.0.1:6771` `quota-mcp` daemon (`quota setup` enforces `127.0.0.1:6771` and refuses `port-conflict`), so stop or remove `quota-mcp` first (or choose a different `--port`), keep in mind `QUOTA_ALLOWED_HOSTS` does **not** provide network isolation, require explicit network access controls (private firewall rules, VLAN segmentation, or authenticating reverse-proxy ACLs; never public internet or Tailscale Funnel), and block or authenticate `POST /statusline/claude` at any reverse proxy forwarding over `127.0.0.1`:
+Only use a non-loopback bind when intentionally serving over a controlled host firewall or private LAN/VLAN instead of userspace `tailscaled` loopback forwarding. Binding `:6771` conflicts with the managed `127.0.0.1:6771` `quota-mcp` daemon (`quota setup` enforces `127.0.0.1:6771` and refuses `port-conflict`), so stop or remove `quota-mcp` first (or choose a different `--port`). Set `YOUR_LAN_HOST` to match the exact LAN DNS hostname or LAN IP that clients open in the browser (otherwise `isAllowedHostHeader` returns `403 Forbidden host`; bare `YOUR_LAN_HOST` without `:6771` is also accepted for port `6771`). Keep in mind `QUOTA_ALLOWED_HOSTS` does **not** provide network isolation, enforce explicit network access controls (private firewall rules, VLAN segmentation, or authenticating reverse-proxy ACLs; never public internet or Tailscale Funnel), and block or authenticate `POST /statusline/claude` at any reverse proxy forwarding over `127.0.0.1`:
 
 ```bash
 proj web stop quota-mcp
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
-QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
+QUOTA_ALLOWED_HOSTS=YOUR_LAN_HOST:6771 \
 quota serve --host 0.0.0.0 --port 6771
 ```
 

@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import QuotaSpecTable from '../../../components/specs/QuotaSpecTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`），结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`）替换为实际值。
+`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`），结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`、`YOUR_LAN_HOST`）替换为实际值。
 
 ## 采集器层级与增量会话遥测
 
@@ -120,16 +120,16 @@ quota history --days 30 --group-by task_size --json
 
 由于容器内的用户态 `tailscaled` 会直接将 Tailnet 入站 TCP 连接转发至 `127.0.0.1:6771`，因此应让受托管的 `quota-mcp` 守护进程继续绑定在 `127.0.0.1:6771` —— 既无需暴露 `0.0.0.0` 通配监听，也不会与 `quota setup` 产生端口冲突。
 
-若需跨容器重启或重建持久生效，请将这两个变量写入 `.devcontainer/.env`（针对 `6771` 端口，`isAllowedHostHeader` 同样允许省略端口的裸主机名 `orca-devcontainer.YOUR_TAILNET.ts.net`）：
+若需在**创建或重建容器时**持久化启用凭据，请将这两个变量写入 `.devcontainer/.env`（针对 `6771` 端口，`isAllowedHostHeader` 同样允许省略端口的裸主机名 `orca-devcontainer.YOUR_TAILNET.ts.net`）：
 
 ```dotenv
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 ```
 
-Docker 在创建/重建容器时通过 `--env-file`（`.devcontainer/devcontainer.json`）加载 `.devcontainer/.env`，随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon`（`tools/proj/lib.sh`）将容器环境变量透传给 `quota-mcp`。
+Docker **仅在创建或重建容器时**通过 `--env-file`（`.devcontainer/devcontainer.json`）读取 `.devcontainer/.env`（随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon` 在 `tools/proj/lib.sh` 中将环境变量透传给 `quota-mcp`）。相比之下，**重启或重新打开现有容器时**会沿用容器创建时捕获的环境，因此修改 `.devcontainer/.env` 后**不会**立即生效，直到重建或重新创建容器为止。
 
-若希望在**当前运行中的容器会话**立即生效而不重建容器，请在带有这两个环境变量的 Shell 中重启 `quota-mcp`（注意 `proj web restart` 仅继承当前调用 Shell 的环境变量，**不会**自动重读 `.devcontainer/.env`；仍需写入 `.devcontainer/.env` 并重建/重开容器以持久化）：
+若希望在**当前现有容器会话中**不重建容器即刻生效，请使用行内环境变量重启 `quota-mcp`（注意 `proj web restart` 仅继承当前调用 Shell 的环境变量，**不会**重新读取 `.devcontainer/.env`；仍请同步保存至 `.devcontainer/.env` 以便下次重建或重新创建容器时持久保留）：
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
@@ -141,12 +141,12 @@ proj web restart quota-mcp
 
 ### 备选方案：非回环监听配置（`--host 0.0.0.0` 或指定 LAN IP）
 
-仅在不经由用户态 `tailscaled` 回环转发、且处于受控宿主机防火墙或私有 LAN/VLAN 环境中才使用非回环监听。直接绑定 `--port 6771` 会与 `quota setup` 托管的 `127.0.0.1:6771` `quota-mcp` 进程产生 `port-conflict` 冲突，因此必须先执行 `proj web stop quota-mcp`（或 `proj web rm quota-mcp --yes`）停止/移除托管服务，或改用其他 `--port`；同时 `QUOTA_ALLOWED_HOSTS` 自身**不提供网络隔离**，必须配置真实的网络访问控制（私有防火墙规则、VLAN 隔离或带鉴权的反向代理 ACL，严禁暴露至公网或 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理拦截或鉴权 `POST /statusline/claude`：
+仅在不经由用户态 `tailscaled` 回环转发、且处于受控宿主机防火墙或私有 LAN/VLAN 环境中才使用非回环监听。直接绑定 `--port 6771` 会与 `quota setup` 托管的 `127.0.0.1:6771` `quota-mcp` 进程产生 `port-conflict` 冲突，因此必须先执行 `proj web stop quota-mcp`（或 `proj web rm quota-mcp --yes`）停止或移除托管服务，或改用其他 `--port`。请确保 `YOUR_LAN_HOST` 与客户端浏览器实际打开的局域网 DNS 主机名或局域网 IP 完全一致（否则 `isAllowedHostHeader` 会返回 `403 Forbidden host`；对于 `6771` 端口也接受不带端口的裸 `YOUR_LAN_HOST`）。同时 `QUOTA_ALLOWED_HOSTS` 自身**不提供网络隔离**，必须配置真实的网络访问控制（私有防火墙规则、VLAN 隔离或带鉴权的反向代理 ACL，严禁暴露至公网或 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理拦截或鉴权 `POST /statusline/claude`：
 
 ```bash
 proj web stop quota-mcp
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
-QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
+QUOTA_ALLOWED_HOSTS=YOUR_LAN_HOST:6771 \
 quota serve --host 0.0.0.0 --port 6771
 ```
 
