@@ -374,15 +374,16 @@ button:focus-visible { outline: 2px solid #7C82EB; outline-offset: 2px; }
 }
 
 @media (max-width: 400px) {
-  .ev-header { padding: 9px 8px; gap: 4px; }
-  .ev-brand { gap: 0.3rem; }
+  .ev-header { padding: 9px 8px; gap: 5px; }
+  .ev-brand { gap: 0.35rem; }
   .ev-brand .vm-site-mark { width: 22px; height: 26px; }
-  .ev-wordmark { font-size: 0.7rem; letter-spacing: 0.02em; }
-  .ev-tier-pill-btn { height: 30px; padding: 0 7px; font-size: 11px; gap: 4px; }
-  .ev-head-r { gap: 4px; }
-  .ev-lang-btn { padding: 4px 5px; font-size: 10px; }
-  .ev-act-btn { width: 28px; height: 28px; }
-  .ev-signout-btn { height: 28px; padding: 0 6px; font-size: 9.5px; letter-spacing: 0.02em; }
+  .ev-wordmark { font-size: 0.72rem; letter-spacing: 0.03em; }
+  .ev-tier-pill-btn { height: 30px; padding: 0 8px; font-size: 11px; gap: 4px; }
+  .ev-lang-btn { padding: 4px 6px; font-size: 10px; }
+  .ev-act-btn { width: 30px; height: 30px; }
+  .ev-signout-btn { height: 30px; padding: 0 6px; font-size: 9.5px; letter-spacing: 0.02em; }
+  .ev-header:has(#ev-signout-btn) .ev-head-r { gap: 4px; }
+  .ev-header:has(#ev-signout-btn) .ev-lang-btn { padding: 4px 5px; }
 }
 
 /* Inner Canvas: columns aligned to start so natural card heights hold */
@@ -756,7 +757,7 @@ button:focus-visible { outline: 2px solid #7C82EB; outline-offset: 2px; }
   .ev-cap-grid { --cap-sz: 24px; --bed-h: 84px; }
   .ev-cap-head { font-size: 9px; }
   .ev-cap-foot { font-size: 9px; }
-  .ev-orange-big { gap: 10px; }
+  .ev-orange-big { gap: 12px; }
   .ev-orange-big strong { font-size: 23px; }
   .ev-list-item { padding: 9px 10px; gap: 8px; }
   .ev-list-right { flex-direction: column-reverse; align-items: flex-end; gap: 3px; }
@@ -1848,7 +1849,7 @@ const CLIENT_SCRIPT = String.raw`
         var item = document.createElement("div");
         item.className = "ev-pf-item";
         item.setAttribute("data-pf-idx", String(k));
-        item.innerHTML = '<span class="ev-pf-dot" style="background:' + dotCols[k] + '"></span><div><strong></strong><span></span></div>';
+        item.innerHTML = '<span class="ev-pf-dot" style="background:' + dotCols[k] + '"></span><div><strong></strong><span class="ev-pf-val"></span></div>';
         perfFoot.appendChild(item);
       }
     }
@@ -2114,7 +2115,7 @@ const CLIENT_SCRIPT = String.raw`
       var footItem = perfFoot ? perfFoot.querySelector('[data-pf-idx="' + idx + '"]') : null;
       if (footItem) {
         footItem.querySelector("strong").textContent = t.perfWinNames[idx];
-        footItem.querySelector("span").textContent = v === null ? "--" : (String(v) + "% " + suffix);
+        footItem.querySelector(".ev-pf-val").textContent = v === null ? "--" : (String(v) + "% " + suffix);
       }
     }
   }

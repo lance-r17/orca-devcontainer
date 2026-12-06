@@ -42,13 +42,39 @@ export const KIMI_CLI_MAX_BYTES = 64 * 1024;
 export const KIMI_API_TIMEOUT_MS = 10_000;
 export const KIMI_API_MAX_BYTES = 64 * 1024;
 
-function redactToken(message, token = "") {
-  let text = String(message || "");
-  if (token && typeof token === "string") {
-    text = text.split(token).join("[REDACTED]");
-  }
-  return sanitizeErrorMessage(text);
-}
+export const KIMI_DIAGNOSTICS = Object.freeze({
+  CLI_NOT_FOUND: "Kimi Code unavailable: pi CLI not found in PATH",
+  CLI_SPAWN_ERROR: "Kimi Code unavailable: pi CLI invocation failed",
+  CLI_CHECK_TIMEOUT: "Kimi Code unavailable: pi auth check timed out",
+  CLI_CHECK_OVERFLOW: "Kimi Code unavailable: pi auth check exceeded output cap",
+  CLI_CHECK_FAILED:
+    "Kimi Code unavailable: pi auth check failed; run 'pi auth login kimi-coding'",
+  AUTH_NOT_READY: "Kimi Code auth not ready; run 'pi auth login kimi-coding'",
+  AUTH_UNSUPPORTED_TYPE: "Unsupported Kimi Code authType returned by pi CLI",
+  CRED_SPAWN_ERROR: "Kimi Code credential lookup failed",
+  CRED_TIMEOUT: "Kimi Code credential lookup timed out",
+  CRED_OVERFLOW: "Kimi Code credential lookup exceeded output cap",
+  CRED_FAILED:
+    "Kimi Code credential lookup failed; run 'pi auth login kimi-coding'",
+  CRED_EMPTY: "Kimi Code credential returned by pi CLI was invalid",
+  CRED_UNAVAILABLE: "Kimi Code credentials unavailable",
+  API_TIMEOUT: "Kimi Code usage request timed out",
+  API_NETWORK_ERROR: "Kimi Code usage request failed",
+  API_BODY_TIMEOUT: "Kimi Code usage body read timed out",
+  API_BODY_TOO_LARGE: "Kimi Code usage response exceeded byte cap",
+  API_BODY_READ_ERROR: "Kimi Code usage body read failed",
+  API_INVALID_JSON: "Kimi Code usage response contained invalid JSON",
+  API_MISSING_WINDOWS: "Kimi Code usage response did not include quota windows",
+  HTTP_401:
+    "Kimi Code authorization failed (HTTP 401); re-authenticate via 'pi auth login kimi-coding'",
+  HTTP_403:
+    "Kimi Code authorization failed (HTTP 403); re-authenticate via 'pi auth login kimi-coding'",
+  HTTP_429: "Kimi Code usage request rate-limited (HTTP 429)",
+  HTTP_5XX: "Kimi Code usage endpoint returned HTTP 5xx",
+  HTTP_ERROR: "Kimi Code usage endpoint returned HTTP error",
+});
+
+const ALLOWED_DIAGNOSTIC_MESSAGES = new Set(Object.values(KIMI_DIAGNOSTICS));
 
 function toFiniteNumber(value) {
   if (typeof value === "number") {
@@ -88,24 +114,46 @@ function parseJsonStdout(stdout) {
 
 /**
  * Convert a Kimi `limit.window` (`duration` + `timeUnit`) object into minutes.
+ * Returns `null` when duration or timeUnit is missing, invalid, or unknown.
  */
 export function kimiWindowToMinutes(win) {
   if (!win || typeof win !== "object") return null;
   const duration = toFiniteNumber(win.duration);
   if (duration === null || duration <= 0) return null;
 
-  const unit = typeof win.timeUnit === "string" ? win.timeUnit.trim().toUpperCase() : "";
+  if (typeof win.timeUnit !== "string") return null;
+  const unit = win.timeUnit.trim().toUpperCase();
   let minutes;
-  if (unit.includes("MINUTE")) {
+  if (
+    unit === "MINUTE" ||
+    unit === "MINUTES" ||
+    unit === "TIME_UNIT_MINUTE" ||
+    unit === "TIME_UNIT_MINUTES"
+  ) {
     minutes = duration;
-  } else if (unit.includes("HOUR")) {
+  } else if (
+    unit === "HOUR" ||
+    unit === "HOURS" ||
+    unit === "TIME_UNIT_HOUR" ||
+    unit === "TIME_UNIT_HOURS"
+  ) {
     minutes = duration * 60;
-  } else if (unit.includes("DAY")) {
+  } else if (
+    unit === "DAY" ||
+    unit === "DAYS" ||
+    unit === "TIME_UNIT_DAY" ||
+    unit === "TIME_UNIT_DAYS"
+  ) {
     minutes = duration * 1440;
-  } else if (unit.includes("SECOND")) {
+  } else if (
+    unit === "SECOND" ||
+    unit === "SECONDS" ||
+    unit === "TIME_UNIT_SECOND" ||
+    unit === "TIME_UNIT_SECONDS"
+  ) {
     minutes = Math.round(duration / 60);
   } else {
-    minutes = duration;
+    return null;
   }
   return Number.isFinite(minutes) && minutes > 0 ? minutes : null;
 }
@@ -171,7 +219,8 @@ export function mapKimiUsagePayload(data) {
   if (Array.isArray(data.limits)) {
     for (const entry of data.limits) {
       if (!entry || typeof entry !== "object") continue;
-      const mins = kimiWindowToMinutes(entry.window) ?? WINDOW_MINUTES.w5;
+      const mins = kimiWindowToMinutes(entry.window);
+      if (mins === null) continue;
       const mapped = mapDetailWindow(entry.detail, mins);
       if (!mapped) continue;
       const diff = Math.abs(mins - WINDOW_MINUTES.w5);
@@ -230,39 +279,36 @@ export async function resolveKimiCredential({
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(
-        isMissing
-          ? "pi CLI not found in PATH"
-          : `pi auth check failed: ${checkRes.spawnError.message}`
-      ),
+      message: isMissing
+        ? KIMI_DIAGNOSTICS.CLI_NOT_FOUND
+        : KIMI_DIAGNOSTICS.CLI_SPAWN_ERROR,
     };
   }
   if (checkRes.timedOut) {
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(`pi auth check timed out after ${timeoutMs}ms`),
+      message: KIMI_DIAGNOSTICS.CLI_CHECK_TIMEOUT,
     };
   }
   if (checkRes.stdoutOverflow) {
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage("pi auth check exceeded stdout cap"),
+      message: KIMI_DIAGNOSTICS.CLI_CHECK_OVERFLOW,
     };
   }
 
   const checkJson = parseJsonStdout(checkRes.stdout);
   if (!checkJson || checkJson.status !== "ready") {
-    const statusLabel = checkJson?.status ? String(checkJson.status) : "unavailable";
-    const fallbackErr =
+    const message =
       checkRes.code !== 0 && !checkJson
-        ? checkRes.stderr?.trim() || `pi auth check exited with code ${checkRes.code}`
-        : `Kimi Code auth not ready (${statusLabel}); run 'pi auth login kimi-coding'`;
+        ? KIMI_DIAGNOSTICS.CLI_CHECK_FAILED
+        : KIMI_DIAGNOSTICS.AUTH_NOT_READY;
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(fallbackErr),
+      message,
     };
   }
 
@@ -278,9 +324,7 @@ export async function resolveKimiCredential({
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(
-        `Unsupported Kimi Code authType '${String(checkJson.authType || "unknown")}'`
-      ),
+      message: KIMI_DIAGNOSTICS.AUTH_UNSUPPORTED_TYPE,
     };
   }
 
@@ -295,34 +339,28 @@ export async function resolveKimiCredential({
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(
-        `pi credential lookup failed: ${printRes.spawnError.message}`
-      ),
+      message: KIMI_DIAGNOSTICS.CRED_SPAWN_ERROR,
     };
   }
   if (printRes.timedOut) {
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(
-        `pi credential lookup timed out after ${timeoutMs}ms`
-      ),
+      message: KIMI_DIAGNOSTICS.CRED_TIMEOUT,
     };
   }
   if (printRes.stdoutOverflow) {
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage("pi credential lookup exceeded stdout cap"),
+      message: KIMI_DIAGNOSTICS.CRED_OVERFLOW,
     };
   }
   if (printRes.code !== 0) {
-    const errText =
-      printRes.stderr?.trim() || `pi credential lookup exited with code ${printRes.code}`;
     return {
       ok: false,
       status: "unavailable",
-      message: redactToken(errText, printRes.stdout?.trim()),
+      message: KIMI_DIAGNOSTICS.CRED_FAILED,
     };
   }
 
@@ -331,43 +369,83 @@ export async function resolveKimiCredential({
     return {
       ok: false,
       status: "unavailable",
-      message: sanitizeErrorMessage(
-        "pi returned an empty or malformed Kimi Code credential"
-      ),
+      message: KIMI_DIAGNOSTICS.CRED_EMPTY,
     };
   }
 
   return { ok: true, token, credentialSource };
 }
 
-async function readBoundedJson(response, maxBytes = KIMI_API_MAX_BYTES) {
+function makeCodedError(code) {
+  const err = new Error(code);
+  err.code = code;
+  return err;
+}
+
+async function readBoundedText(
+  response,
+  maxBytes = KIMI_API_MAX_BYTES,
+  signal = null
+) {
+  if (signal?.aborted) {
+    throw makeCodedError("KIMI_BODY_TIMEOUT");
+  }
+
   if (!response.body || typeof response.body.getReader !== "function") {
-    const text = await response.text();
+    let onAbort = null;
+    const textPromise = response.text();
+    const text = await new Promise((resolve, reject) => {
+      if (signal) {
+        onAbort = () => reject(makeCodedError("KIMI_BODY_TIMEOUT"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      textPromise.then(resolve, reject);
+    }).finally(() => {
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    });
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`Response exceeded ${maxBytes} byte cap`);
+      throw makeCodedError("KIMI_BODY_TOO_LARGE");
     }
-    return JSON.parse(text);
+    return text;
   }
 
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
+  let onAbort = null;
+  const abortPromise = signal
+    ? new Promise((_, reject) => {
+        onAbort = () => {
+          void reader.cancel().catch(() => {});
+          reject(makeCodedError("KIMI_BODY_TIMEOUT"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const buf = Buffer.from(value);
+      const readRes = abortPromise
+        ? await Promise.race([reader.read(), abortPromise])
+        : await reader.read();
+      if (readRes.done) break;
+      const buf = Buffer.from(readRes.value);
       total += buf.length;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`Response exceeded ${maxBytes} byte cap`);
+        throw makeCodedError("KIMI_BODY_TOO_LARGE");
       }
       chunks.push(buf);
     }
   } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
     reader.releaseLock?.();
   }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function buildKimiResult({
@@ -378,9 +456,13 @@ function buildKimiResult({
   w30 = null,
   retryAtMs = 0,
   retryReason = null,
-  token = "",
 }) {
-  const safeMsg = message ? redactToken(message, token) : null;
+  const safeMsg =
+    message === null
+      ? null
+      : ALLOWED_DIAGNOSTIC_MESSAGES.has(message)
+        ? sanitizeErrorMessage(message)
+        : KIMI_DIAGNOSTICS.HTTP_ERROR;
   return {
     provider: "kimi",
     skipped: false,
@@ -431,7 +513,7 @@ export async function collectKimi({
   if (!cred.ok) {
     return buildKimiResult({
       status: "unavailable",
-      message: cred.message || "Kimi Code credentials unavailable",
+      message: cred.message || KIMI_DIAGNOSTICS.CRED_UNAVAILABLE,
       retryAtMs: 0,
       retryReason: null,
     });
@@ -444,130 +526,182 @@ export async function collectKimi({
   const baseUrl = rawBaseUrl.replace(/\/+$/, "");
   const usageUrl = `${baseUrl}/usages`;
 
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, apiTimeoutMs);
+
   let response;
-  const timeoutSig = AbortSignal.timeout(apiTimeoutMs);
   try {
-    response = await fetchImpl(usageUrl, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${cred.token}`,
-        Accept: "application/json",
-      },
-      redirect: "error",
-      signal: timeoutSig,
-    });
-  } catch (err) {
-    const completedAtMs = now();
-    const isTimeout = err?.name === "TimeoutError" || timeoutSig.aborted;
-    const retryAtMs =
-      completedAtMs + computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 });
-    return buildKimiResult({
-      status: "error",
-      message: isTimeout
-        ? `Kimi Code usage request timed out after ${apiTimeoutMs}ms`
-        : `Kimi Code usage request failed: ${err?.message || "network error"}`,
-      retryAtMs,
-      retryReason: isTimeout ? "timeout" : "network_error",
-      token: cred.token,
-    });
-  }
-
-  const completedAtMs = now();
-
-  if (!response.ok) {
-    const retryAfterMs = parseRetryAfterMs(
-      response.headers?.get?.("retry-after"),
-      completedAtMs
-    );
-    const hasRetryAfter =
-      typeof retryAfterMs === "number" &&
-      Number.isFinite(retryAfterMs) &&
-      retryAfterMs > 0;
-    await response.body?.cancel?.().catch(() => {});
-
-    if (response.status === 401 || response.status === 403) {
-      return buildKimiResult({
-        status: "unavailable",
-        message: `Kimi Code authorization failed (HTTP ${response.status}); re-authenticate via 'pi auth login kimi-coding'`,
-        retryAtMs: 0,
-        retryReason: null,
-        token: cred.token,
+    try {
+      response = await fetchImpl(usageUrl, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${cred.token}`,
+          Accept: "application/json",
+        },
+        redirect: "error",
+        signal: controller.signal,
       });
-    }
-
-    if (response.status === 429) {
+    } catch (err) {
+      const completedAtMs = now();
+      const isTimeout =
+        timedOut ||
+        controller.signal.aborted ||
+        err?.name === "TimeoutError" ||
+        err?.name === "AbortError";
       const retryAtMs =
         completedAtMs +
-        computeExponentialBackoffMs(previousFailures, {
-          baseMs: 60_000,
-          retryAfterMs,
-        });
-      return buildKimiResult({
-        status: "rate_limited",
-        message: "Kimi Code usage request rate-limited (HTTP 429)",
-        retryAtMs,
-        retryReason: "http_429",
-        token: cred.token,
-      });
-    }
-
-    if (response.status >= 500) {
-      const retryAtMs =
-        completedAtMs +
-        computeExponentialBackoffMs(previousFailures, {
-          baseMs: 60_000,
-          retryAfterMs,
-        });
+        computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 });
       return buildKimiResult({
         status: "error",
-        message: `Kimi Code usage endpoint returned HTTP ${response.status}`,
+        message: isTimeout
+          ? KIMI_DIAGNOSTICS.API_TIMEOUT
+          : KIMI_DIAGNOSTICS.API_NETWORK_ERROR,
         retryAtMs,
-        retryReason: hasRetryAfter
-          ? `http_${response.status}_retry_after`
-          : `http_${response.status}`,
-        token: cred.token,
+        retryReason: isTimeout ? "timeout" : "network_error",
+      });
+    }
+
+    if (!response.ok) {
+      const completedAtMs = now();
+      const retryAfterMs = parseRetryAfterMs(
+        response.headers?.get?.("retry-after"),
+        completedAtMs
+      );
+      const hasRetryAfter =
+        typeof retryAfterMs === "number" &&
+        Number.isFinite(retryAfterMs) &&
+        retryAfterMs > 0;
+      await response.body?.cancel?.().catch(() => {});
+
+      if (response.status === 401 || response.status === 403) {
+        return buildKimiResult({
+          status: "unavailable",
+          message:
+            response.status === 401
+              ? KIMI_DIAGNOSTICS.HTTP_401
+              : KIMI_DIAGNOSTICS.HTTP_403,
+          retryAtMs: 0,
+          retryReason: null,
+        });
+      }
+
+      if (response.status === 429) {
+        const retryAtMs =
+          completedAtMs +
+          computeExponentialBackoffMs(previousFailures, {
+            baseMs: 60_000,
+            retryAfterMs,
+          });
+        return buildKimiResult({
+          status: "rate_limited",
+          message: KIMI_DIAGNOSTICS.HTTP_429,
+          retryAtMs,
+          retryReason: "http_429",
+        });
+      }
+
+      if (response.status >= 500) {
+        const retryAtMs =
+          completedAtMs +
+          computeExponentialBackoffMs(previousFailures, {
+            baseMs: 60_000,
+            retryAfterMs,
+          });
+        return buildKimiResult({
+          status: "error",
+          message: KIMI_DIAGNOSTICS.HTTP_5XX,
+          retryAtMs,
+          retryReason: hasRetryAfter ? "http_5xx_retry_after" : "http_5xx",
+        });
+      }
+
+      return buildKimiResult({
+        status: "error",
+        message: KIMI_DIAGNOSTICS.HTTP_ERROR,
+        retryAtMs: hasRetryAfter ? completedAtMs + Math.ceil(retryAfterMs) : 0,
+        retryReason: hasRetryAfter ? "http_error_retry_after" : null,
+      });
+    }
+
+    let rawText;
+    try {
+      rawText = await readBoundedText(
+        response,
+        KIMI_API_MAX_BYTES,
+        controller.signal
+      );
+    } catch (err) {
+      const completedAtMs = now();
+      const isTooLarge = err?.code === "KIMI_BODY_TOO_LARGE";
+      const isTimeout =
+        !isTooLarge &&
+        (timedOut ||
+          controller.signal.aborted ||
+          err?.code === "KIMI_BODY_TIMEOUT" ||
+          err?.name === "TimeoutError" ||
+          err?.name === "AbortError");
+      const retryAtMs =
+        completedAtMs +
+        computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 });
+      return buildKimiResult({
+        status: "error",
+        message: isTooLarge
+          ? KIMI_DIAGNOSTICS.API_BODY_TOO_LARGE
+          : isTimeout
+            ? KIMI_DIAGNOSTICS.API_BODY_TIMEOUT
+            : KIMI_DIAGNOSTICS.API_BODY_READ_ERROR,
+        retryAtMs,
+        retryReason: isTooLarge
+          ? "body_too_large"
+          : isTimeout
+            ? "body_timeout"
+            : "body_read_error",
+      });
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      const completedAtMs = now();
+      const retryAtMs =
+        completedAtMs +
+        computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 });
+      return buildKimiResult({
+        status: "error",
+        message: KIMI_DIAGNOSTICS.API_INVALID_JSON,
+        retryAtMs,
+        retryReason: "invalid_json",
+      });
+    }
+
+    const mapped = mapKimiUsagePayload(payload);
+    if (!mapped) {
+      const completedAtMs = now();
+      const retryAtMs =
+        completedAtMs +
+        computeExponentialBackoffMs(previousFailures, { baseMs: 60_000 });
+      return buildKimiResult({
+        status: "error",
+        message: KIMI_DIAGNOSTICS.API_MISSING_WINDOWS,
+        retryAtMs,
+        retryReason: "missing_windows",
       });
     }
 
     return buildKimiResult({
-      status: "error",
-      message: `Kimi Code usage endpoint returned HTTP ${response.status}`,
-      retryAtMs: hasRetryAfter ? completedAtMs + Math.ceil(retryAfterMs) : 0,
-      retryReason: hasRetryAfter ? `http_${response.status}_retry_after` : null,
-      token: cred.token,
-    });
-  }
-
-  let payload;
-  try {
-    payload = await readBoundedJson(response);
-  } catch (err) {
-    return buildKimiResult({
-      status: "error",
-      message: `Kimi Code usage parse error: ${err?.message || "invalid JSON"}`,
+      status: "ok",
+      w5: mapped.w5,
+      w7: mapped.w7,
+      w30: mapped.w30,
       retryAtMs: 0,
       retryReason: null,
-      token: cred.token,
     });
+  } finally {
+    clearTimeout(timer);
   }
-
-  const mapped = mapKimiUsagePayload(payload);
-  if (!mapped) {
-    return buildKimiResult({
-      status: "error",
-      message: "Kimi Code usage response did not include quota windows",
-      retryAtMs: 0,
-      retryReason: null,
-      token: cred.token,
-    });
-  }
-
-  return buildKimiResult({
-    status: "ok",
-    w5: mapped.w5,
-    w7: mapped.w7,
-    w30: mapped.w30,
-    retryAtMs: 0,
-    retryReason: null,
-  });
 }
