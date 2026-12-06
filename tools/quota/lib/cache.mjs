@@ -13,6 +13,7 @@ import {
 } from "./adapters/claude.mjs";
 import { collectCodexRpc } from "./adapters/codex-rpc.mjs";
 import { collectCopilotGh } from "./adapters/copilot-gh.mjs";
+import { collectKimi } from "./adapters/kimi.mjs";
 import { normalizeSnapshot } from "./normalize.mjs";
 import {
   assertSafeRegularPath,
@@ -42,6 +43,7 @@ export const ALL_PROVIDERS = Object.freeze([
   "codex",
   "copilot",
   "deepseek",
+  "kimi",
   "openrouter",
 ]);
 
@@ -329,6 +331,12 @@ function defaultAdapters() {
         env: ctx.env,
         config: ctx.config,
         db: ctx.db,
+        now: ctx.now,
+        previousFailures: ctx.previousFailures,
+      }),
+    kimi: (ctx) =>
+      collectKimi({
+        env: ctx.env,
         now: ctx.now,
         previousFailures: ctx.previousFailures,
       }),

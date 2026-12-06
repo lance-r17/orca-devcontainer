@@ -51,6 +51,7 @@ const ALLOWED_HTTP_PROVIDERS = new Set([
   "codex",
   "copilot",
   "deepseek",
+  "kimi",
   "openrouter",
 ]);
 const ALLOWED_HTTP_SIZES = new Set(["S", "M", "L", "XL"]);
@@ -64,13 +65,15 @@ const ALLOWED_HTTP_CALLERS = new Set([
   "codex",
   "copilot",
   "deepseek",
+  "kimi",
+  "kimi-coding",
   "openrouter",
   "orca",
   "pi",
   "quota",
 ]);
 const SAFE_KNOWN_MODEL_RE =
-  /^(?:(?:antigravity|anthropic|claude|openai|codex|copilot|deepseek|google|gemini|openrouter|meta|mistral|xai)\/)?(?:gemini|claude|gpt|o[134]|codex|copilot|deepseek|openrouter|sonnet|opus|haiku|llama|qwen|mistral|grok|auto)[a-zA-Z0-9._-]{0,63}$/i;
+  /^(?:(?:antigravity|anthropic|claude|openai|codex|copilot|deepseek|google|gemini|kimi|kimi-coding|moonshot|openrouter|meta|mistral|xai)\/)?(?:gemini|claude|gpt|o[134]|codex|copilot|deepseek|kimi|moonshot|k2|k3|openrouter|sonnet|opus|haiku|llama|qwen|mistral|grok|auto)[a-zA-Z0-9._-]{0,63}$/i;
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const KNOWN_ROOT_PATH_RE =
@@ -1126,6 +1129,7 @@ export async function buildDashboardState({
       "claude:default",
       "codex:default",
       "copilot:premium",
+      "kimi:default",
       "deepseek:api",
     ]) {
       poolIds.add(defaultPid);

@@ -129,6 +129,22 @@ export const POOL_PROFILES = Object.freeze({
     downgradeEffort: "low",
     downgradeFactor: 0.55,
   }),
+  "kimi:default": Object.freeze({
+    capabilities: Object.freeze({
+      coding: 0.9,
+      reasoning: 0.91,
+      audit: 0.92,
+      design: 0.85,
+      fast: 0.82,
+    }),
+    isFrontier7d: true,
+    isOverflowApi: false,
+    defaultModel: "kimi-for-coding",
+    downgradeModel: "kimi-k2-turbo-preview",
+    defaultEffort: "high",
+    downgradeEffort: "low",
+    downgradeFactor: 0.55,
+  }),
   "deepseek:api": Object.freeze({
     capabilities: Object.freeze({
       coding: 0.82,
@@ -175,6 +191,9 @@ const PREFERRED_AGENT_ALIASES = Object.freeze({
   "github-copilot": ["copilot"],
   gh: ["copilot"],
   claude: ["claude"],
+  kimi: ["kimi"],
+  "kimi-coding": ["kimi"],
+  moonshot: ["kimi"],
   deepseek: ["deepseek"],
   openrouter: ["openrouter"],
 });

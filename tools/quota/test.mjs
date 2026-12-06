@@ -38,6 +38,14 @@ import {
   collectCopilotGh,
   parseHttpIncludeOutput,
 } from "./lib/adapters/copilot-gh.mjs";
+import {
+  KIMI_API_KEY_ARGS,
+  KIMI_AUTH_CHECK_ARGS,
+  KIMI_BEARER_TOKEN_ARGS,
+  collectKimi,
+  kimiWindowToMinutes,
+  mapKimiUsagePayload,
+} from "./lib/adapters/kimi.mjs";
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
@@ -277,6 +285,8 @@ async function withSandbox(fn) {
     "GIT_TERMINAL_PROMPT",
     "DEEPSEEK_API_KEY",
     "OPENROUTER_API_KEY",
+    "KIMI_CODE_API_KEY",
+    "KIMI_CODE_BASE_URL",
     "CLAUDE_OAUTH_ACCESS_TOKEN",
     "QUOTA_PORT",
     "QUOTA_HOST",
@@ -872,6 +882,7 @@ setInterval(() => {}, 1000);
           return fail429Secs;
         },
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
       await collectQuota({ stateDir, env, now: () => clock, adapters });
@@ -1289,6 +1300,7 @@ setInterval(() => {}, 1000);
           };
         },
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       });
 
@@ -1564,8 +1576,11 @@ exit 1
       ]);
       const j1 = JSON.parse(p1.stdout);
       const j2 = JSON.parse(p2.stdout);
-      assert.equal(j1.pools.length, 4);
-      assert.equal(j2.pools.length, 4);
+      assert.equal(j1.pools.length, 5);
+      assert.equal(j2.pools.length, 5);
+      assert.equal(j1.pools.filter((p) => p.raw_status === "ok").length, 4);
+      const kimiUnavail = j1.pools.find((p) => p.pool_id === "kimi:default");
+      assert.equal(kimiUnavail?.raw_status, "unavailable");
       const agyRuns = fs.readFileSync(agyCountFile, "utf8").trim().split("\n");
       assert.equal(agyRuns.length, 1, "Cross-process single-flight lock must coalesce");
 
@@ -1591,6 +1606,16 @@ exit 1
       );
       assert.equal(filtered.pools.length, 2);
       assert.equal(filtered.pools.every((p) => p.provider === "antigravity"), true);
+
+      const kimiFiltered = JSON.parse(
+        execFileSync(QUOTA_BIN, ["status", "--provider", "kimi", "--json"], {
+          env,
+          encoding: "utf8",
+        })
+      );
+      assert.equal(kimiFiltered.pools.length, 1);
+      assert.equal(kimiFiltered.pools[0].provider, "kimi");
+      assert.equal(kimiFiltered.pools[0].raw_status, "unavailable");
 
       // sync-logs human + JSON
       fs.mkdirSync(path.join(homeDir, ".pi", "agent", "sessions", "s"), {
@@ -1632,6 +1657,7 @@ exit 1
         encoding: "utf8",
       });
       assert.match(helpOut, /quota status/);
+      assert.match(helpOut, /kimi/);
       assert.match(helpOut, /QUOTA_HTTP_TOKEN/);
       assert.match(helpOut, /QUOTA_ALLOWED_HOSTS/);
 
@@ -2078,6 +2104,7 @@ exit 1
         codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -3060,6 +3087,7 @@ console.log(JSON.stringify({
         codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -3150,6 +3178,7 @@ console.log(JSON.stringify({
         codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -3361,6 +3390,7 @@ console.log(JSON.stringify({
         codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -3936,6 +3966,7 @@ console.log(JSON.stringify({
         codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -4432,6 +4463,7 @@ exit 2
           antigravity: async () => ({ provider: "antigravity", skipped: true, status: "skipped", snapshots: [] }),
           copilot: async () => ({ provider: "copilot", skipped: true, status: "skipped", snapshots: [] }),
           deepseek: async () => ({ provider: "deepseek", skipped: true, status: "skipped", snapshots: [] }),
+          kimi: async () => ({ provider: "kimi", skipped: true, status: "skipped", snapshots: [] }),
           openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
           claude: async (ctx) => {
             const res = await collectClaude({
@@ -4494,6 +4526,7 @@ exit 2
         codex: async () => ({ provider: "codex", skipped: true, status: "skipped", snapshots: [] }),
         copilot: async () => ({ provider: "copilot", skipped: true, status: "skipped", snapshots: [] }),
         deepseek: async () => ({ provider: "deepseek", skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ provider: "kimi", skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
         claude: (ctx) =>
           collectClaude({
@@ -4898,6 +4931,7 @@ exit 2
           ],
         }),
         deepseek: async () => ({ provider: "deepseek", skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ provider: "kimi", skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -5318,7 +5352,7 @@ exit 2
           if (grp === "model") {
             assert.ok(histParsed.groups.some((g) => g.key === "unknown"));
           }
-          assert.ok(histParsed.recent_runs.every((r) => r.provider === "unknown" || ["antigravity", "claude", "codex", "copilot", "deepseek", "openrouter"].includes(r.provider)));
+          assert.ok(histParsed.recent_runs.every((r) => r.provider === "unknown" || ["antigravity", "claude", "codex", "copilot", "deepseek", "kimi", "openrouter"].includes(r.provider)));
         }
 
         // Stdio MCP quota_history continues returning raw internal stored values untouched
@@ -5463,6 +5497,7 @@ exit 2
             },
           ],
         }),
+        kimi: async () => ({ provider: "kimi", skipped: true, status: "skipped", snapshots: [] }),
         openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
       };
 
@@ -5920,8 +5955,8 @@ exit 2
     });
   });
 
-  // 18. Phase 3 v8.3 EduView HTML/CSS/JS invariants & safe serialization
-  await runTest("ui: v8.3 EduView HTML/CSS/JS invariants, DOM persistence, BrandMark, and XSS escaping", async () => {
+  // 18. Phase 3 v8.4 EduView HTML/CSS/JS invariants & safe serialization
+  await runTest("ui: v8.4 EduView HTML/CSS/JS invariants, official 7-provider SVGs, and XSS escaping", async () => {
     await withSandbox(async ({ sandbox }) => {
       const xssCanary = "</script><img src=x onerror=alert(1)>";
       const html = renderDashboardHtml({
@@ -5960,17 +5995,18 @@ exit 2
         "Must never include purple backdrop hex codes"
       );
       assert.equal(/https?:\/\//i.test(html), false, "Must make zero external URL/CDN references");
+      assert.equal(/\bxmlns\b/i.test(html), false, "Must embed zero xmlns HTTP URLs");
       assert.equal(/\p{Extended_Pictographic}/u.test(html), false, "Zero Unicode emojis");
       assert.equal(/[\u2190-\u21FF]/u.test(html), false, "Zero Unicode arrows");
       assert.equal(/[\u2600-\u27BF\u2300-\u23FF]/u.test(html), false, "Zero Unicode dingbats/misc symbols");
 
-      // Positive invariants (v8.3)
+      // Positive invariants (v8.4 EduView 1:1 parity + official 7-provider SVGs)
       for (const token of [
         "ORCA DEVCONTAINER",
         "flex-wrap: nowrap",
         "id=\"ev-tier-pill-btn\"",
         "id=\"ev-tier-popover\"",
-        "#ev-tier-popover",
+        ".ev-tier-popover",
         "id=\"ev-hero-card\"",
         "id=\"ev-hero-title\"",
         "id=\"ev-hero-desc\"",
@@ -5991,9 +6027,45 @@ exit 2
         "min-height: var(--cap-sz)",
         "aspect-ratio: 1 / 1",
         "border-radius: 50%",
+        ".ev-violet-art",
+        "5px 6px 0 #343642",
+        ".ev-kpi-ear",
+        ".ev-role-pill",
+        "#31333D",
+        "#DE7A31",
+        "#FDB67E",
+        ".ev-orange-big",
+        "repeat(6, minmax(0, 1fr))",
+        "#8E542B",
+        "#543118",
+        "#EAEBED",
+        ".ev-list-item",
+        ".ev-cal-tile",
+        ".ev-curtain",
+        ".ev-step-cap",
+        ".ev-shield-banner",
+        ".ev-poster.sand",
+        "#F4E1C8",
+        ".ev-poster.sky",
+        "#3B95EC",
+        "#ev-g-gem-0",
+        "M9.205 8.658",
+        "#1783FF",
+        "M21.846 0a1.923",
+        "M7.998 15.035",
+        "M23.748 4.482",
+        "M4.709 15.955",
+        "M16.778 1.844",
+        "\"kimi:default\"",
       ]) {
         assert.ok(html.includes(token), `Missing expected UI token: ${token}`);
       }
+
+      // Retired v8.3 wrappers must stay absent in v8.4
+      assert.equal(html.includes(".ev-priority-card"), false, "Un-nested v8.4 rows must not use .ev-priority-card");
+      assert.equal(html.includes(".ev-reset-card-wrap"), false, "Un-boxed v8.4 reset heading must not use .ev-reset-card-wrap");
+      assert.equal(html.includes(".ev-cap-logo"), false, "Orange v8.4 card must not add white .ev-cap-logo boxes");
+      assert.match(html, /\.ev-shield-banner\s*\{[^}]*background:\s*#7C82EB/i);
 
       // v8.3 Hero Card persistent inner DOM, single-line h2, and 3-line height lock
       assert.match(
@@ -6037,23 +6109,33 @@ exit 2
       assert.match(html, /\.ev-perf-hd h4\s*\{[^}]*white-space:\s*nowrap/);
       assert.match(html, /\.ev-shield-banner strong[\s\S]*?white-space:\s*nowrap/);
       assert.match(html, /\.ev-poster strong\s*\{[^}]*white-space:\s*nowrap/);
-      const postersHtml = html.match(/<div class="ev-posters">[\s\S]*?<\/div>\s*<\/section>/)?.[0] || "";
-      assert.equal(/<br\s*\/?>/i.test(postersHtml), false, ".ev-poster must not contain <br>");
+      const postersHtml = html.match(/id="ev-posters"[\s\S]*?<\/div>/)?.[0] || "";
+      const postersJsSnippet = html.match(/ev-poster sand[\s\S]{0,600}ev-ledger-meta/)?.[0] || "";
+      assert.equal(/<br\s*\/?>/i.test(postersHtml + postersJsSnippet), false, ".ev-poster must not contain <br>");
 
       // Role grid responsiveness (2x2 desktop, 1x4 <=960px, 2x2 <=540px)
-      assert.match(html, /\.ev-role-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-      assert.match(html, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.ev-role-grid\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
-      assert.match(html, /@media\s*\(max-width:\s*540px\)\s*\{[\s\S]*?\.ev-role-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+      assert.match(html, /\.ev-role-row\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+      assert.match(html, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.ev-role-row\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+      assert.match(html, /@media\s*\(max-width:\s*540px\)\s*\{[\s\S]*?\.ev-role-row\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
 
       // Zero non-square 26px oval cap bug
       const capHeadCss = html.match(/\.ev-cap-head\s*\{[^}]+\}/)?.[0] || "";
       assert.ok(capHeadCss.includes("aspect-ratio: 1 / 1"));
       assert.equal(/height:\s*26px/.test(capHeadCss), false);
 
+      // Mobile <=400px keeps 30x30 action buttons and v8.4 curtain card footer updates .ev-pf-val (not .ev-pf-dot)
+      const mobile400Block = html.match(/@media\s*\(max-width:\s*400px\)\s*\{[\s\S]*?\n\}/)?.[0] || "";
+      assert.match(mobile400Block, /\.ev-act-btn\s*\{\s*width:\s*30px;\s*height:\s*30px;\s*\}/);
+      assert.equal(/\.ev-act-btn\s*\{[^}]*28px/.test(mobile400Block), false);
+      assert.match(html, /\.ev-perf-card\s*\{[^}]*padding:\s*15px/);
+      assert.match(html, /\.ev-perf-bars\s*\{[^}]*height:\s*84px/);
+      assert.ok(html.includes('footItem.querySelector(".ev-pf-val").textContent'));
+      assert.equal(html.includes('footItem.querySelector("span").textContent'), false);
+
       // Persistent DOM reconciliation (never wipe innerHTML of #ev-hero-card / #ev-cap-grid / #ev-perf-bars / #ev-cal-grid)
       assert.equal(/ev-hero-card[\s\S]{0,60}innerHTML\s*=/.test(html), false);
       assert.equal(/capGrid\.innerHTML\s*=/.test(html), false);
-      assert.equal(/perfGrid\.innerHTML\s*=/.test(html), false);
+      assert.equal(/(?:perfGrid|perfBars)\.innerHTML\s*=/.test(html), false);
       assert.equal(/calGrid\.innerHTML\s*=/.test(html), false);
 
       // Extract client <script> and validate syntax with `node --check`
@@ -7306,6 +7388,935 @@ exit 2
         assert.equal(validAfterBurst.headers["retry-after"], "60");
       } finally {
         await closeLive();
+      }
+    });
+  });
+
+  // 20. Kimi Code (`kimi:default`) collector, --min-expiry 1m delegation, PII stripping, & 429 cooldown
+  await runTest("kimi: CLI-delegated pi auth (--min-expiry 1m), window mapping, booster_wallet PII strip, and Retry-After", async () => {
+    // 20a. Window unit conversion & schema mapping unit checks
+    assert.equal(kimiWindowToMinutes({ duration: 300, timeUnit: "TIME_UNIT_MINUTE" }), 300);
+    assert.equal(kimiWindowToMinutes({ duration: 5, timeUnit: "HOUR" }), 300);
+    assert.equal(kimiWindowToMinutes({ duration: 7, timeUnit: "DAY" }), 10080);
+    assert.equal(kimiWindowToMinutes({ duration: 18000, timeUnit: "SECOND" }), 300);
+    assert.equal(kimiWindowToMinutes({ duration: 0, timeUnit: "MINUTE" }), null);
+    assert.equal(kimiWindowToMinutes({ duration: -5, timeUnit: "MINUTE" }), null);
+    assert.equal(kimiWindowToMinutes({ duration: Number.NaN, timeUnit: "MINUTE" }), null);
+    assert.equal(kimiWindowToMinutes({ duration: 300 }), null);
+    assert.equal(kimiWindowToMinutes({ duration: 300, timeUnit: "UNKNOWN" }), null);
+    assert.equal(kimiWindowToMinutes({ duration: 1, timeUnit: "WEEK" }), null);
+    assert.equal(kimiWindowToMinutes(null), null);
+
+    // Malformed limits[] rows must be skipped so valid nearby durations win cleanly
+    const skippedMalformedLimits = mapKimiUsagePayload({
+      limits: [
+        { window: { duration: 300, timeUnit: "UNKNOWN_UNIT" }, detail: { limit: 100, remaining: 5 } },
+        { window: { duration: 4, timeUnit: "HOUR" }, detail: { limit: 100, remaining: 70, resetTime: "2026-12-06T19:00:00Z" } },
+      ],
+    });
+    assert.equal(skippedMalformedLimits.w5.rem_pct, 70);
+    assert.equal(skippedMalformedLimits.w5.window_mins, 240);
+
+    // Invalid limits[] rows fall back cleanly to usages.limit_5h
+    const allMalformedLimitsFallback = mapKimiUsagePayload({
+      limits: [
+        { window: { timeUnit: "MINUTE" }, detail: { limit: 100, remaining: 5 } },
+        { window: { duration: 300, timeUnit: "MYSTERY" }, detail: { limit: 100, remaining: 10 } },
+      ],
+      usages: {
+        limit_5h: { used_ratio: 0.4, reset_time: "2026-12-06T19:30:00Z" },
+      },
+    });
+    assert.equal(allMalformedLimitsFallback.w5.rem_pct, 60);
+    assert.equal(allMalformedLimitsFallback.w5.window_mins, 300);
+
+    const mappedLimits = mapKimiUsagePayload({
+      usage: { limit: 1000, remaining: 750, resetTime: "2026-12-10T00:00:00Z" },
+      limits: [
+        { window: { duration: 1, timeUnit: "HOUR" }, detail: { limit: 10, remaining: 5, resetAt: "2026-12-06T18:00:00Z" } },
+        { window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: 200, used: 40, resetTime: "2026-12-06T20:00:00Z" } },
+      ],
+      usages: { limit_month_total: { used_ratio: 0.25, reset_time: "2027-01-01T00:00:00Z" } },
+      booster_wallet: { userId: "usr_secret_unit", id: "id_secret_unit", subscriptionId: "sub_secret_unit" },
+    });
+    assert.equal(mappedLimits.w5.rem_pct, 80);
+    assert.equal(mappedLimits.w7.rem_pct, 75);
+    assert.equal(mappedLimits.w30.rem_pct, 75);
+    assert.equal(mappedLimits.w30.window_mins, 43200);
+    assert.equal(JSON.stringify(mappedLimits).includes("usr_secret_unit"), false);
+
+    const mappedFallback = mapKimiUsagePayload({
+      limits: [{ window: { duration: 300, timeUnit: "MINUTE" }, detail: { limit: 0, remaining: 0 } }],
+      usages: {
+        limit_5h: { used_ratio: 0.35, reset_time: "2026-12-06T19:00:00Z" },
+        limit_7d: { used_ratio: 0.1, reset_time: "2026-12-12T00:00:00Z" },
+      },
+    });
+    assert.equal(mappedFallback.w5.rem_pct, 65);
+    assert.equal(mappedFallback.w7.rem_pct, 90);
+    assert.equal(mappedFallback.w30, null);
+
+    // 20b. OAuth (--min-expiry 1m verified), api_key, env override, missing pi, PII stripping, 429 cooldown, 401/403
+    await withSandbox(async ({ stateDir, env }) => {
+      const T0 = Date.parse("2026-12-06T16:00:00Z");
+      let clock = T0;
+      const calls = [];
+      const fetchRequests = [];
+      const oauthTokenCanary = "kimi_oauth_bearer_secret_001";
+      const piiUser = "usr_secret";
+      const piiId = "id_secret";
+      const piiSub = "sub_secret";
+
+      const oauthRes = await collectKimi({
+        env,
+        now: () => clock,
+        execCommand: async (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (args[1] === "check") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ status: "ready", authType: "oauth" }),
+              stderr: "",
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            };
+          }
+          if (args[1] === "print-bearer-token") {
+            assert.ok(args.includes("--min-expiry"), "Must pass --min-expiry for 15m Kimi OAuth TTL");
+            assert.equal(args[args.indexOf("--min-expiry") + 1], "1m");
+            return {
+              code: 0,
+              stdout: `${oauthTokenCanary}\n`,
+              stderr: "",
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            };
+          }
+          throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+        },
+        fetchImpl: async (url, init) => {
+          fetchRequests.push({ url, headers: init.headers });
+          return new Response(
+            JSON.stringify({
+              usage: { limit: 100, remaining: 82, resetTime: "2026-12-11T00:00:00Z" },
+              limits: [
+                {
+                  window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+                  detail: { limit: 100, remaining: 64, resetTime: "2026-12-06T19:30:00Z" },
+                },
+              ],
+              usages: {
+                limit_month_total: { used_ratio: 0.12, reset_time: "2027-01-01T00:00:00Z" },
+              },
+              booster_wallet: {
+                userId: piiUser,
+                id: piiId,
+                subscriptionId: piiSub,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        },
+      });
+
+      assert.equal(calls.length, 2);
+      assert.deepEqual(calls[0], ["pi", ...KIMI_AUTH_CHECK_ARGS]);
+      assert.deepEqual(calls[1], ["pi", ...KIMI_BEARER_TOKEN_ARGS]);
+      assert.equal(fetchRequests[0].url, "https://api.kimi.com/coding/v1/usages");
+      assert.equal(fetchRequests[0].headers.Authorization, `Bearer ${oauthTokenCanary}`);
+      assert.equal(oauthRes.status, "ok");
+      assert.equal(oauthRes.snapshots.length, 1);
+      assert.equal(oauthRes.snapshots[0].pool_id, "kimi:default");
+      assert.equal(oauthRes.snapshots[0].pool_label, "Kimi Code");
+      assert.equal(oauthRes.snapshots[0].account_label, null);
+      assert.equal(oauthRes.snapshots[0].w5.rem_pct, 64);
+      assert.equal(oauthRes.snapshots[0].w7.rem_pct, 82);
+      assert.equal(oauthRes.snapshots[0].w30.rem_pct, 88);
+      assert.equal(oauthRes.snapshots[0].extra, null);
+
+      const rawSnap = JSON.stringify(oauthRes);
+      for (const secret of [oauthTokenCanary, piiUser, piiId, piiSub, "booster_wallet", ...DECOY_SECRETS]) {
+        assert.equal(rawSnap.includes(secret), false, `Kimi snapshot leaked '${secret}'`);
+      }
+
+      // Persist through collectQuota + verify SQLite & /api/state strip PII
+      const kimiOnlyAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => oauthRes,
+      };
+      await collectQuota({ stateDir, fresh: true, env, now: () => clock, adapters: kimiOnlyAdapters });
+      assertDbFreeOfStrings(stateDir, [oauthTokenCanary, piiUser, piiId, piiSub, "booster_wallet", ...DECOY_SECRETS]);
+
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => clock,
+        adapters: kimiOnlyAdapters,
+        installSignalHandlers: false,
+      });
+      try {
+        const apiState = await fetch(`http://127.0.0.1:${port}/api/state`).then((r) => r.json());
+        const apiText = JSON.stringify(apiState);
+        for (const secret of [oauthTokenCanary, piiUser, piiId, piiSub, "booster_wallet", ...DECOY_SECRETS]) {
+          assert.equal(apiText.includes(secret), false, `/api/state leaked '${secret}'`);
+        }
+        const kimiPool = apiState.pools.find((p) => p.pool_id === "kimi:default");
+        assert.ok(kimiPool);
+        assert.equal(kimiPool.w5.rem_pct, 64);
+        assert.equal(kimiPool.w7.rem_pct, 82);
+        assert.ok(apiState.calibrations["kimi:default"], "buildDashboardState must calibrate kimi:default");
+      } finally {
+        await close();
+      }
+
+      // api_key mode via pi auth print-api-key
+      const apiKeyCalls = [];
+      const apiKeyRes = await collectKimi({
+        env,
+        now: () => clock,
+        execCommand: async (cmd, args) => {
+          apiKeyCalls.push([cmd, ...args]);
+          if (args[1] === "check") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ status: "ready", authType: "api_key" }),
+              stderr: "",
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            };
+          }
+          return {
+            code: 0,
+            stdout: "sk-kimi-api-key-002",
+            stderr: "",
+            timedOut: false,
+            stdoutOverflow: false,
+            spawnError: null,
+          };
+        },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              usage: { limit: 50, remaining: 40, resetTime: "2026-12-11T00:00:00Z" },
+            }),
+            { status: 200 }
+          ),
+      });
+      assert.deepEqual(apiKeyCalls[1], ["pi", ...KIMI_API_KEY_ARGS]);
+      assert.equal(apiKeyRes.status, "ok");
+      assert.equal(apiKeyRes.snapshots[0].w7.rem_pct, 80);
+
+      // KIMI_CODE_API_KEY + KIMI_CODE_BASE_URL override skips pi entirely
+      let envExecCount = 0;
+      let envUrl = "";
+      const envRes = await collectKimi({
+        env: { ...env, KIMI_CODE_API_KEY: "  sk-kimi-env-003  ", KIMI_CODE_BASE_URL: "https://kimi.example.test/v1/" },
+        now: () => clock,
+        execCommand: async () => {
+          envExecCount++;
+          throw new Error("Should not invoke pi when KIMI_CODE_API_KEY is set");
+        },
+        fetchImpl: async (url, init) => {
+          envUrl = url;
+          assert.equal(init.headers.Authorization, "Bearer sk-kimi-env-003");
+          return new Response(
+            JSON.stringify({
+              usages: { limit_5h: { used_ratio: 0.2, reset_time: "2026-12-06T20:00:00Z" } },
+            }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.equal(envExecCount, 0);
+      assert.equal(envUrl, "https://kimi.example.test/v1/usages");
+      assert.equal(envRes.snapshots[0].w5.rem_pct, 80);
+
+      // ENOENT and status !== "ready" -> unavailable, retryAtMs: 0
+      const missingPi = await collectKimi({
+        env,
+        now: () => clock,
+        execCommand: async () => ({
+          code: null,
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+          stdoutOverflow: false,
+          spawnError: Object.assign(new Error("spawn pi ENOENT"), { code: "ENOENT" }),
+        }),
+      });
+      assert.equal(missingPi.status, "unavailable");
+      assert.equal(missingPi.retryAtMs, 0);
+      assert.equal(missingPi.snapshots[0].raw_status, "unavailable");
+
+      const notReadyPi = await collectKimi({
+        env,
+        now: () => clock,
+        execCommand: async () => ({
+          code: 1,
+          stdout: JSON.stringify({ status: "not_ready" }),
+          stderr: "",
+          timedOut: false,
+          stdoutOverflow: false,
+          spawnError: null,
+        }),
+      });
+      assert.equal(notReadyPi.status, "unavailable");
+      assert.equal(notReadyPi.retryAtMs, 0);
+
+      // 401 -> unavailable without token echo
+      const unauthRes = await collectKimi({
+        env: { ...env, KIMI_CODE_API_KEY: "secret_kimi_401_token" },
+        now: () => clock,
+        fetchImpl: async () => new Response("Bearer secret_kimi_401_token unauthorized", { status: 401 }),
+      });
+      assert.equal(unauthRes.status, "unavailable");
+      assert.equal(unauthRes.retryAtMs, 0);
+      assert.match(unauthRes.error, /pi auth login kimi-coding/);
+      assert.equal(JSON.stringify(unauthRes).includes("secret_kimi_401_token"), false);
+
+      // 429 + Retry-After sets collector_state.retry_at_ms cooldown without retry storm
+      let rateLimitFetches = 0;
+      const rlAdapters = {
+        ...kimiOnlyAdapters,
+        kimi: (ctx) =>
+          collectKimi({
+            env: { ...ctx.env, KIMI_CODE_API_KEY: "secret_kimi_429_token" },
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            fetchImpl: async () => {
+              rateLimitFetches++;
+              clock += 3_000;
+              return new Response("slow down", {
+                status: 429,
+                headers: { "Retry-After": "90" },
+              });
+            },
+          }),
+      };
+      const rlFirst = await collectQuota({
+        stateDir,
+        fresh: true,
+        provider: "kimi",
+        env,
+        now: () => clock,
+        adapters: rlAdapters,
+      });
+      assert.equal(rateLimitFetches, 1);
+      assert.equal(rlFirst.collectors.kimi.last_status, "rate_limited");
+      assert.equal(rlFirst.collectors.kimi.retry_at_ms, T0 + 93_000);
+      assert.equal(rlFirst.collectors.kimi.cooldown_active, true);
+
+      clock = T0 + 30_000;
+      const rlDuringCooldown = await collectQuota({
+        stateDir,
+        fresh: true,
+        provider: "kimi",
+        env,
+        now: () => clock,
+        adapters: rlAdapters,
+      });
+      assert.equal(rateLimitFetches, 1, "Cooldown must prevent 429 retry storm even under --fresh");
+      assert.equal(rlDuringCooldown.pools[0].cooldown_active, true);
+      assertDbFreeOfStrings(stateDir, ["secret_kimi_429_token", ...DECOY_SECRETS]);
+
+      // 20c. Loopback HTTP 200 mid-body stall timeout & truncated JSON persist cooldown under --fresh
+      await withSandbox(async ({ stateDir: stallStateDir, env: stallEnv }) => {
+        let stallClock = T0;
+        let stallRequests = 0;
+        let mode = "stall";
+        const openSockets = new Set();
+        const stallSrv = http.createServer((req, res) => {
+          stallRequests++;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.write('{"usage":');
+          if (mode === "invalid_json") {
+            res.end();
+          }
+        });
+        stallSrv.on("connection", (sock) => {
+          openSockets.add(sock);
+          sock.on("close", () => openSockets.delete(sock));
+        });
+        await new Promise((r) => stallSrv.listen(0, "127.0.0.1", r));
+        const stallPort = stallSrv.address().port;
+        const baseKimiAdapters = {
+          antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          kimi: (ctx) =>
+            collectKimi({
+              env: {
+                ...ctx.env,
+                KIMI_CODE_API_KEY: "test_stall_key",
+                KIMI_CODE_BASE_URL: `http://127.0.0.1:${stallPort}`,
+              },
+              now: () => {
+                stallClock += 150;
+                return stallClock;
+              },
+              previousFailures: ctx.previousFailures,
+              apiTimeoutMs: 120,
+            }),
+        };
+        try {
+          const stallFirst = await collectQuota({
+            stateDir: stallStateDir,
+            fresh: true,
+            provider: "kimi",
+            env: stallEnv,
+            now: () => stallClock,
+            adapters: baseKimiAdapters,
+          });
+          assert.equal(stallRequests, 1);
+          assert.equal(stallFirst.collectors.kimi.last_status, "error");
+          assert.equal(stallFirst.collectors.kimi.retry_reason, "body_timeout");
+          assert.ok(stallFirst.collectors.kimi.retry_at_ms > T0 + 150);
+          assert.equal(stallFirst.collectors.kimi.cooldown_active, true);
+
+          await withQuotaStore(stallStateDir, (db) => {
+            const row = db
+              .prepare("SELECT last_status, retry_at_ms, retry_reason FROM collector_state WHERE provider = 'kimi'")
+              .get();
+            assert.equal(row.last_status, "error");
+            assert.equal(row.retry_reason, "body_timeout");
+            assert.ok(row.retry_at_ms > T0 + 150);
+          });
+
+          stallClock += 5_000;
+          const stallSecond = await collectQuota({
+            stateDir: stallStateDir,
+            fresh: true,
+            provider: "kimi",
+            env: stallEnv,
+            now: () => stallClock,
+            adapters: baseKimiAdapters,
+          });
+          assert.equal(stallRequests, 1, "Mid-body stall cooldown must suppress immediate --fresh re-probe");
+          assert.equal(stallSecond.pools[0].cooldown_active, true);
+
+          // Advance past cooldown and send truncated/invalid JSON -> must also enter cooldown
+          mode = "invalid_json";
+          stallClock += 120_000;
+          const badJsonFirst = await collectQuota({
+            stateDir: stallStateDir,
+            fresh: true,
+            provider: "kimi",
+            env: stallEnv,
+            now: () => stallClock,
+            adapters: baseKimiAdapters,
+          });
+          assert.equal(stallRequests, 2);
+          assert.equal(badJsonFirst.collectors.kimi.last_status, "error");
+          assert.equal(badJsonFirst.collectors.kimi.retry_reason, "invalid_json");
+          assert.equal(badJsonFirst.collectors.kimi.cooldown_active, true);
+
+          stallClock += 5_000;
+          const badJsonCooldown = await collectQuota({
+            stateDir: stallStateDir,
+            fresh: true,
+            provider: "kimi",
+            env: stallEnv,
+            now: () => stallClock,
+            adapters: baseKimiAdapters,
+          });
+          assert.equal(stallRequests, 2, "Truncated/malformed JSON cooldown must suppress --fresh re-probe");
+          assert.equal(badJsonCooldown.pools[0].cooldown_active, true);
+        } finally {
+          for (const sock of openSockets) sock.destroy();
+          await new Promise((r) => stallSrv.close(r));
+        }
+      });
+
+      // 20d. Failure-path privacy: strictly allowlisted diagnostics never leak sentinels
+      await withSandbox(async ({ stateDir: privStateDir, env: privEnv }) => {
+        const SENTINELS = [
+          "usr_leak_check_999",
+          "sub_leak_check_888",
+          "sk-kimi-secret-fragment-777",
+          "acct-email@example.invalid",
+        ];
+        const joined = SENTINELS.join(" ");
+        const cases = [
+          {
+            label: "pi check stderr",
+            execCommand: async () => ({
+              code: 1,
+              stdout: `not json ${joined}`,
+              stderr: `stderr ${joined}`,
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            }),
+          },
+          {
+            label: "pi check not ready status",
+            execCommand: async () => ({
+              code: 1,
+              stdout: JSON.stringify({ status: `bad_${joined}` }),
+              stderr: joined,
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            }),
+          },
+          {
+            label: "pi check unsupported authType",
+            execCommand: async () => ({
+              code: 0,
+              stdout: JSON.stringify({ status: "ready", authType: `weird_${joined}` }),
+              stderr: joined,
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            }),
+          },
+          {
+            label: "pi check spawnError",
+            execCommand: async () => ({
+              code: null,
+              stdout: "",
+              stderr: "",
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: Object.assign(new Error(`spawn fail ${joined}`), { code: "EACCES" }),
+            }),
+          },
+          {
+            label: "pi print-bearer-token stderr/stdout",
+            execCommand: async (_cmd, args) =>
+              args[1] === "check"
+                ? {
+                    code: 0,
+                    stdout: JSON.stringify({ status: "ready", authType: "oauth" }),
+                    stderr: "",
+                    timedOut: false,
+                    stdoutOverflow: false,
+                    spawnError: null,
+                  }
+                : {
+                    code: 1,
+                    stdout: `tok_${SENTINELS[2]}`,
+                    stderr: `lookup failed ${joined}`,
+                    timedOut: false,
+                    stdoutOverflow: false,
+                    spawnError: null,
+                  },
+          },
+          {
+            label: "pi print-api-key spawnError",
+            execCommand: async (_cmd, args) =>
+              args[1] === "check"
+                ? {
+                    code: 0,
+                    stdout: JSON.stringify({ status: "ready", authType: "api_key" }),
+                    stderr: "",
+                    timedOut: false,
+                    stdoutOverflow: false,
+                    spawnError: null,
+                  }
+                : {
+                    code: null,
+                    stdout: "",
+                    stderr: joined,
+                    timedOut: false,
+                    stdoutOverflow: false,
+                    spawnError: Object.assign(new Error(`cred err ${joined}`), { code: "EPERM" }),
+                  },
+          },
+          {
+            label: "HTTP 401/403/429/500 & malformed 200",
+            runHttpCases: true,
+          },
+        ];
+
+        const resultsToPersist = [];
+        for (const c of cases) {
+          if (!c.runHttpCases) {
+            const res = await collectKimi({ env: privEnv, now: () => T0, execCommand: c.execCommand });
+            const raw = JSON.stringify(res);
+            for (const s of SENTINELS) {
+              assert.equal(raw.includes(s), false, `${c.label} leaked sentinel '${s}'`);
+            }
+            resultsToPersist.push(res);
+            continue;
+          }
+
+          for (const st of [401, 403, 429, 500]) {
+            const res = await collectKimi({
+              env: { ...privEnv, KIMI_CODE_API_KEY: SENTINELS[2] },
+              now: () => T0,
+              fetchImpl: async () =>
+                new Response(`body ${joined}`, {
+                  status: st,
+                  statusText: `status ${joined}`,
+                  headers: { "x-debug": joined },
+                }),
+            });
+            const raw = JSON.stringify(res);
+            for (const s of SENTINELS) {
+              assert.equal(raw.includes(s), false, `HTTP ${st} leaked sentinel '${s}'`);
+            }
+            resultsToPersist.push(res);
+          }
+
+          const fetchErrRes = await collectKimi({
+            env: { ...privEnv, KIMI_CODE_API_KEY: SENTINELS[2] },
+            now: () => T0,
+            fetchImpl: async () => {
+              throw new Error(`socket err ${joined}`);
+            },
+          });
+          for (const s of SENTINELS) {
+            assert.equal(JSON.stringify(fetchErrRes).includes(s), false, `fetch rejection leaked '${s}'`);
+          }
+          resultsToPersist.push(fetchErrRes);
+
+          const badJsonRes = await collectKimi({
+            env: { ...privEnv, KIMI_CODE_API_KEY: SENTINELS[2] },
+            now: () => T0,
+            fetchImpl: async () => new Response(`{bad_json ${joined}`, { status: 200 }),
+          });
+          for (const s of SENTINELS) {
+            assert.equal(JSON.stringify(badJsonRes).includes(s), false, `malformed JSON leaked '${s}'`);
+          }
+          resultsToPersist.push(badJsonRes);
+
+          const bodyErrRes = await collectKimi({
+            env: { ...privEnv, KIMI_CODE_API_KEY: SENTINELS[2] },
+            now: () => T0,
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              body: null,
+              text: async () => {
+                throw new Error(`stream err ${joined}`);
+              },
+            }),
+          });
+          for (const s of SENTINELS) {
+            assert.equal(JSON.stringify(bodyErrRes).includes(s), false, `body rejection leaked '${s}'`);
+          }
+          resultsToPersist.push(bodyErrRes);
+        }
+
+        let privClock = T0;
+        for (const res of resultsToPersist) {
+          privClock += 24 * 3_600_000;
+          await collectQuota({
+            stateDir: privStateDir,
+            fresh: true,
+            provider: "kimi",
+            env: privEnv,
+            now: () => privClock,
+            adapters: {
+              antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+              kimi: async () => res,
+            },
+          });
+        }
+
+        await withQuotaStore(privStateDir, (db) => {
+          const snapErrs = db.prepare("SELECT error_message FROM quota_snapshots").all();
+          const colErrs = db.prepare("SELECT last_error FROM collector_state").all();
+          const combined = JSON.stringify({ snapErrs, colErrs });
+          for (const s of SENTINELS) {
+            assert.equal(combined.includes(s), false, `SQLite columns leaked '${s}'`);
+          }
+        });
+        assertDbFreeOfStrings(privStateDir, SENTINELS);
+
+        const lastAdapters = {
+          antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          kimi: async () => resultsToPersist[resultsToPersist.length - 1],
+        };
+        const { port: privPort, close: closePriv } = await runHttpServer({
+          stateDir: privStateDir,
+          port: 0,
+          host: "127.0.0.1",
+          env: privEnv,
+          now: () => privClock,
+          adapters: lastAdapters,
+          installSignalHandlers: false,
+        });
+        try {
+          const st = await fetch(`http://127.0.0.1:${privPort}/api/state`).then((r) => r.json());
+          const stJson = JSON.stringify(st);
+          for (const s of SENTINELS) {
+            assert.equal(stJson.includes(s), false, `/api/state leaked '${s}'`);
+          }
+        } finally {
+          await closePriv();
+        }
+      });
+    });
+  });
+
+  // 21. Kimi Code cross-module routing, store config, session logs, HTTP MCP sanitization, & CLI
+  await runTest("kimi wiring: preferred_agent aliases, downgrade, session-logs, config set, and HTTP/MCP sanitization", async () => {
+    await withSandbox(async ({ stateDir, homeDir, binDir, env }) => {
+      const T0 = Date.parse("2026-12-06T16:30:00Z");
+
+      // Store config preferred_agent = kimi / kimi:default / kimi-coding / moonshot
+      for (const alias of ["kimi", "kimi:default", "kimi-coding", "moonshot"]) {
+        const cfgOut = JSON.parse(
+          execFileSync(QUOTA_BIN, ["config", "set", "preferred_agent", alias, "--json"], {
+            env,
+            encoding: "utf8",
+          })
+        );
+        assert.equal(cfgOut.value, alias);
+      }
+      execFileSync(QUOTA_BIN, ["config", "set", "preferred_agent", "null", "--json"], { env });
+
+      // Session logs attribution for kimi-coding / kimi-for-coding / k2* / k3*
+      const piLogDir = path.join(homeDir, ".pi", "agent", "sessions", "kimi-proj");
+      fs.mkdirSync(piLogDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(piLogDir, "kimi.jsonl"),
+        [
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-06T15:00:00Z",
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              content: "KIMI_PROMPT_CANARY_404",
+              usage: { input: 1000, output: 200, cacheRead: 500, cacheWrite: 0 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-06T15:05:00Z",
+            message: {
+              role: "assistant",
+              model: "kimi-k2-turbo-preview",
+              content: "KIMI_PROMPT_CANARY_405",
+              usage: { input: 500, output: 100 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: "2026-12-06T15:10:00Z",
+            message: {
+              role: "assistant",
+              provider: "moonshot",
+              model: "k3-preview",
+              usage: { input: 300, output: 50 },
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      await withQuotaStore(stateDir, (db) => {
+        const syncRes = syncSessionLogs({ db, homeDir, env, now: () => T0 });
+        assert.equal(syncRes.rows_added, 3);
+        const rows = db.prepare("SELECT provider, pool_id, model FROM session_telemetry ORDER BY id ASC").all();
+        assert.equal(rows.length, 3);
+        for (const row of rows) {
+          assert.equal(row.provider, "kimi");
+          assert.equal(row.pool_id, "kimi:default");
+        }
+      });
+      assertDbFreeOfStrings(stateDir, ["KIMI_PROMPT_CANARY_404", "KIMI_PROMPT_CANARY_405", ...DECOY_SECRETS]);
+
+      // Router recommendation & stress downgrade for kimi:default
+      const pools = [
+        {
+          provider: "kimi",
+          pool_id: "kimi:default",
+          pool_label: "Kimi Code",
+          source_tier: "tier1_native",
+          precision: "exact",
+          w5: { rem_pct: 60, reset_at_ms: T0 + 2 * 3600_000, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 80, reset_at_ms: T0 + 48 * 3600_000, window_mins: 10080, inactive: 0 },
+          w30: null,
+          raw_status: "ok",
+        },
+        {
+          provider: "codex",
+          pool_id: "codex:default",
+          pool_label: "Codex",
+          source_tier: "tier1_native",
+          precision: "exact",
+          w5: { rem_pct: 95, reset_at_ms: T0 + 4 * 3600_000, window_mins: 300, inactive: 0 },
+          w7: { rem_pct: 90, reset_at_ms: T0 + 96 * 3600_000, window_mins: 10080, inactive: 0 },
+          w30: null,
+          raw_status: "ok",
+        },
+      ];
+      const prefRec = evaluateRecommendation({
+        pools,
+        task_size: "M",
+        task_role: "coding",
+        preferred_agent: "kimi",
+        nowMs: T0,
+      });
+      assert.equal(prefRec.action, "proceed");
+      assert.equal(prefRec.preferred_agent_honored, true);
+      assert.equal(prefRec.selected.pool_id, "kimi:default");
+      assert.equal(prefRec.selected.model, "kimi-for-coding");
+
+      // Tight headroom triggers downgrade to kimi-k2-turbo-preview
+      const tightPools = [
+        {
+          ...pools[0],
+          w5: { rem_pct: 16, reset_at_ms: T0 + 2 * 3600_000, window_mins: 300, inactive: 0 },
+        },
+      ];
+      const degRec = evaluateRecommendation({
+        pools: tightPools,
+        task_size: "L",
+        task_role: "coding",
+        allow_degrade: true,
+        nowMs: T0,
+      });
+      assert.equal(degRec.action, "downgrade");
+      assert.equal(degRec.selected.pool_id, "kimi:default");
+      assert.equal(degRec.selected.model, "kimi-k2-turbo-preview");
+      assert.equal(degRec.selected.effort, "low");
+
+      // CLI `quota recommend --preferred-agent kimi --json` with mock `pi` binary
+      writeExecutable(
+        path.join(binDir, "pi"),
+        `#!/usr/bin/env bash
+if [ "\${1:-}" = "auth" ] && [ "\${2:-}" = "check" ]; then
+  echo '{"status":"ready","authType":"oauth"}'
+  exit 0
+fi
+if [ "\${1:-}" = "auth" ] && [ "\${2:-}" = "print-bearer-token" ]; then
+  echo "mock-kimi-cli-token"
+  exit 0
+fi
+exit 1
+`
+      );
+      const mockUsageSrv = http.createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          booster_wallet: { userId: "SECRET_BOILER_UID", id: "SECRET_BOILER_ID", subscriptionId: "SECRET_SUB_ID" },
+          usage: { limit: 100, remaining: 90, resetTime: new Date(Date.now() + 5 * 86400_000).toISOString() },
+          limits: [{ window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { limit: 100, remaining: 88, resetTime: new Date(Date.now() + 3 * 3600_000).toISOString() } }],
+        }));
+      });
+      await new Promise((r) => mockUsageSrv.listen(0, "127.0.0.1", r));
+      const mockUsagePort = mockUsageSrv.address().port;
+      try {
+        const cliEnv = { ...env, KIMI_CODE_BASE_URL: `http://127.0.0.1:${mockUsagePort}` };
+        const { stdout: cliRecOut } = await execFileAsync(
+          QUOTA_BIN,
+          ["recommend", "--size", "M", "--role", "audit", "--preferred-agent", "kimi", "--fresh", "--json"],
+          {
+            env: cliEnv,
+            encoding: "utf8",
+          }
+        );
+        const cliRec = JSON.parse(cliRecOut);
+        assert.equal(cliRec.action, "proceed");
+        assert.equal(cliRec.selected.pool_id, "kimi:default");
+        assert.equal(cliRec.selected.model, "kimi-for-coding");
+      } finally {
+        await new Promise((r) => mockUsageSrv.close(r));
+      }
+
+      // HTTP /mcp sanitization allows kimi, kimi:default, kimi-coding, kimi-for-coding, kimi-k2*, k3*
+      const kimiHttpAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [pools[0]],
+        }),
+      };
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => T0,
+        adapters: kimiHttpAdapters,
+        installSignalHandlers: false,
+      });
+      try {
+        const statePayload = await fetch(`http://127.0.0.1:${port}/api/state`).then((r) => r.json());
+        assert.ok(Array.isArray(statePayload.pools));
+        assert.equal(statePayload.pools.some((p) => p.pool_id === "kimi:default"), true);
+        const stateJson = JSON.stringify(statePayload);
+        assert.equal(stateJson.includes("booster_wallet"), false);
+        assert.equal(stateJson.includes("userId"), false);
+        assert.equal(stateJson.includes("subscriptionId"), false);
+
+        const mcpRec = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 71,
+            method: "tools/call",
+            params: { name: "quota_recommend", arguments: { task_size: "M", task_role: "coding", preferred_agent: "kimi" } },
+          }),
+        }).then((r) => r.json());
+        const recPayload = JSON.parse(mcpRec.result.content[0].text);
+        assert.equal(recPayload.selected.provider, "kimi");
+        assert.equal(recPayload.selected.pool_id, "kimi:default");
+        assert.equal(recPayload.selected.model, "kimi-for-coding");
+
+        const mcpStart = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 72,
+            method: "tools/call",
+            params: {
+              name: "quota_record_run",
+              arguments: {
+                phase: "start",
+                run_id: "kimi-run-1",
+                task_size: "S",
+                task_role: "coding",
+                pool_id: "kimi:default",
+                model_id: "kimi-k2-turbo-preview",
+                caller: "kimi-coding",
+              },
+            },
+          }),
+        }).then((r) => r.json());
+        const startPayload = JSON.parse(mcpStart.result.content[0].text);
+        assert.equal(startPayload.run.provider, "kimi");
+        assert.equal(startPayload.run.pool_id, "kimi:default");
+        assert.equal(startPayload.run.model, "kimi-k2-turbo-preview");
+        assert.equal(startPayload.run.caller, "kimi-coding");
+      } finally {
+        await close();
       }
     });
   });
