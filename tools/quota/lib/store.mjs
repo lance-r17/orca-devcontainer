@@ -25,6 +25,7 @@ export const ALLOWED_CONFIG_PROVIDERS = Object.freeze([
   "codex",
   "copilot",
   "deepseek",
+  "kimi",
   "openrouter",
 ]);
 
@@ -39,12 +40,14 @@ export const ALLOWED_PREFERRED_AGENTS = Object.freeze([
   "copilot",
   "claude",
   "deepseek",
+  "kimi",
   "openrouter",
   "antigravity:gemini",
   "antigravity:claude_gpt",
   "codex:default",
   "copilot:premium",
   "claude:default",
+  "kimi:default",
   "deepseek:api",
   "openrouter:api",
   "agy",
@@ -54,6 +57,8 @@ export const ALLOWED_PREFERRED_AGENTS = Object.freeze([
   "openai",
   "github-copilot",
   "gh",
+  "kimi-coding",
+  "moonshot",
 ]);
 
 const TASK_RUNS_PHASE2_COLUMNS = Object.freeze([

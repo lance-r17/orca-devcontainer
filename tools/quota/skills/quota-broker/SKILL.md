@@ -46,7 +46,7 @@ Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio M
 
 ```bash
 # Inspect normalized quota snapshots (60s TTL cache + flock(2) single-flight lock)
-quota status [--fresh] [--provider antigravity|claude|codex|copilot|deepseek|openrouter] [--json]
+quota status [--fresh] [--provider antigravity|claude|codex|copilot|deepseek|kimi|openrouter] [--json]
 
 # Sync incremental local JSONL session telemetry (numeric counters only; zero prompts)
 quota sync-logs [--json]
@@ -90,7 +90,9 @@ quota setup [--skip-web] [--port 6771] [--json]
     - `POST /statusline/claude` rejects any browser `Origin` (`403`), unconditionally rejects `quota_session` cookies (`401`), and whenever an auth token is configured requires `Authorization: Bearer <token>` if **either** `req.socket.remoteAddress` is non-loopback **or** the `Host` header is non-loopback. `bin/claude-statusline-hook.sh` attaches `Authorization: Bearer` directly from `QUOTA_HTTP_TOKEN` in Node's process environment (never on command-line argv) when set.
     - **Threat Model**: Userspace `tailscaled` forwards Tailnet TCP connections at L4 onto `127.0.0.1:6771`, making `req.socket.remoteAddress` appear as `127.0.0.1`. Requiring Bearer auth whenever the `Host` header is non-loopback prevents Tailnet-host requests to `/statusline/claude`, while `/`, `/api/state`, and `/mcp` enforce auth across all hosts including loopback. Because a Tailnet peer crafting a raw L4 packet with `Host: 127.0.0.1:6771` and no `Origin` cannot be distinguished from a local process at L4 alone, keep `:6771` strictly private-Tailnet-only (never Tailscale Funnel) and block/authenticate `/statusline/claude` at any upstream L7 reverse proxy.
 - **HTTP Endpoints**:
-  - `GET /`: Standalone read-only **`v8.3` EduView Tactile Bento** dashboard showing live quota pools, `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, canonical live router decisions (`recommendations_matrix`), and local Stress Drill / dispatch simulation.
+  - `GET /`: Standalone read-only **`v8.4` EduView Tactile Bento** dashboard showing live quota pools (including Kimi Code `kimi:default`), `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, canonical live router decisions (`recommendations_matrix`), and local Stress Drill / dispatch simulation.
+- **Kimi Code (`kimi:default`) Collector**:
+  - Resolves credentials strictly via `KIMI_CODE_API_KEY` or bounded subprocess delegation (`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` for `oauth` — `--min-expiry 1m` is required because Kimi Code OAuth tokens have a 15m TTL vs `pi`'s 30m default — or `pi auth print-api-key --provider kimi-coding` for `api_key`) and queries `GET ${KIMI_CODE_BASE_URL || "https://api.kimi.com/coding/v1"}/usages` for `5h` (`limits[]` / `usages.limit_5h`), `7d` (`usage` / `usages.limit_7d`), and optional `30d` (`usages.limit_month_total`), strictly discarding `booster_wallet` (`userId`, `id`, `subscriptionId`) and all raw account identifiers.
   - `GET /health`: Returns `{ "ok": true, "service": "quota-mcp", "version": "...", "pools": <count> }`.
   - `GET /api/state?fresh=0|1`: Returns sanitized pool snapshots, active `P75` calibrations, precomputed canonical `recommendations_matrix`, active recommendation verdict, and ledger summary (honoring active `Retry-After` cooldowns).
   - `POST /mcp`: Streamable HTTP JSON-RPC 2.0 endpoint exposing `quota_status`, `quota_recommend`, `quota_record_run`, and `quota_history` behind an HTTP-specific allowlist sanitizer (stripping `account_label`, `state_dir`, local paths, raw emails, free-form error diagnostics, and unknown provider/model/run identifiers across `structuredContent`, `content[].text`, and static error envelopes) while keeping stdio `quota mcp` unchanged.
@@ -118,6 +120,6 @@ quota setup [--skip-web] [--port 6771] [--json]
 
 ## Auth Boundary & Hermetic Testing Rules
 
-- **Owner-approved provider-CLI auth boundary**: Official provider CLIs (`agy`, `codex app-server`, `gh`) manage and read their own local auth during live probes. `tools/quota` itself **never** opens, parses, copies, or logs credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, `~/.config/orca`), and `quota config set` refuses secret-named keys and token-like values.
+- **Owner-approved provider-CLI auth boundary**: Official provider CLIs (`agy`, `codex app-server`, `gh`, `pi auth`) manage and read their own local auth during live probes. `tools/quota` itself **never** opens, parses, copies, or logs credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, `~/.config/orca`), and `quota config set` refuses secret-named keys and token-like values.
 - **Zero prompt retention**: `session_telemetry` and `task_runs` in the **Quota ledger** store strictly numeric counters and categorical labels (`size_class`, `role`, `pool_id`, `model`, `outcome`) — never prompts, message text, or tool payloads.
 - **Test isolation**: Always run tests and CLI sanity checks inside fresh `mktemp -d` directories overriding `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, `QUOTA_STATE`, `QUOTA_SYS_BIN`, `PROJ_ROOT`, `PROJ_STATE`, `PROJ_CACHE`, `KB_ROOT`, and `GIT_TERMINAL_PROMPT=0` so live container state is untouched.

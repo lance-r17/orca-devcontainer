@@ -22,6 +22,7 @@ const FALLBACK_RATES_PER_M = Object.freeze({
   claude: { in: 3.0, out: 15.0, cacheRead: 0.3, cacheWrite: 3.75 },
   codex: { in: 2.0, out: 8.0, cacheRead: 0.5, cacheWrite: 0.0 },
   antigravity: { in: 1.25, out: 5.0, cacheRead: 0.3, cacheWrite: 0.0 },
+  kimi: { in: 0.6, out: 2.5, cacheRead: 0.15, cacheWrite: 0.0 },
   deepseek: { in: 0.27, out: 1.1, cacheRead: 0.07, cacheWrite: 0.0 },
 });
 
@@ -51,6 +52,7 @@ function normalizeTelemetryProvider(rawProvider, model, fallback) {
   if (p.includes("gemini") || p.includes("google") || p.includes("antigravity")) {
     return "antigravity";
   }
+  if (p.includes("kimi") || p.includes("moonshot")) return "kimi";
   if (p.includes("deepseek")) return "deepseek";
   if (p.includes("openrouter")) return "openrouter";
   if (p.includes("copilot")) return "copilot";
@@ -59,6 +61,9 @@ function normalizeTelemetryProvider(rawProvider, model, fallback) {
   if (m.includes("claude")) return "claude";
   if (m.includes("gpt") || m.includes("codex") || /^o\d/.test(m)) return "codex";
   if (m.includes("gemini")) return "antigravity";
+  if (m.includes("kimi") || m.includes("moonshot") || /^k[23](?:[._-]|$)/i.test(m)) {
+    return "kimi";
+  }
   if (m.includes("deepseek")) return "deepseek";
   return fallback;
 }
@@ -71,6 +76,7 @@ function derivePoolId(provider, model) {
   }
   if (provider === "codex") return "codex:default";
   if (provider === "claude") return "claude:default";
+  if (provider === "kimi") return "kimi:default";
   if (provider === "deepseek") return "deepseek:api";
   if (provider === "openrouter") return "openrouter:api";
   if (provider === "copilot") return "copilot:premium";
