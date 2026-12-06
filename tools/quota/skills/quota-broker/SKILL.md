@@ -10,7 +10,7 @@ description: >-
 
 # Quota Broker (`quota` & `quota-broker`)
 
-Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota` and the stdio MCP server `quota mcp`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
+Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio MCP server `quota mcp`, and the `:6771` HTTP/MCP service `quota serve`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
 
 ---
 
@@ -46,7 +46,7 @@ Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota` and the stdi
 
 ```bash
 # Inspect normalized quota snapshots (60s TTL cache + flock(2) single-flight lock)
-quota status [--fresh] [--provider antigravity|codex|copilot|deepseek|openrouter] [--json]
+quota status [--fresh] [--provider antigravity|claude|codex|copilot|deepseek|openrouter] [--json]
 
 # Sync incremental local JSONL session telemetry (numeric counters only; zero prompts)
 quota sync-logs [--json]
@@ -67,10 +67,35 @@ quota history [--days 30] [--group-by model|task_size|day] [--json]
 quota config get [key] [--json]
 quota config set <key> <val> [--json]
 
-# Run pure JSON-RPC 2.0 stdio MCP server or idempotent setup
+# Run pure JSON-RPC 2.0 stdio MCP server, :6771 HTTP/MCP server, or idempotent setup
 quota mcp
+quota serve [--port 6771] [--host 127.0.0.1] [--auth-token <token>]
 quota setup [--skip-web] [--port 6771] [--json]
 ```
+
+---
+
+## `:6771` HTTP Server, Streamable `/mcp`, & Claude `statusLine` Collector
+
+- **Boot Exposure & Auth Boundary (`quota serve --port 6771 --host 127.0.0.1`)**:
+  - Container startup (`.devcontainer/post-start.sh` -> `quota setup`) binds **loopback-only** `127.0.0.1:6771` (`quota-mcp`) with strict HTTP `Host` header validation (`127.0.0.1`, `localhost`, `[::1]` on the bound port; `403` on missing or untrusted `Host` to block DNS rebinding), strict same-origin `Origin` checks (`403` on untrusted `Origin`, and `403` for any browser `Origin` on `POST /statusline/claude`), and zero `Access-Control-Allow-Origin` headers.
+  - Non-loopback `--host` binds refuse to start unless `QUOTA_HTTP_TOKEN` (or `--auth-token`) supplies a non-whitespace secret `>= 16` chars (`QUOTA_ALLOWED_HOSTS` allows additional explicit virtual hosts). When auth is configured, timing-safe `Authorization: Bearer <token>` is required on `POST /mcp`, non-loopback `POST /statusline/claude`, and initial dashboard requests (`401` + `WWW-Authenticate: Bearer` on failure), while loopback `POST /statusline/claude` and `GET /health` remain accessible locally.
+  - **Protected Dashboard Session Cookie & Proxy Boundary**: When `GET /` succeeds with `Authorization: Bearer <token>`, the server mints an opaque read-only cookie (`Set-Cookie: quota_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800`, adding `; Secure` over TLS or a loopback HTTPS proxy) backed by a bounded in-memory session table (max 64 entries) — never embedding raw tokens in HTML, URLs, or cookies. Read-only `GET /` and `GET /api/state` accept either `Authorization: Bearer` or a valid `quota_session` cookie (and the UI visibly reports `401`/refresh errors instead of silently ignoring them), whereas `POST /mcp` and non-loopback `POST /statusline/claude` require `Authorization: Bearer` only. Reverse proxies/gateways can inject `Authorization: Bearer`; however, an upstream reverse proxy connecting to `quota serve` over `127.0.0.1` appears as a loopback peer, so the proxy MUST block or authenticate `/statusline/claude` itself (and enforce/forward auth for `/` and `/api/state`).
+- **HTTP Endpoints**:
+  - `GET /`: Standalone read-only **`v8.3` EduView Tactile Bento** dashboard showing live quota pools, `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, canonical live router decisions (`recommendations_matrix`), and local Stress Drill / dispatch simulation.
+  - `GET /health`: Returns `{ "ok": true, "service": "quota-mcp", "version": "...", "pools": <count> }`.
+  - `GET /api/state?fresh=0|1`: Returns sanitized pool snapshots, active `P75` calibrations, precomputed canonical `recommendations_matrix`, active recommendation verdict, and ledger summary (honoring active `Retry-After` cooldowns).
+  - `POST /mcp`: Streamable HTTP JSON-RPC 2.0 endpoint exposing `quota_status`, `quota_recommend`, `quota_record_run`, and `quota_history` behind an HTTP-specific allowlist sanitizer (stripping `account_label`, `state_dir`, local paths, raw emails, free-form error diagnostics, and unknown provider/model/run identifiers across `structuredContent`, `content[].text`, and static error envelopes) while keeping stdio `quota mcp` unchanged.
+  - `POST /statusline/claude`: Zero-429 passive receiver for Claude Code `statusLine` telemetry (`5h`, `7d`, `fable_weekly`, `extra_usage`), strictly stripping unrelated conversation/transcript/session fields via allowlist before atomic `0o600` persistence in `${QUOTA_STATE:-$HOME/.config/quota}/claude-statusline.json` preserving `observed_at_ms` as `captured_at_ms` with `source_tier = "tier2_telemetry"`.
+- **Managed Service & Claude Hook (`quota setup`)**:
+  - Unless `--skip-web` is passed, pre-checks port availability non-destructively before any service change and registers/starts `quota-mcp` on `127.0.0.1:6771` as a **Managed service** via `proj web start quota-mcp 6771 -- quota serve --port 6771 --host 127.0.0.1`, preserving any conflicting live service or listener (`port-conflict`). Note that `--skip-web` applies only to that invocation and is NOT a persistent opt-out across future container starts where `.devcontainer/post-start.sh` re-runs `quota setup`.
+  - When `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` or `claude` is present, idempotently wires a flock-serialized, proxy-immune, pre-filtered `>= 15000ms` `statusLine` hook (`bin/claude-statusline-hook.sh --port 6771`) in `settings.json` while preserving unrelated settings and custom `statusLine` configs (matched strictly by exact canonical command).
+- **Passive Staleness, Window Expiry, & Opt-in OAuth Fallback**:
+  - Any passive window with `reset_at_ms <= now` is expired/dropped cleanly. If all windows are expired or `now - observed_at_ms > MAX_CLAUDE_STATUSLINE_AGE_MS` (60 minutes / `3600000ms`), passive telemetry is ineligible (`raw_status = "unavailable"`, null remaining percentages, preserving `captured_at_ms = observed_at_ms`).
+  - **Fallback precedence & Cooldown Independence**: Fresh non-expired passive telemetry -> return `tier2_telemetry` and skip OAuth WITHOUT clearing any active Tier-3 OAuth `Retry-After` cooldown; missing, expired, or stale passive telemetry -> invoke opt-in Tier-3 OAuth probe (`enable_claude_oauth_probe: true`) **only** when explicit `CLAUDE_OAUTH_ACCESS_TOKEN` is configured and SQLite `collector_state.retry_at_ms` cooldown is inactive (committing `retry_at_ms` immediately on `429`/`401`/`403`/`503`, and clearing `retry_at_ms` to `0` ONLY on an actual `200 OK` OAuth response), otherwise return `unavailable` / `skipped` without ever reading `~/.claude/.credentials.json`.
+- **Rollback**:
+  - Stop/remove daemon for the current session: `proj web rm quota-mcp --yes` (and `quota setup --skip-web` re-runs setup for the current invocation without starting the web service; `.devcontainer/post-start.sh` will re-run `quota setup` on future container starts unless removed/updated there).
+  - Remove hook: delete the managed `statusLine` key (`bin/claude-statusline-hook.sh --port ...`) from `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json`.
 
 ---
 

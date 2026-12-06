@@ -52,7 +52,7 @@ export function sanitizeErrorMessage(input, maxLen = 240) {
     return null;
   }
   text = text
-    .replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]")
+    .replace(/((?:Bearer\s+)+)\S+/gi, "$1[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9._-]+/g, "[REDACTED]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED]")
     .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, "[REDACTED]")
@@ -277,6 +277,12 @@ export function normalizeSnapshot(raw) {
   const balanceCurrency = /^[A-Z]{3}$/.test(currencyText) ? currencyText : null;
 
   const errorMessage = sanitizeErrorMessage(raw.error_message);
+  const capturedAtMs =
+    typeof raw.captured_at_ms === "number" &&
+    Number.isFinite(raw.captured_at_ms) &&
+    raw.captured_at_ms > 0
+      ? Math.trunc(raw.captured_at_ms)
+      : null;
   const extra =
     raw.extra && typeof raw.extra === "object" && !Array.isArray(raw.extra)
       ? raw.extra
@@ -297,6 +303,7 @@ export function normalizeSnapshot(raw) {
     balance_currency: balanceCurrency,
     raw_status: rawStatus,
     error_message: errorMessage,
+    ...(capturedAtMs !== null ? { captured_at_ms: capturedAtMs } : {}),
     extra,
   };
 }

@@ -1433,8 +1433,10 @@ export async function recordRunFinish({
     });
     const candidate = findMatchingOkPool(collected.pools, existing.pool_id);
     if (candidate) {
-      const fetchedAt = Number(candidate.fetched_at_ms || 0);
-      if (candidate.cooldown_active && fetchedAt < existing.started_at_ms) {
+      const capturedAt = Number(candidate.captured_at_ms ?? candidate.fetched_at_ms ?? 0);
+      if (candidate.source_tier === "tier2_telemetry" && capturedAt < existing.started_at_ms) {
+        snapshotStatus = "passive_stale";
+      } else if (candidate.cooldown_active && capturedAt < existing.started_at_ms) {
         snapshotStatus = "cooldown_stale";
       } else {
         postSnap = candidate;

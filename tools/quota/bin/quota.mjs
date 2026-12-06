@@ -6,6 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { syncSessionLogs } from "../lib/adapters/session-logs.mjs";
 import { ALL_PROVIDERS, collectQuota } from "../lib/cache.mjs";
+import {
+  DEFAULT_QUOTA_HOST,
+  DEFAULT_QUOTA_PORT,
+  runHttpServer,
+} from "../lib/http.mjs";
 import { runStdioServer } from "../lib/mcp.mjs";
 import { sanitizeErrorMessage } from "../lib/normalize.mjs";
 import {
@@ -30,7 +35,7 @@ import {
   withQuotaStore,
 } from "../lib/store.mjs";
 
-export const USAGE = `quota — Unified LLM quota collector, P75 router, and SQLite ledger (Phase 2)
+export const USAGE = `quota — Unified LLM quota collector, P75 router, and SQLite ledger (Phase 3)
 
 Usage:
   quota status [--fresh] [--provider <name>] [--json]
@@ -41,6 +46,7 @@ Usage:
   quota history [--days 30] [--group-by model|task_size|day] [--json]
   quota config <get|set> [key] [val] [--json]
   quota mcp
+  quota serve [--port 6771] [--host 127.0.0.1] [--auth-token <token>]
   quota setup [--skip-web] [--port 6771] [--json]
   quota --help
 
@@ -48,7 +54,15 @@ Providers:
   ${ALL_PROVIDERS.join(", ")}
 `;
 
-const FUTURE_SUBCOMMANDS = new Set(["serve"]);
+function validateHost(raw) {
+  const host = String(raw ?? "").trim();
+  if (!host || host.length > 253 || !/^[A-Za-z0-9._:-]+$/.test(host)) {
+    throw new CliUsageError(
+      "Flag --host requires a valid hostname or IP address"
+    );
+  }
+  return host;
+}
 
 class CliUsageError extends Error {
   constructor(message) {
@@ -399,6 +413,33 @@ export function parseQuotaArgs(argv) {
     return { command, flags: {} };
   }
 
+  if (command === "serve") {
+    const flags = { port: null, host: null, authToken: null };
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--port" || arg.startsWith("--port=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--port");
+        i = nextIdx;
+        flags.port = parseStrictInt(val, "--port", { min: 1, max: 65535 });
+      } else if (arg === "--host" || arg.startsWith("--host=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--host");
+        i = nextIdx;
+        flags.host = validateHost(val);
+      } else if (arg === "--auth-token" || arg.startsWith("--auth-token=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--auth-token", {
+          allowEmpty: true,
+        });
+        i = nextIdx;
+        flags.authToken = val.trim();
+      } else {
+        throw new CliUsageError(`Unknown argument for serve: '${arg}'`);
+      }
+    }
+    return { command, flags };
+  }
+
   if (command === "setup") {
     const flags = { skipWeb: false, port: null, json: false };
     for (let i = 0; i < rest.length; i++) {
@@ -418,12 +459,6 @@ export function parseQuotaArgs(argv) {
       }
     }
     return { command, flags };
-  }
-
-  if (FUTURE_SUBCOMMANDS.has(command)) {
-    throw new CliUsageError(
-      `Subcommand '${command}' is not implemented in Phase 2 (planned for Phase 3)`
-    );
   }
 
   throw new CliUsageError(`Unknown subcommand '${command}'`);
@@ -717,6 +752,7 @@ function formatSetupHuman(res) {
     `MCP agy:   ${res.mcp.antigravity}`,
     `MCP codex: ${res.mcp.codex}`,
     `MCP pi:    ${res.mcp.pi}`,
+    `Claude:    ${res.claudeStatusLine?.status || "skipped"}`,
     `Web:       ${res.web.status} (port ${res.web.port})`,
   ].join("\n");
 }
@@ -821,6 +857,32 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
 
   if (parsed.command === "mcp") {
     await runStdioServer({ stateDir, env });
+    return 0;
+  }
+
+  if (parsed.command === "serve") {
+    const port =
+      parsed.flags.port ??
+      (env.QUOTA_PORT
+        ? parseStrictInt(env.QUOTA_PORT, "QUOTA_PORT", { min: 1, max: 65535 })
+        : DEFAULT_QUOTA_PORT);
+    const host =
+      parsed.flags.host ??
+      (env.QUOTA_HOST ? validateHost(env.QUOTA_HOST) : DEFAULT_QUOTA_HOST);
+    const authToken =
+      parsed.flags.authToken !== null
+        ? parsed.flags.authToken
+        : env.QUOTA_HTTP_TOKEN || null;
+    const allowedHosts = env.QUOTA_ALLOWED_HOSTS || null;
+    const { waitForClose } = await runHttpServer({
+      stateDir,
+      port,
+      host,
+      authToken,
+      allowedHosts,
+      env,
+    });
+    await waitForClose;
     return 0;
   }
 

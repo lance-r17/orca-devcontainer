@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Atomic flock-throttled (>=15s), proxy-immune local-only Claude statusLine hook.
+set -euo pipefail
+
+PORT="${QUOTA_PORT:-6771}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port)
+      PORT="${2:-}"
+      shift 2 || exit 0
+      ;;
+    --port=*)
+      PORT="${1#--port=}"
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+case "$PORT" in
+  ''|*[!0-9]*) exit 0 ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  exit 0
+fi
+
+STATE_DIR="${QUOTA_STATE:-$HOME/.config/quota}"
+if [ -L "$STATE_DIR" ]; then
+  exit 0
+fi
+if [ ! -d "$STATE_DIR" ]; then
+  mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+fi
+if [ -L "$STATE_DIR" ] || [ ! -d "$STATE_DIR" ]; then
+  exit 0
+fi
+
+if ! command -v flock >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+  exit 0
+fi
+
+LOCK_FILE="$STATE_DIR/claude-statusline.lock"
+STAMP_FILE="$STATE_DIR/claude-statusline.last_post"
+if [ -L "$LOCK_FILE" ] || [ -L "$STAMP_FILE" ]; then
+  exit 0
+fi
+
+(
+  umask 077
+  [ ! -L "$LOCK_FILE" ] || exit 0
+  exec 9>>"$LOCK_FILE" 2>/dev/null || exit 0
+  [ ! -L "$LOCK_FILE" ] && [ -f "$LOCK_FILE" ] || exit 0
+  flock -n 9 || exit 0
+
+  env -u http_proxy -u https_proxy -u all_proxy \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u NO_PROXY -u CURL_HOME \
+    node -e '
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const port = Number(process.argv[1]);
+const stateDir = process.argv[2];
+if (!Number.isInteger(port) || port < 1 || port > 65535) process.exit(0);
+
+const stampFile = path.join(stateDir, "claude-statusline.last_post");
+try {
+  const dirSt = fs.lstatSync(stateDir);
+  if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) process.exit(0);
+} catch {
+  process.exit(0);
+}
+
+try {
+  const st = fs.lstatSync(stampFile);
+  if (st.isSymbolicLink() || !st.isFile()) process.exit(0);
+  const rawPrev = Number(fs.readFileSync(stampFile, "utf8").trim());
+  const prevMs = Number.isFinite(rawPrev) && rawPrev > 0 ? (rawPrev < 1e12 ? rawPrev * 1000 : rawPrev) : 0;
+  const nowMs = Date.now();
+  if (prevMs > 0 && nowMs >= prevMs && nowMs - prevMs < 15000) {
+    process.exit(0);
+  }
+} catch (err) {
+  if (err && err.code !== "ENOENT") process.exit(0);
+}
+
+let rawInput = "";
+try {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.allocUnsafe(8192);
+  while (total < 65536) {
+    let n = 0;
+    try {
+      n = fs.readSync(0, buf, 0, Math.min(buf.length, 65536 - total), null);
+    } catch (err) {
+      if (err && err.code === "EAGAIN") continue;
+      break;
+    }
+    if (n <= 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    total += n;
+  }
+  rawInput = Buffer.concat(chunks).toString("utf8").trim();
+} catch {
+  process.exit(0);
+}
+
+if (!rawInput) process.exit(0);
+let parsed;
+try {
+  parsed = JSON.parse(rawInput);
+} catch {
+  process.exit(0);
+}
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) process.exit(0);
+
+let root = parsed;
+if ("payload" in parsed) {
+  if (typeof parsed.payload === "string") {
+    try {
+      const inner = JSON.parse(parsed.payload);
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) root = inner;
+      else process.exit(0);
+    } catch {
+      process.exit(0);
+    }
+  } else if (parsed.payload && typeof parsed.payload === "object" && !Array.isArray(parsed.payload)) {
+    root = parsed.payload;
+  } else {
+    process.exit(0);
+  }
+}
+
+const cleanNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+const cleanTs = (v) => {
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+  if (typeof v === "string" && v.length > 0 && v.length <= 64 && !/[@\s\x00-\x1f\x7f]/.test(v)) return v;
+  return undefined;
+};
+const cleanCurrency = (v) => (typeof v === "string" && /^[A-Za-z]{3}$/.test(v.trim()) ? v.trim().toUpperCase() : undefined);
+
+const filterWindow = (w) => {
+  if (!w || typeof w !== "object" || Array.isArray(w)) return undefined;
+  const out = {};
+  for (const k of ["rem_pct", "remaining_percentage", "used_percentage", "utilization", "used_pct", "window_mins"]) {
+    const val = cleanNum(w[k]);
+    if (val !== undefined) out[k] = val;
+  }
+  for (const k of ["resets_at", "reset_at", "reset_at_ms", "reset_time"]) {
+    const val = cleanTs(w[k]);
+    if (val !== undefined) out[k] = val;
+  }
+  if (w.inactive === 1 || w.inactive === true) out.inactive = w.inactive;
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
+const filterMoney = (m) => {
+  if (typeof m === "number" && Number.isFinite(m)) return m;
+  if (!m || typeof m !== "object" || Array.isArray(m)) return undefined;
+  const out = {};
+  if (typeof m.amount_minor === "number" && Number.isFinite(m.amount_minor)) out.amount_minor = m.amount_minor;
+  if (typeof m.exponent === "number" && Number.isFinite(m.exponent)) out.exponent = m.exponent;
+  const cur = cleanCurrency(m.currency);
+  if (cur) out.currency = cur;
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
+const filterExtra = (ex) => {
+  if (!ex || typeof ex !== "object" || Array.isArray(ex)) return undefined;
+  const out = {};
+  for (const k of ["enabled", "is_enabled"]) {
+    if (typeof ex[k] === "boolean") out[k] = ex[k];
+  }
+  for (const k of ["percent", "rem_pct", "used_pct", "used_percentage", "utilization", "spent", "spend_limit", "balance", "monthly_limit", "used_credits", "decimal_places"]) {
+    const val = cleanNum(ex[k]);
+    if (val !== undefined) out[k] = val;
+  }
+  for (const k of ["used", "limit", "balance"]) {
+    if (ex[k] !== undefined && out[k] === undefined) {
+      const m = filterMoney(ex[k]);
+      if (m !== undefined) out[k] = m;
+    }
+  }
+  if (ex.cap && typeof ex.cap === "object" && !Array.isArray(ex.cap) && ex.cap.money) {
+    const m = filterMoney(ex.cap.money);
+    if (m !== undefined) out.cap = { money: m };
+  }
+  const cur = cleanCurrency(ex.currency);
+  if (cur) out.currency = cur;
+  for (const k of ["resets_at", "reset_at", "reset_at_ms"]) {
+    const val = cleanTs(ex[k]);
+    if (val !== undefined) out[k] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
+const filterRateBlock = (src) => {
+  if (!src || typeof src !== "object" || Array.isArray(src)) return {};
+  const out = {};
+  for (const wk of ["five_hour", "5h", "seven_day", "7d", "fable_weekly", "fable_seven_day", "seven_day_fable"]) {
+    const w = filterWindow(src[wk]);
+    if (w) out[wk] = w;
+  }
+  if (src.extra_usage) {
+    const ex = filterExtra(src.extra_usage);
+    if (ex) out.extra_usage = ex;
+  }
+  if (src.spend) {
+    const sp = filterExtra(src.spend);
+    if (sp) out.spend = sp;
+  }
+  if (Array.isArray(src.limits)) {
+    const cleanLimits = [];
+    for (const item of src.limits.slice(0, 16)) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (item.kind !== "weekly_scoped" || typeof item.percent !== "number" || !Number.isFinite(item.percent)) continue;
+      const dn = String(item.scope?.model?.display_name ?? "").trim();
+      if (!/^[A-Za-z0-9._-]{1,32}$/.test(dn)) continue;
+      const entry = { kind: "weekly_scoped", percent: item.percent, scope: { model: { display_name: dn } } };
+      const rst = cleanTs(item.resets_at ?? item.reset_at ?? item.reset_at_ms);
+      if (rst !== undefined) entry.resets_at = rst;
+      cleanLimits.push(entry);
+    }
+    if (cleanLimits.length > 0) out.limits = cleanLimits;
+  }
+  return out;
+};
+
+const filtered = filterRateBlock(root);
+if (root.windows && typeof root.windows === "object" && !Array.isArray(root.windows)) {
+  const winBlock = filterRateBlock(root.windows);
+  if (Object.keys(winBlock).length > 0) filtered.windows = winBlock;
+}
+if (root.rate_limits && typeof root.rate_limits === "object" && !Array.isArray(root.rate_limits)) {
+  const rl = filterRateBlock(root.rate_limits);
+  if (
+    root.rate_limits.windows &&
+    typeof root.rate_limits.windows === "object" &&
+    !Array.isArray(root.rate_limits.windows)
+  ) {
+    const rlWin = filterRateBlock(root.rate_limits.windows);
+    if (Object.keys(rlWin).length > 0) rl.windows = rlWin;
+  }
+  if (Object.keys(rl).length > 0) filtered.rate_limits = rl;
+}
+if (typeof root.plan_tier === "string" && /^[A-Za-z0-9._-]{1,32}$/.test(root.plan_tier.trim())) {
+  filtered.plan_tier = root.plan_tier.trim();
+}
+const obs = cleanTs(root.observed_at_ms ?? parsed.observed_at_ms ?? root.timestamp ?? parsed.timestamp);
+if (obs !== undefined) filtered.observed_at_ms = obs;
+
+if (Object.keys(filtered).filter((k) => k !== "plan_tier" && k !== "observed_at_ms").length === 0) {
+  process.exit(0);
+}
+
+// Atomically update 0600 millisecond stamp BEFORE posting; abort WITHOUT posting if stamp write fails.
+const nowStampMs = Date.now();
+const tmpStamp = path.join(stateDir, `.claude-statusline.last_post.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+let fd = null;
+try {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  fd = fs.openSync(tmpStamp, flags, 0o600);
+  fs.writeFileSync(fd, `${nowStampMs}\n`, "utf8");
+  fs.fchmodSync(fd, 0o600);
+  fs.closeSync(fd);
+  fd = null;
+  try {
+    const existingSt = fs.lstatSync(stampFile);
+    if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+      try { fs.unlinkSync(tmpStamp); } catch {}
+      process.exit(0);
+    }
+  } catch (err) {
+    if (err && err.code !== "ENOENT") {
+      try { fs.unlinkSync(tmpStamp); } catch {}
+      process.exit(0);
+    }
+  }
+  fs.renameSync(tmpStamp, stampFile);
+} catch {
+  if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  try { fs.unlinkSync(tmpStamp); } catch {}
+  process.exit(0);
+}
+
+const bodyBuf = Buffer.from(JSON.stringify(filtered), "utf8");
+const killTimer = setTimeout(() => process.exit(0), 1800);
+killTimer.unref();
+
+const req = http.request(
+  {
+    host: "127.0.0.1",
+    port,
+    family: 4,
+    method: "POST",
+    path: "/statusline/claude",
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      "Content-Type": "application/json",
+      "Content-Length": bodyBuf.length,
+    },
+    timeout: 1500,
+  },
+  (res) => {
+    res.resume();
+    res.on("end", () => {
+      clearTimeout(killTimer);
+      process.exit(0);
+    });
+  }
+);
+req.on("timeout", () => {
+  try { req.destroy(); } catch {}
+  clearTimeout(killTimer);
+  process.exit(0);
+});
+req.on("error", () => {
+  clearTimeout(killTimer);
+  process.exit(0);
+});
+req.end(bodyBuf);
+' "$PORT" "$STATE_DIR"
+) >/dev/null 2>&1 || true
+
+exit 0

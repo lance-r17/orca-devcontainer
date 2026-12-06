@@ -21,6 +21,7 @@ const MS_PER_DAY = 86_400_000;
 
 export const ALLOWED_CONFIG_PROVIDERS = Object.freeze([
   "antigravity",
+  "claude",
   "codex",
   "copilot",
   "deepseek",
@@ -361,13 +362,19 @@ export function saveSnapshots(db, snapshots, fetchedAtMs = Date.now()) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  const ts = Math.trunc(fetchedAtMs);
+  const fallbackTs = Math.trunc(fetchedAtMs);
   return runInTransaction(db, () => {
     let count = 0;
     for (const raw of snapshots) {
       const s = normalizeSnapshot(raw);
+      const rowTs =
+        typeof s.captured_at_ms === "number" &&
+        Number.isFinite(s.captured_at_ms) &&
+        s.captured_at_ms > 0
+          ? Math.trunc(s.captured_at_ms)
+          : fallbackTs;
       stmt.run(
-        ts,
+        rowTs,
         s.provider,
         s.pool_id,
         s.pool_label,
@@ -453,8 +460,16 @@ export function rowToSnapshot(row) {
     extra,
   });
 
+  const capturedAtMs =
+    typeof extra?.observed_at_ms === "number" &&
+    Number.isFinite(extra.observed_at_ms) &&
+    extra.observed_at_ms > 0
+      ? Math.trunc(extra.observed_at_ms)
+      : row.fetched_at_ms;
+
   return {
     ...normalized,
+    captured_at_ms: capturedAtMs,
     fetched_at_ms: row.fetched_at_ms,
   };
 }
@@ -470,12 +485,17 @@ export function getLatestSnapshots(db, { provider = null } = {}) {
           SELECT s.*
           FROM quota_snapshots s
           INNER JOIN (
-            SELECT provider, MAX(fetched_at_ms) AS max_ts
-            FROM quota_snapshots
-            WHERE provider = ?
-            GROUP BY provider
+            SELECT q.provider, q.pool_id, MAX(q.id) AS max_id
+            FROM quota_snapshots q
+            INNER JOIN (
+              SELECT provider, MAX(fetched_at_ms) AS max_ts
+              FROM quota_snapshots
+              WHERE provider = ?
+              GROUP BY provider
+            ) t ON q.provider = t.provider AND q.fetched_at_ms = t.max_ts
+            GROUP BY q.provider, q.pool_id
           ) latest
-          ON s.provider = latest.provider AND s.fetched_at_ms = latest.max_ts
+          ON s.id = latest.max_id
           ORDER BY s.provider ASC, s.pool_id ASC, s.id ASC
         `
         )
@@ -486,11 +506,16 @@ export function getLatestSnapshots(db, { provider = null } = {}) {
           SELECT s.*
           FROM quota_snapshots s
           INNER JOIN (
-            SELECT provider, MAX(fetched_at_ms) AS max_ts
-            FROM quota_snapshots
-            GROUP BY provider
+            SELECT q.provider, q.pool_id, MAX(q.id) AS max_id
+            FROM quota_snapshots q
+            INNER JOIN (
+              SELECT provider, MAX(fetched_at_ms) AS max_ts
+              FROM quota_snapshots
+              GROUP BY provider
+            ) t ON q.provider = t.provider AND q.fetched_at_ms = t.max_ts
+            GROUP BY q.provider, q.pool_id
           ) latest
-          ON s.provider = latest.provider AND s.fetched_at_ms = latest.max_ts
+          ON s.id = latest.max_id
           ORDER BY s.provider ASC, s.pool_id ASC, s.id ASC
         `
         )
@@ -883,6 +908,7 @@ function normalizeQuotaConfig(parsed) {
       monthly_budget_usd: overflowBudget,
     },
     default_allow_degrade: parsed?.default_allow_degrade === true,
+    enable_claude_oauth_probe: parsed?.enable_claude_oauth_probe === true,
     preferred_agent: preferredAgent,
     cache_ttl_ms: cacheTtlMs,
     providers,
@@ -1018,6 +1044,7 @@ function validateAndParseConfigKey(key) {
     normKey === "overflow_api.providers" ||
     normKey === "overflow_api.monthly_budget_usd" ||
     normKey === "default_allow_degrade" ||
+    normKey === "enable_claude_oauth_probe" ||
     normKey === "preferred_agent" ||
     normKey === "cache_ttl_ms"
   ) {
@@ -1061,7 +1088,7 @@ function validateAndParseConfigKey(key) {
   }
 
   throw usageError(
-    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
+    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, enable_claude_oauth_probe, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
   );
 }
 
@@ -1152,6 +1179,9 @@ export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawV
   } else if (spec.key === "default_allow_degrade") {
     next.default_allow_degrade = parseBooleanValue(rawVal, spec.key);
     assignedValue = next.default_allow_degrade;
+  } else if (spec.key === "enable_claude_oauth_probe") {
+    next.enable_claude_oauth_probe = parseBooleanValue(rawVal, spec.key);
+    assignedValue = next.enable_claude_oauth_probe;
   } else if (spec.key === "preferred_agent") {
     if (
       rawVal === null ||

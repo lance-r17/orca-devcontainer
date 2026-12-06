@@ -6,6 +6,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { collectAntigravity } from "./adapters/antigravity.mjs";
 import { collectApiBalanceProvider } from "./adapters/api-balance.mjs";
+import {
+  CLAUDE_STATUSLINE_FILENAME,
+  MAX_CLAUDE_STATUSLINE_AGE_MS,
+  collectClaude,
+} from "./adapters/claude.mjs";
 import { collectCodexRpc } from "./adapters/codex-rpc.mjs";
 import { collectCopilotGh } from "./adapters/copilot-gh.mjs";
 import { normalizeSnapshot } from "./normalize.mjs";
@@ -33,6 +38,7 @@ const FLOCK_STDERR_CAP = 4096;
 
 export const ALL_PROVIDERS = Object.freeze([
   "antigravity",
+  "claude",
   "codex",
   "copilot",
   "deepseek",
@@ -297,6 +303,15 @@ function defaultAdapters() {
         now: ctx.now,
         previousFailures: ctx.previousFailures,
       }),
+    claude: (ctx) =>
+      collectClaude({
+        stateDir: ctx.stateDir,
+        db: ctx.db,
+        env: ctx.env,
+        config: ctx.config,
+        now: ctx.now,
+        previousFailures: ctx.previousFailures,
+      }),
     codex: (ctx) =>
       collectCodexRpc({
         env: ctx.env,
@@ -413,9 +428,25 @@ export async function collectQuota({
         const state = getCollectorState(db, p);
         const cached = getLatestSnapshots(db, { provider: p });
         const currentNow = now();
+        const activeCooldown = Boolean(state && state.retry_at_ms > currentNow);
 
-        // Cooldown windows strictly block upstream retries, even when --fresh is set.
-        if (state && state.retry_at_ms > currentNow) {
+        let hasPassiveClaudeTelemetry =
+          p === "claude" && cached[0]?.source_tier === "tier2_telemetry";
+        if (p === "claude" && !hasPassiveClaudeTelemetry) {
+          const slPath = path.join(resolvedStateDir, CLAUDE_STATUSLINE_FILENAME);
+          try {
+            const st = fs.lstatSync(slPath);
+            if (!st.isSymbolicLink() && st.isFile()) {
+              hasPassiveClaudeTelemetry = true;
+            }
+          } catch {
+            // Absent or unreadable passive file falls through to normal cooldown short-circuit.
+          }
+        }
+
+        // Cooldown windows strictly block upstream retries, even when --fresh is set,
+        // while allowing passive Claude statusLine evaluation without clearing OAuth cooldown.
+        if (activeCooldown && (p !== "claude" || !hasPassiveClaudeTelemetry)) {
           const baseSnaps =
             cached.length > 0 ? cached : [synthesizeCooldownSnapshot(p, state)];
           byProviderPools.set(
@@ -441,26 +472,89 @@ export async function collectQuota({
             annotateSnapshots(cached, {
               from_cache: true,
               coalesced: true,
-              cooldown_active: false,
-              retry_at_ms: 0,
+              cooldown_active: activeCooldown,
+              retry_at_ms: activeCooldown ? state.retry_at_ms : 0,
             })
           );
           continue;
         }
 
-        // Serve fresh-enough cached snapshots within TTL unless --fresh was passed.
+        // Serve fresh-enough cached snapshots within TTL unless --fresh was passed
+        // or a newer claude-statusline.json passive push arrived / became stale or expired.
+        let claudeCacheStale = false;
+        if (p === "claude") {
+          const slPath = path.join(resolvedStateDir, CLAUDE_STATUSLINE_FILENAME);
+          try {
+            const st = fs.lstatSync(slPath);
+            if (st.isSymbolicLink() || !st.isFile()) {
+              claudeCacheStale = true;
+            } else {
+              const recordedMtime = cached[0]?.extra?.statusline_mtime_ms;
+              if (
+                cached.length === 0 ||
+                typeof recordedMtime !== "number" ||
+                Math.trunc(st.mtimeMs) !== recordedMtime
+              ) {
+                claudeCacheStale = true;
+              }
+            }
+          } catch (err) {
+            if (err?.code === "ENOENT") {
+              if (cached[0]?.source_tier === "tier2_telemetry") {
+                claudeCacheStale = true;
+              }
+            } else {
+              claudeCacheStale = true;
+            }
+          }
+
+          if (!claudeCacheStale && cached.length > 0 && cached[0]?.source_tier === "tier2_telemetry") {
+            const snap = cached[0];
+            const observedAt =
+              typeof snap.captured_at_ms === "number" && snap.captured_at_ms > 0
+                ? snap.captured_at_ms
+                : snap.fetched_at_ms;
+            if (currentNow - observedAt > MAX_CLAUDE_STATUSLINE_AGE_MS) {
+              claudeCacheStale = true;
+            } else {
+              for (const wk of ["w5", "w7", "w30"]) {
+                const win = snap[wk];
+                if (
+                  win &&
+                  win.inactive !== 1 &&
+                  typeof win.reset_at_ms === "number" &&
+                  win.reset_at_ms > 0 &&
+                  win.reset_at_ms <= currentNow
+                ) {
+                  claudeCacheStale = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+
+        const cachedRefTs =
+          cached.length > 0
+            ? Math.max(
+                Number(cached[0].fetched_at_ms || 0),
+                Number(cached[0].captured_at_ms || 0)
+              )
+            : 0;
+
         if (
           !fresh &&
+          !claudeCacheStale &&
           cached.length > 0 &&
-          currentNow - cached[0].fetched_at_ms < ttlMs
+          currentNow - cachedRefTs < ttlMs
         ) {
           byProviderPools.set(
             p,
             annotateSnapshots(cached, {
               from_cache: true,
               coalesced: false,
-              cooldown_active: false,
-              retry_at_ms: 0,
+              cooldown_active: activeCooldown,
+              retry_at_ms: activeCooldown ? state.retry_at_ms : 0,
             })
           );
           continue;
@@ -473,11 +567,83 @@ export async function collectQuota({
       }
 
       if (dueProviders.length > 0) {
-        const results = await Promise.all(
+        const persistSettledProvider = (res) => {
+          const p = res.provider;
+          const settledAtMs = Math.trunc(now());
+
+          if (res.skipped) {
+            if (!res.collectorPersisted) {
+              const existing = p === "claude" ? getCollectorState(db, p) : null;
+              if (!existing || existing.retry_at_ms <= settledAtMs) {
+                recordCollectorResult(db, {
+                  provider: p,
+                  status: "skipped",
+                  error: null,
+                  nowMs: settledAtMs,
+                  retryAtMs: 0,
+                  retryReason: null,
+                });
+              }
+            }
+            byProviderPools.set(p, []);
+            return;
+          }
+
+          const rawSnaps = Array.isArray(res.snapshots) ? res.snapshots : [];
+          const normalizedSnaps = rawSnaps.map((s) => normalizeSnapshot(s));
+          if (normalizedSnaps.length > 0) {
+            saveSnapshots(db, normalizedSnaps, settledAtMs);
+          }
+
+          const status = res.status || (normalizedSnaps[0]?.raw_status ?? "ok");
+          const isPassiveClaude =
+            p === "claude" &&
+            (Boolean(res.preserveCooldown) ||
+              normalizedSnaps[0]?.source_tier === "tier2_telemetry");
+          const existing = isPassiveClaude ? getCollectorState(db, p) : null;
+          const activeExistingCooldown = Boolean(
+            existing && existing.retry_at_ms > settledAtMs
+          );
+
+          const retryAtMs = activeExistingCooldown
+            ? existing.retry_at_ms
+            : Number(res.retryAtMs || 0);
+          if (!res.collectorPersisted && !activeExistingCooldown) {
+            recordCollectorResult(db, {
+              provider: p,
+              status,
+              error: res.error ?? normalizedSnaps[0]?.error_message ?? null,
+              nowMs: settledAtMs,
+              retryAtMs,
+              retryReason: res.retryReason ?? null,
+            });
+          }
+
+          const hydrated = normalizedSnaps.map((s) => {
+            const effectiveTs = s.captured_at_ms ?? settledAtMs;
+            return {
+              ...s,
+              captured_at_ms: effectiveTs,
+              fetched_at_ms: effectiveTs,
+            };
+          });
+          byProviderPools.set(
+            p,
+            annotateSnapshots(hydrated, {
+              from_cache: false,
+              coalesced: false,
+              cooldown_active: retryAtMs > settledAtMs,
+              retry_at_ms: retryAtMs,
+            })
+          );
+        };
+
+        await Promise.all(
           dueProviders.map(async ({ provider: p, previousFailures }) => {
             const runner = adapterMap[p];
+            let res;
             if (typeof runner !== "function") {
-              return {
+              res = {
                 provider: p,
                 skipped: true,
                 status: "skipped",
@@ -486,93 +652,47 @@ export async function collectQuota({
                 retryReason: null,
                 snapshots: [],
               };
+            } else {
+              try {
+                const rawRes = await runner({
+                  env,
+                  config,
+                  db,
+                  now,
+                  stateDir: resolvedStateDir,
+                  previousFailures,
+                });
+                res = { provider: p, ...(rawRes || {}) };
+              } catch (err) {
+                res = {
+                  provider: p,
+                  skipped: false,
+                  status: "error",
+                  error: err?.message || String(err),
+                  retryAtMs: 0,
+                  retryReason: null,
+                  snapshots: [
+                    normalizeSnapshot({
+                      provider: p,
+                      pool_id: `${p}:default`,
+                      pool_label: p,
+                      account_label: null,
+                      source_tier: "tier1_native",
+                      precision: "exact",
+                      w5: null,
+                      w7: null,
+                      w30: null,
+                      raw_status: "error",
+                      error_message: err?.message || String(err),
+                    }),
+                  ],
+                };
+              }
             }
-            try {
-              const res = await runner({
-                env,
-                config,
-                db,
-                now,
-                stateDir: resolvedStateDir,
-                previousFailures,
-              });
-              return { provider: p, ...(res || {}) };
-            } catch (err) {
-              return {
-                provider: p,
-                skipped: false,
-                status: "error",
-                error: err?.message || String(err),
-                retryAtMs: 0,
-                retryReason: null,
-                snapshots: [
-                  normalizeSnapshot({
-                    provider: p,
-                    pool_id: `${p}:default`,
-                    pool_label: p,
-                    account_label: null,
-                    source_tier: "tier1_native",
-                    precision: "exact",
-                    w5: null,
-                    w7: null,
-                    w30: null,
-                    raw_status: "error",
-                    error_message: err?.message || String(err),
-                  }),
-                ],
-              };
-            }
+            // Commit each settled provider to SQLite immediately before slower siblings finish.
+            persistSettledProvider(res);
           })
         );
-
-        for (const res of results) {
-          const p = res.provider;
-          const fetchedAtMs = now();
-
-          if (res.skipped) {
-            recordCollectorResult(db, {
-              provider: p,
-              status: "skipped",
-              error: null,
-              nowMs: fetchedAtMs,
-              retryAtMs: 0,
-              retryReason: null,
-            });
-            byProviderPools.set(p, []);
-            continue;
-          }
-
-          const rawSnaps = Array.isArray(res.snapshots) ? res.snapshots : [];
-          const normalizedSnaps = rawSnaps.map((s) => normalizeSnapshot(s));
-          if (normalizedSnaps.length > 0) {
-            saveSnapshots(db, normalizedSnaps, fetchedAtMs);
-          }
-
-          const status = res.status || (normalizedSnaps[0]?.raw_status ?? "ok");
-          const retryAtMs = Number(res.retryAtMs || 0);
-          recordCollectorResult(db, {
-            provider: p,
-            status,
-            error: res.error ?? normalizedSnaps[0]?.error_message ?? null,
-            nowMs: fetchedAtMs,
-            retryAtMs,
-            retryReason: res.retryReason ?? null,
-          });
-
-          const hydrated = normalizedSnaps.map((s) => ({
-            ...s,
-            fetched_at_ms: fetchedAtMs,
-          }));
-          byProviderPools.set(
-            p,
-            annotateSnapshots(hydrated, {
-              from_cache: false,
-              coalesced: false,
-              cooldown_active: retryAtMs > fetchedAtMs,
-              retry_at_ms: retryAtMs,
-            })
-          );
-        }
       }
 
       const pools = [];
