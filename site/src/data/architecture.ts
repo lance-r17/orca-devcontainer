@@ -235,10 +235,10 @@ export const PORTS: readonly PortSpec[] = [
     bind: '127.0.0.1:6771 (proj web daemon)',
     envVar: 'QUOTA_PORT',
     logPath: '~/.config/proj/web-logs/quota-mcp.log',
-    protocol: 'EduView Bento UI GET / + Streamable HTTP POST /mcp + POST /statusline/claude',
+    protocol: 'EduView v8.4 Bento UI GET / (+ Token Sign-In) + Streamable HTTP POST /mcp + POST /statusline/claude',
     summary: {
-      en: 'Loopback-only default supervised by proj web; serves the read-only v8.3 Bento dashboard, Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars) and QUOTA_ALLOWED_HOSTS.',
-      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.3 Bento 面板、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符）与 QUOTA_ALLOWED_HOSTS。',
+      en: 'Loopback-only default supervised by proj web; serves the read-only v8.4 EduView Bento dashboard (with Token Sign-In / SIGN OUT when HTTP auth is enabled), Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars), and loopback QUOTA_ALLOWED_HOSTS entries are honored only when HTTP auth is configured (403 otherwise).',
+      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.4 EduView Bento 面板（启用 HTTP 鉴权时提供 Token Sign-In / SIGN OUT）、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符），回环监听仅在同时配置 HTTP 鉴权时才放行 QUOTA_ALLOWED_HOSTS（否则 fail-closed 返回 403）。',
     },
   },
   {
@@ -456,23 +456,23 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     },
   },
   {
-    name: 'QUOTA_STATE / QUOTA_PORT',
-    defaultValue: '$HOME/.config/quota / 6771',
+    name: 'QUOTA_STATE / QUOTA_PORT / QUOTA_HOST',
+    defaultValue: '$HOME/.config/quota / 6771 / 127.0.0.1',
     requiredInEnvFile: false,
-    sourceFile: '.devcontainer/.env.example & tools/quota/lib/store.mjs, http.mjs',
+    sourceFile: '.devcontainer/.env.example & tools/quota/bin/quota.mjs, lib/store.mjs, lib/http.mjs',
     description: {
-      en: 'Overrides the Quota SQLite WAL state directory (quota.sqlite, config.json, claude-statusline.json) and HTTP/MCP server port.',
-      'zh-cn': '覆盖 Quota SQLite WAL 状态目录（含 quota.sqlite、config.json、claude-statusline.json）及 HTTP/MCP 服务监听端口。',
+      en: 'Overrides the Quota SQLite WAL state directory (quota.sqlite, config.json, claude-statusline.json), HTTP/MCP server port, and bind host (non-loopback QUOTA_HOST requires QUOTA_HTTP_TOKEN or --auth-token).',
+      'zh-cn': '覆盖 Quota SQLite WAL 状态目录（含 quota.sqlite、config.json、claude-statusline.json）、HTTP/MCP 服务端口与监听地址（绑定非回环 QUOTA_HOST 时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token）。',
     },
   },
   {
     name: 'QUOTA_HTTP_TOKEN / QUOTA_ALLOWED_HOSTS',
     defaultValue: '(unset — loopback only)',
     requiredInEnvFile: false,
-    sourceFile: 'tools/quota/lib/http.mjs',
+    sourceFile: '.devcontainer/.env.example & tools/quota/lib/http.mjs',
     description: {
-      en: 'Optional Bearer secret (>=16 chars, mandatory when binding non-loopback --host) and comma-separated Host header allowlist for reverse-proxy or Tailnet access.',
-      'zh-cn': '可选 Bearer 鉴权密钥（>=16 字符，绑定非回环 --host 时强制校验）以及允许通过 Host 头访问的反向代理或 Tailnet 主机白名单（逗号分隔）。',
+      en: 'Optional >=16-char non-whitespace secret enabling Token Sign-In / SIGN OUT (8h HttpOnly SameSite=Strict quota_session cookie) on / and /api/state plus mandatory Authorization: Bearer auth on /mcp; mandatory for non-loopback binds. On loopback binds, QUOTA_ALLOWED_HOSTS entries are honored only when HTTP auth is also configured (403 Forbidden host otherwise).',
+      'zh-cn': '可选 >=16 字符非空白鉴权密钥，启用后在 / 与 /api/state 开启 Token Sign-In / SIGN OUT（签发 8h HttpOnly SameSite=Strict quota_session Cookie）并在 /mcp 强制校验 Authorization: Bearer；绑定非回环地址时必须设置。回环监听下，QUOTA_ALLOWED_HOSTS 仅在同时配置 HTTP 鉴权时生效（否则 fail-closed 返回 403 Forbidden host）。',
     },
   },
   {
@@ -483,6 +483,16 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     description: {
       en: 'Opt-in pay-as-you-go API keys for prepaid balance checks projected onto a 30d USD cap (default $30). Skipped with zero HTTP requests when unset.',
       'zh-cn': '可选按量付费 API 密钥，用于查询预付余额并按月度美元上限（默认 $30）折算为 30d 窗口余量；未设置时完全跳过且不发起任何 HTTP 请求。',
+    },
+  },
+  {
+    name: 'KIMI_CODE_API_KEY / KIMI_CODE_BASE_URL',
+    defaultValue: '(optional, unset — delegates to pi auth) / https://api.kimi.com/coding/v1',
+    requiredInEnvFile: false,
+    sourceFile: 'tools/quota/lib/adapters/kimi.mjs',
+    description: {
+      en: 'Optional direct Bearer credential and API base URL override for the Kimi Code (kimi:default) /usages probe. When KIMI_CODE_API_KEY is unset, collectKimi() delegates strictly to bounded pi auth subprocesses and never reads ~/.pi/agent/auth.json directly.',
+      'zh-cn': '可选 Kimi Code（kimi:default）/usages 探测的直连 Bearer 密钥与 API 基础地址覆盖。未设置 KIMI_CODE_API_KEY 时，collectKimi() 严格委托给受限的 pi auth 子进程，绝不直接读取 ~/.pi/agent/auth.json。',
     },
   },
 ];
@@ -930,8 +940,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'quota status [--fresh] [--provider PROVIDER] [--json]',
       description: {
-        en: 'Inspect normalized 5h/7d/30d remaining percentages, source tiers, and reset/cooldown timers (60s TTL cache under kernel flock(2) lock).',
-        'zh-cn': '查看归一化后的 5h/7d/30d 剩余配额百分比、来源层级与重置/冷却倒计时（带内核 flock(2) 单飞锁与 60s TTL 缓存）。',
+        en: 'Inspect normalized 5h/7d/30d remaining percentages, source tiers, and reset/cooldown timers across all 7 providers (antigravity, claude, codex, copilot, deepseek, kimi, openrouter) under a kernel flock(2) lock and 60s TTL cache.',
+        'zh-cn': '查看全部 7 个 Provider（antigravity、claude、codex、copilot、deepseek、kimi、openrouter）归一化后的 5h/7d/30d 剩余配额百分比、来源层级与重置/冷却倒计时（带内核 flock(2) 单飞锁与 60s TTL 缓存）。',
       },
     },
     {
@@ -986,8 +996,8 @@ export const CLI_CONTRACTS = {
     {
       command: `quota serve [--port ${PORT_BY_ID['quota-mcp'].port}] [--host 127.0.0.1] [--auth-token YOUR_HTTP_TOKEN]`,
       description: {
-        en: `Serve the v8.3 EduView Bento dashboard (GET /), GET /health, GET /api/state, POST /mcp, and POST /statusline/claude on :${PORT_BY_ID['quota-mcp'].port}.`,
-        'zh-cn': `在 :${PORT_BY_ID['quota-mcp'].port} 启动 v8.3 EduView Bento 面板（GET /）、GET /health、GET /api/state、POST /mcp 与 POST /statusline/claude。`,
+        en: `Serve the v8.4 EduView Bento dashboard (GET /), GET /health, GET /api/state, POST /auth/login & POST /auth/logout (Token Sign-In / SIGN OUT when auth is enabled), POST /mcp, and POST /statusline/claude on :${PORT_BY_ID['quota-mcp'].port}.`,
+        'zh-cn': `在 :${PORT_BY_ID['quota-mcp'].port} 启动 v8.4 EduView Bento 面板（GET /）、GET /health、GET /api/state、POST /auth/login 与 POST /auth/logout（启用鉴权时提供 Token Sign-In / SIGN OUT）、POST /mcp 与 POST /statusline/claude。`,
       },
     },
     {
@@ -1183,6 +1193,22 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
     },
   },
   {
+    provider: 'Kimi Code',
+    method: 'pi auth check --provider kimi-coding --json + pi auth print-bearer-token --provider kimi-coding --min-expiry 1m (or print-api-key / KIMI_CODE_API_KEY) -> GET https://api.kimi.com/coding/v1/usages',
+    tierAndPrecision: {
+      en: 'tier1_native / exact',
+      'zh-cn': 'tier1_native / exact（官方原生精确）',
+    },
+    windowsAndPools: {
+      en: 'kimi:default (5h + 7d + optional 30d limit_month_total)',
+      'zh-cn': 'kimi:default（5h + 7d + 可选 30d limit_month_total）',
+    },
+    notes: {
+      en: 'Uses --min-expiry 1m because Kimi Code OAuth tokens have a 15m TTL vs pi CLI 30m default (avoids spurious refreshes); supports KIMI_CODE_BASE_URL override, strictly strips booster_wallet and user/account IDs, and never reads ~/.pi/agent/auth.json directly.',
+      'zh-cn': '必须传入 --min-expiry 1m，因为 Kimi Code OAuth 令牌有效期为 15m 而 pi CLI 默认阈值为 30m（避免误触发刷新）；支持 KIMI_CODE_BASE_URL 覆盖，严格剥离 booster_wallet 及用户/订阅 ID，绝不直接读取 ~/.pi/agent/auth.json。',
+    },
+  },
+  {
     provider: 'Copilot',
     method: 'gh api --hostname github.com /copilot_internal/user',
     tierAndPrecision: {
@@ -1242,8 +1268,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 写入 session_telemetry',
     },
     notes: {
-      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) — zero prompt, completion, or message text stored.',
-      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），零提示词或对话内容落盘。',
+      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) — attributes kimi/moonshot providers and kimi-for-coding / k2* / k3* models from Pi JSONL logs to kimi:default with zero prompt, completion, or message text stored.',
+      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），可将 Pi JSONL 中的 kimi/moonshot 与 kimi-for-coding / k2* / k3* 模型归集至 kimi:default，零提示词或对话内容落盘。',
     },
   },
 ];
@@ -1299,12 +1325,34 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /',
     access: {
-      en: 'Read-only; Host/Origin validated; when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints the 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS)',
-      'zh-cn': '只读访问；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时，需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求会签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure）',
+      en: 'Read-only; Host/Origin validated; when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints an 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS; unauthenticated Accept: text/html returns 401 Token Sign-In HTML, non-HTML returns 401 JSON); ?token=... query params are unconditionally rejected with 401',
+      'zh-cn': '只读访问；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时，需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure；未鉴权 Accept: text/html 返回 401 Token Sign-In 页面，非 HTML 返回 401 JSON）；任何 ?token=... 查询参数均无条件返回 401',
     },
     behavior: {
-      en: 'Serves the self-contained v8.3 EduView Tactile Bento HTML dashboard (?size=S|M|L|XL&role=...) with strict inline CSP and embedded #ev-boot-json.',
-      'zh-cn': '返回零外部 CDN 的单页 v8.3 EduView Bento 仪表盘（支持 ?size=S|M|L|XL&role=...），内置严格 CSP 与 #ev-boot-json 初始快照。',
+      en: 'Serves the self-contained v8.4 EduView Tactile Bento HTML dashboard (?size=S|M|L|XL&role=...) with strict inline CSP, embedded #ev-boot-json, and a conditional SIGN OUT header button when HTTP auth is enabled (or Token Sign-In form on 401).',
+      'zh-cn': '返回零外部 CDN 的单页 v8.4 EduView Tactile Bento 仪表盘（支持 ?size=S|M|L|XL&role=...），内置严格 CSP、#ev-boot-json 初始快照与启用鉴权时显示的 SIGN OUT 页眉按钮（未鉴权 401 时渲染 Token Sign-In 表单）。',
+    },
+  },
+  {
+    endpoint: 'POST /auth/login',
+    access: {
+      en: 'Active only when HTTP auth is enabled (404 otherwise); POST-only (405); Host-validated; enforces auth CSRF policy (Sec-Fetch-Site: same-origin if present, canonical Origin if present, canonical Referer when Origin absent; CLI omitting all three permitted)',
+      'zh-cn': '仅在启用 HTTP 鉴权时激活（未启用返回 404）；仅允许 POST（405）；校验 Host 与鉴权端点 CSRF 策略（存在 Sec-Fetch-Site 时必须为 same-origin，存在 Origin 时须匹配规范源，无 Origin 时若存在 Referer 须同源；三者均省略的 CLI 请求放行）',
+    },
+    behavior: {
+      en: 'Accepts <= 4 KiB application/json or application/x-www-form-urlencoded token payload, enforces 5-failure/60s rate limit (429 + Retry-After), verifies via SHA-256 timingSafeEqual, and mints an 8h HttpOnly SameSite=Strict quota_session cookie (+Secure over HTTPS; 200 { ok: true } or 303 -> /).',
+      'zh-cn': '接收 <= 4 KiB 的 application/json 或 application/x-www-form-urlencoded 令牌请求，执行 5 次/60s 暴力破解限流（429 + Retry-After），以 SHA-256 timingSafeEqual 校验后签发 8h HttpOnly SameSite=Strict quota_session Cookie（HTTPS 下附加 Secure；返回 200 { ok: true } 或表单 303 -> /）。',
+    },
+  },
+  {
+    endpoint: 'POST /auth/logout',
+    access: {
+      en: 'Active only when HTTP auth is enabled (404 otherwise); POST-only (405); Host-validated; enforces same auth CSRF policy as POST /auth/login',
+      'zh-cn': '仅在启用 HTTP 鉴权时激活（未启用返回 404）；仅允许 POST（405）；校验 Host 与 POST /auth/login 相同的 CSRF 策略',
+    },
+    behavior: {
+      en: 'Revokes the server-side session entry, clears quota_session (Max-Age=0), and returns 200 { ok: true } (or 303 -> / for form posts); invoked by the dashboard SIGN OUT button.',
+      'zh-cn': '删除服务端会话记录并清除 quota_session Cookie（Max-Age=0），返回 200 { ok: true }（表单提交返回 303 -> /）；由仪表盘 SIGN OUT 按钮触发。',
     },
   },
   {
@@ -1321,8 +1369,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /api/state',
     access: {
-      en: 'Read-only JSON; Host/Origin validated; requires Authorization: Bearer or quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token)',
-      'zh-cn': '只读 JSON；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或 quota_session Cookie',
+      en: 'Read-only JSON; Host/Origin validated (loopback QUOTA_ALLOWED_HOSTS fail-closed without HTTP auth); rejects ?token=... with 401; requires Authorization: Bearer or quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token)',
+      'zh-cn': '只读 JSON；校验 Host/Origin（未配置 HTTP 鉴权时回环 QUOTA_ALLOWED_HOSTS fail-closed）；任何 ?token=... 均返回 401；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或 quota_session Cookie',
     },
     behavior: {
       en: 'Returns sanitized pools[], provider-keyed collectors object, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
@@ -1332,8 +1380,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'POST /mcp | DELETE /mcp',
     access: {
-      en: 'Host/Origin validated; Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token); session cookies are not accepted on /mcp',
-      'zh-cn': '校验 Host/Origin；配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer，/mcp 不接受会话 Cookie',
+      en: 'Host/Origin validated; unconditionally rejects quota_session cookies with 401 across all auth states (even with Bearer); Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token)',
+      'zh-cn': '校验 Host/Origin；任何鉴权状态下均无条件以 401 拒绝 quota_session Cookie（即使同时携带 Bearer）；配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer',
     },
     behavior: {
       en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization; DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
@@ -1343,8 +1391,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'POST /statusline/claude',
     access: {
-      en: 'Rejects ALL browser Origin headers; loopback bypasses Bearer, non-loopback requires Bearer (loopback reverse proxies must authenticate/block this path themselves)',
-      'zh-cn': '拒绝一切浏览器 Origin 请求头；回环地址免 Bearer，非回环请求强制要求 Bearer（经 127.0.0.1 转发的反向代理必须自行拦截或鉴权该路径）',
+      en: 'Rejects ALL browser Origin headers (403) and unconditionally rejects quota_session cookies (401); when HTTP auth is configured, requires Authorization: Bearer if either peer remoteAddress or Host header is non-loopback (claude-statusline-hook.sh attaches QUOTA_HTTP_TOKEN from process env; keep :6771 private-Tailnet-only and block/auth this path at any 127.0.0.1 L7 reverse proxy)',
+      'zh-cn': '拒绝一切浏览器 Origin 请求头（403）并无条件以 401 拒绝 quota_session Cookie；启用 HTTP 鉴权后，只要对端 remoteAddress 或 Host 头任一为非回环即强制要求 Authorization: Bearer（claude-statusline-hook.sh 自动从进程环境注入 QUOTA_HTTP_TOKEN；务必保持 :6771 仅限私有 Tailnet 访问，并在任何 127.0.0.1 反向代理拦截或鉴权该路径）',
     },
     behavior: {
       en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + tier2_telemetry SQLite snapshot.',
@@ -1356,7 +1404,7 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
 export const QUOTA_MCP_TOOLS: readonly QuotaMcpToolSpec[] = [
   {
     name: 'quota_status',
-    parameters: 'fresh?: boolean, provider?: antigravity|claude|codex|copilot|deepseek|openrouter',
+    parameters: 'fresh?: boolean, provider?: antigravity|claude|codex|copilot|deepseek|kimi|openrouter',
     returns: {
       en: 'collected_at_ms, state_dir (omitted on HTTP), ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status), and collectors (object keyed by provider) backoff/cooldown state.',
       'zh-cn': '返回 collected_at_ms、state_dir（HTTP 响应中脱敏省略）、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志与状态）及 collectors（按 provider 键索引的对象）冷却记录。',

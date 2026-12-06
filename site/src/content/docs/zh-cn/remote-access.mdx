@@ -35,7 +35,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 <CliReferenceTable locale="zh-cn" group="remotePreview" />
 
-同样地，在手机上打开 `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。如需经由 Tailnet 访问默认仅绑定 `127.0.0.1` 的 `:6771` [Quota Broker](../quota-broker/) 面板或 `/mcp`，务必同时设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，`>= 16` 字符）与 `QUOTA_ALLOWED_HOSTS`；启用鉴权后浏览器需凭初始 `Authorization: Bearer` 请求 `GET /` 换取 8h `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`），且任何经由 `127.0.0.1` 转发的反向代理必须自行拦截或鉴权 `POST /statusline/claude`。
+同样地，在手机上打开 `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。如需经由 Tailnet 访问默认仅绑定 `127.0.0.1` 的 `:6771` [Quota Broker](../quota-broker/) 面板或 `/mcp`，务必同时设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，`>= 16` 字符）与 `QUOTA_ALLOWED_HOSTS`（未配置鉴权密钥时回环绑定会对非回环 `Host` 头 fail-closed 返回 `403`）；启用鉴权后浏览器可通过内置 `GET /` **Token Sign-In** 表单（`POST /auth/login`）或初始 `Authorization: Bearer` 请求换取 8h `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`）并支持页眉 `SIGN OUT`（`POST /auth/logout`）；请务必保持 `:6771` 仅限私有 Tailnet 访问（严禁 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的反向代理自行拦截或鉴权 `POST /statusline/claude`。
 
 ## 使用限制与注意事项
 
