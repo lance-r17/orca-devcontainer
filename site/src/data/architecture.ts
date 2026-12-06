@@ -471,8 +471,8 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     requiredInEnvFile: false,
     sourceFile: '.devcontainer/.env.example & tools/quota/lib/http.mjs',
     description: {
-      en: 'Optional >=16-char non-whitespace secret enabling Token Sign-In / SIGN OUT (8h HttpOnly SameSite=Strict quota_session cookie) on / and /api/state plus mandatory Authorization: Bearer auth on /mcp; mandatory for non-loopback binds. On loopback binds, QUOTA_ALLOWED_HOSTS entries are honored only when HTTP auth is also configured (403 Forbidden host otherwise).',
-      'zh-cn': '可选 >=16 字符非空白鉴权密钥，启用后在 / 与 /api/state 开启 Token Sign-In / SIGN OUT（签发 8h HttpOnly SameSite=Strict quota_session Cookie）并在 /mcp 强制校验 Authorization: Bearer；绑定非回环地址时必须设置。回环监听下，QUOTA_ALLOWED_HOSTS 仅在同时配置 HTTP 鉴权时生效（否则 fail-closed 返回 403 Forbidden host）。',
+      en: 'Optional >=16-char non-whitespace secret enabling the Token Sign-In / SIGN OUT UI on / (POST /auth/login and POST /auth/logout mint/revoke an 8h HttpOnly SameSite=Strict quota_session cookie, +Secure over HTTPS), Bearer or quota_session auth on /api/state (returns 401 JSON when unauthenticated), and mandatory Authorization: Bearer auth on /mcp (rejects quota_session cookies with 401 regardless of auth config after Host/Origin 403 checks); mandatory for non-loopback binds. QUOTA_ALLOWED_HOSTS performs HTTP Host-header validation (not network isolation) and on loopback binds is honored only when HTTP auth is also configured (403 Forbidden host otherwise).',
+      'zh-cn': '可选 >=16 字符非空白鉴权密钥，启用后在 / 开启 Token Sign-In / SIGN OUT 界面（通过 POST /auth/login 与 POST /auth/logout 签发或撤销 8h HttpOnly SameSite=Strict quota_session Cookie，HTTPS 下附加 Secure），在 /api/state 校验 Authorization: Bearer 或 quota_session Cookie（未鉴权返回 401 JSON），并在 /mcp 强制校验 Authorization: Bearer（在 Host/Origin 403 校验之后无论鉴权配置如何均以 401 拒绝 quota_session Cookie）；绑定非回环地址时必须设置。QUOTA_ALLOWED_HOSTS 仅执行 HTTP Host 头校验（不提供网络隔离），在回环监听下仅于同时配置 HTTP 鉴权时放行（否则 fail-closed 返回 403 Forbidden host）。',
     },
   },
   {
@@ -487,12 +487,12 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
   },
   {
     name: 'KIMI_CODE_API_KEY / KIMI_CODE_BASE_URL',
-    defaultValue: '(optional, unset — delegates to pi auth) / https://api.kimi.com/coding/v1',
+    defaultValue: '(optional, unset — falls back to pi auth) / https://api.kimi.com/coding/v1',
     requiredInEnvFile: false,
     sourceFile: 'tools/quota/lib/adapters/kimi.mjs',
     description: {
-      en: 'Optional direct Bearer credential and API base URL override for the Kimi Code (kimi:default) /usages probe. When KIMI_CODE_API_KEY is unset, collectKimi() delegates strictly to bounded pi auth subprocesses and never reads ~/.pi/agent/auth.json directly.',
-      'zh-cn': '可选 Kimi Code（kimi:default）/usages 探测的直连 Bearer 密钥与 API 基础地址覆盖。未设置 KIMI_CODE_API_KEY 时，collectKimi() 严格委托给受限的 pi auth 子进程，绝不直接读取 ~/.pi/agent/auth.json。',
+      en: 'Optional direct Bearer credential and API base URL override for the Kimi Code (kimi:default) /usages probe. When set to a valid non-empty whitespace-free value, KIMI_CODE_API_KEY takes precedence over pi auth CLI delegation; otherwise resolveKimiCredential() falls back to bounded pi auth subprocesses and never reads ~/.pi/agent/auth.json directly. KIMI_CODE_BASE_URL receives that Authorization: Bearer credential and must point only to a trusted endpoint.',
+      'zh-cn': '可选 Kimi Code（kimi:default）/usages 探测的直连 Bearer 密钥与 API 基础地址覆盖。设置有效的非空且无空白字符 KIMI_CODE_API_KEY 时，其优先级高于 pi auth CLI 委托；未设置或无效时回退至受限的 pi auth 子进程，绝不直接读取 ~/.pi/agent/auth.json。KIMI_CODE_BASE_URL 会直接接收该 Authorization: Bearer 凭据，必须仅指向可信端点。',
     },
   },
 ];
@@ -1194,7 +1194,7 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
   },
   {
     provider: 'Kimi Code',
-    method: 'pi auth check --provider kimi-coding --json + pi auth print-bearer-token --provider kimi-coding --min-expiry 1m (or print-api-key / KIMI_CODE_API_KEY) -> GET https://api.kimi.com/coding/v1/usages',
+    method: 'KIMI_CODE_API_KEY (env first) or fallback pi auth check --provider kimi-coding --json + pi auth print-bearer-token --provider kimi-coding --min-expiry 1m / print-api-key -> GET https://api.kimi.com/coding/v1/usages',
     tierAndPrecision: {
       en: 'tier1_native / exact',
       'zh-cn': 'tier1_native / exact（官方原生精确）',
@@ -1204,8 +1204,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': 'kimi:default（5h + 7d + 可选 30d limit_month_total）',
     },
     notes: {
-      en: 'Uses --min-expiry 1m because Kimi Code OAuth tokens have a 15m TTL vs pi CLI 30m default (avoids spurious refreshes); supports KIMI_CODE_BASE_URL override, strictly strips booster_wallet and user/account IDs, and never reads ~/.pi/agent/auth.json directly.',
-      'zh-cn': '必须传入 --min-expiry 1m，因为 Kimi Code OAuth 令牌有效期为 15m 而 pi CLI 默认阈值为 30m（避免误触发刷新）；支持 KIMI_CODE_BASE_URL 覆盖，严格剥离 booster_wallet 及用户/订阅 ID，绝不直接读取 ~/.pi/agent/auth.json。',
+      en: 'Prioritizes a valid non-empty whitespace-free KIMI_CODE_API_KEY env var before falling back to bounded pi auth subprocesses (uses --min-expiry 1m because Kimi Code OAuth tokens have a 15m TTL vs pi CLI 30m default to avoid spurious refreshes); KIMI_CODE_BASE_URL receives the Authorization: Bearer credential and must point only to a trusted endpoint. Strictly strips booster_wallet and user/account IDs, and never reads ~/.pi/agent/auth.json directly.',
+      'zh-cn': '优先使用有效的非空且无空白字符环境变量 KIMI_CODE_API_KEY，仅在其未设置或无效时回退至受限 pi auth 子进程（传入 --min-expiry 1m 是因 Kimi Code OAuth 令牌有效期为 15m 而 pi CLI 默认阈值为 30m，可避免误刷新）；KIMI_CODE_BASE_URL 会直接接收 Authorization: Bearer 凭据，必须仅指向可信端点；严格剥离 booster_wallet 及用户/订阅 ID，绝不直接读取 ~/.pi/agent/auth.json。',
     },
   },
   {
@@ -1268,8 +1268,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 写入 session_telemetry',
     },
     notes: {
-      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) — attributes kimi/moonshot providers and kimi-for-coding / k2* / k3* models from Pi JSONL logs to kimi:default with zero prompt, completion, or message text stored.',
-      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），可将 Pi JSONL 中的 kimi/moonshot 与 kimi-for-coding / k2* / k3* 模型归集至 kimi:default，零提示词或对话内容落盘。',
+      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) with zero prompt, completion, or message text stored. In session-logs.mjs, any explicit non-empty provider takes precedence over model-name inference (kimi/moonshot normalizes to kimi -> kimi:default, whereas a Kimi model logged under another explicit provider remains attributed to that explicit provider); only when provider is absent/empty does model-name fallback map substrings kimi or moonshot (e.g., kimi-for-coding, kimi-k2-turbo-preview) or exact k2/k3 followed by ., _, -, or end of string (/^k[23](?:[._-]|$)/i, not arbitrary k2*/k3* prefixes) to kimi:default.',
+      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），零提示词、补全或对话正文落盘。按 session-logs.mjs 逻辑，任意非空显式 provider 优先于模型名推断（显式 kimi/moonshot 归一化为 kimi -> kimi:default，而归属于其他显式 provider 的 Kimi 模型保留原 provider）；仅当 provider 缺失或为空时，模型名回退才将包含 kimi 或 moonshot 的模型名（如 kimi-for-coding、kimi-k2-turbo-preview）或精确以 k2/k3 后接 .、_、- 或字符串结尾（/^k[23](?:[._-]|$)/i，而非任意 k2*/k3* 前缀）映射至 kimi:default。',
     },
   },
 ];
@@ -1325,8 +1325,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /',
     access: {
-      en: 'Read-only; Host/Origin validated; when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints an 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS; unauthenticated Accept: text/html returns 401 Token Sign-In HTML, non-HTML returns 401 JSON); ?token=... query params are unconditionally rejected with 401',
-      'zh-cn': '只读访问；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时，需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure；未鉴权 Accept: text/html 返回 401 Token Sign-In 页面，非 HTML 返回 401 JSON）；任何 ?token=... 查询参数均无条件返回 401',
+      en: 'Read-only; precedence: Host check (403) -> GET-only (405) -> Origin check (403) -> ?token=... rejected with 401 regardless of auth config -> when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints an 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS; unauthenticated Accept: text/html returns 401 Token Sign-In HTML, non-HTML returns 401 JSON)',
+      'zh-cn': '只读访问；校验顺序：Host（403）-> 仅限 GET（405）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 ?token=... 查询参数 -> 启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure；未鉴权 Accept: text/html 返回 401 Token Sign-In 页面，非 HTML 返回 401 JSON）',
     },
     behavior: {
       en: 'Serves the self-contained v8.4 EduView Tactile Bento HTML dashboard (?size=S|M|L|XL&role=...) with strict inline CSP, embedded #ev-boot-json, and a conditional SIGN OUT header button when HTTP auth is enabled (or Token Sign-In form on 401).',
@@ -1369,8 +1369,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /api/state',
     access: {
-      en: 'Read-only JSON; Host/Origin validated (loopback QUOTA_ALLOWED_HOSTS fail-closed without HTTP auth); rejects ?token=... with 401; requires Authorization: Bearer or quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token)',
-      'zh-cn': '只读 JSON；校验 Host/Origin（未配置 HTTP 鉴权时回环 QUOTA_ALLOWED_HOSTS fail-closed）；任何 ?token=... 均返回 401；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或 quota_session Cookie',
+      en: 'Read-only JSON; precedence: Host check (403; loopback QUOTA_ALLOWED_HOSTS fail-closed without HTTP auth) -> GET-only (405) -> Origin check (403) -> ?token=... rejected with 401 regardless of auth config -> requires Authorization: Bearer or valid quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token; 401 JSON otherwise)',
+      'zh-cn': '只读 JSON；校验顺序：Host（403；未配置 HTTP 鉴权时回环 QUOTA_ALLOWED_HOSTS fail-closed）-> 仅限 GET（405）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 ?token=... -> 启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或有效 quota_session Cookie（否则返回 401 JSON）',
     },
     behavior: {
       en: 'Returns sanitized pools[], provider-keyed collectors object, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
@@ -1380,8 +1380,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'POST /mcp | DELETE /mcp',
     access: {
-      en: 'Host/Origin validated; unconditionally rejects quota_session cookies with 401 across all auth states (even with Bearer); Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token)',
-      'zh-cn': '校验 Host/Origin；任何鉴权状态下均无条件以 401 拒绝 quota_session Cookie（即使同时携带 Bearer）；配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer',
+      en: 'Precedence: Host check (403) -> Origin check (403) -> quota_session cookies rejected with 401 regardless of auth config (even alongside Bearer) -> Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token, 401) -> method check (DELETE 200, non-POST 405)',
+      'zh-cn': '校验顺序：Host（403）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 quota_session Cookie（即使同时携带 Bearer）-> 配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer（401）-> 方法校验（DELETE 返回 200，非 POST 返回 405）',
     },
     behavior: {
       en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization; DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
@@ -1391,8 +1391,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'POST /statusline/claude',
     access: {
-      en: 'Rejects ALL browser Origin headers (403) and unconditionally rejects quota_session cookies (401); when HTTP auth is configured, requires Authorization: Bearer if either peer remoteAddress or Host header is non-loopback (claude-statusline-hook.sh attaches QUOTA_HTTP_TOKEN from process env; keep :6771 private-Tailnet-only and block/auth this path at any 127.0.0.1 L7 reverse proxy)',
-      'zh-cn': '拒绝一切浏览器 Origin 请求头（403）并无条件以 401 拒绝 quota_session Cookie；启用 HTTP 鉴权后，只要对端 remoteAddress 或 Host 头任一为非回环即强制要求 Authorization: Bearer（claude-statusline-hook.sh 自动从进程环境注入 QUOTA_HTTP_TOKEN；务必保持 :6771 仅限私有 Tailnet 访问，并在任何 127.0.0.1 反向代理拦截或鉴权该路径）',
+      en: 'Precedence: Host check (403) -> rejects EVERY request carrying any browser Origin header (including same-origin requests, not only cross-origin requests) with 403 -> quota_session cookies rejected with 401 regardless of auth config (even with Bearer) -> when HTTP auth is configured, requires Authorization: Bearer if either peer remoteAddress or Host header is non-loopback (401) -> POST-only (405) (claude-statusline-hook.sh attaches QUOTA_HTTP_TOKEN from process env; keep :6771 private-Tailnet-only and block/auth this path at any 127.0.0.1 L7 reverse proxy)',
+      'zh-cn': '校验顺序：Host（403）-> 拒绝所有携带任意浏览器 Origin 请求头的请求（包括同源请求，而非仅跨域请求，返回 403）-> 无论鉴权配置如何均以 401 拒绝 quota_session Cookie（即使携带 Bearer）-> 启用 HTTP 鉴权后，只要对端 remoteAddress 或 Host 头任一为非回环即强制要求 Authorization: Bearer（401）-> 仅限 POST（405）（claude-statusline-hook.sh 自动从进程环境注入 QUOTA_HTTP_TOKEN；务必保持 :6771 仅限私有 Tailnet 访问，并在任何 127.0.0.1 L7 反向代理拦截或鉴权该路径）',
     },
     behavior: {
       en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + tier2_telemetry SQLite snapshot.',

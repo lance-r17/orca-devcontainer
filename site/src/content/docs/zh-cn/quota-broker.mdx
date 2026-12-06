@@ -110,15 +110,41 @@ quota history --days 30 --group-by task_size --json
 ## 隐私保障与 Tailnet 安全暴露
 
 <Aside type="caution" title="凭据边界、遥测脱敏与 :6771 默认回环绑定">
-- **分层的凭据隔离边界**：**Antigravity、Codex、Kimi Code 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` / `print-api-key`、`gh`）—— 其中 Kimi Code 亦支持可选 `KIMI_CODE_API_KEY` / `KIMI_CODE_BASE_URL` 环境变量覆盖（传入 `--min-expiry 1m` 是为了适配 Kimi 15m OAuth TTL 与 `pi` 30m 默认阈值的差异并避免误刷新，同时严格剥离 `booster_wallet` 与账户/订阅 ID）；而**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或本地浏览器凭据存储。
-- **配置拒密且账本零正文**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值；`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`，可将 Pi 日志中的 `kimi`/`moonshot` 与 `kimi-for-coding` / `k2*` / `k3*` 模型归集到 `kimi:default`），绝不留存任何提示词或对话正文。
-- **HTTP 出站脱敏与无条件拒绝边界**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段并拒绝携带任何浏览器 `Origin` 头的跨域请求（`403`）。`GET /` 与 `GET /api/state` 上的 `?token=...` 查询参数以及 `/mcp`、`/statusline/claude` 上携带的 `quota_session` Cookie 在任何鉴权状态下均会被**无条件以 `401` 拒绝**。
-- **Token Sign-In 门禁、回环 fail-closed 与 Tailnet 威胁模型**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符）；在回环绑定下，`QUOTA_ALLOWED_HOSTS` **仅**在同时配置 HTTP 鉴权时才被放行（未配置密钥时对所有非回环 `Host` 头 fail-closed 返回 `403 Forbidden host`）。启用 HTTP 鉴权后，浏览器可通过 `GET /` 展示的 **Token Sign-In** 表单（`POST /auth/login`：限制 `<= 4 KiB` JSON 或表单载荷、每 `60s` 最多 `5` 次失败触发 `429` + `Retry-After`、SHA-256 `timingSafeEqual` 校验，以及 `Sec-Fetch-Site: same-origin` / 规范 `Origin` / `Referer` CSRF 校验）或初始 `Authorization: Bearer YOUR_HTTP_TOKEN` 请求签发 8 小时 `HttpOnly`、`SameSite=Strict` `quota_session` Cookie（HTTPS 下附加 `; Secure`），并通过页眉 `SIGN OUT`（`POST /auth/logout`）撤销会话；`POST /mcp` 始终只接受 `Authorization: Bearer`，而 `POST /statusline/claude` 在对端 `remoteAddress` 或 `Host` 任一为非回环时均要求 `Authorization: Bearer`。**用户态 `tailscaled` L4 代理威胁模型**：`tailscaled` 在 L4 将 Tailnet TCP 连接转发至 `127.0.0.1:6771`（使对端 `remoteAddress` 表现为 `127.0.0.1`），因此务必保持 `:6771` 仅限私有 Tailnet 访问（严禁开启 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理上自行拦截或鉴权 `/statusline/claude`（同时对 `/` 与 `/api/state` 执行认证校验）。
+- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）。**Kimi Code** 在环境变量设置了有效的非空且无空白字符 `KIMI_CODE_API_KEY` 时优先直接使用该密钥，仅在其未设置或无效时回退至受限 `pi auth` CLI 委托（`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` / `print-api-key`；传入 `--min-expiry 1m` 可适配 Kimi 15m OAuth TTL 与 `pi` 30m 默认阈值的差异避免误刷新，同时严格剥离 `booster_wallet` 与用户/订阅 ID）；**`KIMI_CODE_BASE_URL` 会直接接收该 `Authorization: Bearer` 凭据，必须仅指向可信端点**。**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或本地浏览器凭据存储。
+- **配置拒密、账本零正文与精确遥测映射**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值。`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`），绝不留存任何提示词或对话正文。按 `tools/quota/lib/adapters/session-logs.mjs` 逻辑，任意非空显式 `provider` 始终优先于模型名推断（显式 `kimi`/`moonshot` 归一化为 `kimi` → `kimi:default`，而归属其他显式 `provider` 的 Kimi 模型保留原 `provider`）；仅当 `provider` 缺失或为空时，模型名回退才将包含 `kimi` 或 `moonshot` 的模型名（如 `kimi-for-coding`、`kimi-k2-turbo-preview`）或精确以 `k2`/`k3` 后接 `.`、`_`、`-` 或字符串结尾（`/^k[23](?:[._-]|$)/i`，而非任意 `k2*`/`k3*` 前缀）归集到 `kimi:default`。
+- **HTTP 出站脱敏与精确拒绝优先级**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段，并拒绝**所有**携带任意浏览器 `Origin` 请求头的请求（包括同源请求，而非仅跨域请求，均返回 `403`）。全站最先执行全局 `Host` 校验（`403`）；在通过 `Host`（`403`）、对应 `Origin`（`403`）及 `/` 与 `/api/state` 上的 `GET` 方法（`405`）校验之后，`GET /` 与 `GET /api/state` 上的 `?token=...` 查询参数以及 `/mcp`、`/statusline/claude` 上携带的 `quota_session` Cookie（即使同时携带 Bearer，且优先于 `/mcp` 与 `/statusline/claude` 的 `405` 方法校验）**无论是否启用 HTTP 鉴权**，均以 `401` 拒绝。
+- **Token Sign-In 门禁、回环 fail-closed 与 Tailnet 威胁模型**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符）；`QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验且**不提供网络隔离**，在回环绑定下**仅**在同时配置 HTTP 鉴权时才放行对应主机头（未配置密钥时对非回环 `Host` 头 fail-closed 返回 `403 Forbidden host`）。启用 HTTP 鉴权后，`GET /` 对未认证 HTML 浏览器返回 **Token Sign-In** 表单（`POST /auth/login`：限制 `<= 4 KiB` JSON 或表单载荷、每 `60s` 最多 `5` 次失败触发 `429` + `Retry-After`、SHA-256 `timingSafeEqual` 校验，以及 `Sec-Fetch-Site: same-origin` / 规范 `Origin` / `Referer` CSRF 校验）或接受初始 `Authorization: Bearer YOUR_HTTP_TOKEN` 请求签发 8 小时 `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`），并通过页眉 `SIGN OUT`（`POST /auth/logout`）撤销会话；`/api/state` 则校验该 `quota_session` Cookie 或 `Authorization: Bearer`（未认证返回 `401` JSON）。`POST /mcp` 始终只接受 `Authorization: Bearer`，而 `POST /statusline/claude` 在对端 `remoteAddress` 或 `Host` 任一为非回环时均要求 `Authorization: Bearer`。**用户态 `tailscaled` L4 代理威胁模型**：`tailscaled` 在 L4 将 Tailnet TCP 连接转发至 `127.0.0.1:6771`（使对端 `remoteAddress` 表现为 `127.0.0.1`），因此务必保持 `:6771` 仅限私有 Tailnet 访问（严禁开启 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理上自行拦截或鉴权 `/statusline/claude`。
 </Aside>
 
-若确需将 `:6771` 暴露至 Tailnet 供其他设备访问，请务必同时配置强 Bearer 密钥与 `Host` 白名单：
+### 推荐方案：安全回环托管的 Tailnet 暴露方式（`127.0.0.1:6771`）
+
+由于容器内的用户态 `tailscaled` 会直接将 Tailnet 入站 TCP 连接转发至 `127.0.0.1:6771`，因此应让受托管的 `quota-mcp` 守护进程继续绑定在 `127.0.0.1:6771` —— 既无需暴露 `0.0.0.0` 通配监听，也不会与 `quota setup` 产生端口冲突。
+
+若需跨容器重启或重建持久生效，请将这两个变量写入 `.devcontainer/.env`（针对 `6771` 端口，`isAllowedHostHeader` 同样允许省略端口的裸主机名 `orca-devcontainer.YOUR_TAILNET.ts.net`）：
+
+```dotenv
+QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN
+QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
+```
+
+Docker 在创建/重建容器时通过 `--env-file`（`.devcontainer/devcontainer.json`）加载 `.devcontainer/.env`，随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon`（`tools/proj/lib.sh`）将容器环境变量透传给 `quota-mcp`。
+
+若希望在**当前运行中的容器会话**立即生效而不重建容器，请在带有这两个环境变量的 Shell 中重启 `quota-mcp`（注意 `proj web restart` 仅继承当前调用 Shell 的环境变量，**不会**自动重读 `.devcontainer/.env`；仍需写入 `.devcontainer/.env` 并重建/重开容器以持久化）：
 
 ```bash
+QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
+QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
+proj web restart quota-mcp
+```
+
+`QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验，**不构成网络隔离** —— 必须配合私有 Tailscale ACL 限制 `:6771` 访问，严禁对公网开放或开启 Tailscale Funnel。
+
+### 备选方案：非回环监听配置（`--host 0.0.0.0` 或指定 LAN IP）
+
+仅在不经由用户态 `tailscaled` 回环转发、且处于受控宿主机防火墙或私有 LAN/VLAN 环境中才使用非回环监听。直接绑定 `--port 6771` 会与 `quota setup` 托管的 `127.0.0.1:6771` `quota-mcp` 进程产生 `port-conflict` 冲突，因此必须先执行 `proj web stop quota-mcp`（或 `proj web rm quota-mcp --yes`）停止/移除托管服务，或改用其他 `--port`；同时 `QUOTA_ALLOWED_HOSTS` 自身**不提供网络隔离**，必须配置真实的网络访问控制（私有防火墙规则、VLAN 隔离或带鉴权的反向代理 ACL，严禁暴露至公网或 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理拦截或鉴权 `POST /statusline/claude`：
+
+```bash
+proj web stop quota-mcp
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
 quota serve --host 0.0.0.0 --port 6771
