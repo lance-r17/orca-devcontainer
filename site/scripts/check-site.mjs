@@ -264,6 +264,16 @@ function checkDist() {
       }
     }
 
+    const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
+    const proseScope = mainMatch ? mainMatch[0] : html;
+    const proseOnly = proseScope
+      .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, '')
+      .replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, '')
+      .replace(/<[^>]+>/g, ' ');
+    if (/\*\*/.test(proseOnly)) {
+      errors.push(`Unparsed Markdown bold delimiter ("**") found in rendered HTML prose on ${route}`);
+    }
+
     // Check href / src attributes
     for (const match of html.matchAll(/\b(href|src)\s*=\s*["']([^"']+)["']/gi)) {
       const attr = match[1].toLowerCase();
