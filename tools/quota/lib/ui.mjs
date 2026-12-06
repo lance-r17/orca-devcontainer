@@ -1,4 +1,4 @@
-// Self-contained v8 EduView Tactile Bento single-page read-only HTML dashboard for :6771.
+// Self-contained v8.3 EduView Tactile Bento single-page read-only HTML dashboard for :6771.
 
 /**
  * Safely serialize JSON for inline <script> embedding without HTML/JS breakouts.
@@ -375,52 +375,59 @@ button:focus-visible {
 }
 
 /* Left Column */
-.ev-focus-card {
+.ev-violet-card {
   position: relative;
   background: #7C82EB;
   color: #FFFFFF;
   border-radius: 20px;
-  padding: 16px 16px 22px 16px;
+  padding: 20px 20px 58px;
+  min-height: 168px;
   overflow: hidden;
   box-shadow: 0 10px 24px rgba(124, 130, 235, 0.2);
 }
-.ev-focus-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 12px;
+.ev-violet-card > div {
+  position: relative;
+  z-index: 2;
+  min-width: 0;
 }
-.ev-badge-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 0.71rem;
+.ev-violet-card h2 {
+  margin: 0;
+  font-size: 18px;
   font-weight: 700;
-  background: rgba(255, 255, 255, 0.2);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: relative;
+  z-index: 2;
+}
+.ev-violet-card p {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  min-height: calc(12px * 1.45 * 3);
+  max-height: calc(12px * 1.45 * 3);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: rgba(255,255,255,0.9);
+  max-width: calc(100% - 76px);
+  position: relative;
+  z-index: 2;
+}
+.ev-hero-art {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  width: 64px;
+  height: 64px;
+  opacity: 0.22;
   color: #FFFFFF;
-}
-.ev-focus-body {
-  padding-left: 44px;
-}
-.ev-focus-pool {
-  font-size: 1.06rem;
-  font-weight: 800;
-  letter-spacing: -0.01em;
-}
-.ev-focus-metric {
-  margin-top: 4px;
-  font-size: 1.6rem;
-  font-weight: 800;
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-}
-.ev-focus-desc {
-  margin-top: 6px;
-  font-size: 0.76rem;
-  color: rgba(255, 255, 255, 0.9);
+  pointer-events: none;
+  z-index: 1;
 }
 .ev-notch-bl {
   position: absolute;
@@ -434,6 +441,7 @@ button:focus-visible {
   align-items: flex-end;
   justify-content: flex-start;
   padding: 0 8px 6px 2px;
+  z-index: 3;
 }
 .ev-notch-bl::before {
   content: "";
@@ -485,10 +493,13 @@ button:focus-visible {
 }
 .ev-kpi-warm { background: #F7F3F0; }
 .ev-kpi-cool { background: #F3F3FB; }
-.ev-kpi-label {
+.ev-kpi-lbl {
   font-size: 0.72rem;
   font-weight: 600;
   color: #5C6070;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ev-kpi-val {
   margin-top: 4px;
@@ -517,7 +528,8 @@ button:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  padding: 11px 10px;
+  height: 40px;
+  padding: 0 10px;
   border-radius: 15px;
   background: #F6F6F8;
   border: 1px solid #EAEBEF;
@@ -526,6 +538,7 @@ button:focus-visible {
   color: #2B2D38;
   transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
   white-space: nowrap;
+  min-width: 0;
 }
 .ev-role-btn:hover { background: #EFEFF4; }
 .ev-role-btn.is-active {
@@ -534,7 +547,7 @@ button:focus-visible {
   color: #FFFFFF;
 }
 
-.ev-verdict-card {
+.ev-dark-card {
   position: relative;
   background: #232429;
   color: #FFFFFF;
@@ -548,11 +561,15 @@ button:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  height: 30px;
+  margin-bottom: 6px;
+  flex-wrap: nowrap;
 }
 .ev-verdict-tag-wrap {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .ev-brain-icon {
   width: 30px;
@@ -563,6 +580,7 @@ button:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
 }
 .ev-verdict-action {
   font-size: 0.7rem;
@@ -573,6 +591,7 @@ button:focus-visible {
   border-radius: 999px;
   background: rgba(52, 211, 153, 0.18);
   color: #6EE7B7;
+  white-space: nowrap;
 }
 .ev-verdict-action.is-degrade {
   background: rgba(252, 160, 90, 0.22);
@@ -592,21 +611,38 @@ button:focus-visible {
   color: #E2E4EC;
   font-size: 0.71rem;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color 160ms ease;
 }
 .ev-copy-btn:hover { background: rgba(255, 255, 255, 0.18); color: #FFFFFF; }
-.ev-verdict-model {
-  margin-top: 12px;
-  font-size: 1.05rem;
-  font-weight: 800;
+.ev-dark-title {
+  font-size: 16.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  margin: 4px 0 6px;
+  position: relative;
+  z-index: 2;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: #FFFFFF;
-  word-break: break-word;
 }
-.ev-verdict-detail {
-  margin-top: 4px;
-  font-size: 0.74rem;
+.ev-dark-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  min-height: calc(12px * 1.5 * 2);
+  max-height: calc(12px * 1.5 * 2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
   color: #B0B5C4;
-  padding-right: 46px;
+  max-width: 86%;
+  position: relative;
+  z-index: 2;
 }
 .ev-medallions {
   margin-top: 12px;
@@ -619,12 +655,14 @@ button:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px;
+  height: 24px;
+  padding: 0 8px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   font-size: 0.71rem;
   font-weight: 600;
   color: #E5E7F0;
+  white-space: nowrap;
 }
 .ev-medallion-rank {
   font-size: 0.65rem;
@@ -643,6 +681,7 @@ button:focus-visible {
   align-items: flex-end;
   justify-content: flex-end;
   padding: 0 2px 6px 8px;
+  z-index: 3;
 }
 .ev-notch-br::before {
   content: "";
@@ -675,11 +714,22 @@ button:focus-visible {
   gap: 14px;
   min-width: 0;
 }
-.ev-island-head {
+.ev-island-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+.ev-island-hd h2 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 .ev-filter-pill {
   display: inline-flex;
@@ -693,8 +743,72 @@ button:focus-visible {
   font-weight: 700;
   color: #232429;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .ev-filter-pill:hover { border-color: #C7CAD6; }
+
+.ev-rating-pill {
+  background: #FFFFFF;
+  border: 1px solid #ECECF0;
+  border-radius: 15px;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.ev-rat-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+.ev-rat-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: #F3F3FB;
+  color: #7C82EB;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.ev-rat-txt {
+  min-width: 0;
+  flex: 1;
+}
+#ev-rat-title,
+#ev-rat-sub {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#ev-rat-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #17181C;
+}
+#ev-rat-sub {
+  font-size: 0.68rem;
+  color: #666B7D;
+  margin-top: 1px;
+}
+.ev-rat-badge {
+  font-size: 0.68rem;
+  font-weight: 800;
+  color: #232429;
+  background: #F6F6F8;
+  border: 1px solid #EAEBEF;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
 
 .ev-energy-card {
   background: #FCA05A;
@@ -959,6 +1073,50 @@ button:focus-visible {
   border-radius: 18px;
   padding: 13px;
 }
+.ev-r-hdr {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ev-r-title {
+  min-width: 0;
+  flex: 1;
+}
+.ev-r-title h3 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ev-r-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: #6E7385;
+  font-weight: 500;
+  max-width: 100%;
+  min-width: 0;
+}
+.ev-r-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7C82EB;
+  flex-shrink: 0;
+}
+.ev-r-sub span:last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
 .ev-reset-strip {
   display: flex;
   gap: 10px;
@@ -1021,6 +1179,9 @@ button:focus-visible {
   font-weight: 800;
   color: #232429;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ev-reset-cd.is-idle {
   font-size: 0.73rem;
@@ -1053,12 +1214,23 @@ button:focus-visible {
   padding: 13px 14px;
   border: 1px solid #EBECEF;
 }
-.ev-curtain-head {
+.ev-perf-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 10px;
+  min-width: 0;
+}
+.ev-perf-hd h4 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 .ev-mode-toggle {
   display: inline-flex;
@@ -1071,6 +1243,8 @@ button:focus-visible {
   font-size: 0.7rem;
   font-weight: 700;
   color: #232429;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .ev-perf-bars {
   display: grid;
@@ -1123,6 +1297,7 @@ button:focus-visible {
   display: flex;
   align-items: flex-start;
   gap: 10px;
+  min-width: 0;
 }
 .ev-shield-icon {
   width: 30px;
@@ -1134,6 +1309,17 @@ button:focus-visible {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+.ev-shield-banner > div {
+  min-width: 0;
+  flex: 1;
+}
+.ev-shield-banner strong,
+.ev-shield-banner > div span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ev-shield-title {
   font-size: 0.78rem;
@@ -1156,6 +1342,22 @@ button:focus-visible {
   border-radius: 16px;
   padding: 12px;
   min-width: 0;
+}
+.ev-poster > div {
+  min-width: 0;
+}
+.ev-poster strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ev-poster > div span,
+.ev-poster > div:last-child span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ev-poster-dark {
   background: #232429;
@@ -1253,6 +1455,10 @@ button:focus-visible {
   .ev-shell { --cap-sz: 26px; --bed-h: 118px; padding: 0 6px 6px; }
   .ev-canvas { padding: 13px; gap: 12px; }
   .ev-cap-head { font-size: 0.62rem; }
+  .ev-violet-card { padding: 16px 16px 54px; min-height: 152px; }
+  .ev-violet-card h2 { font-size: 16.5px; max-width: 100%; }
+  .ev-violet-card p { font-size: 11.5px; min-height: calc(11.5px * 1.45 * 3); max-height: calc(11.5px * 1.45 * 3); max-width: calc(100% - 62px); }
+  .ev-hero-art { width: 52px; height: 52px; right: 10px; bottom: 10px; }
 }
 @media (max-width: 400px) {
   .ev-header { gap: 5px; padding: 8px 4px; }
@@ -1296,6 +1502,7 @@ const CLIENT_SCRIPT = String.raw`
       },
       roles: { coding: "Coding", reasoning: "Reasoning", audit: "Audit", fast: "Fast" },
       focusTitle: "Burn Priority Focus",
+      heroDesc: function (name, win, rem, rst) { return name + " (" + win + ") " + rem + "% left, resets in " + rst + ". Burn early."; },
       focusUrgent: "Expiring Soon",
       focusSteady: "Steady Headroom",
       focusLocate: "Jump to expiring reset card",
@@ -1312,17 +1519,21 @@ const CLIENT_SCRIPT = String.raw`
       filterAll: "All",
       filterSubs: "Subscriptions",
       filterSafe: "Safe Only",
+      ratTitle: "Gate 1 + Gate 2 Active",
+      ratSub: "Hard headroom gate + anti-waste urgency scoring",
       priorityTitle: "Live Dispatch Priority",
       gateBlocked: "Gate Blocked",
       resetTitle: "Reset Windows",
+      resetSub: function (nextStr) { return "Next reset in " + nextStr; },
       clockIdle: "Clock idle",
       horizonTitle: "Horizon Comparison",
       modeRemaining: "Remaining",
       modeConsumed: "Consumed",
       shieldTitle: "Auto-Continue Safety Net",
-      shieldDesc: "Pre-flight Gate 1 blocks risky dispatches; Orca auto-continue resumes at reset (+10m grace).",
+      shieldDesc: "Gate 1 pre-flight + Orca reset auto-resume (+10m)",
+      shieldTip: "Pre-flight Gate 1 blocks risky dispatches; Orca auto-continue resumes at reset (+10m grace).",
       mcpTitle: ":6771 HTTP MCP",
-      mcpTools: "4 tools · Streamable /mcp",
+      mcpTools: "4 tools · /mcp",
       claudePassive: "Claude statusLine passive",
       claudeStandby: "Claude statusLine standby",
       ledgerTitle: "P75 Ledger",
@@ -1344,7 +1555,8 @@ const CLIENT_SCRIPT = String.raw`
         XL: { label: "XL 超大", compact: "XL 超大", desc: "整套子系统或长程任务", burn: "~40%" }
       },
       roles: { coding: "编码", reasoning: "推理", audit: "审计", fast: "极速" },
-      focusTitle: "防浪费优先消耗",
+      focusTitle: "防浪费配额焦点",
+      heroDesc: function (name, win, rem, rst) { return name + "（" + win + "）剩 " + rem + "% · " + rst + "后重置，优先消化。"; },
       focusUrgent: "即将重置",
       focusSteady: "余量充裕",
       focusLocate: "定位到最快重置卡片",
@@ -1361,18 +1573,22 @@ const CLIENT_SCRIPT = String.raw`
       filterAll: "全部",
       filterSubs: "仅订阅池",
       filterSafe: "仅安全池",
+      ratTitle: "Gate 1 + Gate 2 调度生效",
+      ratSub: "硬余量门控与防浪费加权排序",
       priorityTitle: "实时调度优先级",
       gateBlocked: "门控拦截",
       resetTitle: "重置时间窗口",
+      resetSub: function (nextStr) { return "最快窗口 " + nextStr + " 后重置"; },
       clockIdle: "未开启计时",
       horizonTitle: "跨周期余量对比",
       modeRemaining: "剩余",
       modeConsumed: "已用",
       shieldTitle: "自动续跑安全兜底",
-      shieldDesc: "Gate 1 门控提前避开中途断流；意外触限由 Orca 在重置后自动续跑（10m 宽限）。",
+      shieldDesc: "Gate 1 预检拦截 · 重置后 Orca 自动续跑 (+10m)",
+      shieldTip: "Gate 1 门控提前避开中途断流；意外触限由 Orca 在重置后自动续跑（10m 宽限）。",
       mcpTitle: ":6771 HTTP MCP",
       mcpTools: "4 个工具 · /mcp 端点",
-      claudePassive: "Claude statusLine 被动监听中",
+      claudePassive: "Claude statusLine 监听中",
       claudeStandby: "Claude statusLine 待命",
       ledgerTitle: "P75 账本",
       syncSafe: "可用",
@@ -2044,7 +2260,7 @@ const CLIENT_SCRIPT = String.raw`
       stressBtn.setAttribute("data-tip", appState.stressDrill ? t.stressActive : t.stressIdle);
     }
 
-    // Focus card
+    // Focus / Hero card (persistent DOM update in place)
     var focusPool = null;
     var maxUrg = -1;
     for (var fp = 0; fp < pools.length; fp++) {
@@ -2053,19 +2269,34 @@ const CLIENT_SCRIPT = String.raw`
       var u = computeUrgency(cand, nowMs).waste_urgency;
       if (u > maxUrg) { maxUrg = u; focusPool = cand; }
     }
-    document.getElementById("ev-focus-title").textContent = t.focusTitle;
-    document.getElementById("ev-focus-badge").textContent = maxUrg >= 0.45 ? t.focusUrgent : t.focusSteady;
+    document.getElementById("ev-hero-title").textContent = t.focusTitle;
+    var heroDescEl = document.getElementById("ev-hero-desc");
+    var jumpBtn = document.getElementById("ev-jump-reset-btn");
+    jumpBtn.setAttribute("aria-label", t.focusLocate);
+    jumpBtn.setAttribute("data-tip", t.focusLocate);
     if (focusPool) {
-      var fw = (focusPool.w5 && !focusPool.win_5h_inactive && focusPool.w5.reset_at_ms) ? focusPool.w5 : (focusPool.w7 || focusPool.w30 || focusPool.w5);
-      document.getElementById("ev-focus-pool").textContent = focusPool.pool_label || focusPool.pool_id;
-      document.getElementById("ev-focus-metric").textContent = (fw && typeof fw.rem_pct === "number" ? Math.round(fw.rem_pct) + "%" : "--");
-      var fcd = fw && fw.reset_at_ms ? formatCountdown(fw.reset_at_ms, nowMs) : t.clockIdle;
-      document.getElementById("ev-focus-desc").textContent = fcd + " | score " + Math.round(maxUrg * 100) + "%";
-      document.getElementById("ev-jump-reset-btn").setAttribute("data-target-pid", focusPool.pool_id);
+      var winTag = "5h";
+      var fw = focusPool.w5;
+      if (focusPool.w5 && !focusPool.win_5h_inactive && focusPool.w5.reset_at_ms) {
+        fw = focusPool.w5;
+        winTag = "5h";
+      } else if (focusPool.w7) {
+        fw = focusPool.w7;
+        winTag = "7d";
+      } else if (focusPool.w30) {
+        fw = focusPool.w30;
+        winTag = "30d";
+      } else if (focusPool.w5) {
+        fw = focusPool.w5;
+        winTag = "5h";
+      }
+      var frem = (fw && typeof fw.rem_pct === "number") ? Math.round(fw.rem_pct) : 0;
+      var frst = (fw && fw.reset_at_ms) ? formatCountdown(fw.reset_at_ms, nowMs) : t.clockIdle;
+      heroDescEl.textContent = t.heroDesc(focusPool.pool_label || focusPool.pool_id, winTag, frem, frst);
+      jumpBtn.setAttribute("data-target-pid", focusPool.pool_id);
     } else {
-      document.getElementById("ev-focus-pool").textContent = t.noData;
-      document.getElementById("ev-focus-metric").textContent = "--";
-      document.getElementById("ev-focus-desc").textContent = "";
+      heroDescEl.textContent = t.noData;
+      jumpBtn.removeAttribute("data-target-pid");
     }
 
     // Twin KPIs
@@ -2130,6 +2361,11 @@ const CLIENT_SCRIPT = String.raw`
 
     updateCapGridInPlace(pools, decision);
 
+    // Rating pill
+    document.getElementById("ev-rat-title").textContent = t.ratTitle;
+    document.getElementById("ev-rat-sub").textContent = t.ratSub;
+    document.getElementById("ev-rat-badge").textContent = decision.winner ? ("Score " + decision.winner.score.toFixed(2)) : "--";
+
     // Priority rows
     document.getElementById("ev-prio-title").textContent = t.priorityTitle;
     var prioList = document.getElementById("ev-priority-list");
@@ -2166,6 +2402,7 @@ const CLIENT_SCRIPT = String.raw`
 
     // Right Column: Reset Windows
     document.getElementById("ev-reset-title").textContent = t.resetTitle;
+    document.getElementById("ev-reset-sub").textContent = decision.soonestResetMs ? t.resetSub(formatCountdown(decision.soonestResetMs, nowMs)) : t.clockIdle;
     var resetStrip = document.getElementById("ev-reset-strip");
     var okPools = pools.filter(function (p) { return p.raw_status === "ok"; });
     resetStrip.innerHTML = okPools.map(function (p) {
@@ -2199,6 +2436,7 @@ const CLIENT_SCRIPT = String.raw`
     // Shield + Mini Posters
     document.getElementById("ev-shield-title").textContent = t.shieldTitle;
     document.getElementById("ev-shield-desc").textContent = t.shieldDesc;
+    document.getElementById("ev-shield-banner").setAttribute("data-tip", t.shieldTip);
     document.getElementById("ev-mcp-title").textContent = t.mcpTitle;
     document.getElementById("ev-mcp-tools").textContent = t.mcpTools;
     var hasClaudePassive = pools.some(function (p) { return p.provider === "claude" && p.raw_status === "ok"; });
@@ -2426,7 +2664,7 @@ function tierLoadSvgHtml(level, size = 15) {
 }
 
 /**
- * Render the complete standalone v8 EduView Tactile Bento HTML dashboard.
+ * Render the complete standalone v8.3 EduView Tactile Bento HTML dashboard.
  */
 export function renderDashboardHtml(initialState = {}) {
   const safeJson = serializeSafeJson(initialState);
@@ -2505,21 +2743,14 @@ export function renderDashboardHtml(initialState = {}) {
 
     <main class="ev-canvas">
       <section class="ev-col" aria-label="Focus and Decision Control">
-        <div class="ev-focus-card">
-          <div class="ev-focus-top">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span class="ev-badge-pill" style="padding:6px;">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3H18M6 21H18M8 3V7.5L12 11.5L16 7.5V3M8 21V16.5L12 12.5L16 16.5V21" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              </span>
-              <h2 id="ev-focus-title" class="ev-card-title">Burn Priority Focus</h2>
-            </div>
-            <span id="ev-focus-badge" class="ev-badge-pill">Expiring Soon</span>
+        <div id="ev-hero-card" class="ev-violet-card">
+          <div>
+            <h2 id="ev-hero-title">Burn Priority Focus</h2>
+            <p id="ev-hero-desc">--</p>
           </div>
-          <div class="ev-focus-body">
-            <div id="ev-focus-pool" class="ev-focus-pool">--</div>
-            <div id="ev-focus-metric" class="ev-focus-metric">--</div>
-            <div id="ev-focus-desc" class="ev-focus-desc">--</div>
-          </div>
+          <svg class="ev-hero-art" width="64" height="64" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 3H18M6 21H18M8 3V7.5L12 11.5L16 7.5V3M8 21V16.5L12 12.5L16 16.5V21" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
           <button id="ev-jump-reset-btn" class="ev-notch-bl" type="button" aria-label="Jump to expiring reset card">
             <span class="ev-notch-btn-inner">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 17L17 7M9 7H17V15" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -2529,12 +2760,12 @@ export function renderDashboardHtml(initialState = {}) {
 
         <div class="ev-kpi-pair">
           <div class="ev-kpi-card ev-kpi-warm">
-            <div id="ev-kpi-peak-lbl" class="ev-kpi-label">Peak 5h Quota</div>
+            <div id="ev-kpi-peak-lbl" class="ev-kpi-lbl">Peak 5h Quota</div>
             <div id="ev-kpi-peak-val" class="ev-kpi-val">--</div>
             <div id="ev-kpi-peak-foot" class="ev-kpi-foot">--</div>
           </div>
           <div class="ev-kpi-card ev-kpi-cool">
-            <div id="ev-kpi-safe-lbl" class="ev-kpi-label">Safe Pools</div>
+            <div id="ev-kpi-safe-lbl" class="ev-kpi-lbl">Safe Pools</div>
             <div id="ev-kpi-safe-val" class="ev-kpi-val">--</div>
             <div id="ev-kpi-safe-foot" class="ev-kpi-foot">--</div>
           </div>
@@ -2559,7 +2790,7 @@ export function renderDashboardHtml(initialState = {}) {
           </button>
         </div>
 
-        <div class="ev-verdict-card">
+        <div id="ev-verdict-card" class="ev-dark-card">
           <div class="ev-verdict-top">
             <div class="ev-verdict-tag-wrap">
               <span class="ev-brain-icon">
@@ -2572,8 +2803,8 @@ export function renderDashboardHtml(initialState = {}) {
               <span id="ev-copy-lbl">Copy CLI</span>
             </button>
           </div>
-          <div id="ev-verdict-model" class="ev-verdict-model">--</div>
-          <div id="ev-verdict-detail" class="ev-verdict-detail">--</div>
+          <h3 id="ev-verdict-model" class="ev-dark-title">--</h3>
+          <p id="ev-verdict-detail" class="ev-dark-desc">--</p>
           <div id="ev-verdict-medallions" class="ev-medallions"></div>
           <button id="ev-sim-dispatch-btn" class="ev-notch-br" type="button" aria-label="Simulate 1 dispatch">
             <span class="ev-notch-btn-inner">
@@ -2584,7 +2815,7 @@ export function renderDashboardHtml(initialState = {}) {
       </section>
 
       <section class="ev-island" aria-label="Live Quota Energy and Ranking">
-        <div class="ev-island-head">
+        <div class="ev-island-hd">
           <h2 id="ev-live-title" class="ev-card-title">Live Quota Energy</h2>
           <button id="ev-pool-filter-btn" class="ev-filter-pill" type="button">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6H20M7 12H17M10 18H14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -2603,6 +2834,19 @@ export function renderDashboardHtml(initialState = {}) {
           <div id="ev-cap-grid" class="ev-cap-grid"></div>
         </div>
 
+        <div class="ev-rating-pill">
+          <div class="ev-rat-main">
+            <span class="ev-rat-icon">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3L14.6 8.3L20.5 9.1L16.2 13.3L17.2 19.2L12 16.4L6.8 19.2L7.8 13.3L3.5 9.1L9.4 8.3L12 3Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+            </span>
+            <div class="ev-rat-txt">
+              <strong id="ev-rat-title">Gate 1 + Gate 2 Active</strong>
+              <span id="ev-rat-sub">Hard headroom gate + anti-waste urgency scoring</span>
+            </div>
+          </div>
+          <span id="ev-rat-badge" class="ev-rat-badge">--</span>
+        </div>
+
         <div class="ev-priority-card">
           <div style="display:flex;align-items:center;justify-content:space-between;">
             <h3 id="ev-prio-title" class="ev-card-title">Live Dispatch Priority</h3>
@@ -2614,16 +2858,22 @@ export function renderDashboardHtml(initialState = {}) {
 
       <section class="ev-col" aria-label="Reset Windows and Ledger">
         <div class="ev-reset-card-wrap">
-          <div style="display:flex;align-items:center;justify-content:space-between;">
-            <h2 id="ev-reset-title" class="ev-card-title">Reset Windows</h2>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="color:#666B7D;"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9"/><path d="M12 7V12L15 14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+          <div class="ev-r-hdr">
+            <div class="ev-r-title">
+              <h3 id="ev-reset-title">Reset Windows</h3>
+              <div class="ev-r-sub">
+                <span class="ev-r-dot"></span>
+                <span id="ev-reset-sub">Next reset --</span>
+              </div>
+            </div>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="color:#666B7D;flex-shrink:0;"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9"/><path d="M12 7V12L15 14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
           </div>
           <div id="ev-reset-strip" class="ev-reset-strip"></div>
         </div>
 
         <div class="ev-curtain-card">
-          <div class="ev-curtain-head">
-            <h2 id="ev-curtain-title" class="ev-card-title">Horizon Comparison</h2>
+          <div class="ev-perf-hd">
+            <h4 id="ev-curtain-title">Horizon Comparison</h4>
             <button id="ev-horizon-mode-btn" class="ev-mode-toggle" type="button">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 10L3 14L7 18M3 14H15M17 6L21 10L17 14M21 10H9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span id="ev-horizon-lbl">Remaining</span>
@@ -2632,26 +2882,28 @@ export function renderDashboardHtml(initialState = {}) {
           <div id="ev-perf-bars" class="ev-perf-bars"></div>
         </div>
 
-        <div class="ev-shield-banner">
+        <div id="ev-shield-banner" class="ev-shield-banner" data-tip="Pre-flight Gate 1 blocks risky dispatches; Orca auto-continue resumes at reset (+10m grace).">
           <span class="ev-shield-icon">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3L5 6V11.5C5 16 8 19.7 12 21C16 19.7 19 16 19 11.5V6L12 3Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
           </span>
           <div>
-            <div id="ev-shield-title" class="ev-shield-title">Auto-Continue Safety Net</div>
-            <div id="ev-shield-desc" class="ev-shield-desc">--</div>
+            <strong id="ev-shield-title" class="ev-shield-title">Auto-Continue Safety Net</strong>
+            <span id="ev-shield-desc" class="ev-shield-desc">--</span>
           </div>
         </div>
 
         <div class="ev-posters">
           <div class="ev-poster ev-poster-dark">
-            <div id="ev-mcp-title" class="ev-poster-title">:6771 HTTP MCP</div>
-            <div id="ev-mcp-tools" class="ev-poster-meta">4 tools · /mcp</div>
-            <div id="ev-mcp-claude" class="ev-poster-meta" style="margin-top:8px;color:#A5B4FC;">Claude statusLine standby</div>
+            <div>
+              <strong id="ev-mcp-title" class="ev-poster-title">:6771 HTTP MCP</strong>
+              <span id="ev-mcp-tools" class="ev-poster-meta">4 tools · /mcp</span>
+              <span id="ev-mcp-claude" class="ev-poster-meta" style="margin-top:8px;color:#A5B4FC;">Claude statusLine standby</span>
+            </div>
           </div>
           <div class="ev-poster">
-            <div style="display:flex;align-items:center;justify-content:space-between;">
-              <div id="ev-ledger-title" class="ev-poster-title">P75 Ledger</div>
-              <div id="ev-ledger-meta" class="ev-poster-meta" style="margin-top:0;">0 runs</div>
+            <div>
+              <strong id="ev-ledger-title" class="ev-poster-title">P75 Ledger</strong>
+              <span id="ev-ledger-meta" class="ev-poster-meta">0 runs · 0 logs</span>
             </div>
             <div id="ev-cal-grid" class="ev-cal-grid"></div>
           </div>

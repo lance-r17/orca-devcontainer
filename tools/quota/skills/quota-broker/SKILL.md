@@ -78,7 +78,7 @@ quota setup [--skip-web] [--port 6771] [--json]
 ## `:6771` HTTP Server, Streamable `/mcp`, & Claude `statusLine` Collector
 
 - **HTTP Endpoints (`quota serve --port 6771 --host 0.0.0.0`)**:
-  - `GET /`: Standalone read-only **`v8` EduView Tactile Bento** dashboard showing live quota pools, `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, and local Stress Drill / dispatch simulation.
+  - `GET /`: Standalone read-only **`v8.3` EduView Tactile Bento** dashboard showing live quota pools, `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, and local Stress Drill / dispatch simulation.
   - `GET /health`: Returns `{ "ok": true, "service": "quota-mcp", "version": "...", "pools": <count> }`.
   - `GET /api/state?fresh=0|1`: Returns sanitized pool snapshots, active `P75` calibrations, recommendation verdict, and ledger summary (honoring active `Retry-After` cooldowns).
   - `POST /mcp`: Streamable HTTP JSON-RPC 2.0 endpoint exposing `quota_status`, `quota_recommend`, `quota_record_run`, and `quota_history` (enforces same-origin `Origin` checks, `Content-Type: application/json`, and bounded `1 MiB` payload limits).

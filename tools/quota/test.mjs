@@ -4589,18 +4589,45 @@ exit 2
         );
 
         // Execute hook script directly: 1st call posts, immediate 2nd call throttled (<15s)
-        const runHookAsync = (scriptPath, args, childEnv, inputText) =>
+        const runHookAsync = (scriptPath, args, childEnv, inputText, timeoutMs = 10_000) =>
           new Promise((resolve, reject) => {
             const child = spawn("bash", [scriptPath, ...args], {
               env: childEnv,
               stdio: ["pipe", "pipe", "pipe"],
             });
             let stderr = "";
+            let settled = false;
+            let forceKillTimer = null;
+            const timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              try {
+                child.kill("SIGTERM");
+              } catch {}
+              forceKillTimer = setTimeout(() => {
+                try {
+                  if (child.exitCode === null) child.kill("SIGKILL");
+                } catch {}
+              }, 500);
+              reject(new Error(`Hook timed out after ${timeoutMs}ms`));
+            }, timeoutMs);
+            const cleanupTimers = () => {
+              clearTimeout(timer);
+              if (forceKillTimer) clearTimeout(forceKillTimer);
+            };
             child.stderr.on("data", (c) => {
               stderr += c.toString("utf8");
             });
-            child.on("error", reject);
+            child.on("error", (err) => {
+              if (settled) return;
+              settled = true;
+              cleanupTimers();
+              reject(err);
+            });
             child.on("close", (code) => {
+              if (settled) return;
+              settled = true;
+              cleanupTimers();
               if (code === 0) resolve({ code, stderr });
               else reject(new Error(`Hook exited ${code}: ${stderr}`));
             });
@@ -4730,8 +4757,8 @@ exit 2
     });
   });
 
-  // 18. Phase 3 v8 EduView HTML/CSS/JS invariants & safe serialization
-  await runTest("ui: v8 EduView HTML/CSS/JS invariants, DOM persistence, BrandMark, and XSS escaping", async () => {
+  // 18. Phase 3 v8.3 EduView HTML/CSS/JS invariants & safe serialization
+  await runTest("ui: v8.3 EduView HTML/CSS/JS invariants, DOM persistence, BrandMark, and XSS escaping", async () => {
     await withSandbox(async ({ sandbox }) => {
       const xssCanary = "</script><img src=x onerror=alert(1)>";
       const html = renderDashboardHtml({
@@ -4774,13 +4801,25 @@ exit 2
       assert.equal(/[\u2190-\u21FF]/u.test(html), false, "Zero Unicode arrows");
       assert.equal(/[\u2600-\u27BF\u2300-\u23FF]/u.test(html), false, "Zero Unicode dingbats/misc symbols");
 
-      // Positive invariants
+      // Positive invariants (v8.3)
       for (const token of [
         "ORCA DEVCONTAINER",
         "flex-wrap: nowrap",
         "id=\"ev-tier-pill-btn\"",
         "id=\"ev-tier-popover\"",
         "#ev-tier-popover",
+        "id=\"ev-hero-card\"",
+        "id=\"ev-hero-title\"",
+        "id=\"ev-hero-desc\"",
+        "id=\"ev-verdict-card\"",
+        "class=\"ev-dark-card\"",
+        "class=\"ev-rating-pill\"",
+        "id=\"ev-rat-title\"",
+        "id=\"ev-rat-sub\"",
+        "防浪费配额焦点",
+        "Burn Priority Focus",
+        "优先消化。",
+        "Burn early.",
         "#ff6b35",
         "#c86382",
         "#6366f1",
@@ -4793,6 +4832,51 @@ exit 2
         assert.ok(html.includes(token), `Missing expected UI token: ${token}`);
       }
 
+      // v8.3 Hero Card persistent inner DOM, single-line h2, and 3-line height lock
+      assert.match(
+        html,
+        /<div id="ev-hero-card" class="ev-violet-card">\s*<div>\s*<h2 id="ev-hero-title">[^<]*<\/h2>\s*<p id="ev-hero-desc">/
+      );
+      const violetH2Css = html.match(/\.ev-violet-card h2\s*\{[^}]+\}/)?.[0] || "";
+      assert.ok(violetH2Css.includes("white-space: nowrap"), ".ev-violet-card h2 must enforce white-space: nowrap");
+      assert.ok(violetH2Css.includes("max-width: 100%"), ".ev-violet-card h2 must enforce max-width: 100%");
+      assert.ok(violetH2Css.includes("text-overflow: ellipsis"), ".ev-violet-card h2 must enforce ellipsis");
+
+      const violetPCss = html.match(/\.ev-violet-card p\s*\{[^}]+\}/)?.[0] || "";
+      assert.ok(violetPCss.includes("min-height: calc(12px * 1.45 * 3)"));
+      assert.ok(violetPCss.includes("max-height: calc(12px * 1.45 * 3)"));
+      assert.ok(violetPCss.includes("max-width: calc(100% - 76px)"));
+
+      assert.match(
+        html,
+        /@media\s*\(max-width:\s*440px\)\s*\{[\s\S]*?\.ev-violet-card\s*\{[^}]*min-height:\s*152px/
+      );
+      assert.match(
+        html,
+        /@media\s*\(max-width:\s*440px\)\s*\{[\s\S]*?\.ev-violet-card h2\s*\{[^}]*font-size:\s*16\.5px/
+      );
+      assert.match(
+        html,
+        /@media\s*\(max-width:\s*440px\)\s*\{[\s\S]*?\.ev-violet-card p\s*\{[^}]*max-height:\s*calc\(11\.5px \* 1\.45 \* 3\)/
+      );
+
+      // v8.3 Sibling Card Heading & Height-Lock CSS invariants
+      const darkTitleCss = html.match(/\.ev-dark-title\s*\{[^}]+\}/)?.[0] || "";
+      assert.ok(darkTitleCss.includes("white-space: nowrap"));
+      assert.ok(darkTitleCss.includes("max-width: 100%"));
+      const darkDescCss = html.match(/\.ev-dark-desc\s*\{[^}]+\}/)?.[0] || "";
+      assert.ok(darkDescCss.includes("min-height: calc(12px * 1.5 * 2)"));
+      assert.ok(darkDescCss.includes("max-width: 86%"));
+      assert.match(html, /\.ev-kpi-lbl\s*\{[^}]*white-space:\s*nowrap/);
+      assert.match(html, /\.ev-island-hd h2\s*\{[^}]*white-space:\s*nowrap/);
+      assert.match(html, /\.ev-r-title h3\s*\{[^}]*white-space:\s*nowrap/);
+      assert.match(html, /\.ev-r-sub\s*\{[^}]*min-width:\s*0/);
+      assert.match(html, /\.ev-perf-hd h4\s*\{[^}]*white-space:\s*nowrap/);
+      assert.match(html, /\.ev-shield-banner strong[\s\S]*?white-space:\s*nowrap/);
+      assert.match(html, /\.ev-poster strong\s*\{[^}]*white-space:\s*nowrap/);
+      const postersHtml = html.match(/<div class="ev-posters">[\s\S]*?<\/div>\s*<\/section>/)?.[0] || "";
+      assert.equal(/<br\s*\/?>/i.test(postersHtml), false, ".ev-poster must not contain <br>");
+
       // Role grid responsiveness (2x2 desktop, 1x4 <=960px, 2x2 <=540px)
       assert.match(html, /\.ev-role-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
       assert.match(html, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.ev-role-grid\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
@@ -4803,7 +4887,8 @@ exit 2
       assert.ok(capHeadCss.includes("aspect-ratio: 1 / 1"));
       assert.equal(/height:\s*26px/.test(capHeadCss), false);
 
-      // Persistent DOM reconciliation (never wipe innerHTML of #ev-cap-grid / #ev-perf-bars / #ev-cal-grid)
+      // Persistent DOM reconciliation (never wipe innerHTML of #ev-hero-card / #ev-cap-grid / #ev-perf-bars / #ev-cal-grid)
+      assert.equal(/ev-hero-card[\s\S]{0,60}innerHTML\s*=/.test(html), false);
       assert.equal(/capGrid\.innerHTML\s*=/.test(html), false);
       assert.equal(/perfGrid\.innerHTML\s*=/.test(html), false);
       assert.equal(/calGrid\.innerHTML\s*=/.test(html), false);
