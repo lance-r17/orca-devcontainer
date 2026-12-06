@@ -79,9 +79,10 @@ try {
 try {
   const st = fs.lstatSync(stampFile);
   if (st.isSymbolicLink() || !st.isFile()) process.exit(0);
-  const prevSec = Number(fs.readFileSync(stampFile, "utf8").trim());
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (Number.isFinite(prevSec) && prevSec > 0 && nowSec >= prevSec && nowSec - prevSec < 15) {
+  const rawPrev = Number(fs.readFileSync(stampFile, "utf8").trim());
+  const prevMs = Number.isFinite(rawPrev) && rawPrev > 0 ? (rawPrev < 1e12 ? rawPrev * 1000 : rawPrev) : 0;
+  const nowMs = Date.now();
+  if (prevMs > 0 && nowMs >= prevMs && nowMs - prevMs < 15000) {
     process.exit(0);
   }
 } catch (err) {
@@ -258,14 +259,14 @@ if (Object.keys(filtered).filter((k) => k !== "plan_tier" && k !== "observed_at_
   process.exit(0);
 }
 
-// Atomically update 0600 stamp BEFORE posting; abort WITHOUT posting if stamp write fails.
-const nowSec = Math.floor(Date.now() / 1000);
+// Atomically update 0600 millisecond stamp BEFORE posting; abort WITHOUT posting if stamp write fails.
+const nowStampMs = Date.now();
 const tmpStamp = path.join(stateDir, `.claude-statusline.last_post.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
 let fd = null;
 try {
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
   fd = fs.openSync(tmpStamp, flags, 0o600);
-  fs.writeFileSync(fd, `${nowSec}\n`, "utf8");
+  fs.writeFileSync(fd, `${nowStampMs}\n`, "utf8");
   fs.fchmodSync(fd, 0o600);
   fs.closeSync(fd);
   fd = null;

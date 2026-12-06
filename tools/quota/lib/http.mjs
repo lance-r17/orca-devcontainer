@@ -37,6 +37,36 @@ export const MIN_HTTP_AUTH_TOKEN_LEN = 16;
 export const MAX_MCP_HTTP_BODY_BYTES = MAX_MCP_LINE_BYTES; // 1 MiB
 export const MAX_STATUSLINE_BODY_BYTES = 64 * 1024; // 64 KiB
 export const HTTP_BODY_TIMEOUT_MS = 15_000;
+export const SESSION_COOKIE_NAME = "quota_session";
+export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+export const MAX_DASHBOARD_SESSIONS = 64;
+
+const ALLOWED_HTTP_PROVIDERS = new Set([
+  "antigravity",
+  "claude",
+  "codex",
+  "copilot",
+  "deepseek",
+  "openrouter",
+]);
+const ALLOWED_HTTP_SIZES = new Set(["S", "M", "L", "XL"]);
+const ALLOWED_HTTP_ROLES = new Set(["coding", "reasoning", "audit", "design", "fast"]);
+const ALLOWED_HTTP_OUTCOMES = new Set(["success", "usage_limited", "failed"]);
+const ALLOWED_HTTP_EFFORTS = new Set(["low", "medium", "high", "max", "minimal", "none"]);
+const ALLOWED_HTTP_CALLERS = new Set([
+  "antigravity",
+  "agy",
+  "claude",
+  "codex",
+  "copilot",
+  "deepseek",
+  "openrouter",
+  "orca",
+  "pi",
+  "quota",
+]);
+const SAFE_KNOWN_MODEL_RE =
+  /^(?:(?:antigravity|anthropic|claude|openai|codex|copilot|deepseek|google|gemini|openrouter|meta|mistral|xai)\/)?(?:gemini|claude|gpt|o[134]|codex|copilot|deepseek|openrouter|sonnet|opus|haiku|llama|qwen|mistral|grok|auto)[a-zA-Z0-9._-]{0,63}$/i;
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const KNOWN_ROOT_PATH_RE =
@@ -112,6 +142,34 @@ function isAuthorizedBearer(req, expectedToken) {
     .update(match[1], "utf8")
     .digest();
   return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function parseSessionCookie(req) {
+  const rawCookie = req.headers?.cookie;
+  if (typeof rawCookie !== "string" || !rawCookie.trim()) return null;
+  const parts = rawCookie.split(";");
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    const val = part.slice(eq + 1).trim();
+    if (/^[A-Za-z0-9_-]{32,128}$/.test(val)) {
+      return val;
+    }
+    return null;
+  }
+  return null;
+}
+
+function isHttpsRequest(req) {
+  if (req.socket?.encrypted) return true;
+  if (!isLoopbackRemoteAddress(req.socket?.remoteAddress)) return false;
+  const proto = String(req.headers?.["x-forwarded-proto"] || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  return proto === "https";
 }
 
 function parseHostHeaderValue(rawHost) {
@@ -224,12 +282,13 @@ function sendJson(res, statusCode, data, extraHeaders = {}) {
   res.end(payload);
 }
 
-function sendHtml(res, statusCode, html) {
+function sendHtml(res, statusCode, html, extraHeaders = {}) {
   res.writeHead(
     statusCode,
     securityHeaders({
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": HTML_CSP,
+      ...extraHeaders,
     })
   );
   res.end(html);
@@ -247,6 +306,68 @@ function redactPublicText(input, maxLen = 240) {
     return `${cleaned.slice(0, maxLen - 3)}...`;
   }
   return cleaned.slice(0, maxLen);
+}
+
+function sanitizeProviderForHttp(rawProvider) {
+  const norm = String(rawProvider ?? "").trim().toLowerCase();
+  return ALLOWED_HTTP_PROVIDERS.has(norm) ? norm : "unknown";
+}
+
+function sanitizePoolIdForHttp(rawPoolId, rawProvider) {
+  const raw = String(rawPoolId ?? "").trim();
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0) {
+    const prov = raw.slice(0, colonIdx).trim().toLowerCase();
+    const slug = raw.slice(colonIdx + 1).trim();
+    if (ALLOWED_HTTP_PROVIDERS.has(prov) && /^[a-z0-9._-]{1,48}$/i.test(slug)) {
+      return `${prov}:${slug}`;
+    }
+  }
+  return `${sanitizeProviderForHttp(rawProvider)}:unknown`;
+}
+
+function sanitizeModelForHttp(rawModel) {
+  if (rawModel === null || rawModel === undefined) return "unknown";
+  const cleaned = redactPublicText(String(rawModel).trim(), 96);
+  if (!cleaned || cleaned.includes("[REDACTED")) return "unknown";
+  return SAFE_KNOWN_MODEL_RE.test(cleaned) ? cleaned : "unknown";
+}
+
+function sanitizeRunIdForHttp(rawTaskId) {
+  const raw = String(rawTaskId ?? "").trim();
+  if (!raw) return "run";
+  const digest = crypto.createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12);
+  return `run_${digest}`;
+}
+
+function sanitizeCallerForHttp(rawCaller) {
+  if (rawCaller === null || rawCaller === undefined) return null;
+  const norm = String(rawCaller).trim().toLowerCase();
+  return ALLOWED_HTTP_CALLERS.has(norm) ? norm : null;
+}
+
+function sanitizeEffortForHttp(rawEffort) {
+  if (rawEffort === null || rawEffort === undefined) return null;
+  const norm = String(rawEffort).trim().toLowerCase();
+  return ALLOWED_HTTP_EFFORTS.has(norm) ? norm : null;
+}
+
+function sanitizeEnumForHttp(rawVal, allowedSet, fallback = null) {
+  if (rawVal === null || rawVal === undefined) return fallback;
+  const raw = String(rawVal).trim();
+  return allowedSet.has(raw) ? raw : fallback;
+}
+
+function sanitizeGroupKeyForHttp(rawKey, groupBy) {
+  const mode = String(groupBy ?? "model").trim().toLowerCase();
+  if (mode === "task_size") {
+    return sanitizeEnumForHttp(rawKey, ALLOWED_HTTP_SIZES, "unknown");
+  }
+  if (mode === "day") {
+    const dayStr = String(rawKey ?? "").trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(dayStr) ? dayStr : "unknown";
+  }
+  return sanitizeModelForHttp(rawKey);
 }
 
 function sanitizeExtraForHttp(extra) {
@@ -295,10 +416,12 @@ function sanitizeExtraForHttp(extra) {
 }
 
 function sanitizePublicPool(pool) {
+  const provider = sanitizeProviderForHttp(pool.provider);
+  const poolId = sanitizePoolIdForHttp(pool.pool_id, provider);
   return {
-    provider: pool.provider,
-    pool_id: pool.pool_id,
-    pool_label: redactPublicText(pool.pool_label, 96) || pool.pool_id,
+    provider,
+    pool_id: poolId,
+    pool_label: redactPublicText(pool.pool_label, 96) || poolId,
     source_tier: pool.source_tier,
     precision: pool.precision,
     w5: pool.w5 ? { ...pool.w5 } : null,
@@ -320,8 +443,9 @@ function sanitizePublicPool(pool) {
 
 function sanitizePublicCollectors(collectors) {
   const out = {};
-  for (const [provider, st] of Object.entries(collectors || {})) {
-    if (!st || typeof st !== "object") continue;
+  for (const [rawProvider, st] of Object.entries(collectors || {})) {
+    const provider = String(rawProvider).trim().toLowerCase();
+    if (!ALLOWED_HTTP_PROVIDERS.has(provider) || !st || typeof st !== "object") continue;
     out[provider] = {
       last_attempt_at_ms: st.last_attempt_at_ms ?? null,
       last_success_at_ms: st.last_success_at_ms ?? null,
@@ -336,12 +460,14 @@ function sanitizePublicCollectors(collectors) {
 
 function sanitizeCandidateForHttp(c) {
   if (!c || typeof c !== "object") return null;
+  const provider = sanitizeProviderForHttp(c.provider);
+  const poolId = sanitizePoolIdForHttp(c.pool_id, provider);
   return {
-    provider: c.provider,
-    pool_id: c.pool_id,
-    pool_label: redactPublicText(c.pool_label, 96) || c.pool_id,
-    model: redactPublicText(c.model, 96) || c.model,
-    effort: c.effort ?? null,
+    provider,
+    pool_id: poolId,
+    pool_label: redactPublicText(c.pool_label, 96) || poolId,
+    model: sanitizeModelForHttp(c.model),
+    effort: sanitizeEffortForHttp(c.effort),
     degrade_mode: c.degrade_mode ?? "none",
     precision: c.precision ?? "exact",
     source_tier: c.source_tier ?? "tier1_native",
@@ -381,6 +507,8 @@ function sanitizeCandidateForHttp(c) {
 
 function sanitizeRejectedForHttp(r) {
   if (!r || typeof r !== "object") return null;
+  const provider = sanitizeProviderForHttp(r.provider);
+  const poolId = sanitizePoolIdForHttp(r.pool_id, provider);
   const status = r.gate1_status || "unavailable";
   const failing = Array.isArray(r.failing_windows) ? [...r.failing_windows] : [];
   let safeReasons;
@@ -406,9 +534,9 @@ function sanitizeRejectedForHttp(r) {
   }
 
   return {
-    provider: r.provider,
-    pool_id: r.pool_id,
-    pool_label: redactPublicText(r.pool_label, 96) || r.pool_id,
+    provider,
+    pool_id: poolId,
+    pool_label: redactPublicText(r.pool_label, 96) || poolId,
     gate1_status: status,
     failing_windows: failing,
     required_pct: r.required_pct ? { ...r.required_pct } : null,
@@ -421,12 +549,10 @@ function sanitizeRecommendationForHttp(rec) {
   return {
     action: rec.action,
     degrade_level: Number(rec.degrade_level ?? 3),
-    task_size: rec.task_size,
-    task_role: rec.task_role,
-    caller: rec.caller ? redactPublicText(rec.caller, 64) : null,
-    preferred_agent: rec.preferred_agent
-      ? redactPublicText(rec.preferred_agent, 64)
-      : null,
+    task_size: sanitizeEnumForHttp(rec.task_size, ALLOWED_HTTP_SIZES, "M"),
+    task_role: sanitizeEnumForHttp(rec.task_role, ALLOWED_HTTP_ROLES, "coding"),
+    caller: sanitizeCallerForHttp(rec.caller),
+    preferred_agent: sanitizeCallerForHttp(rec.preferred_agent),
     preferred_agent_honored: Boolean(rec.preferred_agent_honored),
     allow_degrade: Boolean(rec.allow_degrade),
     borderline_near_reset: Boolean(rec.borderline_near_reset),
@@ -446,15 +572,16 @@ function sanitizeRecommendationForHttp(rec) {
 
 function sanitizeTaskRunForHttp(run) {
   if (!run || typeof run !== "object") return null;
+  const provider = sanitizeProviderForHttp(run.provider);
   return {
-    task_id: redactPublicText(run.task_id, 128) || "run",
-    size_class: run.size_class ?? null,
-    role: run.role ?? null,
-    provider: run.provider ?? null,
-    pool_id: redactPublicText(run.pool_id, 128) || run.pool_id,
-    model: redactPublicText(run.model, 128) || run.model,
-    effort: run.effort ? redactPublicText(run.effort, 32) : null,
-    caller: run.caller ? redactPublicText(run.caller, 64) : null,
+    task_id: sanitizeRunIdForHttp(run.task_id),
+    size_class: sanitizeEnumForHttp(run.size_class, ALLOWED_HTTP_SIZES, null),
+    role: sanitizeEnumForHttp(run.role, ALLOWED_HTTP_ROLES, null),
+    provider,
+    pool_id: sanitizePoolIdForHttp(run.pool_id, provider),
+    model: sanitizeModelForHttp(run.model),
+    effort: sanitizeEffortForHttp(run.effort),
+    caller: sanitizeCallerForHttp(run.caller),
     started_at_ms: run.started_at_ms ?? null,
     finished_at_ms: run.finished_at_ms ?? null,
     total_tokens: run.total_tokens ?? null,
@@ -474,7 +601,7 @@ function sanitizeTaskRunForHttp(run) {
     pre_reset_30d_at_ms: run.pre_reset_30d_at_ms ?? null,
     post_reset_30d_at_ms: run.post_reset_30d_at_ms ?? null,
     window_crossed: Number(run.window_crossed || 0),
-    outcome: run.outcome ?? null,
+    outcome: sanitizeEnumForHttp(run.outcome, ALLOWED_HTTP_OUTCOMES, null),
     estimated_usd: run.estimated_usd ?? null,
   };
 }
@@ -509,15 +636,18 @@ export function sanitizeHttpMcpToolPayload(toolName, payload) {
           : {}),
         run: sanitizeTaskRunForHttp(payload.run),
       };
-    case "quota_history":
+    case "quota_history": {
+      const groupBy = ["model", "task_size", "day"].includes(payload.group_by)
+        ? payload.group_by
+        : "model";
       return {
         days: Number(payload.days || 30),
-        group_by: payload.group_by || "model",
+        group_by: groupBy,
         since_ms: Number(payload.since_ms || 0),
         totals: payload.totals ? { ...payload.totals } : {},
         groups: Array.isArray(payload.groups)
           ? payload.groups.map((g) => ({
-              key: redactPublicText(g.key, 96) || "unknown",
+              key: sanitizeGroupKeyForHttp(g.key, groupBy),
               runs: Number(g.runs || 0),
               completed_runs: Number(g.completed_runs || 0),
               success_runs: Number(g.success_runs || 0),
@@ -540,6 +670,7 @@ export function sanitizeHttpMcpToolPayload(toolName, payload) {
           ? payload.recent_runs.map(sanitizeTaskRunForHttp).filter(Boolean)
           : [],
       };
+    }
     default:
       return {};
   }
@@ -882,6 +1013,7 @@ export function createHttpServer({
   port = DEFAULT_QUOTA_PORT,
   authToken = undefined,
   allowedHosts = undefined,
+  sessionTtlMs = SESSION_TTL_MS,
   env = process.env,
   now = Date.now,
   adapters = null,
@@ -898,6 +1030,48 @@ export function createHttpServer({
     allowedHosts !== undefined ? allowedHosts : env?.QUOTA_ALLOWED_HOSTS
   );
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
+  const effectiveSessionTtlMs =
+    typeof sessionTtlMs === "number" && Number.isFinite(sessionTtlMs) && sessionTtlMs > 0
+      ? Math.trunc(sessionTtlMs)
+      : SESSION_TTL_MS;
+  const sessions = new Map();
+
+  const pruneSessions = (nowMs) => {
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        sessions.delete(sid);
+      }
+    }
+    while (sessions.size >= MAX_DASHBOARD_SESSIONS) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      sessions.delete(oldestKey);
+    }
+  };
+
+  const mintSessionCookie = (req, nowMs) => {
+    pruneSessions(nowMs);
+    const sid = crypto.randomBytes(32).toString("base64url");
+    sessions.set(sid, {
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + effectiveSessionTtlMs,
+    });
+    const maxAgeSec = Math.max(1, Math.floor(effectiveSessionTtlMs / 1000));
+    return `${SESSION_COOKIE_NAME}=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${isHttpsRequest(req) ? "; Secure" : ""}`;
+  };
+
+  const isValidSessionCookie = (req, nowMs) => {
+    const sid = parseSessionCookie(req);
+    if (!sid) return false;
+    const entry = sessions.get(sid);
+    if (!entry) return false;
+    if (entry.expiresAtMs <= nowMs) {
+      sessions.delete(sid);
+      return false;
+    }
+    return true;
+  };
+
   const initDb = openQuotaStore(resolvedStateDir);
   initDb.close();
 
@@ -969,13 +1143,19 @@ export function createHttpServer({
         if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
-        if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
-          return sendJson(
-            res,
-            401,
-            { error: "Unauthorized" },
-            { "WWW-Authenticate": "Bearer" }
-          );
+        if (resolvedAuthToken) {
+          const authNowMs = Math.trunc(now());
+          const authorized =
+            isAuthorizedBearer(req, resolvedAuthToken) ||
+            isValidSessionCookie(req, authNowMs);
+          if (!authorized) {
+            return sendJson(
+              res,
+              401,
+              { error: "Unauthorized" },
+              { "WWW-Authenticate": "Bearer" }
+            );
+          }
         }
         const fresh = parseBoolParam(parsedUrl.searchParams.get("fresh"), "fresh");
         const sizeParam = parsedUrl.searchParams.get("size");
@@ -1015,13 +1195,22 @@ export function createHttpServer({
         if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
-        if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
-          return sendJson(
-            res,
-            401,
-            { error: "Unauthorized" },
-            { "WWW-Authenticate": "Bearer" }
-          );
+        let extraHeaders = {};
+        if (resolvedAuthToken) {
+          const authNowMs = Math.trunc(now());
+          const hasBearer = isAuthorizedBearer(req, resolvedAuthToken);
+          const hasSession = !hasBearer && isValidSessionCookie(req, authNowMs);
+          if (!hasBearer && !hasSession) {
+            return sendJson(
+              res,
+              401,
+              { error: "Unauthorized" },
+              { "WWW-Authenticate": "Bearer" }
+            );
+          }
+          if (hasBearer) {
+            extraHeaders = { "Set-Cookie": mintSessionCookie(req, authNowMs) };
+          }
         }
         const sizeParam = parsedUrl.searchParams.get("size");
         const roleParam = parsedUrl.searchParams.get("role");
@@ -1046,7 +1235,7 @@ export function createHttpServer({
           now,
           adapters,
         });
-        return sendHtml(res, 200, renderDashboardHtml(state));
+        return sendHtml(res, 200, renderDashboardHtml(state), extraHeaders);
       }
 
       if (pathname === "/mcp") {
@@ -1257,6 +1446,9 @@ export function createHttpServer({
       return sendJson(res, code, { error: msg });
     }
   });
+  server.clearSessions = () => {
+    sessions.clear();
+  };
   return server;
 }
 
@@ -1269,6 +1461,7 @@ export async function runHttpServer({
   host = DEFAULT_QUOTA_HOST,
   authToken = undefined,
   allowedHosts = undefined,
+  sessionTtlMs = SESSION_TTL_MS,
   env = process.env,
   now = Date.now,
   adapters = null,
@@ -1280,6 +1473,7 @@ export async function runHttpServer({
     port,
     authToken,
     allowedHosts,
+    sessionTtlMs,
     env,
     now,
     adapters,

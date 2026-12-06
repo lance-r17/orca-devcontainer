@@ -306,6 +306,27 @@ button:focus-visible {
 }
 .ev-sync-dot.is-warn { background: #FCA05A; }
 .ev-sync-dot.is-crit { background: #FF6B57; }
+.ev-sync-meta.is-err {
+  border-color: rgba(255, 107, 87, 0.7);
+  background: rgba(255, 107, 87, 0.16);
+  color: #FFE4E0;
+}
+.ev-refresh-alert {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 107, 87, 0.65);
+  background: #FFF5F5;
+  color: #991B1B;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+.ev-refresh-alert.is-visible {
+  display: flex;
+}
 .ev-lang-btn {
   height: 32px;
   padding: 0 10px;
@@ -1545,7 +1566,16 @@ const CLIENT_SCRIPT = String.raw`
       downgradeAction: "DOWNGRADE",
       overflowAction: "OVERFLOW API",
       deferHeadline: "Defer until reset",
-      estBurn: "Est. P75 burn"
+      estBurn: "Est. P75 burn",
+      authRequired: "Auth required (401)",
+      authRequiredDetail: "Live refresh requires authentication (HTTP 401). Reload with a valid Bearer token.",
+      refreshForbidden: "Refresh blocked (403)",
+      refreshFailed: "Refresh failed",
+      refreshFailedDetail: function (code) {
+        return code
+          ? ("Live refresh failed (HTTP " + code + "). Showing last known snapshot.")
+          : "Live refresh failed (network error). Showing last known snapshot.";
+      }
     },
     zh: {
       tiers: {
@@ -1599,7 +1629,16 @@ const CLIENT_SCRIPT = String.raw`
       downgradeAction: "降级执行",
       overflowAction: "API 溢出",
       deferHeadline: "延后至窗口重置",
-      estBurn: "预估 P75 消耗"
+      estBurn: "预估 P75 消耗",
+      authRequired: "需要认证 (401)",
+      authRequiredDetail: "实时刷新需要认证 (HTTP 401)，请使用有效 Bearer 令牌重新加载。",
+      refreshForbidden: "刷新被拒 (403)",
+      refreshFailed: "刷新失败",
+      refreshFailedDetail: function (code) {
+        return code
+          ? ("实时刷新失败 (HTTP " + code + ")，当前展示上次快照。")
+          : "实时刷新失败（网络错误），当前展示上次快照。";
+      }
     }
   };
 
@@ -1641,6 +1680,7 @@ const CLIENT_SCRIPT = String.raw`
     resetCardWin: {},
     popoverOpen: false,
     refreshing: false,
+    refreshError: null,
     capAnim: {}
   };
 
@@ -2399,15 +2439,37 @@ const CLIENT_SCRIPT = String.raw`
       item.querySelector(".ev-pop-burn").textContent = t.tiers[psz].burn;
     }
 
-    // Header sync / lang / stress
+    // Header sync / lang / stress & visible refresh error banner
     var syncMeta = document.getElementById("ev-sync-meta");
     if (syncMeta) {
       var dot = syncMeta.querySelector(".ev-sync-dot");
-      dot.className = "ev-sync-dot" + (decision.safeCount === 0 ? " is-crit" : (appState.stressDrill ? " is-warn" : ""));
-      var simCnt = Object.keys(appState.simBurns).reduce(function (acc, k) { return acc + (appState.simBurns[k].count || 0); }, 0);
-      var syncTxt = t.syncSafe + ": " + decision.safeCount + "/" + Math.max(1, decision.safeTotal);
-      if (simCnt > 0) syncTxt += " | " + t.simRuns + ": " + simCnt;
-      syncMeta.querySelector(".ev-sync-txt").textContent = syncTxt;
+      if (appState.refreshError) {
+        var errCode = appState.refreshError.status;
+        syncMeta.classList.add("is-err");
+        dot.className = "ev-sync-dot is-crit";
+        syncMeta.querySelector(".ev-sync-txt").textContent = errCode === 401
+          ? t.authRequired
+          : (errCode === 403 ? t.refreshForbidden : t.refreshFailed);
+      } else {
+        syncMeta.classList.remove("is-err");
+        dot.className = "ev-sync-dot" + (decision.safeCount === 0 ? " is-crit" : (appState.stressDrill ? " is-warn" : ""));
+        var simCnt = Object.keys(appState.simBurns).reduce(function (acc, k) { return acc + (appState.simBurns[k].count || 0); }, 0);
+        var syncTxt = t.syncSafe + ": " + decision.safeCount + "/" + Math.max(1, decision.safeTotal);
+        if (simCnt > 0) syncTxt += " | " + t.simRuns + ": " + simCnt;
+        syncMeta.querySelector(".ev-sync-txt").textContent = syncTxt;
+      }
+    }
+    var alertBar = document.getElementById("ev-refresh-alert");
+    var alertTxt = document.getElementById("ev-refresh-alert-txt");
+    if (alertBar && alertTxt) {
+      if (appState.refreshError) {
+        var code = appState.refreshError.status;
+        alertBar.classList.add("is-visible");
+        alertTxt.textContent = code === 401 ? t.authRequiredDetail : t.refreshFailedDetail(code);
+      } else {
+        alertBar.classList.remove("is-visible");
+        alertTxt.textContent = "";
+      }
     }
 
     document.getElementById("ev-lang-zh").classList.toggle("is-active", appState.lang === "zh");
@@ -2675,16 +2737,29 @@ const CLIENT_SCRIPT = String.raw`
       appState.refreshing = true;
       var btn = document.getElementById("ev-refresh-btn");
       btn.classList.add("is-spinning");
-      fetch("/api/state?fresh=1&size=" + encodeURIComponent(appState.size) + "&role=" + encodeURIComponent(appState.role), { cache: "no-store" })
-        .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status)); })
+      fetch("/api/state?fresh=1&size=" + encodeURIComponent(appState.size) + "&role=" + encodeURIComponent(appState.role), {
+        credentials: "same-origin",
+        cache: "no-store"
+      })
+        .then(function (r) {
+          if (!r.ok) {
+            var httpErr = new Error("HTTP " + r.status);
+            httpErr.httpStatus = r.status;
+            return Promise.reject(httpErr);
+          }
+          return r.json();
+        })
         .then(function (data) {
           appState.server = data;
           appState.simBurns = {};
           appState.stressDrill = false;
+          appState.refreshError = null;
           renderAll();
         })
-        .catch(function () {
-          // Keep current state cleanly if refresh temporarily fails.
+        .catch(function (err) {
+          var code = err && typeof err.httpStatus === "number" ? err.httpStatus : 0;
+          appState.refreshError = { status: code };
+          renderAll();
         })
         .finally(function () {
           appState.refreshing = false;
@@ -2901,6 +2976,11 @@ export function renderDashboardHtml(initialState = {}) {
         <div class="ev-pop-left">${tierLoadSvgHtml(4, 16)}<div class="ev-pop-txt"><span class="ev-pop-title">XL · X-Large</span><span class="ev-pop-desc">Full subsystem</span></div></div>
         <div class="ev-pop-right"><span class="ev-pop-burn">~40%</span><span class="ev-pop-check"><svg width="11" height="11" viewBox="0 0 16 16" fill="none"><path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
       </button>
+    </div>
+
+    <div id="ev-refresh-alert" class="ev-refresh-alert" role="alert" aria-live="assertive">
+      <span class="ev-sync-dot is-crit"></span>
+      <span id="ev-refresh-alert-txt"></span>
     </div>
 
     <main class="ev-canvas">

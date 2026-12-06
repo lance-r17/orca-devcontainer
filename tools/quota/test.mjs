@@ -4473,6 +4473,119 @@ exit 2
       assert.equal(settled.collectors.claude.consecutive_failures, 1, "Must not double-increment failures");
       assert.equal(settled.collectors.claude.cooldown_active, true);
     });
+
+    // 15f. Round 2 Fix #1: passive statusLine telemetry NEVER erases active OAuth Retry-After
+    await withSandbox(async ({ stateDir, env }) => {
+      setQuotaConfigValue(stateDir, "enable_claude_oauth_probe", "true");
+      let clock = Date.parse("2026-12-06T04:00:00Z");
+      const T0 = clock;
+      const testToken = "explicit_passive_vs_oauth_token_999";
+      let oauthCalls = 0;
+
+      const adapters15f = {
+        antigravity: async () => ({ provider: "antigravity", skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ provider: "codex", skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ provider: "copilot", skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ provider: "deepseek", skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
+        claude: (ctx) =>
+          collectClaude({
+            stateDir: ctx.stateDir,
+            db: ctx.db,
+            env: { ...ctx.env, CLAUDE_OAUTH_ACCESS_TOKEN: testToken },
+            config: ctx.config,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            fetchFn: async () => {
+              oauthCalls++;
+              if (oauthCalls === 1) {
+                return new Response(JSON.stringify({ error: "rate limited" }), {
+                  status: 429,
+                  headers: { "Retry-After": "120" },
+                });
+              }
+              return new Response(
+                JSON.stringify({
+                  five_hour: { utilization: 10, resets_at: new Date(clock + 10_800_000).toISOString() },
+                  seven_day: { utilization: 20, resets_at: new Date(clock + 72 * 3600_000).toISOString() },
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } }
+              );
+            },
+          }),
+      };
+
+      // Step 1: 429 sets 120s cooldown deadline (T0 + 120_000)
+      const r1 = await collectQuota({ stateDir, fresh: true, env, now: () => clock, adapters: adapters15f });
+      assert.equal(oauthCalls, 1);
+      assert.equal(r1.collectors.claude.retry_at_ms, T0 + 120_000);
+      assert.equal(r1.collectors.claude.cooldown_active, true);
+
+      // Step 2: Stale/delayed statusLine ingest does NOT clear retry_at_ms; OAuth makes 0 HTTP calls
+      clock = T0 + 2_000;
+      await ingestClaudeStatusLine({
+        stateDir,
+        now: () => clock,
+        payload: {
+          observed_at_ms: T0 - 4_000_000,
+          rate_limits: { five_hour: { used_percentage: 30, resets_at: new Date(clock + 3600_000).toISOString() } },
+        },
+      });
+      const dbAfterStale = openQuotaStore(stateDir);
+      try {
+        const stRow = dbAfterStale.prepare("SELECT * FROM collector_state WHERE provider = 'claude'").get();
+        assert.equal(stRow.retry_at_ms, T0 + 120_000, "Stale passive ingest must not erase OAuth retry_at_ms");
+      } finally {
+        dbAfterStale.close();
+      }
+      const rStale = await collectQuota({ stateDir, env, now: () => clock, adapters: adapters15f });
+      assert.equal(oauthCalls, 1, "Must suppress OAuth probe while retry_at_ms > nowMs");
+      assert.equal(rStale.pools[0].raw_status, "unavailable");
+      assert.equal(rStale.collectors.claude.retry_at_ms, T0 + 120_000);
+
+      // Step 3: Fresh valid statusLine during active 120s cooldown returns tier2_telemetry ok while preserving retry_at_ms
+      clock = T0 + 5_000;
+      await ingestClaudeStatusLine({
+        stateDir,
+        now: () => clock,
+        payload: {
+          rate_limits: {
+            five_hour: { used_percentage: 20, resets_at: new Date(T0 + 30_000).toISOString() },
+          },
+        },
+      });
+      clock = T0 + 6_000;
+      const rFreshPassive = await collectQuota({ stateDir, env, now: () => clock, adapters: adapters15f });
+      assert.equal(oauthCalls, 1);
+      assert.equal(rFreshPassive.pools[0].source_tier, "tier2_telemetry");
+      assert.equal(rFreshPassive.pools[0].raw_status, "ok");
+      assert.equal(rFreshPassive.pools[0].w5.rem_pct, 80);
+      assert.equal(rFreshPassive.pools[0].cooldown_active, true);
+      assert.equal(rFreshPassive.pools[0].retry_at_ms, T0 + 120_000);
+      assert.equal(rFreshPassive.collectors.claude.retry_at_ms, T0 + 120_000);
+
+      // Step 4: Passive window expires before T0 + 120_000 -> OAuth fallback stays suppressed (0 calls)
+      clock = T0 + 35_000;
+      const rExpiredBeforeCooldown = await collectQuota({ stateDir, env, now: () => clock, adapters: adapters15f });
+      assert.equal(oauthCalls, 1, "OAuth probe must remain suppressed after passive expiry during active cooldown");
+      assert.equal(rExpiredBeforeCooldown.pools[0].raw_status, "unavailable");
+      assert.equal(rExpiredBeforeCooldown.pools[0].w5, null);
+      assert.equal(rExpiredBeforeCooldown.pools[0].cooldown_active, true);
+      assert.equal(rExpiredBeforeCooldown.pools[0].retry_at_ms, T0 + 120_000);
+      assert.equal(rExpiredBeforeCooldown.collectors.claude.retry_at_ms, T0 + 120_000);
+
+      // Step 5: Once nowMs >= retry_at_ms, OAuth probe runs and 200 OK clears cooldown
+      clock = T0 + 120_000;
+      const rCleared = await collectQuota({ stateDir, env, now: () => clock, adapters: adapters15f });
+      assert.equal(oauthCalls, 2);
+      assert.equal(rCleared.pools[0].source_tier, "tier3_oauth_optin");
+      assert.equal(rCleared.pools[0].raw_status, "ok");
+      assert.equal(rCleared.pools[0].w5.rem_pct, 90);
+      assert.equal(rCleared.pools[0].cooldown_active, false);
+      assert.equal(rCleared.pools[0].retry_at_ms, 0);
+      assert.equal(rCleared.collectors.claude.retry_at_ms, 0);
+      assert.equal(rCleared.collectors.claude.consecutive_failures, 0);
+    });
   });
 
   // 16. Phase 3 HTTP server security, /mcp privacy boundary, recommendations_matrix, & quota serve
@@ -4579,11 +4692,59 @@ exit 2
           assert.equal(badTok.status, 401);
         }
 
-        // Valid Bearer token succeeds on /, /api/state, and /mcp
+        // Valid Bearer token succeeds on GET /, mints HttpOnly SameSite=Strict session cookie (never embedding token),
+        // cookie works ONLY for read-only GET / & GET /api/state (rejected on POST /mcp & POST /statusline/claude), and can be revoked
         const authedState = await fetch(`${authBase}/api/state`, {
           headers: { Authorization: `Bearer ${secretToken}` },
         });
         assert.equal(authedState.status, 200);
+
+        const authedHtmlRes = await fetch(`${authBase}/`, {
+          headers: { Authorization: `Bearer ${secretToken}` },
+        });
+        assert.equal(authedHtmlRes.status, 200);
+        const setCookieHdr = authedHtmlRes.headers.get("set-cookie") || "";
+        assert.match(setCookieHdr, /^quota_session=[A-Za-z0-9_-]{32,128};/);
+        assert.match(setCookieHdr, /HttpOnly/i);
+        assert.match(setCookieHdr, /SameSite=Strict/i);
+        assert.match(setCookieHdr, /Path=\//i);
+        assert.match(setCookieHdr, /Max-Age=\d+/i);
+        assert.equal(setCookieHdr.includes(secretToken), false, "Session cookie must never contain raw Bearer token");
+        const authedHtmlText = await authedHtmlRes.text();
+        assert.equal(authedHtmlText.includes(secretToken), false, "Dashboard HTML must never embed raw Bearer token");
+
+        const sessionCookiePair = setCookieHdr.split(";")[0];
+        const cookieStateRes = await fetch(`${authBase}/api/state?fresh=1`, {
+          headers: { Cookie: sessionCookiePair },
+        });
+        assert.equal(cookieStateRes.status, 200);
+        const cookieHtmlRes = await fetch(`${authBase}/`, {
+          headers: { Cookie: sessionCookiePair },
+        });
+        assert.equal(cookieHtmlRes.status, 200);
+
+        const cookieMcpRes = await fetch(`${authBase}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: sessionCookiePair },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+        });
+        assert.equal(cookieMcpRes.status, 401, "POST /mcp must reject cookie-only auth with 401");
+        assert.equal(cookieMcpRes.headers.get("www-authenticate"), "Bearer");
+
+        // HTTPS / X-Forwarded-Proto: https from loopback adds Secure attribute
+        const httpsRootRes = await fetch(`${authBase}/`, {
+          headers: { Authorization: `Bearer ${secretToken}`, "X-Forwarded-Proto": "https" },
+        });
+        assert.equal(httpsRootRes.status, 200);
+        assert.match(httpsRootRes.headers.get("set-cookie") || "", /;\s*Secure\b/i);
+
+        // Revoked session cookie returns 401
+        authSrv.clearSessions();
+        const revokedStateRes = await fetch(`${authBase}/api/state?fresh=1`, {
+          headers: { Cookie: sessionCookiePair },
+        });
+        assert.equal(revokedStateRes.status, 401);
+        assert.equal(revokedStateRes.headers.get("www-authenticate"), "Bearer");
 
         // Loopback POST /statusline/claude succeeds without Bearer when Origin is omitted,
         // but rejects ANY browser Origin (even same-origin) with 403
@@ -4601,7 +4762,7 @@ exit 2
         });
         assert.equal(slHookLoopback.status, 200);
 
-        // Non-loopback remoteAddress enforces Bearer 401 (and allows valid Bearer -> 200) on /statusline/claude
+        // Non-loopback remoteAddress enforces Bearer 401 (even with valid cookie) and allows valid Bearer -> 200 on /statusline/claude
         const reqList = authSrv.listeners("request");
         assert.equal(reqList.length, 1);
         const invokeAuthListener = async ({ headers, body = null, remoteAddress = "192.168.1.55" }) => {
@@ -4643,6 +4804,9 @@ exit 2
         const nonLoopNoTok = await invokeAuthListener({ headers: {} });
         assert.equal(nonLoopNoTok.statusCode, 401);
         assert.equal(nonLoopNoTok.headers["www-authenticate"], "Bearer");
+
+        const nonLoopCookieOnly = await invokeAuthListener({ headers: { cookie: sessionCookiePair } });
+        assert.equal(nonLoopCookieOnly.statusCode, 401);
 
         const nonLoopWithTok = await invokeAuthListener({
           headers: { authorization: `Bearer ${secretToken}` },
@@ -5060,6 +5224,103 @@ exit 2
             }
           }
         }
+
+        // Stored-run canary regression (Finding 3): free-form pool_id deriving email/path/login provider,
+        // unknown model, and run_id leak ZERO substrings through HTTP POST /mcp quota_record_run & quota_history
+        const rogueCanaryEmail = "alice.canary@example.test";
+        const rogueCanaryPath = "/tmp/canary-secret-dir";
+        const rogueCanaryModel = "alice_login_canary";
+        const rogueCanaryRunId = "run-octo_login_canary-/tmp/canary-secret-dir";
+        const rogueCanaries = ["alice.canary", "example.test", "canary-secret-dir", rogueCanaryModel, "octo_login_canary"];
+
+        const rogueStart = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 91,
+            method: "tools/call",
+            params: {
+              name: "quota_record_run",
+              arguments: {
+                phase: "start",
+                run_id: rogueCanaryRunId,
+                task_size: "M",
+                task_role: "coding",
+                pool_id: `${rogueCanaryEmail}:${rogueCanaryPath}`,
+                model_id: rogueCanaryModel,
+                caller: rogueCanaryModel,
+              },
+            },
+          }),
+        }).then((r) => r.json());
+        const rogueStartPayload = JSON.parse(rogueStart.result.content[0].text);
+        assert.equal(rogueStartPayload.run.provider, "unknown");
+        assert.equal(rogueStartPayload.run.pool_id, "unknown:unknown");
+        assert.equal(rogueStartPayload.run.model, "unknown");
+        assert.equal(rogueStartPayload.run.caller, null);
+        for (const c of rogueCanaries) {
+          assert.equal(JSON.stringify(rogueStart).includes(c), false, `HTTP quota_record_run start leaked '${c}'`);
+        }
+
+        const rogueFinish = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 92,
+            method: "tools/call",
+            params: {
+              name: "quota_record_run",
+              arguments: {
+                phase: "finish",
+                run_id: rogueCanaryRunId,
+                outcome: "success",
+                total_tokens: 1000,
+              },
+            },
+          }),
+        }).then((r) => r.json());
+        const rogueFinishPayload = JSON.parse(rogueFinish.result.content[0].text);
+        assert.equal(rogueFinishPayload.run.provider, "unknown");
+        assert.equal(rogueFinishPayload.run.pool_id, "unknown:unknown");
+        assert.equal(rogueFinishPayload.run.model, "unknown");
+        for (const c of rogueCanaries) {
+          assert.equal(JSON.stringify(rogueFinish).includes(c), false, `HTTP quota_record_run finish leaked '${c}'`);
+        }
+
+        for (const grp of ["model", "task_size", "day"]) {
+          const histRes = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 93,
+              method: "tools/call",
+              params: {
+                name: "quota_history",
+                arguments: { days: 30, group_by: grp },
+              },
+            }),
+          }).then((r) => r.json());
+          const histRaw = JSON.stringify(histRes);
+          for (const c of rogueCanaries) {
+            assert.equal(histRaw.includes(c), false, `HTTP quota_history(group_by=${grp}) leaked '${c}'`);
+          }
+          const histParsed = JSON.parse(histRes.result.content[0].text);
+          if (grp === "model") {
+            assert.ok(histParsed.groups.some((g) => g.key === "unknown"));
+          }
+          assert.ok(histParsed.recent_runs.every((r) => r.provider === "unknown" || ["antigravity", "claude", "codex", "copilot", "deepseek", "openrouter"].includes(r.provider)));
+        }
+
+        // Stdio MCP quota_history continues returning raw internal stored values untouched
+        const stdioHist = await handleMcpMessage(
+          { jsonrpc: "2.0", id: 94, method: "tools/call", params: { name: "quota_history", arguments: { days: 30, group_by: "model" } } },
+          { stateDir, env, now: () => T0 }
+        );
+        const stdioHistText = stdioHist.result.content[0].text;
+        assert.equal(stdioHistText.includes(rogueCanaryModel), true, "Stdio MCP contract must remain unchanged");
 
         // /mcp HTTP method, Origin, Content-Type, malformed JSON -32700, & 413 body cap checks
         assert.equal((await fetch(`${baseUrl}/mcp`)).status, 405);
@@ -5491,12 +5752,28 @@ exit 2
         assert.equal(readClaudeStatusLineCache(stateDir).record.five_hour.rem_pct, 75);
         fs.unlinkSync(stampPath);
 
+        // Millisecond-precision 15000ms throttle: 14900ms & legacy 10-digit sec stay throttled, >=15000ms posts ms stamp
+        fs.writeFileSync(stampPath, `${Date.now() - 14900}\n`, { encoding: "utf8", mode: 0o600 });
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(postCount, 2, "14900ms elapsed must remain throttled");
+
+        fs.writeFileSync(stampPath, `${Math.floor(Date.now() / 1000) - 5}\n`, { encoding: "utf8", mode: 0o600 });
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(postCount, 2, "Legacy 10-digit seconds stamp (<15s ago) must stay throttled");
+
+        fs.writeFileSync(stampPath, `${Date.now() - 15050}\n`, { encoding: "utf8", mode: 0o600 });
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(postCount, 3, ">=15000ms elapsed must post immediately");
+        const writtenStampVal = Number(fs.readFileSync(stampPath, "utf8").trim());
+        assert.ok(writtenStampVal >= 1e12, `Expected epoch millisecond stamp >= 1e12, got ${writtenStampVal}`);
+        fs.unlinkSync(stampPath);
+
         // Symlinked last_post stamp file exits 0 without writing target
         const outsideStamp = path.join(sandbox, "outside-stamp");
         fs.symlinkSync(outsideStamp, stampPath);
         await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
         assert.equal(fs.existsSync(outsideStamp), false);
-        assert.equal(postCount, 2);
+        assert.equal(postCount, 3);
         fs.unlinkSync(stampPath);
 
         // Symlinked settings.json fails closed

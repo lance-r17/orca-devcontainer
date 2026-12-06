@@ -598,21 +598,54 @@ export async function ingestClaudeStatusLine({
   const record = sanitizeClaudeStatusLinePayload(payload, nowMs);
   const observedAtMs = record.observed_at_ms;
   const { mtimeMs } = writeClaudeStatusLineCache(resolvedStateDir, record);
-  const snapshot = claudeTelemetryToSnapshot(record, {
-    sourceTier: "tier2_telemetry",
-    mtimeMs,
-  });
+
+  const isAgeStale = nowMs - observedAtMs > MAX_CLAUDE_STATUSLINE_AGE_MS;
+  const filtered = filterExpiredClaudeWindows(record, nowMs);
+  const snapshot =
+    !isAgeStale && filtered.hasUsableWindow
+      ? claudeTelemetryToSnapshot(filtered.record, {
+          sourceTier: "tier2_telemetry",
+          mtimeMs,
+        })
+      : normalizeSnapshot({
+          provider: "claude",
+          pool_id: "claude:default",
+          pool_label: "Claude Code",
+          account_label: null,
+          source_tier: "tier2_telemetry",
+          precision: "exact",
+          w5: null,
+          w7: null,
+          w30: null,
+          balance_amount: null,
+          balance_currency: null,
+          raw_status: "unavailable",
+          error_message: isAgeStale
+            ? `Claude passive statusLine telemetry is stale (>${Math.round(MAX_CLAUDE_STATUSLINE_AGE_MS / 60_000)}m old)`
+            : "Claude passive statusLine windows have expired",
+          captured_at_ms: observedAtMs,
+          extra: {
+            observed_at_ms: observedAtMs,
+            received_at_ms: observedAtMs,
+            statusline_mtime_ms: mtimeMs,
+            stale_or_expired: true,
+          },
+        });
 
   await withQuotaStore(resolvedStateDir, (db) => {
     saveSnapshots(db, [snapshot], observedAtMs);
-    recordCollectorResult(db, {
-      provider: "claude",
-      status: "ok",
-      error: null,
-      nowMs: observedAtMs,
-      retryAtMs: 0,
-      retryReason: null,
-    });
+    const existing = getCollectorState(db, "claude");
+    // Passive telemetry must never erase or overwrite an active OAuth Retry-After deadline.
+    if ((!existing || existing.retry_at_ms <= nowMs) && !isAgeStale && filtered.hasUsableWindow) {
+      recordCollectorResult(db, {
+        provider: "claude",
+        status: "ok",
+        error: null,
+        nowMs: observedAtMs,
+        retryAtMs: 0,
+        retryReason: null,
+      });
+    }
   });
 
   return {
@@ -797,6 +830,9 @@ export async function collectClaude({
     });
   }
 
+  const existingState = await readClaudeCollectorState(resolvedStateDir, db);
+  const activeOAuthCooldown = Boolean(existingState && existingState.retry_at_ms > nowMs);
+
   let passiveUnavailableReason = null;
   let fallbackObservedAtMs = null;
   let passiveExtra = null;
@@ -812,8 +848,12 @@ export async function collectClaude({
         skipped: false,
         status: "ok",
         error: null,
-        retryAtMs: 0,
-        retryReason: null,
+        retryAtMs: activeOAuthCooldown ? existingState.retry_at_ms : 0,
+        retryReason: activeOAuthCooldown
+          ? existingState.retry_reason || "cooldown_active"
+          : null,
+        preserveCooldown: true,
+        collectorPersisted: activeOAuthCooldown,
         snapshots: [
           claudeTelemetryToSnapshot(filtered.record, {
             sourceTier: "tier2_telemetry",
@@ -837,7 +877,7 @@ export async function collectClaude({
 
   if (config?.enable_claude_oauth_probe !== true) {
     if (cached) {
-      return buildClaudeErrorResult({
+      const res = buildClaudeErrorResult({
         status: "unavailable",
         message: passiveUnavailableReason,
         nowMs,
@@ -846,14 +886,25 @@ export async function collectClaude({
         capturedAtMs: fallbackObservedAtMs,
         extra: passiveExtra,
       });
+      if (activeOAuthCooldown) {
+        res.retryAtMs = existingState.retry_at_ms;
+        res.retryReason = existingState.retry_reason || "cooldown_active";
+        res.preserveCooldown = true;
+        res.collectorPersisted = true;
+      }
+      return res;
     }
     return {
       provider: "claude",
       skipped: true,
       status: "skipped",
       error: null,
-      retryAtMs: 0,
-      retryReason: null,
+      retryAtMs: activeOAuthCooldown ? existingState.retry_at_ms : 0,
+      retryReason: activeOAuthCooldown
+        ? existingState.retry_reason || "cooldown_active"
+        : null,
+      preserveCooldown: true,
+      collectorPersisted: activeOAuthCooldown,
       snapshots: [],
     };
   }
@@ -867,7 +918,7 @@ export async function collectClaude({
         : "";
 
   if (!token) {
-    return buildClaudeErrorResult({
+    const res = buildClaudeErrorResult({
       status: "unavailable",
       message: passiveUnavailableReason
         ? `${passiveUnavailableReason}; CLAUDE_OAUTH_ACCESS_TOKEN is not set`
@@ -878,17 +929,24 @@ export async function collectClaude({
       capturedAtMs: fallbackObservedAtMs,
       extra: passiveExtra,
     });
+    if (activeOAuthCooldown) {
+      res.retryAtMs = existingState.retry_at_ms;
+      res.retryReason = existingState.retry_reason || "cooldown_active";
+      res.preserveCooldown = true;
+      res.collectorPersisted = true;
+    }
+    return res;
   }
 
-  const collectorState = await readClaudeCollectorState(resolvedStateDir, db);
-  if (collectorState && collectorState.retry_at_ms > nowMs) {
+  if (activeOAuthCooldown) {
     return {
       provider: "claude",
       skipped: false,
       status: "unavailable",
-      error: collectorState.last_error || "Claude OAuth probe in Retry-After cooldown",
-      retryAtMs: collectorState.retry_at_ms,
-      retryReason: collectorState.retry_reason || "cooldown_active",
+      error: existingState.last_error || "Claude OAuth probe in Retry-After cooldown",
+      retryAtMs: existingState.retry_at_ms,
+      retryReason: existingState.retry_reason || "cooldown_active",
+      preserveCooldown: true,
       collectorPersisted: true,
       snapshots: [
         normalizeSnapshot({
@@ -905,9 +963,9 @@ export async function collectClaude({
           balance_currency: null,
           raw_status: "unavailable",
           error_message:
-            collectorState.last_error || "Claude OAuth probe in Retry-After cooldown",
+            existingState.last_error || "Claude OAuth probe in Retry-After cooldown",
           captured_at_ms:
-            fallbackObservedAtMs ?? collectorState.last_attempt_at_ms ?? null,
+            fallbackObservedAtMs ?? existingState.last_attempt_at_ms ?? null,
           extra: passiveExtra,
         }),
       ],
@@ -1054,6 +1112,16 @@ export async function collectClaude({
     });
   }
 
+  await persistClaudeCooldownImmediate({
+    db,
+    stateDir: resolvedStateDir,
+    status: "ok",
+    error: null,
+    nowMs: completedAtMs,
+    retryAtMs: 0,
+    retryReason: null,
+  });
+
   return {
     provider: "claude",
     skipped: false,
@@ -1061,6 +1129,7 @@ export async function collectClaude({
     error: null,
     retryAtMs: 0,
     retryReason: null,
+    collectorPersisted: true,
     snapshots: [
       claudeTelemetryToSnapshot(record, {
         sourceTier: "tier3_oauth_optin",

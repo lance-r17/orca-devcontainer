@@ -428,9 +428,25 @@ export async function collectQuota({
         const state = getCollectorState(db, p);
         const cached = getLatestSnapshots(db, { provider: p });
         const currentNow = now();
+        const activeCooldown = Boolean(state && state.retry_at_ms > currentNow);
 
-        // Cooldown windows strictly block upstream retries, even when --fresh is set.
-        if (state && state.retry_at_ms > currentNow) {
+        let hasPassiveClaudeTelemetry =
+          p === "claude" && cached[0]?.source_tier === "tier2_telemetry";
+        if (p === "claude" && !hasPassiveClaudeTelemetry) {
+          const slPath = path.join(resolvedStateDir, CLAUDE_STATUSLINE_FILENAME);
+          try {
+            const st = fs.lstatSync(slPath);
+            if (!st.isSymbolicLink() && st.isFile()) {
+              hasPassiveClaudeTelemetry = true;
+            }
+          } catch {
+            // Absent or unreadable passive file falls through to normal cooldown short-circuit.
+          }
+        }
+
+        // Cooldown windows strictly block upstream retries, even when --fresh is set,
+        // while allowing passive Claude statusLine evaluation without clearing OAuth cooldown.
+        if (activeCooldown && (p !== "claude" || !hasPassiveClaudeTelemetry)) {
           const baseSnaps =
             cached.length > 0 ? cached : [synthesizeCooldownSnapshot(p, state)];
           byProviderPools.set(
@@ -456,8 +472,8 @@ export async function collectQuota({
             annotateSnapshots(cached, {
               from_cache: true,
               coalesced: true,
-              cooldown_active: false,
-              retry_at_ms: 0,
+              cooldown_active: activeCooldown,
+              retry_at_ms: activeCooldown ? state.retry_at_ms : 0,
             })
           );
           continue;
@@ -537,8 +553,8 @@ export async function collectQuota({
             annotateSnapshots(cached, {
               from_cache: true,
               coalesced: false,
-              cooldown_active: false,
-              retry_at_ms: 0,
+              cooldown_active: activeCooldown,
+              retry_at_ms: activeCooldown ? state.retry_at_ms : 0,
             })
           );
           continue;
@@ -557,14 +573,17 @@ export async function collectQuota({
 
           if (res.skipped) {
             if (!res.collectorPersisted) {
-              recordCollectorResult(db, {
-                provider: p,
-                status: "skipped",
-                error: null,
-                nowMs: settledAtMs,
-                retryAtMs: 0,
-                retryReason: null,
-              });
+              const existing = p === "claude" ? getCollectorState(db, p) : null;
+              if (!existing || existing.retry_at_ms <= settledAtMs) {
+                recordCollectorResult(db, {
+                  provider: p,
+                  status: "skipped",
+                  error: null,
+                  nowMs: settledAtMs,
+                  retryAtMs: 0,
+                  retryReason: null,
+                });
+              }
             }
             byProviderPools.set(p, []);
             return;
@@ -577,8 +596,19 @@ export async function collectQuota({
           }
 
           const status = res.status || (normalizedSnaps[0]?.raw_status ?? "ok");
-          const retryAtMs = Number(res.retryAtMs || 0);
-          if (!res.collectorPersisted) {
+          const isPassiveClaude =
+            p === "claude" &&
+            (Boolean(res.preserveCooldown) ||
+              normalizedSnaps[0]?.source_tier === "tier2_telemetry");
+          const existing = isPassiveClaude ? getCollectorState(db, p) : null;
+          const activeExistingCooldown = Boolean(
+            existing && existing.retry_at_ms > settledAtMs
+          );
+
+          const retryAtMs = activeExistingCooldown
+            ? existing.retry_at_ms
+            : Number(res.retryAtMs || 0);
+          if (!res.collectorPersisted && !activeExistingCooldown) {
             recordCollectorResult(db, {
               provider: p,
               status,
