@@ -29,13 +29,17 @@ import {
   readQuotaConfig,
   withQuotaStore,
 } from "./store.mjs";
-import { renderDashboardHtml } from "./ui.mjs";
+import { renderDashboardHtml, renderLoginHtml } from "./ui.mjs";
 
 export const DEFAULT_QUOTA_PORT = 6771;
 export const DEFAULT_QUOTA_HOST = "127.0.0.1";
 export const MIN_HTTP_AUTH_TOKEN_LEN = 16;
 export const MAX_MCP_HTTP_BODY_BYTES = MAX_MCP_LINE_BYTES; // 1 MiB
 export const MAX_STATUSLINE_BODY_BYTES = 64 * 1024; // 64 KiB
+export const MAX_AUTH_LOGIN_BODY_BYTES = 4 * 1024; // 4 KiB
+export const AUTH_RATE_LIMIT_MAX_FAILURES = 5;
+export const AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
+export const MAX_AUTH_RATE_LIMIT_KEYS = 256;
 export const HTTP_BODY_TIMEOUT_MS = 15_000;
 export const SESSION_COOKIE_NAME = "quota_session";
 export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
@@ -73,7 +77,7 @@ const KNOWN_ROOT_PATH_RE =
   /(~|\/(?:home|root|tmp|var|etc|usr|opt|workspaces|Users|private))(?:\/[^\s'",)}\]]+)+/g;
 const MULTI_SEG_ABS_PATH_RE = /(^|[\s(:=])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g;
 const HTML_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 function usageError(message) {
   const err = new Error(message);
@@ -127,21 +131,77 @@ export function validateAuthTokenConfig(host, rawToken) {
   return token;
 }
 
-function isAuthorizedBearer(req, expectedToken) {
-  if (!expectedToken) return true;
-  const authHeader = req.headers?.authorization;
-  if (typeof authHeader !== "string") return false;
-  const match = authHeader.match(/^Bearer\s+(\S+)$/i);
-  if (!match) return false;
+function tokensMatch(providedToken, expectedToken) {
+  if (
+    typeof providedToken !== "string" ||
+    typeof expectedToken !== "string" ||
+    providedToken.length === 0 ||
+    expectedToken.length === 0
+  ) {
+    return false;
+  }
   const expectedDigest = crypto
     .createHash("sha256")
     .update(expectedToken, "utf8")
     .digest();
   const providedDigest = crypto
     .createHash("sha256")
-    .update(match[1], "utf8")
+    .update(providedToken, "utf8")
     .digest();
   return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function isAuthorizedBearer(req, expectedToken) {
+  if (!expectedToken) return true;
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader !== "string") return false;
+  const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+  if (!match) return false;
+  return tokensMatch(match[1], expectedToken);
+}
+
+function acceptsHtml(req) {
+  const rawAccept = Array.isArray(req.headers?.accept)
+    ? req.headers.accept.join(",")
+    : req.headers?.accept;
+  if (typeof rawAccept !== "string" || !rawAccept.trim()) return false;
+  for (const item of rawAccept.split(",")) {
+    const parts = item.split(";").map((s) => s.trim());
+    const mediaType = (parts[0] || "").toLowerCase();
+    if (mediaType !== "text/html") continue;
+    let q = 1;
+    let invalidQ = false;
+    for (let i = 1; i < parts.length; i++) {
+      const m = parts[i].match(/^q\s*=\s*(.+)$/i);
+      if (!m) continue;
+      const parsedQ = Number(m[1]);
+      if (!Number.isFinite(parsedQ) || parsedQ <= 0 || parsedQ > 1) {
+        invalidQ = true;
+      } else {
+        q = parsedQ;
+      }
+    }
+    if (!invalidQ && q > 0) return true;
+  }
+  return false;
+}
+
+function isCrossSiteFetch(req) {
+  const raw = Array.isArray(req.headers?.["sec-fetch-site"])
+    ? req.headers["sec-fetch-site"][0]
+    : req.headers?.["sec-fetch-site"];
+  if (typeof raw !== "string") return false;
+  return raw.trim().toLowerCase() === "cross-site";
+}
+
+function normalizeRateLimitKey(remoteAddress) {
+  const raw = String(remoteAddress ?? "").trim().toLowerCase();
+  if (!raw) return "unknown";
+  if (raw.startsWith("::ffff:")) {
+    const v4 = raw.slice(7);
+    if (v4) return v4;
+  }
+  return raw;
 }
 
 function parseSessionCookie(req) {
@@ -218,10 +278,16 @@ function normalizeAllowedHosts(rawAllowed) {
 
 /**
  * Validate the HTTP Host header against trusted loopback, bound host, or QUOTA_ALLOWED_HOSTS.
+ * On loopback binds, non-loopback QUOTA_ALLOWED_HOSTS entries are honored ONLY when authEnabled is true.
  */
 export function isAllowedHostHeader(
   req,
-  { bindHost = DEFAULT_QUOTA_HOST, boundPort = DEFAULT_QUOTA_PORT, allowedHosts = [] } = {}
+  {
+    bindHost = DEFAULT_QUOTA_HOST,
+    boundPort = DEFAULT_QUOTA_PORT,
+    allowedHosts = [],
+    authEnabled = false,
+  } = {}
 ) {
   const hostHeader = req.headers?.host;
   if (typeof hostHeader !== "string") return false;
@@ -236,22 +302,32 @@ export function isAllowedHostHeader(
     return true;
   }
   if (isLoopbackHost(bindHost)) {
-    return false;
+    if (!authEnabled) {
+      return false;
+    }
+  } else {
+    const normalizedBind = String(bindHost)
+      .trim()
+      .replace(/^\[(.*)\]$/, "$1")
+      .toLowerCase();
+    if (
+      normalizedBind !== "0.0.0.0" &&
+      normalizedBind !== "::" &&
+      parsed.hostname === normalizedBind
+    ) {
+      return true;
+    }
   }
 
-  const normalizedBind = String(bindHost)
-    .trim()
-    .replace(/^\[(.*)\]$/, "$1")
-    .toLowerCase();
-  if (
-    normalizedBind !== "0.0.0.0" &&
-    normalizedBind !== "::" &&
-    parsed.hostname === normalizedBind
-  ) {
-    return true;
-  }
+  const normalizedAllowed = Array.isArray(allowedHosts)
+    ? allowedHosts
+        .map((entry) =>
+          typeof entry === "string" ? parseHostHeaderValue(entry) : entry
+        )
+        .filter((entry) => entry && typeof entry.hostname === "string")
+    : normalizeAllowedHosts(allowedHosts);
 
-  for (const allowed of allowedHosts) {
+  for (const allowed of normalizedAllowed) {
     if (allowed.hostname !== parsed.hostname) continue;
     if (allowed.port === null || allowed.port === expectedPort) {
       return true;
@@ -786,13 +862,16 @@ export function isAllowedOrigin(
   return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
 }
 
-function hasJsonContentType(req) {
+function parseContentMediaType(req) {
   const raw = Array.isArray(req.headers?.["content-type"])
     ? req.headers["content-type"][0]
     : req.headers?.["content-type"];
-  if (!raw || typeof raw !== "string") return false;
-  const mediaType = raw.split(";")[0].trim().toLowerCase();
-  return mediaType === "application/json";
+  if (!raw || typeof raw !== "string") return "";
+  return raw.split(";")[0].trim().toLowerCase();
+}
+
+function hasJsonContentType(req) {
+  return parseContentMediaType(req) === "application/json";
 }
 
 function httpError(statusCode, message, { isJsonParseError = false } = {}) {
@@ -802,7 +881,7 @@ function httpError(statusCode, message, { isJsonParseError = false } = {}) {
   return err;
 }
 
-function readBoundedJsonBody(
+function readBoundedRawBody(
   req,
   { maxBytes, timeoutMs = HTTP_BODY_TIMEOUT_MS }
 ) {
@@ -865,16 +944,7 @@ function readBoundedJsonBody(
       if (settled) return;
       settled = true;
       cleanup();
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (!raw) {
-        reject(httpError(400, "Empty request body", { isJsonParseError: true }));
-        return;
-      }
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(httpError(400, "Invalid JSON body", { isJsonParseError: true }));
-      }
+      resolve(Buffer.concat(chunks).toString("utf8"));
     };
 
     const onError = () => {
@@ -889,6 +959,21 @@ function readBoundedJsonBody(
     req.on("error", onError);
     req.on("close", onClose);
   });
+}
+
+async function readBoundedJsonBody(
+  req,
+  { maxBytes, timeoutMs = HTTP_BODY_TIMEOUT_MS }
+) {
+  const raw = (await readBoundedRawBody(req, { maxBytes, timeoutMs })).trim();
+  if (!raw) {
+    throw httpError(400, "Empty request body", { isJsonParseError: true });
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw httpError(400, "Invalid JSON body", { isJsonParseError: true });
+  }
 }
 
 /**
@@ -1005,7 +1090,7 @@ function parseBoolParam(raw, name) {
 
 /**
  * Create the Quota HTTP Server implementing GET /, /health, /api/state
- * and POST /mcp, /statusline/claude.
+ * and POST /auth/login, /auth/logout, /mcp, /statusline/claude.
  */
 export function createHttpServer({
   stateDir = null,
@@ -1020,21 +1105,52 @@ export function createHttpServer({
   bodyTimeoutMs = HTTP_BODY_TIMEOUT_MS,
   maxMcpBodyBytes = MAX_MCP_HTTP_BODY_BYTES,
   maxStatusLineBodyBytes = MAX_STATUSLINE_BODY_BYTES,
+  maxAuthLoginBodyBytes = MAX_AUTH_LOGIN_BODY_BYTES,
+  authRateLimitMaxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
+  authRateLimitWindowMs = AUTH_RATE_LIMIT_WINDOW_MS,
+  maxAuthRateLimitKeys = MAX_AUTH_RATE_LIMIT_KEYS,
 } = {}) {
   const effectiveHost = host || DEFAULT_QUOTA_HOST;
   const resolvedAuthToken = validateAuthTokenConfig(
     effectiveHost,
     authToken !== undefined ? authToken : env?.QUOTA_HTTP_TOKEN
   );
+  const authEnabled = Boolean(resolvedAuthToken);
   const parsedAllowedHosts = normalizeAllowedHosts(
     allowedHosts !== undefined ? allowedHosts : env?.QUOTA_ALLOWED_HOSTS
   );
+  const effectiveAllowedHosts = authEnabled ? parsedAllowedHosts : [];
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
   const effectiveSessionTtlMs =
     typeof sessionTtlMs === "number" && Number.isFinite(sessionTtlMs) && sessionTtlMs > 0
       ? Math.trunc(sessionTtlMs)
       : SESSION_TTL_MS;
+  const effectiveMaxAuthLoginBodyBytes =
+    typeof maxAuthLoginBodyBytes === "number" &&
+    Number.isFinite(maxAuthLoginBodyBytes) &&
+    maxAuthLoginBodyBytes > 0
+      ? Math.trunc(maxAuthLoginBodyBytes)
+      : MAX_AUTH_LOGIN_BODY_BYTES;
+  const effectiveMaxFailures =
+    typeof authRateLimitMaxFailures === "number" &&
+    Number.isFinite(authRateLimitMaxFailures) &&
+    authRateLimitMaxFailures > 0
+      ? Math.trunc(authRateLimitMaxFailures)
+      : AUTH_RATE_LIMIT_MAX_FAILURES;
+  const effectiveWindowMs =
+    typeof authRateLimitWindowMs === "number" &&
+    Number.isFinite(authRateLimitWindowMs) &&
+    authRateLimitWindowMs > 0
+      ? Math.trunc(authRateLimitWindowMs)
+      : AUTH_RATE_LIMIT_WINDOW_MS;
+  const effectiveMaxRateLimitKeys =
+    typeof maxAuthRateLimitKeys === "number" &&
+    Number.isFinite(maxAuthRateLimitKeys) &&
+    maxAuthRateLimitKeys > 0
+      ? Math.trunc(maxAuthRateLimitKeys)
+      : MAX_AUTH_RATE_LIMIT_KEYS;
   const sessions = new Map();
+  const loginFailures = new Map();
 
   const pruneSessions = (nowMs) => {
     for (const [sid, entry] of sessions.entries()) {
@@ -1060,6 +1176,16 @@ export function createHttpServer({
     return `${SESSION_COOKIE_NAME}=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${isHttpsRequest(req) ? "; Secure" : ""}`;
   };
 
+  const clearSessionCookie = (req) =>
+    `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${isHttpsRequest(req) ? "; Secure" : ""}`;
+
+  const deleteSessionCookie = (req) => {
+    const sid = parseSessionCookie(req);
+    if (sid) {
+      sessions.delete(sid);
+    }
+  };
+
   const isValidSessionCookie = (req, nowMs) => {
     const sid = parseSessionCookie(req);
     if (!sid) return false;
@@ -1070,6 +1196,55 @@ export function createHttpServer({
       return false;
     }
     return true;
+  };
+
+  const pruneLoginFailures = (nowMs) => {
+    for (const [key, entry] of loginFailures.entries()) {
+      if (entry.resetAtMs <= nowMs) {
+        loginFailures.delete(key);
+      }
+    }
+  };
+
+  const getLoginLockoutRetryAfterSec = (key, nowMs) => {
+    const entry = loginFailures.get(key);
+    if (!entry) return 0;
+    if (entry.resetAtMs <= nowMs) {
+      loginFailures.delete(key);
+      return 0;
+    }
+    if (entry.count >= effectiveMaxFailures) {
+      return Math.max(1, Math.ceil((entry.resetAtMs - nowMs) / 1000));
+    }
+    return 0;
+  };
+
+  const recordLoginFailure = (key, nowMs) => {
+    pruneLoginFailures(nowMs);
+    const existing = loginFailures.get(key);
+    if (existing && existing.resetAtMs > nowMs) {
+      existing.count += 1;
+      return;
+    }
+    if (loginFailures.size >= effectiveMaxRateLimitKeys) {
+      let evictKey;
+      for (const [candidateKey, candidateEntry] of loginFailures.entries()) {
+        if (candidateEntry.count < effectiveMaxFailures) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (evictKey === undefined) {
+        evictKey = loginFailures.keys().next().value;
+      }
+      if (evictKey !== undefined) {
+        loginFailures.delete(evictKey);
+      }
+    }
+    loginFailures.set(key, {
+      count: 1,
+      resetAtMs: nowMs + effectiveWindowMs,
+    });
   };
 
   const initDb = openQuotaStore(resolvedStateDir);
@@ -1093,7 +1268,8 @@ export function createHttpServer({
       const hostContext = {
         bindHost: effectiveHost,
         boundPort,
-        allowedHosts: parsedAllowedHosts,
+        allowedHosts: effectiveAllowedHosts,
+        authEnabled,
       };
 
       if (!isAllowedHostHeader(req, hostContext)) {
@@ -1201,11 +1377,17 @@ export function createHttpServer({
           const hasBearer = isAuthorizedBearer(req, resolvedAuthToken);
           const hasSession = !hasBearer && isValidSessionCookie(req, authNowMs);
           if (!hasBearer && !hasSession) {
+            if (acceptsHtml(req)) {
+              return sendHtml(res, 401, renderLoginHtml(), {
+                "WWW-Authenticate": "Bearer",
+                Vary: "Accept",
+              });
+            }
             return sendJson(
               res,
               401,
               { error: "Unauthorized" },
-              { "WWW-Authenticate": "Bearer" }
+              { "WWW-Authenticate": "Bearer", Vary: "Accept" }
             );
           }
           if (hasBearer) {
@@ -1235,7 +1417,169 @@ export function createHttpServer({
           now,
           adapters,
         });
-        return sendHtml(res, 200, renderDashboardHtml(state), extraHeaders);
+        return sendHtml(
+          res,
+          200,
+          renderDashboardHtml(state, { authEnabled }),
+          extraHeaders
+        );
+      }
+
+      if (pathname === "/auth/login") {
+        if (!resolvedAuthToken) {
+          return sendJson(res, 404, { error: "Not found" });
+        }
+        if (req.method !== "POST") {
+          return sendJson(
+            res,
+            405,
+            { error: "Method Not Allowed" },
+            { Allow: "POST" }
+          );
+        }
+        if (!isAllowedOrigin(req, { hostContext }) || isCrossSiteFetch(req)) {
+          return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        const mediaType = parseContentMediaType(req);
+        if (
+          mediaType !== "application/json" &&
+          mediaType !== "application/x-www-form-urlencoded"
+        ) {
+          return sendJson(res, 415, {
+            error:
+              "Unsupported Media Type: expected application/json or application/x-www-form-urlencoded",
+          });
+        }
+
+        const authNowMs = Math.trunc(now());
+        const rlKey = normalizeRateLimitKey(req.socket?.remoteAddress);
+        const retryAfterSec = getLoginLockoutRetryAfterSec(rlKey, authNowMs);
+        if (retryAfterSec > 0) {
+          if (
+            mediaType === "application/x-www-form-urlencoded" &&
+            acceptsHtml(req)
+          ) {
+            return sendHtml(
+              res,
+              429,
+              renderLoginHtml({
+                error: `Too many failed attempts. Try again in ${retryAfterSec}s.`,
+              }),
+              { "Retry-After": String(retryAfterSec) }
+            );
+          }
+          return sendJson(
+            res,
+            429,
+            {
+              error: "Too many failed attempts",
+              retry_after_seconds: retryAfterSec,
+            },
+            { "Retry-After": String(retryAfterSec) }
+          );
+        }
+
+        let rawBody;
+        try {
+          rawBody = await readBoundedRawBody(req, {
+            maxBytes: effectiveMaxAuthLoginBodyBytes,
+            timeoutMs: bodyTimeoutMs,
+          });
+        } catch (err) {
+          const code = err?.statusCode || 400;
+          const headers = code === 413 ? { Connection: "close" } : {};
+          return sendJson(
+            res,
+            code,
+            {
+              error:
+                code === 413
+                  ? "Request entity too large"
+                  : code === 408
+                    ? "Request timeout"
+                    : "Invalid request",
+            },
+            headers
+          );
+        }
+
+        let providedToken = "";
+        if (mediaType === "application/json") {
+          let parsed;
+          try {
+            parsed = JSON.parse(rawBody.trim());
+          } catch {
+            return sendJson(res, 400, { error: "Invalid request" });
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return sendJson(res, 400, { error: "Invalid request" });
+          }
+          providedToken = typeof parsed.token === "string" ? parsed.token : "";
+        } else {
+          const params = new URLSearchParams(rawBody);
+          providedToken = params.get("token") ?? "";
+        }
+
+        if (tokensMatch(providedToken, resolvedAuthToken)) {
+          loginFailures.delete(rlKey);
+          const cookie = mintSessionCookie(req, authNowMs);
+          if (mediaType === "application/x-www-form-urlencoded") {
+            res.writeHead(
+              303,
+              securityHeaders({ Location: "/", "Set-Cookie": cookie })
+            );
+            res.end();
+            return;
+          }
+          return sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
+        }
+
+        recordLoginFailure(rlKey, authNowMs);
+        if (
+          mediaType === "application/x-www-form-urlencoded" &&
+          acceptsHtml(req)
+        ) {
+          return sendHtml(
+            res,
+            401,
+            renderLoginHtml({ error: "Invalid token. Access denied." }),
+            { "WWW-Authenticate": "Bearer" }
+          );
+        }
+        return sendJson(
+          res,
+          401,
+          { error: "Invalid token" },
+          { "WWW-Authenticate": "Bearer" }
+        );
+      }
+
+      if (pathname === "/auth/logout") {
+        if (!resolvedAuthToken) {
+          return sendJson(res, 404, { error: "Not found" });
+        }
+        if (req.method !== "POST") {
+          return sendJson(
+            res,
+            405,
+            { error: "Method Not Allowed" },
+            { Allow: "POST" }
+          );
+        }
+        if (!isAllowedOrigin(req, { hostContext }) || isCrossSiteFetch(req)) {
+          return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        deleteSessionCookie(req);
+        const cleared = clearSessionCookie(req);
+        if (parseContentMediaType(req) === "application/x-www-form-urlencoded") {
+          res.writeHead(
+            303,
+            securityHeaders({ Location: "/", "Set-Cookie": cleared })
+          );
+          res.end();
+          return;
+        }
+        return sendJson(res, 200, { ok: true }, { "Set-Cookie": cleared });
       }
 
       if (pathname === "/mcp") {
@@ -1365,10 +1709,14 @@ export function createHttpServer({
         if (!isAllowedOrigin(req, { rejectAllOrigins: true, hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
-        const fromLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress);
+        const fromLoopbackPeer = isLoopbackRemoteAddress(req.socket?.remoteAddress);
+        const parsedReqHost = parseHostHeaderValue(req.headers?.host);
+        const hasLoopbackHost = Boolean(
+          parsedReqHost && isLoopbackHost(parsedReqHost.hostname)
+        );
         if (
           resolvedAuthToken &&
-          !fromLoopback &&
+          (!fromLoopbackPeer || !hasLoopbackHost) &&
           !isAuthorizedBearer(req, resolvedAuthToken)
         ) {
           return sendJson(
@@ -1449,6 +1797,7 @@ export function createHttpServer({
   server.clearSessions = () => {
     sessions.clear();
   };
+  server.getLoginFailuresSize = () => loginFailures.size;
   return server;
 }
 
@@ -1466,6 +1815,10 @@ export async function runHttpServer({
   now = Date.now,
   adapters = null,
   installSignalHandlers = true,
+  maxAuthLoginBodyBytes = MAX_AUTH_LOGIN_BODY_BYTES,
+  authRateLimitMaxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
+  authRateLimitWindowMs = AUTH_RATE_LIMIT_WINDOW_MS,
+  maxAuthRateLimitKeys = MAX_AUTH_RATE_LIMIT_KEYS,
 } = {}) {
   const server = createHttpServer({
     stateDir,
@@ -1477,6 +1830,10 @@ export async function runHttpServer({
     env,
     now,
     adapters,
+    maxAuthLoginBodyBytes,
+    authRateLimitMaxFailures,
+    authRateLimitWindowMs,
+    maxAuthRateLimitKeys,
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;

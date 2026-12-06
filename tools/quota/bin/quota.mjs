@@ -50,6 +50,11 @@ Usage:
   quota setup [--skip-web] [--port 6771] [--json]
   quota --help
 
+Serve Environment:
+  QUOTA_HTTP_TOKEN     Secret >=16 chars enabling Token Sign-In & Bearer auth
+  QUOTA_ALLOWED_HOSTS  Comma-separated allowed Host entries (honored on
+                       loopback only when QUOTA_HTTP_TOKEN is set)
+
 Providers:
   ${ALL_PROVIDERS.join(", ")}
 `;

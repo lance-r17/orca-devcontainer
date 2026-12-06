@@ -290,6 +290,18 @@ try {
 }
 
 const bodyBuf = Buffer.from(JSON.stringify(filtered), "utf8");
+const headers = {
+  Host: `127.0.0.1:${port}`,
+  "Content-Type": "application/json",
+  "Content-Length": bodyBuf.length,
+};
+const rawHttpToken =
+  typeof process.env.QUOTA_HTTP_TOKEN === "string"
+    ? process.env.QUOTA_HTTP_TOKEN
+    : "";
+if (rawHttpToken && !/[\s\x00-\x1f\x7f]/.test(rawHttpToken)) {
+  headers.Authorization = `Bearer ${rawHttpToken}`;
+}
 const killTimer = setTimeout(() => process.exit(0), 1800);
 killTimer.unref();
 
@@ -300,11 +312,7 @@ const req = http.request(
     family: 4,
     method: "POST",
     path: "/statusline/claude",
-    headers: {
-      Host: `127.0.0.1:${port}`,
-      "Content-Type": "application/json",
-      "Content-Length": bodyBuf.length,
-    },
+    headers,
     timeout: 1500,
   },
   (res) => {
