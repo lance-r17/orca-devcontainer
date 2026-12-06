@@ -237,8 +237,8 @@ export const PORTS: readonly PortSpec[] = [
     logPath: '~/.config/proj/web-logs/quota-mcp.log',
     protocol: 'EduView Bento UI GET / + Streamable HTTP POST /mcp + POST /statusline/claude',
     summary: {
-      en: 'Loopback-only default supervised by proj web; serves the read-only v8.3 Bento dashboard, Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN (>=16 chars) and QUOTA_ALLOWED_HOSTS.',
-      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.3 Bento 面板、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN（>=16 字符）与 QUOTA_ALLOWED_HOSTS。',
+      en: 'Loopback-only default supervised by proj web; serves the read-only v8.3 Bento dashboard, Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars) and QUOTA_ALLOWED_HOSTS.',
+      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.3 Bento 面板、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符）与 QUOTA_ALLOWED_HOSTS。',
     },
   },
   {
@@ -937,8 +937,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'quota sync-logs [--json]',
       description: {
-        en: 'Incrementally scan local Pi, Codex, and Claude JSONL session logs by byte offset; stores strictly numeric token/USD counters (zero prompt text).',
-        'zh-cn': '按字节游标增量扫描本地 Pi、Codex 与 Claude JSONL 会话日志；仅持久化数值 Token 与估算美元统计（绝不留存任何提示词文本）。',
+        en: 'Incrementally scan local Pi, Codex, and Claude JSONL session logs by byte offset; persists numeric token/turn/USD counters plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) with zero prompt or message text.',
+        'zh-cn': '按字节游标增量扫描本地 Pi、Codex 与 Claude JSONL 会话日志；仅持久化数值 Token/轮次/估算美元计数及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），绝不留存任何提示词或消息文本。',
       },
     },
     {
@@ -1202,8 +1202,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
     provider: 'Claude Code',
     method: 'Passive statusLine hook -> POST /statusline/claude -> claude-statusline.json',
     tierAndPrecision: {
-      en: 'tier2_passive / exact (optional tier3_oauth_optin disabled by default)',
-      'zh-cn': 'tier2_passive / exact（可选 tier3_oauth_optin 默认关闭）',
+      en: 'tier2_telemetry / exact (optional tier3_oauth_optin disabled by default)',
+      'zh-cn': 'tier2_telemetry / exact（可选 tier3_oauth_optin 默认关闭）',
     },
     windowsAndPools: {
       en: 'claude:default (5h + 7d + optional Fable weekly & extra spend)',
@@ -1242,8 +1242,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 写入 session_telemetry',
     },
     notes: {
-      en: 'Persists strictly numeric token counts and fallback USD estimates only — zero prompt or message strings stored.',
-      'zh-cn': '仅存储纯数值 Token 计数、模型标签与估算美元花费，零提示词或对话内容落盘。',
+      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) — zero prompt, completion, or message text stored.',
+      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），零提示词或对话内容落盘。',
     },
   },
 ];
@@ -1299,8 +1299,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /',
     access: {
-      en: 'Read-only; Host/Origin validated (Bearer exchanges for 8h HttpOnly SameSite=Strict quota_session cookie when QUOTA_HTTP_TOKEN is set)',
-      'zh-cn': '只读访问；校验 Host/Origin（配置 QUOTA_HTTP_TOKEN 后支持凭 Bearer 换取 8h HttpOnly SameSite=Strict 会话 Cookie）',
+      en: 'Read-only; Host/Origin validated; when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints the 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS)',
+      'zh-cn': '只读访问；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时，需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求会签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure）',
     },
     behavior: {
       en: 'Serves the self-contained v8.3 EduView Tactile Bento HTML dashboard (?size=S|M|L|XL&role=...) with strict inline CSP and embedded #ev-boot-json.',
@@ -1321,34 +1321,34 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'GET /api/state',
     access: {
-      en: 'Read-only JSON; Host/Origin validated + Bearer or quota_session cookie when token enabled',
-      'zh-cn': '只读 JSON；校验 Host/Origin，启用令牌时需 Bearer 或 quota_session Cookie',
+      en: 'Read-only JSON; Host/Origin validated; requires Authorization: Bearer or quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token)',
+      'zh-cn': '只读 JSON；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或 quota_session Cookie',
     },
     behavior: {
-      en: 'Returns sanitized pools, collectors, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
-      'zh-cn': '返回脱敏后的配额池、采集器状态、P75 校准值、推荐决策矩阵与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
+      en: 'Returns sanitized pools[], provider-keyed collectors object, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
+      'zh-cn': '返回脱敏后的 pools[]、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策矩阵与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
     },
   },
   {
     endpoint: 'POST /mcp | DELETE /mcp',
     access: {
-      en: 'Host/Origin validated; Bearer required when QUOTA_HTTP_TOKEN is set',
-      'zh-cn': '校验 Host/Origin；设置 QUOTA_HTTP_TOKEN 时强制校验 Bearer',
+      en: 'Host/Origin validated; Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token); session cookies are not accepted on /mcp',
+      'zh-cn': '校验 Host/Origin；配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer，/mcp 不接受会话 Cookie',
     },
     behavior: {
-      en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s timeout) with allowlist payload sanitization; DELETE confirms session close.',
-      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（限制 application/json、1 MiB 体积、32 条批处理与 15s 超时，并对响应做白名单脱敏）；DELETE 返回会话关闭确认。',
+      en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization; DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
+      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（限制 application/json、1 MiB 体积、32 条批处理与 15s HTTP 请求体读取超时，而非工具执行超时，并对响应做白名单脱敏）；DELETE /mcp 为无状态空操作，直接返回 { ok: true } 而不会终止任何服务端跟踪的 MCP 会话。',
     },
   },
   {
     endpoint: 'POST /statusline/claude',
     access: {
-      en: 'Rejects ALL browser Origin headers; loopback bypasses Bearer, non-loopback requires Bearer',
-      'zh-cn': '拒绝一切浏览器 Origin 请求头；回环地址免 Bearer，非回环请求强制要求 Bearer',
+      en: 'Rejects ALL browser Origin headers; loopback bypasses Bearer, non-loopback requires Bearer (loopback reverse proxies must authenticate/block this path themselves)',
+      'zh-cn': '拒绝一切浏览器 Origin 请求头；回环地址免 Bearer，非回环请求强制要求 Bearer（经 127.0.0.1 转发的反向代理必须自行拦截或鉴权该路径）',
     },
     behavior: {
-      en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + SQLite snapshot.',
-      'zh-cn': '接收 claude-statusline-hook.sh 推送的 64 KiB 以内 JSON，剥离除数值窗口/花费/plan_tier 外全部字段后原子写入 claude-statusline.json 与 SQLite 快照。',
+      en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + tier2_telemetry SQLite snapshot.',
+      'zh-cn': '接收 claude-statusline-hook.sh 推送的 64 KiB 以内 JSON，剥离除数值窗口/花费/plan_tier 外全部字段后原子写入 claude-statusline.json 与 tier2_telemetry SQLite 快照。',
     },
   },
 ];
@@ -1358,16 +1358,16 @@ export const QUOTA_MCP_TOOLS: readonly QuotaMcpToolSpec[] = [
     name: 'quota_status',
     parameters: 'fresh?: boolean, provider?: antigravity|claude|codex|copilot|deepseek|openrouter',
     returns: {
-      en: 'collected_at_ms, ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status), and collectors[] backoff state.',
-      'zh-cn': '返回 collected_at_ms、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志与状态）及 collectors[] 冷却记录。',
+      en: 'collected_at_ms, state_dir (omitted on HTTP), ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status), and collectors (object keyed by provider) backoff/cooldown state.',
+      'zh-cn': '返回 collected_at_ms、state_dir（HTTP 响应中脱敏省略）、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志与状态）及 collectors（按 provider 键索引的对象）冷却记录。',
     },
   },
   {
     name: 'quota_recommend',
     parameters: 'task_size: S|M|L|XL (req), task_role: coding|reasoning|audit|design|fast (req), preferred_agent?: string, allow_degrade?: boolean, caller?: string',
     returns: {
-      en: 'action (run|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[], and next_safe_at_ms/delay_minutes on defer.',
-      'zh-cn': '返回 action（run|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 胜出方案（含模型、推理强度、三维评分与 Gate 1 阈值）、candidates[]、rejected[] 以及延后时的最早安全恢复时间。',
+      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[], and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (earliest reset or cooldown, or null when unknown).',
+      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[] 以及延后时的最早安全恢复时间（来自重置或冷却时间，未知时为 null）。',
     },
   },
   {

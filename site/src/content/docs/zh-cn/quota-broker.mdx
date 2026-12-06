@@ -27,7 +27,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 ### `P75` 经验收缩校准（`k = 5`）
 
-针对每个 `(pool_id, task_size)` 组合，`calibratePoolTaskDelta()` 从 `task_runs` 表检索最近 `30` 天内最多 `30` 条已完成（`finished_at_ms IS NOT NULL`）且未跨窗口重置（`window_crossed = 0`，结局为 `success`、`usage_limited` 或 `failed`）的历史记录，按各时间窗口计算实测消耗的线性插值 `P75_w`，并与冷启动先验做贝叶斯收缩融合：
+针对每个 `(pool_id, task_size)` 组合，`calibratePoolTaskDelta()` 从 `task_runs` 表检索最近 `30` 天内最多 `30` 条已完成（`finished_at_ms IS NOT NULL`）且未跨窗口重置（`window_crossed = 0`，结局为 `success`、`usage_limited` 或 `failed`）的历史记录，按各时间窗口提取有效的非空实测消耗计算线性插值 `P75_w`，并与冷启动先验做贝叶斯收缩融合（其中 `n` 按各个配额窗口**分别统计** `sample_counts.w5` / `w7` / `w30` 内的有效非空消耗样本数，而非队列总运行数 `samples_total`）：
 
 ```text
 est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
@@ -46,10 +46,10 @@ est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
 
 ### 3 级降级链
 
-- **Level 0（`run`）**：在通过 Gate 1 的订阅配额池中选取综合得分最高者，以全额模型与推理强度派发。
+- **Level 0（`proceed`）**：**推荐**（而非直接派发）由 `pickWinningCandidate()` 选出的全额订阅配额池模型与推理强度 —— 若传入了通过 Gate 1 的 `--preferred-agent`（或全局配置的 `preferred_agent`），则会优先于综合得分最高池返回。
 - **Level 1（`downgrade`）**：开启 `--allow-degrade`（或配置 `default_allow_degrade=true`）且全额档位均被 Gate 1 拦截时，按各池配置的 `downgradeModel` / `downgradeEffort` 与消耗折减系数（`0.50`–`0.60`，预估消耗降低约 40–50%）重新校验余量。
-- **Level 2（`overflow_api`）**：仅当通过 `quota config set overflow_api.enabled true`（或 `providers.PROVIDER.overflow_enabled true`）显式开启溢出开关、存在正向余额且当月 `session_telemetry` 花费尚未触达有效月度美元上限（优先级：`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`）时，启用 `deepseek:api` 或 `openrouter:api`。
-- **Level 3（`defer`）**：当所有合规池均无法满足安全余量时，返回最早可安全派发的 `next_safe_at_ms`、`next_safe_at_iso` 与 `delay_minutes`，供编排器干净休眠等待重置。
+- **Level 2（`overflow_api`）**：仅当显式启用溢出通道 —— 包括全局开启 `overflow_api.enabled=true` **且**该 Provider 位于 `overflow_api.providers` 白名单中（默认即包含 `["deepseek", "openrouter"]`，因此执行 `quota config set overflow_api.enabled true` 在默认配置下即可生效），或单独设置 `providers.PROVIDER.overflow_enabled=true` —— 且存在正向预付余额、当月 `session_telemetry` 花费尚未触达有效月度美元上限（优先级：`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`）时，才启用 `deepseek:api` 或 `openrouter:api`。
+- **Level 3（`defer`）**：当所有合规池均无法满足安全余量时，基于最早可安全恢复的窗口重置时间或现存重试冷却期（`collector_state.retry_at_ms` / 池级 `retry_at_ms`）返回 `next_safe_at_ms`、`next_safe_at_iso` 与 `delay_minutes`；若无已知恢复时间，则返回 `null`。
 
 ## `quota` CLI 与 `proj quota` 完整参考
 
@@ -108,11 +108,11 @@ quota history --days 30 --group-by task_size --json
 
 ## 隐私保障与 Tailnet 安全暴露
 
-<Aside type="caution" title="零凭据读取、脱敏输出与 :6771 默认回环绑定">
-- **绝不直接读取账号凭据文件**：各采集器将登录鉴权完全委托给官方 CLI（`agy`、`codex`、`gh`），`tools/quota/` 从不读取 `~/.claude/.credentials.json`、`~/.codex/auth.json` 或浏览器 Cookie（`enable_claude_oauth_probe` 默认为 `false`，且仅接受显式注入的 `CLAUDE_OAUTH_ACCESS_TOKEN` 环境变量）。
-- **配置拒密且账本零正文**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值；`quota sync-logs` 仅落盘数值 Token 计数。
+<Aside type="caution" title="凭据边界、遥测脱敏与 :6771 默认回环绑定">
+- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）；而**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或浏览器 Cookie。
+- **配置拒密且账本零正文**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值；`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`），绝不留存任何提示词或对话正文。
 - **HTTP 出站脱敏与 Origin 隔离**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段并拒绝携带任何浏览器 `Origin` 头的跨域请求。
-- **安全远程绑定策略**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符），且仅放行配置在 `QUOTA_ALLOWED_HOSTS` 中的 `Host` 头。
+- **安全远程绑定与回环反代注意事项**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符），且仅放行配置在 `QUOTA_ALLOWED_HOSTS` 中的 `Host` 头。启用 HTTP 鉴权后，浏览器访问 `GET /` 须凭 `Authorization: Bearer YOUR_HTTP_TOKEN`（例如由带鉴权的反向代理注入）换取 8 小时 `HttpOnly`、`SameSite=Strict` `quota_session` Cookie（HTTPS 下附加 `; Secure`），供后续 `GET /` 与 `GET /api/state` 自动携带；而 `POST /mcp` 与非回环 `POST /statusline/claude` 始终只接受 `Authorization: Bearer`。**回环反代风险提示**：通过 `127.0.0.1` 连接到 `quota serve` 的上游反向代理会被识别为回环对端，因此反向代理**必须**自行拦截或鉴权 `/statusline/claude`（并严格执行 `/` 与 `/api/state` 的认证校验）。
 </Aside>
 
 若确需将 `:6771` 暴露至 Tailnet 供其他设备访问，请务必同时配置强 Bearer 密钥与 `Host` 白名单：

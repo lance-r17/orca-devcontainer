@@ -1063,6 +1063,8 @@ function checkMarkdownAndLlms() {
     '/quota-broker/': [
       'quota.sqlite',
       ':6771',
+      'tier2_telemetry',
+      'proceed',
       'POST /mcp',
       'POST /statusline/claude',
       'quota_status',

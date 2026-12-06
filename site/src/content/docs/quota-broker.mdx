@@ -27,7 +27,7 @@ Instead of guessing raw token counts upfront, `quota` classifies work into four 
 
 ### Empirical `P75` Shrinkage (`k = 5`)
 
-For each `(pool_id, task_size)`, `calibratePoolTaskDelta()` queries up to `30` completed (`finished_at_ms IS NOT NULL`), non-crossed (`window_crossed = 0`) runs from `task_runs` within the last `30` days (`success`, `usage_limited`, or `failed`), computes each window's linear-interpolated `P75_w` from measured deltas, and blends it with cold-start priors:
+For each `(pool_id, task_size)`, `calibratePoolTaskDelta()` queries up to `30` completed (`finished_at_ms IS NOT NULL`), non-crossed (`window_crossed = 0`) runs from `task_runs` within the last `30` days (`success`, `usage_limited`, or `failed`), computes each window's linear-interpolated `P75_w` from valid non-null measured deltas, and blends it with cold-start priors (where `n` counts valid measured deltas **separately per quota window** in `sample_counts.w5` / `w7` / `w30`, not total cohort runs `samples_total`):
 
 ```text
 est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
@@ -46,10 +46,10 @@ Runs that cross a quota reset boundary mid-execution (`after > before` remaining
 
 ### 3-Level Degradation Chain
 
-- **Level 0 (`run`)**: dispatches full-tier model and effort on the highest-scoring Gate-1 passing subscription pool.
+- **Level 0 (`proceed`)**: **recommends** (rather than dispatches) the full-tier model and effort from the passing subscription pool selected by `pickWinningCandidate()` — honoring a Gate-1 passing `--preferred-agent` (or configured `preferred_agent`) ahead of the highest-scoring Gate-1 passing subscription pool.
 - **Level 1 (`downgrade`)**: when `--allow-degrade` (or `default_allow_degrade=true`) is active and full-tier subscription pools fail Gate 1, re-evaluates each subscription pool's `downgradeModel` / `downgradeEffort` using its burn reduction factor (`0.50`–`0.60`, ~40–50% lower expected burn).
-- **Level 2 (`overflow_api`)**: considers `deepseek:api` / `openrouter:api` **only** when explicitly opted in via `quota config set overflow_api.enabled true` (or `providers.PROVIDER.overflow_enabled true`), positive prepaid balance exists, and monthly `session_telemetry` spend remains within the effective monthly USD cap (`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`).
-- **Level 3 (`defer`)**: if every eligible pool fails Gate 1, returns `next_safe_at_ms`, `next_safe_at_iso`, and `delay_minutes` for the earliest safe window reset.
+- **Level 2 (`overflow_api`)**: considers `deepseek:api` / `openrouter:api` **only** when explicitly opted in — either via global `overflow_api.enabled=true` **and** membership in `overflow_api.providers` (which defaults to `["deepseek", "openrouter"]`, so `quota config set overflow_api.enabled true` works with default settings) or via per-provider `providers.PROVIDER.overflow_enabled=true` — and only when positive prepaid balance exists and monthly `session_telemetry` spend remains within the effective monthly USD cap (`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`).
+- **Level 3 (`defer`)**: if every eligible pool fails Gate 1, returns `next_safe_at_ms`, `next_safe_at_iso`, and `delay_minutes` derived from the earliest safe window reset or active retry cooldown (`collector_state.retry_at_ms` / pool `retry_at_ms`), or `null` when no safe recovery time is known.
 
 ## Complete `quota` CLI & `proj quota` Reference
 
@@ -108,11 +108,11 @@ Both `quota mcp` (`stdio` newline-delimited JSON-RPC 2.0 with 1 MiB line limit, 
 
 ## Privacy Guarantees & Safe Tailnet Exposure
 
-<Aside type="caution" title="Zero credential reading, telemetry redaction & loopback-by-default :6771">
-- **No direct credential file access**: collectors delegate authentication exclusively to official provider CLIs (`agy`, `codex`, `gh`). `tools/quota/` never reads `~/.claude/.credentials.json`, `~/.codex/auth.json`, or browser cookies (`enable_claude_oauth_probe` is `false` by default and accepts only an explicit `CLAUDE_OAUTH_ACCESS_TOKEN` env var).
-- **Zero secrets in config & zero prompts in SQLite**: `quota config set` rejects any key matching secret/token/password patterns and rejects `sk-`, `ghp_`, `github_pat_`, or `Bearer` values; `quota sync-logs` records numeric token counters only.
+<Aside type="caution" title="Credential boundary, telemetry redaction & loopback-by-default :6771">
+- **Split credential boundary**: **Antigravity, Codex, and Copilot** delegate authentication exclusively to their official local CLIs (`agy`, `codex app-server`, `gh`), whereas the **opt-in API balance probes** (`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`) and **disabled-by-default Tier-3 Claude OAuth probe** (`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`) consume explicit environment credentials directly. `tools/quota/` still **never** reads `~/.claude/.credentials.json`, `~/.codex/auth.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, or browser cookies.
+- **Zero secrets in config & zero prompts in SQLite**: `quota config set` rejects any key matching secret/token/password patterns and rejects `sk-`, `ghp_`, `github_pat_`, or `Bearer` values; `quota sync-logs` records numeric counters (`turns`, input/output/cache token counts, `estimated_usd`, timestamps, byte/line offsets) plus structured metadata (`source`, `provider`, `model`, `pool_id`, SHA-256 `file_hash`) with zero prompt or message text.
 - **HTTP transport hardening**: `GET /api/state` and HTTP `POST /mcp` strip emails, absolute filesystem paths, and unrecognized identifiers via allowlist sanitizers. `POST /statusline/claude` drops all non-allowlisted fields and rejects any request carrying a browser `Origin` header.
-- **Safe remote binding**: `:6771` binds `127.0.0.1` by default. `quota serve` refuses non-loopback `--host` values unless `QUOTA_HTTP_TOKEN` (or `--auth-token`, `>= 16` chars without whitespace) is set, and rejects unlisted `Host` headers unless listed in `QUOTA_ALLOWED_HOSTS`.
+- **Safe remote binding & proxy caveat**: `:6771` binds `127.0.0.1` by default. `quota serve` refuses non-loopback `--host` values unless `QUOTA_HTTP_TOKEN` (or `--auth-token`, `>= 16` chars without whitespace) is set, and rejects unlisted `Host` headers unless listed in `QUOTA_ALLOWED_HOSTS`. When HTTP auth is enabled, initial browser `GET /` requests authenticate via `Authorization: Bearer YOUR_HTTP_TOKEN` (for example injected by an auth proxy) to mint an 8h `HttpOnly`, `SameSite=Strict` `quota_session` cookie (`; Secure` over HTTPS) for subsequent `GET /` and `GET /api/state` requests, while `POST /mcp` and non-loopback `POST /statusline/claude` always require `Authorization: Bearer`. **Loopback proxy caveat**: an upstream reverse proxy connecting to `quota serve` over `127.0.0.1` appears as a loopback peer, so the proxy **must** block or authenticate `/statusline/claude` itself (in addition to enforcing auth for `/` and `/api/state`).
 </Aside>
 
 If you intentionally expose `:6771` across your Tailnet instead of local-only loopback, pass both an auth secret and an explicit MagicDNS host allowlist:
