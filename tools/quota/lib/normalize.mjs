@@ -52,7 +52,7 @@ export function sanitizeErrorMessage(input, maxLen = 240) {
     return null;
   }
   text = text
-    .replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]")
+    .replace(/((?:Bearer\s+)+)\S+/gi, "$1[REDACTED]")
     .replace(/\bsk-[A-Za-z0-9._-]+/g, "[REDACTED]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED]")
     .replace(/\bgithub_pat_[A-Za-z0-9_]+/g, "[REDACTED]")

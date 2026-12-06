@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { collectAntigravity } from "./adapters/antigravity.mjs";
 import { collectApiBalanceProvider } from "./adapters/api-balance.mjs";
+import { CLAUDE_STATUSLINE_FILENAME, collectClaude } from "./adapters/claude.mjs";
 import { collectCodexRpc } from "./adapters/codex-rpc.mjs";
 import { collectCopilotGh } from "./adapters/copilot-gh.mjs";
 import { normalizeSnapshot } from "./normalize.mjs";
@@ -33,6 +34,7 @@ const FLOCK_STDERR_CAP = 4096;
 
 export const ALL_PROVIDERS = Object.freeze([
   "antigravity",
+  "claude",
   "codex",
   "copilot",
   "deepseek",
@@ -297,6 +299,14 @@ function defaultAdapters() {
         now: ctx.now,
         previousFailures: ctx.previousFailures,
       }),
+    claude: (ctx) =>
+      collectClaude({
+        stateDir: ctx.stateDir,
+        env: ctx.env,
+        config: ctx.config,
+        now: ctx.now,
+        previousFailures: ctx.previousFailures,
+      }),
     codex: (ctx) =>
       collectCodexRpc({
         env: ctx.env,
@@ -448,9 +458,39 @@ export async function collectQuota({
           continue;
         }
 
-        // Serve fresh-enough cached snapshots within TTL unless --fresh was passed.
+        // Serve fresh-enough cached snapshots within TTL unless --fresh was passed
+        // or a newer claude-statusline.json passive push arrived on disk.
+        let claudeCacheStale = false;
+        if (p === "claude") {
+          const slPath = path.join(resolvedStateDir, CLAUDE_STATUSLINE_FILENAME);
+          try {
+            const st = fs.lstatSync(slPath);
+            if (st.isSymbolicLink() || !st.isFile()) {
+              claudeCacheStale = true;
+            } else {
+              const recordedMtime = cached[0]?.extra?.statusline_mtime_ms;
+              if (
+                cached.length === 0 ||
+                typeof recordedMtime !== "number" ||
+                Math.trunc(st.mtimeMs) !== recordedMtime
+              ) {
+                claudeCacheStale = true;
+              }
+            }
+          } catch (err) {
+            if (err?.code === "ENOENT") {
+              if (cached[0]?.source_tier === "tier2_telemetry") {
+                claudeCacheStale = true;
+              }
+            } else {
+              claudeCacheStale = true;
+            }
+          }
+        }
+
         if (
           !fresh &&
+          !claudeCacheStale &&
           cached.length > 0 &&
           currentNow - cached[0].fetched_at_ms < ttlMs
         ) {

@@ -10,7 +10,7 @@ description: >-
 
 # Quota Broker (`quota` & `quota-broker`)
 
-Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota` and the stdio MCP server `quota mcp`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
+Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio MCP server `quota mcp`, and the `:6771` HTTP/MCP service `quota serve`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
 
 ---
 
@@ -46,7 +46,7 @@ Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota` and the stdi
 
 ```bash
 # Inspect normalized quota snapshots (60s TTL cache + flock(2) single-flight lock)
-quota status [--fresh] [--provider antigravity|codex|copilot|deepseek|openrouter] [--json]
+quota status [--fresh] [--provider antigravity|claude|codex|copilot|deepseek|openrouter] [--json]
 
 # Sync incremental local JSONL session telemetry (numeric counters only; zero prompts)
 quota sync-logs [--json]
@@ -67,10 +67,27 @@ quota history [--days 30] [--group-by model|task_size|day] [--json]
 quota config get [key] [--json]
 quota config set <key> <val> [--json]
 
-# Run pure JSON-RPC 2.0 stdio MCP server or idempotent setup
+# Run pure JSON-RPC 2.0 stdio MCP server, :6771 HTTP/MCP server, or idempotent setup
 quota mcp
+quota serve [--port 6771] [--host 0.0.0.0]
 quota setup [--skip-web] [--port 6771] [--json]
 ```
+
+---
+
+## `:6771` HTTP Server, Streamable `/mcp`, & Claude `statusLine` Collector
+
+- **HTTP Endpoints (`quota serve --port 6771 --host 0.0.0.0`)**:
+  - `GET /`: Standalone read-only **`v8` EduView Tactile Bento** dashboard showing live quota pools, `S/M/L/XL` headroom gates, expiry-aware rankings, reset timers, and local Stress Drill / dispatch simulation.
+  - `GET /health`: Returns `{ "ok": true, "service": "quota-mcp", "version": "...", "pools": <count> }`.
+  - `GET /api/state?fresh=0|1`: Returns sanitized pool snapshots, active `P75` calibrations, recommendation verdict, and ledger summary (honoring active `Retry-After` cooldowns).
+  - `POST /mcp`: Streamable HTTP JSON-RPC 2.0 endpoint exposing `quota_status`, `quota_recommend`, `quota_record_run`, and `quota_history` (enforces same-origin `Origin` checks, `Content-Type: application/json`, and bounded `1 MiB` payload limits).
+  - `POST /statusline/claude`: Zero-429 passive receiver for Claude Code `statusLine` telemetry (`5h`, `7d`, `fable_weekly`, `extra_usage`), strictly stripping unrelated conversation/transcript/session fields via allowlist before atomic `0o600` persistence in `${QUOTA_STATE:-$HOME/.config/quota}/claude-statusline.json` with `source_tier = "tier2_telemetry"`.
+- **Managed Service & Claude Hook (`quota setup`)**:
+  - Unless `--skip-web` is passed, registers and starts `quota-mcp` on port `6771` as a **Managed service** via `proj web start quota-mcp 6771 -- quota serve --port 6771`, handling any **Port conflict** non-destructively.
+  - When `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` or `claude` is present, idempotently wires a throttled (`>= 15s` cooldown) `statusLine` command hook (`bin/claude-statusline-hook.sh --port 6771`) in `settings.json` while preserving unrelated settings and custom `statusLine` configs.
+- **Optional Tier-3 OAuth Active Probe (`enable_claude_oauth_probe: false` by default)**:
+  - Disabled by default to prevent `/api/oauth/usage` `429` bursts. When explicitly opted in (`quota config set enable_claude_oauth_probe true`) with an explicit `CLAUDE_OAUTH_ACCESS_TOKEN` env var, strictly enforces `Retry-After` cooldowns (`retry_at_ms`) on `429`, auth, and `503` responses without ever reading `~/.claude/.credentials.json`.
 
 ---
 

@@ -14,6 +14,8 @@ import {
 } from "./router.mjs";
 import { defaultQuotaStateDir, openQuotaStore } from "./store.mjs";
 
+export const QUOTA_VERSION = "0.3.0";
+
 export const SUPPORTED_PROTOCOLS = new Set([
   "2025-11-25",
   "2025-06-18",
@@ -317,7 +319,7 @@ export async function handleMcpMessage(msg, ctx = {}) {
           },
           serverInfo: {
             name: "orca-quota",
-            version: "0.2.0",
+            version: QUOTA_VERSION,
           },
           instructions:
             "Container Quota Broker (quota). Use quota_recommend before dispatching work, quota_record_run around execution, and quota_status / quota_history to inspect capacity.",

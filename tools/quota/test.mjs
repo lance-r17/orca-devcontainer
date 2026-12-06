@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -19,6 +21,13 @@ import {
   projectMonthlyCapWindow,
 } from "./lib/adapters/api-balance.mjs";
 import {
+  CLAUDE_STATUSLINE_FILENAME,
+  collectClaude,
+  ingestClaudeStatusLine,
+  readClaudeStatusLineCache,
+  sanitizeClaudeStatusLinePayload,
+} from "./lib/adapters/claude.mjs";
+import {
   CODEX_RPC_MAX_STDOUT_BYTES,
   CodexUsageApiKeyAuthError,
   collectCodexRpc,
@@ -31,9 +40,16 @@ import {
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
+  MAX_MCP_HTTP_BODY_BYTES,
+  MAX_STATUSLINE_BODY_BYTES,
+  createHttpServer,
+  runHttpServer,
+} from "./lib/http.mjs";
+import {
   MAX_MCP_LINE_BYTES,
   MAX_MCP_PAUSE_BYTES,
   MAX_MCP_QUEUED_BYTES,
+  QUOTA_VERSION,
   runStdioServer,
 } from "./lib/mcp.mjs";
 import {
@@ -60,6 +76,7 @@ import {
   setQuotaConfigValue,
   withQuotaStore,
 } from "./lib/store.mjs";
+import { renderDashboardHtml, serializeSafeJson } from "./lib/ui.mjs";
 
 const execFileAsync = promisify(execFile);
 const QUOTA_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -156,6 +173,9 @@ async function withSandbox(fn) {
     "GIT_TERMINAL_PROMPT",
     "DEEPSEEK_API_KEY",
     "OPENROUTER_API_KEY",
+    "CLAUDE_OAUTH_ACCESS_TOKEN",
+    "QUOTA_PORT",
+    "QUOTA_HOST",
     "GH_HOST",
   ];
   const prevProcessEnv = Object.fromEntries(
@@ -1485,13 +1505,20 @@ exit 1
       });
       assert.match(helpOut, /quota status/);
 
-      assert.throws(() => parseQuotaArgs(["serve"]), /not implemented in Phase 2/);
-      for (const badCmd of ["serve", "unknown-cmd"]) {
-        await assert.rejects(
-          () => execFileAsync(QUOTA_BIN, [badCmd], { env }),
-          (err) => err.code === 2
-        );
-      }
+      assert.deepEqual(parseQuotaArgs(["serve"]), {
+        command: "serve",
+        flags: { port: null, host: null },
+      });
+      assert.deepEqual(parseQuotaArgs(["serve", "--port=6771", "--host", "127.0.0.1"]), {
+        command: "serve",
+        flags: { port: 6771, host: "127.0.0.1" },
+      });
+      assert.throws(() => parseQuotaArgs(["serve", "--port", "0"]), /between 1 and 65535/);
+      assert.throws(() => parseQuotaArgs(["serve", "--host", "bad host/path"]), /valid hostname/);
+      await assert.rejects(
+        () => execFileAsync(QUOTA_BIN, ["unknown-cmd"], { env }),
+        (err) => err.code === 2
+      );
 
       // Direct formatter unit check
       const formatted = formatStatusTable(j1, Date.parse("2026-12-05T15:00:00Z"));
@@ -3362,16 +3389,17 @@ exit 0
       assert.equal(r2.mcp.pi, "configured");
       assert.match(fs.readFileSync(piLogFile, "utf8"), /mcp add quota --exposure deferred/);
 
-      // Run 3 (plain setup without --skip-web): codex reports already configured, no duplicate manifest rows, web safely deferred
+      // Run 3 (idempotent re-run with --skip-web on minimal PATH): codex reports already configured, no duplicate manifest rows
       const r3 = runSetup({
         stateDir,
-        skipWeb: false,
+        skipWeb: true,
         homeDir,
         sysBin,
         env: minimalEnv,
       });
       assert.equal(r3.mcp.codex, "already configured");
-      assert.match(r3.web.status, /Phase 3/);
+      assert.equal(r3.claudeStatusLine.status, "already configured");
+      assert.equal(r3.web.status, "skipped (--skip-web)");
 
       const manifestLines = fs
         .readFileSync(manifestPath, "utf8")
@@ -3948,6 +3976,845 @@ exit 2
         encoding: "utf8",
       });
       assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 7);
+    });
+  });
+
+  // 15. Phase 3 Claude zero-429 statusLine adapter & disabled-by-default OAuth Retry-After probe
+  await runTest("claude: zero-429 statusLine allowlist, 0600 cache, and disabled-by-default OAuth Retry-After probe", async () => {
+    await withSandbox(async ({ sandbox, stateDir, env }) => {
+      const T0 = Date.parse("2026-12-06T01:00:00Z");
+      const decoyPromptCanary = "CLAUDE_PROMPT_SECRET_CANARY_771";
+      const decoyEmailCanary = "owner.private@secret.example";
+      const decoyTokenCanary = "sk-ant-oat01-SECRET_TOKEN_CANARY";
+
+      // 15a. Unusable payload throws 400 static redacted error
+      assert.throws(
+        () => sanitizeClaudeStatusLinePayload({ session_id: "s1", transcript: decoyPromptCanary }),
+        (err) => err.statusCode === 400 && !err.message.includes(decoyPromptCanary)
+      );
+
+      // 15b. Passive statusLine ingestion strips unrelated fields & writes 0600 cache
+      const ingestRes = await ingestClaudeStatusLine({
+        stateDir,
+        now: () => T0,
+        payload: {
+          session_id: "sess-123",
+          email: decoyEmailCanary,
+          transcript: decoyPromptCanary,
+          token: decoyTokenCanary,
+          cwd: "/secret/path",
+          rate_limits: {
+            five_hour: { used_percentage: 22, resets_at: "2026-12-06T05:00:00Z" },
+            seven_day: { used_percentage: 14, resets_at: "2026-12-11T00:00:00Z" },
+            fable_weekly: { used_percentage: 8, resets_at: "2026-12-11T00:00:00Z" },
+            extra_usage: {
+              is_enabled: true,
+              monthly_limit: 5000,
+              used_credits: 1250,
+              decimal_places: 2,
+              currency: "usd",
+            },
+          },
+        },
+      });
+      assert.equal(ingestRes.ok, true);
+      assert.equal(ingestRes.snapshot.provider, "claude");
+      assert.equal(ingestRes.snapshot.source_tier, "tier2_telemetry");
+      assert.equal(ingestRes.snapshot.w5.rem_pct, 78);
+      assert.equal(ingestRes.snapshot.w7.rem_pct, 86);
+      assert.equal(ingestRes.snapshot.extra.fable_weekly.rem_pct, 92);
+      assert.equal(ingestRes.snapshot.extra.extra_usage.used_pct, 25);
+
+      const slPath = path.join(stateDir, CLAUDE_STATUSLINE_FILENAME);
+      assert.equal(fs.statSync(slPath).mode & 0o777, 0o600);
+      const rawSl = fs.readFileSync(slPath, "utf8");
+      for (const secret of [decoyPromptCanary, decoyEmailCanary, decoyTokenCanary, "sess-123", "/secret/path", ...DECOY_SECRETS]) {
+        assert.equal(rawSl.includes(secret), false, `Must strip unrelated field '${secret}'`);
+      }
+
+      // 15c. collectQuota picks up passive Claude statusLine without external probes
+      const qRes = await collectQuota({
+        stateDir,
+        provider: "claude",
+        env,
+        now: () => T0 + 1000,
+      });
+      assert.equal(qRes.pools.length, 1);
+      assert.equal(qRes.pools[0].pool_id, "claude:default");
+      assert.equal(qRes.pools[0].w5.rem_pct, 78);
+      assert.equal(qRes.pools[0].source_tier, "tier2_telemetry");
+
+      // Out-of-band statusLine update invalidates TTL cache cleanly via mtime check
+      const slData = JSON.parse(rawSl);
+      slData.five_hour.rem_pct = 64;
+      slData.five_hour.used_pct = 36;
+      const futureWall = new Date(Date.now() + 5000);
+      fs.writeFileSync(slPath, JSON.stringify(slData, null, 2), { encoding: "utf8", mode: 0o600 });
+      fs.utimesSync(slPath, futureWall, futureWall);
+      const qUpdated = await collectQuota({
+        stateDir,
+        provider: "claude",
+        env,
+        now: () => T0 + 2000,
+      });
+      assert.equal(qUpdated.pools[0].w5.rem_pct, 64);
+
+      // Symlinked claude-statusline.json fails closed
+      fs.unlinkSync(slPath);
+      fs.symlinkSync(path.join(sandbox, "outside.json"), slPath);
+      assert.throws(() => readClaudeStatusLineCache(stateDir), /symlinked/i);
+      fs.unlinkSync(slPath);
+    });
+
+    // 15d. Disabled-by-default OAuth probe never fires HTTP and never reads ~/.claude/.credentials.json
+    await withSandbox(async ({ stateDir, env }) => {
+      const cfg = readQuotaConfig(stateDir);
+      assert.equal(cfg.enable_claude_oauth_probe, false);
+      let fetchCalled = 0;
+      const skippedRes = await collectClaude({
+        stateDir,
+        env,
+        config: cfg,
+        fetchFn: async () => {
+          fetchCalled++;
+          throw new Error("OAuth probe must not be called when disabled");
+        },
+      });
+      assert.equal(skippedRes.skipped, true);
+      assert.equal(fetchCalled, 0);
+
+      // Even when opted in without CLAUDE_OAUTH_ACCESS_TOKEN, ~/.claude/.credentials.json (DECOY_SECRETS[1]) is never read
+      setQuotaConfigValue(stateDir, "enable_claude_oauth_probe", "true");
+      const enabledCfg = readQuotaConfig(stateDir);
+      assert.equal(enabledCfg.enable_claude_oauth_probe, true);
+      const noTokenRes = await collectClaude({
+        stateDir,
+        env,
+        config: enabledCfg,
+        fetchFn: async () => {
+          fetchCalled++;
+          throw new Error("Should not fetch without explicit token");
+        },
+      });
+      assert.equal(noTokenRes.status, "unavailable");
+      assert.equal(fetchCalled, 0);
+      assert.equal(JSON.stringify(noTokenRes).includes(DECOY_SECRETS[1]), false);
+
+      // Opt-in OAuth probe with explicit token honors Retry-After completion clock & persists cooldown on 429/503/401
+      const T0 = Date.parse("2026-12-06T02:00:00Z");
+      let clock = T0;
+      let calls429 = 0;
+      const testToken = "explicit_claude_oauth_token_999";
+      const adapters429 = {
+        claude: (ctx) =>
+          collectClaude({
+            stateDir: ctx.stateDir,
+            env: { ...ctx.env, CLAUDE_OAUTH_ACCESS_TOKEN: testToken },
+            config: ctx.config,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            fetchFn: async (_url, init) => {
+              calls429++;
+              assert.equal(init.headers.Authorization, `Bearer ${testToken}`);
+              assert.equal(init.headers["anthropic-beta"], "oauth-2025-04-20");
+              clock += 4_000;
+              return new Response(JSON.stringify({ error: `bad ${testToken}` }), {
+                status: 429,
+                headers: { "Retry-After": "90" },
+              });
+            },
+          }),
+      };
+      const first429 = await collectQuota({
+        stateDir,
+        provider: "claude",
+        fresh: true,
+        env,
+        now: () => clock,
+        adapters: adapters429,
+      });
+      assert.equal(calls429, 1);
+      assert.equal(first429.collectors.claude.last_status, "rate_limited");
+      assert.equal(first429.collectors.claude.retry_at_ms, T0 + 4_000 + 90_000);
+      assert.equal(JSON.stringify(first429).includes(testToken), false);
+
+      // --fresh during active cooldown must NOT retry upstream
+      const blockedFresh = await collectQuota({
+        stateDir,
+        provider: "claude",
+        fresh: true,
+        env,
+        now: () => T0 + 30_000,
+        adapters: adapters429,
+      });
+      assert.equal(calls429, 1);
+      assert.equal(blockedFresh.pools[0].cooldown_active, true);
+
+      // 503 with HTTP-date Retry-After
+      const httpDateTarget = T0 + 300_000;
+      const res503 = await collectClaude({
+        stateDir,
+        env: { ...env, CLAUDE_OAUTH_ACCESS_TOKEN: testToken },
+        config: enabledCfg,
+        now: () => T0,
+        fetchFn: async () =>
+          new Response("Service Unavailable", {
+            status: 503,
+            headers: { "Retry-After": new Date(httpDateTarget).toUTCString() },
+          }),
+      });
+      assert.equal(res503.status, "error");
+      assert.equal(res503.retryReason, "http_503_retry_after");
+      assert.equal(res503.retryAtMs, httpDateTarget);
+
+      // 200 success maps tier3_oauth_optin
+      const resOk = await collectClaude({
+        stateDir,
+        env: { ...env, CLAUDE_OAUTH_ACCESS_TOKEN: testToken },
+        config: enabledCfg,
+        now: () => T0,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              five_hour: { utilization: 12, resets_at: "2026-12-06T06:00:00Z" },
+              seven_day: { utilization: 35, resets_at: "2026-12-12T00:00:00Z" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          ),
+      });
+      assert.equal(resOk.status, "ok");
+      assert.equal(resOk.snapshots[0].source_tier, "tier3_oauth_optin");
+      assert.equal(resOk.snapshots[0].w5.rem_pct, 88);
+      assert.equal(resOk.snapshots[0].w7.rem_pct, 65);
+    });
+  });
+
+  // 16. Phase 3 HTTP server (GET /, /health, /api/state; POST /mcp, /statusline/claude; CLI serve)
+  await runTest("http: GET /, /health, /api/state, POST /mcp Streamable HTTP, POST /statusline/claude, and quota serve", async () => {
+    await withSandbox(async ({ stateDir, env }) => {
+      const T0 = Date.parse("2026-12-06T02:30:00Z");
+      const emailCanary = "private.user@leakcheck.example";
+      let antigravityCalls = 0;
+      const mockAdapters = {
+        antigravity: async () => {
+          antigravityCalls++;
+          return {
+            provider: "antigravity",
+            status: "ok",
+            error: null,
+            retryAtMs: 0,
+            retryReason: null,
+            snapshots: [
+              {
+                provider: "antigravity",
+                pool_id: "antigravity:gemini",
+                pool_label: `Gemini (${emailCanary})`,
+                account_label: emailCanary,
+                source_tier: "tier1_native",
+                precision: "exact",
+                w5: { rem_pct: 84, reset_at_ms: T0 + 2 * 3600_000, window_mins: 300, inactive: 0 },
+                w7: { rem_pct: 61, reset_at_ms: T0 + 48 * 3600_000, window_mins: 10080, inactive: 0 },
+                raw_status: "ok",
+              },
+            ],
+          };
+        },
+        codex: async () => ({
+          provider: "codex",
+          status: "ok",
+          error: null,
+          retryAtMs: 0,
+          retryReason: null,
+          snapshots: [
+            {
+              provider: "codex",
+              pool_id: "codex:default",
+              pool_label: "Codex (Pro)",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: 72, reset_at_ms: T0 + 3 * 3600_000, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: 91, reset_at_ms: T0 + 96 * 3600_000, window_mins: 10080, inactive: 0 },
+              raw_status: "ok",
+            },
+          ],
+        }),
+        copilot: async () => ({
+          provider: "copilot",
+          status: "rate_limited",
+          error: `Contact ${emailCanary} bearer Bearer secret_copilot_99`,
+          retryAtMs: T0 + 120_000,
+          retryReason: "http_429",
+          snapshots: [
+            {
+              provider: "copilot",
+              pool_id: "copilot:premium",
+              pool_label: "Copilot Premium",
+              source_tier: "tier1_native",
+              precision: "exact",
+              raw_status: "rate_limited",
+              error_message: `Contact ${emailCanary} Bearer secret_copilot_99`,
+            },
+          ],
+        }),
+        deepseek: async () => ({ provider: "deepseek", skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ provider: "openrouter", skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      const { server, port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => T0,
+        adapters: mockAdapters,
+        installSignalHandlers: false,
+      });
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        // GET /
+        const htmlRes = await fetch(`${baseUrl}/?size=L&role=audit`);
+        assert.equal(htmlRes.status, 200);
+        assert.match(htmlRes.headers.get("content-type") || "", /^text\/html/);
+        assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
+        assert.equal(htmlRes.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(htmlRes.headers.get("access-control-allow-origin"), null);
+        assert.ok(htmlRes.headers.get("content-security-policy"));
+        const html = await htmlRes.text();
+        assert.match(html, /ORCA DEVCONTAINER/);
+        assert.equal(html.includes(emailCanary), false);
+        assert.equal(html.includes("secret_copilot_99"), false);
+        for (const secret of DECOY_SECRETS) {
+          assert.equal(html.includes(secret), false);
+        }
+
+        // GET /health
+        const health = await fetch(`${baseUrl}/health`).then((r) => r.json());
+        assert.equal(health.ok, true);
+        assert.equal(health.service, "quota-mcp");
+        assert.equal(health.version, QUOTA_VERSION);
+        assert.ok(health.pools >= 2);
+
+        // GET /api/state?fresh=0 and ?fresh=1 (respects cooldowns, redacts email & secret)
+        const stateCached = await fetch(`${baseUrl}/api/state?fresh=0`).then((r) => r.json());
+        assert.equal(antigravityCalls, 1);
+        assert.ok(Array.isArray(stateCached.pools));
+        assert.ok(stateCached.calibrations["antigravity:gemini"].M);
+        assert.ok(stateCached.recommendation);
+        const stateText = JSON.stringify(stateCached);
+        assert.equal(stateText.includes(emailCanary), false);
+        assert.equal(stateText.includes("secret_copilot_99"), false);
+
+        const stateFresh = await fetch(`${baseUrl}/api/state?fresh=1`).then((r) => r.json());
+        assert.equal(antigravityCalls, 2);
+        const copilotPool = stateFresh.pools.find((p) => p.pool_id === "copilot:premium");
+        assert.equal(copilotPool.cooldown_active, true);
+        assert.equal(copilotPool.retry_at_ms, T0 + 120_000);
+
+        const badQuery = await fetch(`${baseUrl}/api/state?size=INVALID`);
+        assert.equal(badQuery.status, 400);
+
+        // Origin enforcement
+        const evilState = await fetch(`${baseUrl}/api/state`, {
+          headers: { Origin: "https://evil.example" },
+        });
+        assert.equal(evilState.status, 403);
+
+        // POST /mcp Streamable HTTP
+        const initRes = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-11-25" },
+          }),
+        });
+        assert.equal(initRes.status, 200);
+        const initJson = await initRes.json();
+        assert.equal(initJson.result.serverInfo.version, QUOTA_VERSION);
+
+        const notifRes = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        });
+        assert.equal(notifRes.status, 202);
+
+        const toolsList = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        }).then((r) => r.json());
+        assert.deepEqual(
+          toolsList.result.tools.map((t) => t.name),
+          ["quota_status", "quota_recommend", "quota_record_run", "quota_history"]
+        );
+
+        for (const call of [
+          { id: 3, name: "quota_status", args: {} },
+          { id: 4, name: "quota_recommend", args: { task_size: "M", task_role: "coding" } },
+          {
+            id: 5,
+            name: "quota_record_run",
+            args: {
+              phase: "start",
+              run_id: "http-mcp-run-1",
+              task_size: "M",
+              task_role: "coding",
+              pool_id: "antigravity:gemini",
+              model_id: "gemini-2.5-pro",
+            },
+          },
+          {
+            id: 6,
+            name: "quota_record_run",
+            args: { phase: "finish", run_id: "http-mcp-run-1", outcome: "success", total_tokens: 15000 },
+          },
+          { id: 7, name: "quota_history", args: { days: 30, group_by: "model" } },
+        ]) {
+          const r = await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: call.id,
+              method: "tools/call",
+              params: { name: call.name, arguments: call.args },
+            }),
+          }).then((res) => res.json());
+          assert.ok(!r.error && !r.result?.isError, `HTTP MCP ${call.name} failed`);
+        }
+
+        // /mcp HTTP method, Origin, Content-Type, malformed JSON -32700, & 413 body cap checks
+        assert.equal((await fetch(`${baseUrl}/mcp`)).status, 405);
+        assert.equal((await fetch(`${baseUrl}/mcp`, { method: "DELETE" })).status, 200);
+        assert.equal(
+          (
+            await fetch(`${baseUrl}/mcp`, {
+              method: "POST",
+              headers: { "Content-Type": "text/plain" },
+              body: "{}",
+            })
+          ).status,
+          415
+        );
+        assert.equal(
+          (
+            await fetch(`${baseUrl}/mcp`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" }),
+            })
+          ).status,
+          403
+        );
+        const mcpBadJson = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: '{"bad": "MCP_CANARY_LEAK_777',
+        });
+        assert.equal(mcpBadJson.status, 400);
+        const mcpBadBody = await mcpBadJson.text();
+        assert.equal(mcpBadBody.includes("MCP_CANARY_LEAK_777"), false);
+        assert.equal(JSON.parse(mcpBadBody).error.code, -32700);
+
+        const oversizedMcp = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping", pad: "x".repeat(MAX_MCP_HTTP_BODY_BYTES + 256) }),
+        });
+        assert.equal(oversizedMcp.status, 413);
+
+        // POST /statusline/claude
+        const slPost = await fetch(`${baseUrl}/statusline/claude`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: "HTTP_SL_TRANSCRIPT_CANARY",
+            rate_limits: {
+              five_hour: { used_percentage: 40, resets_at: "2026-12-06T06:00:00Z" },
+              seven_day: { used_percentage: 10, resets_at: "2026-12-11T00:00:00Z" },
+            },
+          }),
+        });
+        assert.equal(slPost.status, 200);
+        assert.deepEqual(await slPost.json(), { ok: true });
+
+        const stateWithClaude = await fetch(`${baseUrl}/api/state?fresh=0`).then((r) => r.json());
+        const claudePool = stateWithClaude.pools.find((p) => p.pool_id === "claude:default");
+        assert.ok(claudePool);
+        assert.equal(claudePool.w5.rem_pct, 60);
+        assert.equal(claudePool.source_tier, "tier2_telemetry");
+        assertDbFreeOfStrings(stateDir, ["HTTP_SL_TRANSCRIPT_CANARY", ...DECOY_SECRETS]);
+
+        const slBad = await fetch(`${baseUrl}/statusline/claude`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: '{"bad": "SL_JSON_CANARY_888',
+        });
+        assert.equal(slBad.status, 400);
+        assert.equal((await slBad.text()).includes("SL_JSON_CANARY_888"), false);
+
+        const slUnusable = await fetch(`${baseUrl}/statusline/claude`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: "empty" }),
+        });
+        assert.equal(slUnusable.status, 400);
+
+        const slTooBig = await fetch(`${baseUrl}/statusline/claude`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pad: "y".repeat(MAX_STATUSLINE_BODY_BYTES + 128) }),
+        });
+        assert.equal(slTooBig.status, 413);
+
+        // 404 & 405
+        assert.equal((await fetch(`${baseUrl}/nonexistent`)).status, 404);
+        assert.equal((await fetch(`${baseUrl}/health`, { method: "POST" })).status, 405);
+      } finally {
+        await close();
+      }
+    });
+
+    // CLI `quota serve` startup & SIGTERM graceful shutdown
+    await withSandbox(async ({ stateDir, env }) => {
+      const probe = net.createServer();
+      await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+      const freePort = probe.address().port;
+      await new Promise((r) => probe.close(r));
+
+      const child = spawn(QUOTA_BIN, ["serve", "--port", String(freePort), "--host", "127.0.0.1"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      try {
+        let ready = false;
+        for (let i = 0; i < 40; i++) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${freePort}/health`);
+            if (h.status === 200) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // Wait for server bind.
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(ready, true, "quota serve CLI must listen on requested port");
+        child.kill("SIGTERM");
+        const exitCode = await new Promise((resolve) => child.on("close", resolve));
+        assert.equal(exitCode, 0);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+    });
+  });
+
+  // 17. Phase 3 Claude >=15s statusLine hook, setup.mjs proj web lifecycle, & port-conflict
+  await runTest("setup: Claude >=15s statusLine hook, hermetic proj web lifecycle, and non-destructive port-conflict", async () => {
+    // 17a. Claude statusLine hook wiring & >=15s throttling
+    await withSandbox(async ({ sandbox, homeDir, stateDir, binDir, sysBin, env }) => {
+      const claudeSettingsPath = path.join(homeDir, ".claude", "settings.json");
+      fs.writeFileSync(
+        claudeSettingsPath,
+        JSON.stringify({ theme: "dark", unrelatedFlag: 42 }, null, 2) + "\n",
+        { encoding: "utf8", mode: 0o600 }
+      );
+
+      // Start ephemeral receiver server
+      let postCount = 0;
+      const srv = http.createServer((req, res) => {
+        if (req.method === "POST" && req.url === "/statusline/claude") {
+          const chunks = [];
+          req.on("data", (c) => chunks.push(c));
+          req.on("end", () => {
+            postCount++;
+            void ingestClaudeStatusLine({
+              stateDir,
+              payload: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            }).then(
+              () => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end('{"ok":true}');
+              },
+              () => {
+                res.writeHead(400);
+                res.end();
+              }
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+      const hookPort = srv.address().port;
+
+      try {
+        const res1 = runSetup({ stateDir, skipWeb: true, port: hookPort, homeDir, sysBin, env });
+        assert.equal(res1.claudeStatusLine.status, "configured");
+        assert.equal(fs.statSync(claudeSettingsPath).mode & 0o777, 0o600);
+        const cfg1 = JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8"));
+        assert.equal(cfg1.theme, "dark");
+        assert.equal(cfg1.unrelatedFlag, 42);
+        assert.equal(cfg1.statusLine.type, "command");
+        assert.match(cfg1.statusLine.command, new RegExp(`claude-statusline-hook\\.sh.*--port ${hookPort}`));
+
+        // Idempotent second run -> already configured
+        const res2 = runSetup({ stateDir, skipWeb: true, port: hookPort, homeDir, sysBin, env });
+        assert.equal(res2.claudeStatusLine.status, "already configured");
+
+        // Port update -> updated cleanly
+        const res3 = runSetup({ stateDir, skipWeb: true, port: hookPort + 1, homeDir, sysBin, env });
+        assert.equal(res3.claudeStatusLine.status, "updated");
+
+        // Unrelated custom statusLine is preserved untouched
+        fs.writeFileSync(
+          claudeSettingsPath,
+          JSON.stringify({ statusLine: { type: "command", command: "echo custom-prompt" } }, null, 2),
+          { encoding: "utf8", mode: 0o600 }
+        );
+        const resCustom = runSetup({ stateDir, skipWeb: true, port: hookPort, homeDir, sysBin, env });
+        assert.equal(resCustom.claudeStatusLine.status, "skipped (custom statusLine preserved)");
+        assert.equal(
+          JSON.parse(fs.readFileSync(claudeSettingsPath, "utf8")).statusLine.command,
+          "echo custom-prompt"
+        );
+
+        // Execute hook script directly: 1st call posts, immediate 2nd call throttled (<15s)
+        const runHookAsync = (scriptPath, args, childEnv, inputText) =>
+          new Promise((resolve, reject) => {
+            const child = spawn("bash", [scriptPath, ...args], {
+              env: childEnv,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let stderr = "";
+            child.stderr.on("data", (c) => {
+              stderr += c.toString("utf8");
+            });
+            child.on("error", reject);
+            child.on("close", (code) => {
+              if (code === 0) resolve({ code, stderr });
+              else reject(new Error(`Hook exited ${code}: ${stderr}`));
+            });
+            child.stdin.end(inputText);
+          });
+
+        const hookScript = path.join(QUOTA_DIR, "bin", "claude-statusline-hook.sh");
+        const sampleInput = JSON.stringify({
+          rate_limits: { five_hour: { used_percentage: 19, resets_at: "2026-12-06T07:00:00Z" } },
+        });
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(postCount, 1);
+        assert.ok(fs.existsSync(path.join(stateDir, CLAUDE_STATUSLINE_FILENAME)));
+
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(postCount, 1, "Hook must throttle posts within 15s cooldown");
+
+        // Unreachable port exits 0 cleanly without stalling
+        const stampPath = path.join(stateDir, "claude-statusline.last_post");
+        fs.unlinkSync(stampPath);
+        await runHookAsync(hookScript, ["--port", "65531"], env, sampleInput);
+        assert.equal(postCount, 1);
+
+        // Symlinked last_post stamp file exits 0 without writing target
+        fs.unlinkSync(stampPath);
+        const outsideStamp = path.join(sandbox, "outside-stamp");
+        fs.symlinkSync(outsideStamp, stampPath);
+        await runHookAsync(hookScript, ["--port", String(hookPort)], env, sampleInput);
+        assert.equal(fs.existsSync(outsideStamp), false);
+        assert.equal(postCount, 1);
+        fs.unlinkSync(stampPath);
+
+        // Symlinked settings.json fails closed
+        fs.unlinkSync(claudeSettingsPath);
+        fs.symlinkSync(path.join(sandbox, "outside.json"), claudeSettingsPath);
+        assert.throws(
+          () => runSetup({ stateDir, skipWeb: true, port: hookPort, homeDir, sysBin, env }),
+          /symlinked/i
+        );
+        fs.unlinkSync(claudeSettingsPath);
+
+        // Absent .claude directory and absent claude binary skips cleanly
+        fs.rmSync(path.join(homeDir, ".claude"), { recursive: true, force: true });
+        const noClaudeRes = runSetup({
+          stateDir,
+          skipWeb: true,
+          port: hookPort,
+          homeDir,
+          sysBin,
+          env: { ...env, PATH: `${binDir}:/usr/bin:/bin` },
+        });
+        assert.equal(noClaudeRes.claudeStatusLine.status, "skipped (claude not found)");
+      } finally {
+        await new Promise((r) => srv.close(r));
+      }
+    });
+
+    // 17b. Hermetic proj web lifecycle (quota-mcp on ephemeral free port) + non-destructive port-conflict
+    await withSandbox(async ({ homeDir, stateDir, binDir, sysBin, env }) => {
+      const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
+      fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+      const projEnv = { ...env, PATH: `${binDir}:/usr/bin:/bin` };
+
+      const allocPort = async () => {
+        const s = net.createServer();
+        await new Promise((r) => s.listen(0, "127.0.0.1", r));
+        const p = s.address().port;
+        await new Promise((r) => s.close(r));
+        return p;
+      };
+
+      const port = await allocPort();
+      try {
+        const s1 = runSetup({ stateDir, skipWeb: false, port, homeDir, sysBin, env: projEnv });
+        assert.equal(s1.web.status, "started");
+        assert.equal(s1.web.port, port);
+
+        const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+        assert.equal(health.ok, true);
+        assert.equal(health.service, "quota-mcp");
+
+        const st = JSON.parse(
+          execFileSync(repoProj, ["web", "status", "quota-mcp", "--json"], {
+            env: projEnv,
+            encoding: "utf8",
+          })
+        );
+        assert.equal(st.status, "running");
+        const firstPid = Number(st.pid);
+        assert.ok(firstPid > 1);
+
+        const s2 = runSetup({ stateDir, skipWeb: false, port, homeDir, sysBin, env: projEnv });
+        assert.equal(s2.web.status, "running");
+        assert.equal(s2.web.port, port);
+      } finally {
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+            env: projEnv,
+            stdio: "ignore",
+          });
+        } catch {
+          // Best-effort cleanup of test daemon.
+        }
+      }
+
+      // Non-destructive port-conflict check: unrelated listener stays alive
+      const conflictSrv = net.createServer();
+      await new Promise((r) => conflictSrv.listen(0, "127.0.0.1", r));
+      const conflictPort = conflictSrv.address().port;
+      try {
+        assert.throws(
+          () =>
+            runSetup({
+              stateDir,
+              skipWeb: false,
+              port: conflictPort,
+              homeDir,
+              sysBin,
+              env: projEnv,
+            }),
+          /port-conflict/i
+        );
+        assert.equal(conflictSrv.listening, true, "Must never kill unrelated listener on port-conflict");
+      } finally {
+        await new Promise((r) => conflictSrv.close(r));
+      }
+    });
+  });
+
+  // 18. Phase 3 v8 EduView HTML/CSS/JS invariants & safe serialization
+  await runTest("ui: v8 EduView HTML/CSS/JS invariants, DOM persistence, BrandMark, and XSS escaping", async () => {
+    await withSandbox(async ({ sandbox }) => {
+      const xssCanary = "</script><img src=x onerror=alert(1)>";
+      const html = renderDashboardHtml({
+        service: "quota-mcp",
+        version: QUOTA_VERSION,
+        active_size: "M",
+        active_role: "coding",
+        pools: [
+          {
+            provider: "antigravity",
+            pool_id: "antigravity:gemini",
+            pool_label: xssCanary,
+            source_tier: "tier1_native",
+            precision: "exact",
+            w5: { rem_pct: 100, reset_at_ms: null, window_mins: 300, inactive: 1 },
+            w7: { rem_pct: 82, reset_at_ms: Date.now() + 86400_000, window_mins: 10080, inactive: 0 },
+            raw_status: "ok",
+          },
+        ],
+        calibrations: {},
+        ledger_summary: { runs: 2, completed_runs: 2, telemetry_rows: 5 },
+      });
+
+      assert.ok(Buffer.byteLength(html, "utf8") < 512 * 1024, "HTML must be under 512 KB");
+      assert.equal(html.includes(xssCanary), false, "Inline JSON must escape </script>");
+      assert.equal(serializeSafeJson({ x: "<>&" }).includes("<"), false);
+
+      // Strict negative invariants
+      assert.equal(html.includes(":root"), false, "Must never declare :root");
+      assert.equal(html.includes("100vh"), false, "Must never use 100vh");
+      assert.equal(html.includes("monospace"), false, "Must never use monospace");
+      assert.equal(html.includes(".ev-stage"), false, "Must never include .ev-stage");
+      assert.equal(
+        /#(?:7c3aed|6d28d9|8b5cf6|a855f7|9333ea|581c87|4c1d95|c084fc|d8b4fe|e9d5ff|f3e8ff)\b/i.test(html),
+        false,
+        "Must never include purple backdrop hex codes"
+      );
+      assert.equal(/https?:\/\//i.test(html), false, "Must make zero external URL/CDN references");
+      assert.equal(/\p{Extended_Pictographic}/u.test(html), false, "Zero Unicode emojis");
+      assert.equal(/[\u2190-\u21FF]/u.test(html), false, "Zero Unicode arrows");
+      assert.equal(/[\u2600-\u27BF\u2300-\u23FF]/u.test(html), false, "Zero Unicode dingbats/misc symbols");
+
+      // Positive invariants
+      for (const token of [
+        "ORCA DEVCONTAINER",
+        "flex-wrap: nowrap",
+        "id=\"ev-tier-pill-btn\"",
+        "id=\"ev-tier-popover\"",
+        "#ev-tier-popover",
+        "#ff6b35",
+        "#c86382",
+        "#6366f1",
+        "#4f8ff7",
+        "#38bdf8",
+        "min-height: var(--cap-sz)",
+        "aspect-ratio: 1 / 1",
+        "border-radius: 50%",
+      ]) {
+        assert.ok(html.includes(token), `Missing expected UI token: ${token}`);
+      }
+
+      // Role grid responsiveness (2x2 desktop, 1x4 <=960px, 2x2 <=540px)
+      assert.match(html, /\.ev-role-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+      assert.match(html, /@media\s*\(max-width:\s*960px\)\s*\{[\s\S]*?\.ev-role-grid\s*\{[^}]*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+      assert.match(html, /@media\s*\(max-width:\s*540px\)\s*\{[\s\S]*?\.ev-role-grid\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+
+      // Zero non-square 26px oval cap bug
+      const capHeadCss = html.match(/\.ev-cap-head\s*\{[^}]+\}/)?.[0] || "";
+      assert.ok(capHeadCss.includes("aspect-ratio: 1 / 1"));
+      assert.equal(/height:\s*26px/.test(capHeadCss), false);
+
+      // Persistent DOM reconciliation (never wipe innerHTML of #ev-cap-grid / #ev-perf-bars / #ev-cal-grid)
+      assert.equal(/capGrid\.innerHTML\s*=/.test(html), false);
+      assert.equal(/perfGrid\.innerHTML\s*=/.test(html), false);
+      assert.equal(/calGrid\.innerHTML\s*=/.test(html), false);
+
+      // Extract client <script> and validate syntax with `node --check`
+      const scripts = [...html.matchAll(/<script(?:\s+[^>]*)?>([\s\S]*?)<\/script>/gi)];
+      const jsScripts = scripts.filter((m) => !/type="application\/json"/i.test(m[0]));
+      assert.equal(jsScripts.length, 1);
+      const jsCheckPath = path.join(sandbox, "dashboard-client.js");
+      fs.writeFileSync(jsCheckPath, jsScripts[0][1], "utf8");
+      execFileSync(process.execPath, ["--check", jsCheckPath], { encoding: "utf8" });
     });
   });
 

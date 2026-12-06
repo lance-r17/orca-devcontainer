@@ -21,6 +21,7 @@ const MS_PER_DAY = 86_400_000;
 
 export const ALLOWED_CONFIG_PROVIDERS = Object.freeze([
   "antigravity",
+  "claude",
   "codex",
   "copilot",
   "deepseek",
@@ -883,6 +884,7 @@ function normalizeQuotaConfig(parsed) {
       monthly_budget_usd: overflowBudget,
     },
     default_allow_degrade: parsed?.default_allow_degrade === true,
+    enable_claude_oauth_probe: parsed?.enable_claude_oauth_probe === true,
     preferred_agent: preferredAgent,
     cache_ttl_ms: cacheTtlMs,
     providers,
@@ -1018,6 +1020,7 @@ function validateAndParseConfigKey(key) {
     normKey === "overflow_api.providers" ||
     normKey === "overflow_api.monthly_budget_usd" ||
     normKey === "default_allow_degrade" ||
+    normKey === "enable_claude_oauth_probe" ||
     normKey === "preferred_agent" ||
     normKey === "cache_ttl_ms"
   ) {
@@ -1061,7 +1064,7 @@ function validateAndParseConfigKey(key) {
   }
 
   throw usageError(
-    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
+    "Unknown config key. Allowed keys: monthly_budget_usd, overflow_api.enabled, overflow_api.providers, overflow_api.monthly_budget_usd, default_allow_degrade, enable_claude_oauth_probe, preferred_agent, cache_ttl_ms, providers.<provider>.monthly_budget_usd, providers.<provider>.overflow_enabled"
   );
 }
 
@@ -1152,6 +1155,9 @@ export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawV
   } else if (spec.key === "default_allow_degrade") {
     next.default_allow_degrade = parseBooleanValue(rawVal, spec.key);
     assignedValue = next.default_allow_degrade;
+  } else if (spec.key === "enable_claude_oauth_probe") {
+    next.enable_claude_oauth_probe = parseBooleanValue(rawVal, spec.key);
+    assignedValue = next.enable_claude_oauth_probe;
   } else if (spec.key === "preferred_agent") {
     if (
       rawVal === null ||
