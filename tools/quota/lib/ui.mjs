@@ -1601,7 +1601,13 @@ const CLIENT_SCRIPT = String.raw`
           ? ("Live refresh failed (HTTP " + code + "). Showing last known snapshot.")
           : "Live refresh failed (network error). Showing last known snapshot.";
       },
-      signOut: "SIGN OUT"
+      signOut: "SIGN OUT",
+      signOutFailed: "Sign out failed",
+      signOutFailedDetail: function (code) {
+        return code
+          ? ("Sign out failed (HTTP " + code + "). Your session may still be active; retry sign out.")
+          : "Sign out failed (network error). Your session may still be active; retry sign out.";
+      }
     },
     zh: {
       tiers: {
@@ -1665,7 +1671,13 @@ const CLIENT_SCRIPT = String.raw`
           ? ("实时刷新失败 (HTTP " + code + ")，当前展示上次快照。")
           : "实时刷新失败（网络错误），当前展示上次快照。";
       },
-      signOut: "退出登录"
+      signOut: "退出登录",
+      signOutFailed: "退出失败",
+      signOutFailedDetail: function (code) {
+        return code
+          ? ("退出登录失败 (HTTP " + code + ")，当前会话可能仍有效，请重试。")
+          : "退出登录失败（网络错误），当前会话可能仍有效，请重试。";
+      }
     }
   };
 
@@ -1709,6 +1721,7 @@ const CLIENT_SCRIPT = String.raw`
     popoverOpen: false,
     refreshing: false,
     refreshError: null,
+    signOutError: null,
     capAnim: {}
   };
 
@@ -2467,11 +2480,15 @@ const CLIENT_SCRIPT = String.raw`
       item.querySelector(".ev-pop-burn").textContent = t.tiers[psz].burn;
     }
 
-    // Header sync / lang / stress & visible refresh error banner
+    // Header sync / lang / stress & visible refresh/sign-out error banner
     var syncMeta = document.getElementById("ev-sync-meta");
     if (syncMeta) {
       var dot = syncMeta.querySelector(".ev-sync-dot");
-      if (appState.refreshError) {
+      if (appState.signOutError) {
+        syncMeta.classList.add("is-err");
+        dot.className = "ev-sync-dot is-crit";
+        syncMeta.querySelector(".ev-sync-txt").textContent = t.signOutFailed;
+      } else if (appState.refreshError) {
         var errCode = appState.refreshError.status;
         syncMeta.classList.add("is-err");
         dot.className = "ev-sync-dot is-crit";
@@ -2490,7 +2507,10 @@ const CLIENT_SCRIPT = String.raw`
     var alertBar = document.getElementById("ev-refresh-alert");
     var alertTxt = document.getElementById("ev-refresh-alert-txt");
     if (alertBar && alertTxt) {
-      if (appState.refreshError) {
+      if (appState.signOutError) {
+        alertBar.classList.add("is-visible");
+        alertTxt.textContent = t.signOutFailedDetail(appState.signOutError.status);
+      } else if (appState.refreshError) {
         var code = appState.refreshError.status;
         alertBar.classList.add("is-visible");
         alertTxt.textContent = code === 401 ? t.authRequiredDetail : t.refreshFailedDetail(code);
@@ -2792,6 +2812,7 @@ const CLIENT_SCRIPT = String.raw`
           appState.simBurns = {};
           appState.stressDrill = false;
           appState.refreshError = null;
+          appState.signOutError = null;
           renderAll();
         })
         .catch(function (err) {
@@ -2809,13 +2830,26 @@ const CLIENT_SCRIPT = String.raw`
     if (signOutBtnEl) {
       signOutBtnEl.addEventListener("click", function () {
         signOutBtnEl.disabled = true;
+        appState.signOutError = null;
         fetch("/auth/logout", {
           method: "POST",
           credentials: "same-origin",
           headers: { Accept: "application/json" }
-        }).finally(function () {
-          window.location.assign("/");
-        });
+        })
+          .then(function (r) {
+            if (!r.ok) {
+              var httpErr = new Error("HTTP " + r.status);
+              httpErr.httpStatus = r.status;
+              return Promise.reject(httpErr);
+            }
+            window.location.assign("/");
+          })
+          .catch(function (err) {
+            var code = err && typeof err.httpStatus === "number" ? err.httpStatus : 0;
+            appState.signOutError = { status: code };
+            signOutBtnEl.disabled = false;
+            renderAll();
+          });
       });
     }
 

@@ -186,26 +186,23 @@ function acceptsHtml(req) {
   return false;
 }
 
-function isCrossSiteFetch(req) {
-  const raw = Array.isArray(req.headers?.["sec-fetch-site"])
-    ? req.headers["sec-fetch-site"][0]
-    : req.headers?.["sec-fetch-site"];
-  if (typeof raw !== "string") return false;
-  return raw.trim().toLowerCase() === "cross-site";
-}
-
-function normalizeRateLimitKey(remoteAddress) {
-  const raw = String(remoteAddress ?? "").trim().toLowerCase();
-  if (!raw) return "unknown";
-  if (raw.startsWith("::ffff:")) {
-    const v4 = raw.slice(7);
-    if (v4) return v4;
+function hasSessionCookie(req) {
+  const rawCookie = Array.isArray(req.headers?.cookie)
+    ? req.headers.cookie.join(";")
+    : req.headers?.cookie;
+  if (typeof rawCookie !== "string" || !rawCookie.trim()) return false;
+  for (const part of rawCookie.split(";")) {
+    const eq = part.indexOf("=");
+    const name = (eq >= 0 ? part.slice(0, eq) : part).trim();
+    if (name === SESSION_COOKIE_NAME) return true;
   }
-  return raw;
+  return false;
 }
 
 function parseSessionCookie(req) {
-  const rawCookie = req.headers?.cookie;
+  const rawCookie = Array.isArray(req.headers?.cookie)
+    ? req.headers.cookie.join(";")
+    : req.headers?.cookie;
   if (typeof rawCookie !== "string" || !rawCookie.trim()) return null;
   const parts = rawCookie.split(";");
   for (const part of parts) {
@@ -830,9 +827,43 @@ export function sanitizeHttpMcpReply(requestMsg, reply) {
   return reply;
 }
 
+function normalizeRateLimitKey(remoteAddress) {
+  const raw = String(remoteAddress ?? "").trim().toLowerCase();
+  if (!raw) return "unknown";
+  if (raw.startsWith("::ffff:")) {
+    const v4 = raw.slice(7);
+    if (v4) return v4;
+  }
+  return raw;
+}
+
+function hasTokenQueryParam(parsedUrl) {
+  for (const key of parsedUrl.searchParams.keys()) {
+    if (key.toLowerCase() === "token") return true;
+  }
+  return false;
+}
+
+function getExpectedOrigin(req, hostContext = null) {
+  const hostHeader = req.headers?.host;
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return null;
+  if (hostContext && !isAllowedHostHeader(req, hostContext)) {
+    return null;
+  }
+  const expectedProtocol = isHttpsRequest(req) ? "https:" : "http:";
+  try {
+    const expectedUrl = new URL(`${expectedProtocol}//${hostHeader.trim()}`);
+    if (!expectedUrl.origin || expectedUrl.origin === "null") return null;
+    return expectedUrl.origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Reject untrusted cross-origin browser requests while permitting non-browser
- * clients (CLI, curl, hooks) that omit Origin unless `rejectAllOrigins` is true.
+ * Reject untrusted cross-origin browser requests using exact canonical scheme+host+port
+ * comparison while permitting non-browser clients (CLI, curl, hooks) that omit Origin
+ * unless `rejectAllOrigins` is true.
  */
 export function isAllowedOrigin(
   req,
@@ -841,25 +872,82 @@ export function isAllowedOrigin(
   const originHeader = req.headers?.origin;
   if (originHeader === undefined) return true;
   if (rejectAllOrigins) return false;
-  if (typeof originHeader !== "string" || !originHeader) return false;
+  if (typeof originHeader !== "string" || !originHeader.trim()) return false;
 
-  const hostHeader = req.headers?.host;
-  if (typeof hostHeader !== "string" || !hostHeader.trim()) return false;
-
-  if (hostContext && !isAllowedHostHeader(req, hostContext)) {
-    return false;
-  }
+  const expectedOrigin = getExpectedOrigin(req, hostContext);
+  if (!expectedOrigin) return false;
 
   let parsed;
   try {
-    parsed = new URL(originHeader);
+    parsed = new URL(originHeader.trim());
   } catch {
     return false;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.origin === "null" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.pathname !== "/"
+  ) {
     return false;
   }
-  return parsed.host.toLowerCase() === hostHeader.trim().toLowerCase();
+  return parsed.origin === expectedOrigin;
+}
+
+/**
+ * Explicit auth-endpoint CSRF policy for POST /auth/login and POST /auth/logout:
+ * - If Sec-Fetch-Site is present, it MUST be strictly "same-origin".
+ * - If Origin is present, it MUST match canonical expectedOrigin (scheme+host+port).
+ * - When Origin is absent, if Referer is present its canonical origin MUST match expectedOrigin;
+ *   non-browser CLI/API clients omitting Origin, Referer, and Sec-Fetch-Site are permitted.
+ */
+function isAllowedAuthOriginPolicy(req, hostContext = null) {
+  const expectedOrigin = getExpectedOrigin(req, hostContext);
+  if (!expectedOrigin) return false;
+
+  const rawFetchSite = req.headers?.["sec-fetch-site"];
+  if (rawFetchSite !== undefined) {
+    if (Array.isArray(rawFetchSite) || typeof rawFetchSite !== "string") {
+      return false;
+    }
+    if (rawFetchSite.trim().toLowerCase() !== "same-origin") {
+      return false;
+    }
+  }
+
+  if (req.headers?.origin !== undefined) {
+    return isAllowedOrigin(req, { hostContext });
+  }
+
+  const rawReferer = req.headers?.referer;
+  if (rawReferer !== undefined) {
+    if (
+      Array.isArray(rawReferer) ||
+      typeof rawReferer !== "string" ||
+      !rawReferer.trim()
+    ) {
+      return false;
+    }
+    let parsedReferer;
+    try {
+      parsedReferer = new URL(rawReferer.trim());
+    } catch {
+      return false;
+    }
+    if (
+      (parsedReferer.protocol !== "http:" &&
+        parsedReferer.protocol !== "https:") ||
+      parsedReferer.origin === "null" ||
+      parsedReferer.origin !== expectedOrigin
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function parseContentMediaType(req) {
@@ -1247,6 +1335,28 @@ export function createHttpServer({
     });
   };
 
+  const sendLoginRateLimited = (res, req, mediaType, retryAfterSec) => {
+    if (mediaType === "application/x-www-form-urlencoded" && acceptsHtml(req)) {
+      return sendHtml(
+        res,
+        429,
+        renderLoginHtml({
+          error: `Too many failed attempts. Try again in ${retryAfterSec}s.`,
+        }),
+        { "Retry-After": String(retryAfterSec) }
+      );
+    }
+    return sendJson(
+      res,
+      429,
+      {
+        error: "Too many failed attempts",
+        retry_after_seconds: retryAfterSec,
+      },
+      { "Retry-After": String(retryAfterSec) }
+    );
+  };
+
   const initDb = openQuotaStore(resolvedStateDir);
   initDb.close();
 
@@ -1319,6 +1429,14 @@ export function createHttpServer({
         if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
+        if (hasTokenQueryParam(parsedUrl)) {
+          return sendJson(
+            res,
+            401,
+            { error: "Query parameter tokens are not allowed" },
+            resolvedAuthToken ? { "WWW-Authenticate": "Bearer" } : {}
+          );
+        }
         if (resolvedAuthToken) {
           const authNowMs = Math.trunc(now());
           const authorized =
@@ -1370,6 +1488,14 @@ export function createHttpServer({
         }
         if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        if (hasTokenQueryParam(parsedUrl)) {
+          return sendJson(
+            res,
+            401,
+            { error: "Query parameter tokens are not allowed" },
+            resolvedAuthToken ? { "WWW-Authenticate": "Bearer" } : {}
+          );
         }
         let extraHeaders = {};
         if (resolvedAuthToken) {
@@ -1437,7 +1563,7 @@ export function createHttpServer({
             { Allow: "POST" }
           );
         }
-        if (!isAllowedOrigin(req, { hostContext }) || isCrossSiteFetch(req)) {
+        if (!isAllowedAuthOriginPolicy(req, hostContext)) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
         const mediaType = parseContentMediaType(req);
@@ -1451,32 +1577,13 @@ export function createHttpServer({
           });
         }
 
-        const authNowMs = Math.trunc(now());
         const rlKey = normalizeRateLimitKey(req.socket?.remoteAddress);
-        const retryAfterSec = getLoginLockoutRetryAfterSec(rlKey, authNowMs);
-        if (retryAfterSec > 0) {
-          if (
-            mediaType === "application/x-www-form-urlencoded" &&
-            acceptsHtml(req)
-          ) {
-            return sendHtml(
-              res,
-              429,
-              renderLoginHtml({
-                error: `Too many failed attempts. Try again in ${retryAfterSec}s.`,
-              }),
-              { "Retry-After": String(retryAfterSec) }
-            );
-          }
-          return sendJson(
-            res,
-            429,
-            {
-              error: "Too many failed attempts",
-              retry_after_seconds: retryAfterSec,
-            },
-            { "Retry-After": String(retryAfterSec) }
-          );
+        const preRetryAfterSec = getLoginLockoutRetryAfterSec(
+          rlKey,
+          Math.trunc(now())
+        );
+        if (preRetryAfterSec > 0) {
+          return sendLoginRateLimited(res, req, mediaType, preRetryAfterSec);
         }
 
         let rawBody;
@@ -1520,9 +1627,18 @@ export function createHttpServer({
           providedToken = params.get("token") ?? "";
         }
 
+        const verifyNowMs = Math.trunc(now());
+        const postRetryAfterSec = getLoginLockoutRetryAfterSec(
+          rlKey,
+          verifyNowMs
+        );
+        if (postRetryAfterSec > 0) {
+          return sendLoginRateLimited(res, req, mediaType, postRetryAfterSec);
+        }
+
         if (tokensMatch(providedToken, resolvedAuthToken)) {
           loginFailures.delete(rlKey);
-          const cookie = mintSessionCookie(req, authNowMs);
+          const cookie = mintSessionCookie(req, verifyNowMs);
           if (mediaType === "application/x-www-form-urlencoded") {
             res.writeHead(
               303,
@@ -1534,7 +1650,7 @@ export function createHttpServer({
           return sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
         }
 
-        recordLoginFailure(rlKey, authNowMs);
+        recordLoginFailure(rlKey, verifyNowMs);
         if (
           mediaType === "application/x-www-form-urlencoded" &&
           acceptsHtml(req)
@@ -1566,7 +1682,7 @@ export function createHttpServer({
             { Allow: "POST" }
           );
         }
-        if (!isAllowedOrigin(req, { hostContext }) || isCrossSiteFetch(req)) {
+        if (!isAllowedAuthOriginPolicy(req, hostContext)) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
         }
         deleteSessionCookie(req);
@@ -1589,6 +1705,21 @@ export function createHttpServer({
             id: null,
             error: { code: -32000, message: "Forbidden cross-origin request" },
           });
+        }
+        if (hasSessionCookie(req)) {
+          return sendJson(
+            res,
+            401,
+            {
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32001,
+                message: "Session cookies are not allowed on /mcp",
+              },
+            },
+            resolvedAuthToken ? { "WWW-Authenticate": "Bearer" } : {}
+          );
         }
         if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
           return sendJson(
@@ -1708,6 +1839,14 @@ export function createHttpServer({
       if (pathname === "/statusline/claude") {
         if (!isAllowedOrigin(req, { rejectAllOrigins: true, hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        if (hasSessionCookie(req)) {
+          return sendJson(
+            res,
+            401,
+            { error: "Session cookies are not allowed on /statusline/claude" },
+            resolvedAuthToken ? { "WWW-Authenticate": "Bearer" } : {}
+          );
         }
         const fromLoopbackPeer = isLoopbackRemoteAddress(req.socket?.remoteAddress);
         const parsedReqHost = parseHostHeaderValue(req.headers?.host);
