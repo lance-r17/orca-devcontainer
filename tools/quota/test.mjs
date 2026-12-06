@@ -31,6 +31,7 @@ import {
 import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
 import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
 import {
+  MAX_MCP_LINE_BYTES,
   MAX_MCP_PAUSE_BYTES,
   MAX_MCP_QUEUED_BYTES,
   runStdioServer,
@@ -3107,6 +3108,144 @@ console.log(JSON.stringify({
       );
       assert.ok(qOverflowErr);
       assert.equal(qOverflowErr.error.code, -32600);
+    });
+
+    // Round 3 regression: split-delimiter 1 MiB boundary partial lines must never deadlock
+    // input.pause() idle, and must auto-resume behind an in-flight slow request once it finishes.
+    await withSandbox(async ({ stateDir, env }) => {
+      const makeExactLinePing = (id) => {
+        const prefix = JSON.stringify({ jsonrpc: "2.0", id, method: "ping", pad: "" }).slice(0, -2);
+        const padLen = MAX_MCP_LINE_BYTES - Buffer.byteLength(`${prefix}"}`, "utf8");
+        assert.ok(padLen > 0);
+        const payload = `${prefix}${"p".repeat(padLen)}"}`;
+        assert.equal(Buffer.byteLength(payload, "utf8"), MAX_MCP_LINE_BYTES);
+        return payload;
+      };
+
+      const waitFor = async (pred, timeoutMs = 3000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!pred()) {
+          if (Date.now() >= deadline) {
+            throw new Error("Timed out waiting for MCP condition");
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      };
+
+      // Sub-case 1: Idle split-delimiter at exact 1 MiB MAX_MCP_LINE_BYTES boundary
+      const idleInput = new PassThrough();
+      let idlePauseCalls = 0;
+      const origIdlePause = idleInput.pause.bind(idleInput);
+      idleInput.pause = () => {
+        idlePauseCalls++;
+        return origIdlePause();
+      };
+      const idleWritten = [];
+      const idleOutput = new EventEmitter();
+      idleOutput.write = (chunk) => {
+        idleWritten.push(JSON.parse(String(chunk).trim()));
+        return true;
+      };
+
+      const idleDone = runStdioServer({
+        stateDir,
+        env,
+        input: idleInput,
+        output: idleOutput,
+      });
+
+      idleInput.write(makeExactLinePing(101));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(idlePauseCalls, 0, "idle 1 MiB partial line must not pause input");
+      assert.equal(idleInput.isPaused(), false);
+      assert.equal(idleWritten.length, 0);
+
+      idleInput.write("\n");
+      await waitFor(() => idleWritten.some((m) => m.id === 101));
+      assert.deepEqual(
+        idleWritten.find((m) => m.id === 101),
+        { jsonrpc: "2.0", id: 101, result: {} }
+      );
+      idleInput.end();
+      await idleDone;
+
+      // Sub-case 2: Exact 1 MiB partial line buffered behind an in-flight slow request
+      const slowInput = new PassThrough();
+      let slowPauseCalls = 0;
+      let slowResumeCalls = 0;
+      const origSlowPause = slowInput.pause.bind(slowInput);
+      const origSlowResume = slowInput.resume.bind(slowInput);
+      slowInput.pause = () => {
+        slowPauseCalls++;
+        return origSlowPause();
+      };
+      slowInput.resume = () => {
+        slowResumeCalls++;
+        return origSlowResume();
+      };
+      const slowWritten = [];
+      const slowOutput = new EventEmitter();
+      slowOutput.write = (chunk) => {
+        slowWritten.push(JSON.parse(String(chunk).trim()));
+        return true;
+      };
+
+      let releaseSlow = null;
+      const slowAdapters = {
+        antigravity: async () => {
+          await new Promise((r) => {
+            releaseSlow = r;
+          });
+          return { skipped: true, status: "skipped", snapshots: [] };
+        },
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+      };
+
+      const slowDone = runStdioServer({
+        stateDir,
+        env,
+        adapters: slowAdapters,
+        input: slowInput,
+        output: slowOutput,
+      });
+
+      slowInput.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 201,
+          method: "tools/call",
+          params: { name: "quota_status", arguments: { fresh: true } },
+        }) + "\n"
+      );
+      await waitFor(() => Boolean(releaseSlow));
+
+      slowInput.write(makeExactLinePing(202));
+      await new Promise((r) => setTimeout(r, 25));
+      assert.ok(slowPauseCalls >= 1, "1 MiB partial line behind in-flight slow request must pause input");
+      assert.equal(slowInput.isPaused(), true);
+
+      const resumesBeforeDelimiter = slowResumeCalls;
+      slowInput.write("\n");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(slowResumeCalls, resumesBeforeDelimiter);
+      assert.equal(slowWritten.length, 0);
+
+      releaseSlow();
+      await waitFor(() => slowWritten.some((m) => m.id === 202));
+      assert.ok(
+        slowResumeCalls > resumesBeforeDelimiter,
+        "input must auto-resume when in-flight slow request completes"
+      );
+      assert.ok(slowWritten.some((m) => m.id === 201));
+      assert.deepEqual(
+        slowWritten.find((m) => m.id === 202),
+        { jsonrpc: "2.0", id: 202, result: {} }
+      );
+      slowInput.end();
+      await slowDone;
     });
   });
 

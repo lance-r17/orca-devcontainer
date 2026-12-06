@@ -433,11 +433,13 @@ export function runStdioServer({
 
   const updateInputFlow = () => {
     if (settled || inputEnded || overflowClosed) return;
+    const hasDrainableWork =
+      writingBackpressure || inFlight || queue.length > 0;
     const saturated =
       writingBackpressure ||
       queue.length + (inFlight ? 1 : 0) >= maxPendingRequests ||
-      totalBufferedBytes() >= effectivePauseBytes ||
-      unreadChunks.length > 0;
+      (hasDrainableWork &&
+        (unreadChunks.length > 0 || totalBufferedBytes() >= effectivePauseBytes));
     if (saturated && !inputPaused) {
       inputPaused = true;
       input.pause?.();
