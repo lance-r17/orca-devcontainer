@@ -1,6 +1,6 @@
 # orca-devcontainer
 
-Persistent **Debian Trixie** devcontainer runtime bundling headless [Orca](https://github.com/stablyai/orca) (`:6768`), the [`proj`](tools/proj/proj) workspace/skill/web-daemon CLI, the [`kb`](tools/kb/bin/kb.mjs) SQLite FTS5 & dual-MCP Knowledge Vault (`:6770`), and userspace [Tailscale](docs/remote-access.md) mesh access (`:16768`) over four parent-before-child persistent Docker named volumes.
+Persistent **Debian Trixie** devcontainer runtime bundling headless [Orca](https://github.com/stablyai/orca) (`:6768`), the [`proj`](tools/proj/proj) workspace/skill/web-daemon CLI, the [`kb`](tools/kb/bin/kb.mjs) SQLite FTS5 & dual-MCP Knowledge Vault (`:6770`), the [`quota`](tools/quota/bin/quota.mjs) P75 Quota Broker & Bento UI (`:6771`), and userspace [Tailscale](docs/remote-access.md) mesh access (`:16768`) over four parent-before-child persistent Docker named volumes.
 
 - **Documentation (English)**: https://lance-r17.github.io/orca-devcontainer/
 - **文档（简体中文）**: https://lance-r17.github.io/orca-devcontainer/zh-cn/
@@ -23,6 +23,7 @@ Opening the repository in Dev Containers auto-bootstraps gitignored `.devcontain
 | `orca-ide serve` | `:6768` | Headless Orca server (`forwardPorts: [6768]`) with pairing keys in `orca-server-data`. |
 | `proj` CLI / TUI | `/workspaces/projects` | Manages 6 repo categories (`experiments`, `learning`, `oss`, `personal`, `tools`, `work`), Agent Skills, and persistent web daemons. |
 | `kb` Vault & MCP | `:6770` | Git-backed Markdown vault with SQLite FTS5 indexing, `stdio` + HTTP `/mcp`, and Web Reader. |
+| `quota` Broker & MCP | `:6771` | Multi-provider quota ledger (`$HOME/.config/quota/quota.sqlite`), `P75` anti-waste router, `stdio` + HTTP `/mcp`, passive Claude `statusLine` receiver, and loopback-default `127.0.0.1:6771` v8.3 Bento UI. |
 | Tailnet Healthcheck | `:16768` | Userspace `tailscaled` node (`--tun=userspace-networking`) reachable at `http://orca-devcontainer.YOUR_TAILNET.ts.net:16768`. |
 | Named Volumes | `/home/node`, `.pi`, `.config/orca`, `/workspaces` | Four layered Docker volumes (`orca-node-home`, `orca-pi-home`, `orca-server-data`, `orca-workspaces`). |
 

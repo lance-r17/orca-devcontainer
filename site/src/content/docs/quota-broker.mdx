@@ -1,0 +1,126 @@
+---
+title: Quota Broker, P75 Router & :6771 MCP Reference
+description: Unified container-local LLM quota collector, SQLite WAL ledger, P75 empirical calibration, anti-waste routing, dual stdio + :6771 HTTP MCP, and v8.3 EduView Tactile Bento dashboard.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import QuotaSpecTable from '../../components/specs/QuotaSpecTable.astro';
+import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
+
+`quota` (`tools/quota/quota` → `tools/quota/bin/quota.mjs`, also invoked via `proj quota`) normalizes rate limits and balances across container LLM providers into a local SQLite WAL ledger (`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`), calibrates discrete `S`/`M`/`L`/`XL` task burn with `P75` empirical shrinkage, routes dispatches via expiry-aware anti-waste scoring, and exposes both `stdio` MCP (`quota mcp`) and the loopback-default `:6771` HTTP/MCP + dashboard daemon (`quota serve`). Replace uppercase placeholders (`PROVIDER`, `RUN_ID`, `POOL_ID`, `MODEL_ID`, `AGENT_ID`, `BOT_ID`, `YOUR_HTTP_TOKEN`, `YOUR_TAILNET`) with real values before running commands.
+
+## Collector Tiers & Incremental Session Telemetry
+
+Every `quota status` or `quota recommend` call acquires a kernel-held `flock(2)` single-flight lock (`$QUOTA_STATE/collect.lock`), serves snapshots within the `60s` TTL cache (`cache_ttl_ms`) unless `--fresh` is passed, and honors per-provider `Retry-After` and exponential backoff cooldowns stored in `collector_state`.
+
+<QuotaSpecTable locale="en" kind="collectors" />
+
+<Aside type="note" title="Claude passive statusLine hook & custom hook preservation">
+`quota setup` installs `tools/quota/bin/claude-statusline-hook.sh --port 6771` into `~/.claude/settings.json` only when `statusLine` is unset or already quota-managed — custom user `statusLine` commands are preserved untouched. The hook uses `flock(2)` (`>= 15s` throttle via `claude-statusline.last_post`), strips proxy environment variables (`http_proxy`, `https_proxy`, `NO_PROXY`, `CURL_HOME`), filters the payload to numeric windows, spend, and `plan_tier`, and posts exclusively to `http://127.0.0.1:6771/statusline/claude`. Passive snapshots remain valid for `60` minutes (`MAX_CLAUDE_STATUSLINE_AGE_MS`) before marking stale.
+</Aside>
+
+## `S`/`M`/`L`/`XL` Calibration, Two-Gate Routing & 3-Level Degradation
+
+Instead of guessing raw token counts upfront, `quota` classifies work into four discrete tiers (`S`, `M`, `L`, `XL`) and five roles (`coding`, `reasoning`, `audit`, `design`, `fast`).
+
+<QuotaSpecTable locale="en" kind="priors" />
+
+### Empirical `P75` Shrinkage (`k = 5`)
+
+For each `(pool_id, task_size)`, `calibratePoolTaskDelta()` queries up to `30` completed (`finished_at_ms IS NOT NULL`), non-crossed (`window_crossed = 0`) runs from `task_runs` within the last `30` days (`success`, `usage_limited`, or `failed`), computes each window's linear-interpolated `P75_w` from measured deltas, and blends it with cold-start priors:
+
+```text
+est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
+```
+
+Runs that cross a quota reset boundary mid-execution (`after > before` remaining percentage or `reset_at_ms` advancing) are flagged `window_crossed = 1` on `quota record finish` so reset jumps never pollute `P75`.
+
+### Two-Gate Pre-Flight Decision
+
+1. **Gate 1 — Hard Headroom Gate**: requires `rem_pct >= est_delta_w * multiplier` across every active window (`5h`: `1.25x` for `S`/`M`, `1.35x` for `L`/`XL`; `7d`: `1.25x`; `30d`: `1.15x`). A narrow `5h` miss where active `rem_5h_pct > 0`, `rem_5h_pct >= 0.5 * est_delta_5h`, `0 < reset_5h_at_ms - now <= 15m`, and all `7d`/`30d` checks pass is admitted as `borderline_near_reset`.
+2. **Gate 2 — Expiry-Aware Anti-Waste Scoring (`[0, 1]`)**:
+   - `waste_urgency`: inactive `5h` clocks (`win_5h_inactive == 1`, e.g., Antigravity standby epoch `0`) default to `0.15` to avoid waking unopened `5h` clocks unless `7d` is urgent; active windows compute `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2`, blended across dual-window pools as `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)`.
+   - `capability_fit`: role capability matrix protecting scarce `7d` frontier pools (`codex:default`, `antigravity:claude_gpt`, `claude:default`) with a `-0.20` penalty on `S` tasks unless preferred or `pressure_7d >= 0.6` (`--preferred-agent` is honored only when Gate 1 passes).
+   - `headroom_margin`: `min_w clip((rem_pct - required_pct) / 50, 0, 1)`.
+   - Composite score: `score = 0.45 * waste_urgency + 0.35 * capability_fit + 0.20 * headroom_margin`.
+
+### 3-Level Degradation Chain
+
+- **Level 0 (`run`)**: dispatches full-tier model and effort on the highest-scoring Gate-1 passing subscription pool.
+- **Level 1 (`downgrade`)**: when `--allow-degrade` (or `default_allow_degrade=true`) is active and full-tier subscription pools fail Gate 1, re-evaluates each subscription pool's `downgradeModel` / `downgradeEffort` using its burn reduction factor (`0.50`–`0.60`, ~40–50% lower expected burn).
+- **Level 2 (`overflow_api`)**: considers `deepseek:api` / `openrouter:api` **only** when explicitly opted in via `quota config set overflow_api.enabled true` (or `providers.PROVIDER.overflow_enabled true`), positive prepaid balance exists, and monthly `session_telemetry` spend remains within the effective monthly USD cap (`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`).
+- **Level 3 (`defer`)**: if every eligible pool fails Gate 1, returns `next_safe_at_ms`, `next_safe_at_iso`, and `delay_minutes` for the earliest safe window reset.
+
+## Complete `quota` CLI & `proj quota` Reference
+
+<CliReferenceTable locale="en" group="quota" />
+
+### Typical Pre-Flight & Recording Workflow
+
+```bash
+# 1. Inspect cached quota pools (or bypass 60s TTL with --fresh)
+quota status --json
+proj quota status --provider codex --json
+
+# 2. Pre-flight route before launching a coding task
+quota recommend --size M --role coding --allow-degrade --caller orca --json
+
+# 3. Record execution boundaries around the run for P75 calibration
+quota record start --run-id RUN_ID --size M --role coding \
+  --pool POOL_ID --model MODEL_ID --effort high --caller orca --json
+quota record finish --run-id RUN_ID --outcome success --total-tokens 42000 --json
+
+# 4. Sync JSONL session telemetry and inspect 30d P75 history
+quota sync-logs --json
+quota history --days 30 --group-by task_size --json
+```
+
+Allowlisted keys in `$QUOTA_STATE/config.json` managed via `quota config get|set`: `monthly_budget_usd`, `overflow_api.enabled`, `overflow_api.providers`, `overflow_api.monthly_budget_usd`, `default_allow_degrade`, `enable_claude_oauth_probe`, `preferred_agent`, `cache_ttl_ms`, `providers.PROVIDER.monthly_budget_usd`, and `providers.PROVIDER.overflow_enabled`.
+
+### Devcontainer Setup & `proj web` Integration
+
+`quota setup` runs automatically during `postCreateCommand` (`--skip-web`) and `postStartCommand` (`:6771`):
+
+- Links `/usr/local/bin/quota` and `~/.local/bin/quota` to `tools/quota/quota`.
+- Installs `tools/quota/skills/quota-broker` into `~/.agents/skills/quota-broker` and updates `~/.config/proj/installed.tsv`.
+- Registers `quota mcp` in `~/.gemini/config/mcp_config.json` (Antigravity), `codex mcp add quota` (Codex CLI), and `pi mcp add quota --exposure deferred` (Pi).
+- Installs the passive `claude-statusline-hook.sh` into `~/.claude/settings.json` (when safe to do so).
+- Registers `quota-mcp` (`quota serve --port 6771 --host 127.0.0.1`) via `proj web start` and verifies readiness against `GET /health` (refusing to hijack an existing `port-conflict` listener).
+
+## Dual MCP (`stdio` + `:6771/mcp`) & HTTP Endpoints
+
+Both `quota mcp` (`stdio` newline-delimited JSON-RPC 2.0 with 1 MiB line limit, 2 MiB queue ceiling, max 32 batch size, and backpressure flow control) and `POST /mcp` on `:6771` implement MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (`serverInfo.name = "orca-quota"`) exposing four tools:
+
+<QuotaSpecTable locale="en" kind="mcp" />
+
+### HTTP Endpoints (`quota serve` on `:6771`)
+
+<QuotaSpecTable locale="en" kind="endpoints" />
+
+## `v8.3` EduView Tactile Bento Web Dashboard (`http://127.0.0.1:6771`)
+
+`GET /` renders a self-contained, zero-CDN, read-only `v8.3` EduView Tactile Bento dashboard hydrated from an inline `#ev-boot-json` snapshot under a strict `Content-Security-Policy` (`default-src 'none'; connect-src 'self'`).
+
+- **Top control bar**: renders the 5-layer `.vm-site-mark` icon, `S`/`M`/`L`/`XL` tier selector (`ev-size-dock` collapsing into a mobile popover), `Safe: N/M` pool status indicator, live `中文 | EN` UI toggle (`ev-lang-btn`), fresh poll button (`GET /api/state?fresh=1&size=...&role=...`), and non-mutating **Stress Drill** simulator (`ev-stress-btn`).
+- **Left column (Focus & Decision Control)**: violet `Burn Priority Focus` card with `.ev-notch-bl` jump action to the fastest-expiring reset card, warm/cool KPI tiles (`Peak 5h Quota` and `Safe Pools`), 2×2 role selector (`coding`, `reasoning`, `audit`, `fast`), and dark verdict card (`PROCEED` / `DOWNGRADE` / `OVERFLOW API` / `DEFER`) with 1-click `Copy CLI`, candidate rank medallions, and `.ev-notch-br` `Simulate 1 dispatch` button.
+- **Center column (Live Quota Energy & Ranking)**: `All` / `Subscriptions` / `Safe Only` filter pill (`ev-pool-filter-btn`), `#FCA05A` Tangerine energy card with `5h` / `7d/30d` segmented toggle and 5 vertical slots (`Gemini`, `Claude`, `Codex`, `Copilot`, `DeepSeek`), `Gate 1 + Gate 2 Active` indicator, and ranked `Live Dispatch Priority` list. Each vertical slot renders a 3-zone capsule inside a recessed `.ev-cap-track`: an `.ev-cap-pill` driven by `--bar-frac` (`height: calc(var(--cap-sz) + (var(--bed-h) - var(--cap-sz)) * var(--bar-frac, 0))` with `420ms cubic-bezier(0.22, 1, 0.36, 1)` height transition, diagonal stripe fill for `.is-winner`, dimmed `.is-blocked`/`.is-inactive` states), a strict `1:1` circular `.ev-cap-head` numeric badge (`aspect-ratio: 1 / 1; border-radius: 50%; flex-shrink: 0`) tweened via `requestAnimationFrame` (`prefers-reduced-motion: reduce` disables transitions), and a provider footer (`mountPersistentGrids()` mounts nodes once and `updateCapGridInPlace()` mutates values in place so `5h` ↔ `7d/30d` toggles and refresh polls elevate smoothly without DOM teardown).
+- **Right column (Reset Windows & Ledger)**: scrollable `Reset Windows` cards with per-card `5h`/`7d` flip, `Horizon Comparison` vertical curtain (`Remaining` / `Consumed`), `Auto-Continue Safety Net` banner (`+10m` reset grace), and bottom `:6771 HTTP MCP` and `P75 Ledger` (`S`/`M`/`L`/`XL` calibrated bar columns) posters.
+
+## Privacy Guarantees & Safe Tailnet Exposure
+
+<Aside type="caution" title="Zero credential reading, telemetry redaction & loopback-by-default :6771">
+- **No direct credential file access**: collectors delegate authentication exclusively to official provider CLIs (`agy`, `codex`, `gh`). `tools/quota/` never reads `~/.claude/.credentials.json`, `~/.codex/auth.json`, or browser cookies (`enable_claude_oauth_probe` is `false` by default and accepts only an explicit `CLAUDE_OAUTH_ACCESS_TOKEN` env var).
+- **Zero secrets in config & zero prompts in SQLite**: `quota config set` rejects any key matching secret/token/password patterns and rejects `sk-`, `ghp_`, `github_pat_`, or `Bearer` values; `quota sync-logs` records numeric token counters only.
+- **HTTP transport hardening**: `GET /api/state` and HTTP `POST /mcp` strip emails, absolute filesystem paths, and unrecognized identifiers via allowlist sanitizers. `POST /statusline/claude` drops all non-allowlisted fields and rejects any request carrying a browser `Origin` header.
+- **Safe remote binding**: `:6771` binds `127.0.0.1` by default. `quota serve` refuses non-loopback `--host` values unless `QUOTA_HTTP_TOKEN` (or `--auth-token`, `>= 16` chars without whitespace) is set, and rejects unlisted `Host` headers unless listed in `QUOTA_ALLOWED_HOSTS`.
+</Aside>
+
+If you intentionally expose `:6771` across your Tailnet instead of local-only loopback, pass both an auth secret and an explicit MagicDNS host allowlist:
+
+```bash
+QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
+QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
+quota serve --host 0.0.0.0 --port 6771
+```
+
+Next: Configure zero-host-port remote previews with [Tailscale Userspace Mesh](../remote-access/).

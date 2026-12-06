@@ -15,6 +15,7 @@ const EXPECTED_SUBROUTES = [
   '/architecture/',
   '/proj-cli/',
   '/kb-vault/',
+  '/quota-broker/',
   '/remote-access/',
 ];
 
@@ -1047,6 +1048,7 @@ function checkMarkdownAndLlms() {
       'orca-workspaces',
       'postCreateCommand',
       ':6768',
+      ':6771',
       '> [!TIP]',
     ],
     '/proj-cli/': [
@@ -1058,6 +1060,19 @@ function checkMarkdownAndLlms() {
       '> [!TIP]',
     ],
     '/kb-vault/': ['notes/DOMAIN/SLUG.md', 'POST /mcp', 'kb promote', '> [!CAUTION]'],
+    '/quota-broker/': [
+      'quota.sqlite',
+      ':6771',
+      'POST /mcp',
+      'POST /statusline/claude',
+      'quota_status',
+      'quota_recommend',
+      'quota_record_run',
+      'quota_history',
+      '.ev-cap-head',
+      '> [!NOTE]',
+      '> [!CAUTION]',
+    ],
     '/remote-access/': ['tailscale status', 'proj web qr', '> [!NOTE]', '> [!CAUTION]'],
   };
   const FORBIDDEN_UI_CHROME = [
@@ -1078,6 +1093,7 @@ function checkMarkdownAndLlms() {
     '<VolumesTable',
     '<EnvVarsTable',
     '<KbSpecTable',
+    '<QuotaSpecTable',
     '<LifecycleTable',
     '<ToolchainTable',
     '<CategoriesTable',
@@ -1156,6 +1172,13 @@ function checkMarkdownAndLlms() {
     const expectedCopyAria = isZh ? '复制 MD — 复制本页 Markdown' : 'COPY MD — copy page as Markdown';
     const expectedRawAria = isZh ? '原文 — 查看本页原始 Markdown 文件' : 'RAW — open raw Markdown file';
     const expectedMdHref = `${BASE_PREFIX}${route}index.md`;
+    const expectedQuotaSidebarHref = isZh
+      ? `${BASE_PREFIX}/zh-cn/quota-broker/`
+      : `${BASE_PREFIX}/quota-broker/`;
+
+    if (!html.includes(`href="${expectedQuotaSidebarHref}"`)) {
+      errors.push(`Doc page ${route} HTML missing Quota Broker sidebar link href="${expectedQuotaSidebarHref}"`);
+    }
 
     if (!html.includes('data-vm-md-actions')) {
       errors.push(`Doc page ${route} HTML missing [data-vm-md-actions]`);
