@@ -1810,7 +1810,10 @@ const CLIENT_SCRIPT = String.raw`
       w30: pool.w30 ? Math.round(est.w30 * 1.15 * 10) / 10 : null
     };
     if (pool.raw_status !== "ok" || (!pool.w5 && !pool.w7 && !pool.w30)) {
-      return { passed: false, status: pool.raw_status || "unavailable", req: req, reasons: [pool.error_message || "Unavailable"] };
+      return { passed: false, status: pool.raw_status || "unavailable", req: req, reasons: ["Pool " + (pool.raw_status || "unavailable")] };
+    }
+    if (typeof pool.balance_amount === "number" && pool.balance_amount <= 0) {
+      return { passed: false, status: "balance_exhausted", req: req, reasons: ["API prepaid balance is $0.00"] };
     }
     var failWin = [];
     var reasons = [];
@@ -1851,6 +1854,154 @@ const CLIENT_SCRIPT = String.raw`
     return { score: score, waste_urgency: urg.waste_urgency, capability_fit: Math.round(fit * 100) / 100, headroom_margin: Math.round(margin * 100) / 100 };
   }
 
+  function simRunCount() {
+    return Object.keys(appState.simBurns).reduce(function (acc, k) {
+      return acc + (appState.simBurns[k].count || 0);
+    }, 0);
+  }
+
+  function isSimulationMode() {
+    return Boolean(appState.stressDrill || simRunCount() > 0);
+  }
+
+  function isApiPoolObj(p) {
+    var prof = PROFILES[p.pool_id] || { api: p.source_tier === "manual_budget" };
+    return Boolean(prof.api || p.source_tier === "manual_budget");
+  }
+
+  function isOverflowProviderOptedIn(p) {
+    if (appState.stressDrill) return true;
+    if (!appState.server.overflow_enabled) return false;
+    var provs = appState.server.overflow_providers;
+    if (Array.isArray(provs) && provs.length > 0) {
+      return provs.indexOf(p.provider) !== -1;
+    }
+    return true;
+  }
+
+  function computeSoonestResetMs(pools, nowMs) {
+    var soonestResetMs = null;
+    for (var k = 0; k < pools.length; k++) {
+      var pk = pools[k];
+      if (pk.raw_status !== "ok") continue;
+      ["w5", "w7", "w30"].forEach(function (wk) {
+        var w = pk[wk];
+        if (w && !w.inactive && typeof w.reset_at_ms === "number" && w.reset_at_ms > nowMs) {
+          if (soonestResetMs === null || w.reset_at_ms < soonestResetMs) soonestResetMs = w.reset_at_ms;
+        }
+      });
+    }
+    return soonestResetMs;
+  }
+
+  function mapCanonicalCandidate(c, byPoolId) {
+    var pool = byPoolId[c.pool_id] || {
+      provider: c.provider,
+      pool_id: c.pool_id,
+      pool_label: c.pool_label,
+      source_tier: c.source_tier || "tier1_native",
+      precision: c.precision || "exact",
+      raw_status: "ok",
+      w5: null,
+      w7: null,
+      w30: null
+    };
+    var prof = PROFILES[c.pool_id] || { api: pool.source_tier === "manual_budget" };
+    return {
+      pool: pool,
+      pool_id: c.pool_id,
+      provider: c.provider,
+      pool_label: c.pool_label || pool.pool_label,
+      model: c.model,
+      effort: c.effort || "medium",
+      est: c.est_delta || getDeltaEst(c.pool_id, appState.size),
+      gate1: { passed: true, status: c.gate1_status || "pass", reasons: [] },
+      score: typeof c.score === "number" ? c.score : 0,
+      waste_urgency: typeof c.waste_urgency === "number" ? c.waste_urgency : 0,
+      capability_fit: typeof c.capability_fit === "number" ? c.capability_fit : 0,
+      headroom_margin: typeof c.headroom_margin === "number" ? c.headroom_margin : 0,
+      isApi: Boolean(prof.api || pool.source_tier === "manual_budget")
+    };
+  }
+
+  function mapCanonicalRejected(r, byPoolId) {
+    var pool = byPoolId[r.pool_id] || {
+      provider: r.provider,
+      pool_id: r.pool_id,
+      pool_label: r.pool_label,
+      source_tier: "tier1_native",
+      precision: "exact",
+      raw_status: "unavailable",
+      w5: null,
+      w7: null,
+      w30: null
+    };
+    var prof = PROFILES[r.pool_id] || { model: r.provider + "-default", api: pool.source_tier === "manual_budget" };
+    return {
+      pool: pool,
+      pool_id: r.pool_id,
+      provider: r.provider,
+      pool_label: r.pool_label || pool.pool_label,
+      model: prof.model || (r.provider + "-default"),
+      effort: "medium",
+      est: getDeltaEst(r.pool_id, appState.size),
+      gate1: {
+        passed: false,
+        status: r.gate1_status || "fail",
+        reasons: Array.isArray(r.reasons) ? r.reasons : []
+      },
+      score: -1,
+      waste_urgency: 0,
+      capability_fit: 0,
+      headroom_margin: 0,
+      isApi: Boolean(prof.api || pool.source_tier === "manual_budget")
+    };
+  }
+
+  function decisionFromCanonical(canonRec, pools, nowMs) {
+    var byPoolId = {};
+    var subsOk = 0;
+    var apisOptInOk = 0;
+    for (var i = 0; i < pools.length; i++) {
+      var p = pools[i];
+      byPoolId[p.pool_id] = p;
+      if (p.raw_status === "ok") {
+        if (isApiPoolObj(p)) {
+          if (isOverflowProviderOptedIn(p)) apisOptInOk++;
+        } else {
+          subsOk++;
+        }
+      }
+    }
+    var winner = canonRec.selected ? mapCanonicalCandidate(canonRec.selected, byPoolId) : null;
+    var ranked = Array.isArray(canonRec.candidates)
+      ? canonRec.candidates.map(function (c) { return mapCanonicalCandidate(c, byPoolId); })
+      : [];
+    var rankedIds = {};
+    for (var r = 0; r < ranked.length; r++) rankedIds[ranked[r].pool_id] = true;
+    var blocked = Array.isArray(canonRec.rejected)
+      ? canonRec.rejected
+          .filter(function (item) { return !rankedIds[item.pool_id]; })
+          .map(function (item) { return mapCanonicalRejected(item, byPoolId); })
+      : [];
+    var soonestResetMs = computeSoonestResetMs(pools, nowMs);
+    var deferNote = "";
+    if (!winner && !canonRec.next_safe_at_ms && blocked.length > 0 && blocked[0].gate1.reasons.length > 0) {
+      deferNote = blocked[0].gate1.reasons[0];
+    }
+    return {
+      action: canonRec.action || "defer",
+      winner: winner,
+      ranked: ranked,
+      blocked: blocked,
+      safeCount: ranked.length,
+      safeTotal: subsOk + apisOptInOk,
+      soonestResetMs: soonestResetMs,
+      deferResetMs: canonRec.next_safe_at_ms || null,
+      deferNote: deferNote
+    };
+  }
+
   function evaluateClientDecision(pools, nowMs) {
     var size = appState.size;
     var role = appState.role;
@@ -1858,8 +2009,7 @@ const CLIENT_SCRIPT = String.raw`
     var apis = [];
     for (var i = 0; i < pools.length; i++) {
       var p = pools[i];
-      var prof = PROFILES[p.pool_id] || { api: p.source_tier === "manual_budget" };
-      if (prof.api || p.source_tier === "manual_budget") apis.push(p);
+      if (isApiPoolObj(p)) apis.push(p);
       else subs.push(p);
     }
 
@@ -1890,9 +2040,10 @@ const CLIENT_SCRIPT = String.raw`
 
     var subEval = subs.map(function (p) { return evalPool(p, 1, false); });
     var subPass = subEval.filter(function (c) { return c.gate1.passed; }).sort(function (a, b) { return b.score - a.score; });
-    var overflowEnabled = appState.stressDrill || Boolean(appState.server.overflow_enabled);
     var apiEval = apis.map(function (p) { return evalPool(p, 1, true); });
-    var apiPass = overflowEnabled ? apiEval.filter(function (c) { return c.gate1.passed; }).sort(function (a, b) { return b.score - a.score; }) : [];
+    var apiPass = apiEval.filter(function (c) {
+      return isOverflowProviderOptedIn(c.pool) && c.gate1.passed;
+    }).sort(function (a, b) { return b.score - a.score; });
 
     var action = "defer";
     var winner = null;
@@ -1915,25 +2066,19 @@ const CLIENT_SCRIPT = String.raw`
     }
 
     var allRanked = subPass.concat(apiPass);
-    var blocked = subEval.filter(function (c) { return !c.gate1.passed; }).concat(apiEval.filter(function (c) { return !overflowEnabled || !c.gate1.passed; }));
-    if (!overflowEnabled) {
-      for (var b = 0; b < blocked.length; b++) {
-        if (blocked[b].isApi && blocked[b].gate1.reasons.length === 0) {
-          blocked[b].gate1.reasons = ["Overflow API opt-in off"];
-        }
+    var blocked = subEval.filter(function (c) { return !c.gate1.passed; }).concat(apiEval.filter(function (c) {
+      return !isOverflowProviderOptedIn(c.pool) || !c.gate1.passed;
+    }));
+    for (var b = 0; b < blocked.length; b++) {
+      if (blocked[b].isApi && !isOverflowProviderOptedIn(blocked[b].pool) && blocked[b].gate1.reasons.length === 0) {
+        blocked[b].gate1.reasons = ["Overflow API opt-in off"];
       }
     }
 
-    var soonestResetMs = null;
-    for (var k = 0; k < pools.length; k++) {
-      var pk = pools[k];
-      if (pk.raw_status !== "ok") continue;
-      ["w5", "w7", "w30"].forEach(function (wk) {
-        var w = pk[wk];
-        if (w && !w.inactive && typeof w.reset_at_ms === "number" && w.reset_at_ms > nowMs) {
-          if (soonestResetMs === null || w.reset_at_ms < soonestResetMs) soonestResetMs = w.reset_at_ms;
-        }
-      });
+    var soonestResetMs = computeSoonestResetMs(pools, nowMs);
+    var deferNote = "";
+    if (!winner && blocked.length > 0 && blocked[0].gate1.reasons.length > 0) {
+      deferNote = blocked[0].gate1.reasons[0];
     }
 
     return {
@@ -1942,9 +2087,24 @@ const CLIENT_SCRIPT = String.raw`
       ranked: allRanked,
       blocked: blocked,
       safeCount: allRanked.length,
-      safeTotal: subs.filter(function (p) { return p.raw_status === "ok"; }).length + (overflowEnabled ? apis.filter(function (p) { return p.raw_status === "ok"; }).length : 0),
-      soonestResetMs: soonestResetMs
+      safeTotal: subs.filter(function (p) { return p.raw_status === "ok"; }).length + apis.filter(function (p) { return p.raw_status === "ok" && isOverflowProviderOptedIn(p); }).length,
+      soonestResetMs: soonestResetMs,
+      deferResetMs: soonestResetMs,
+      deferNote: deferNote
     };
+  }
+
+  function resolveCurrentDecision(pools, nowMs) {
+    if (!isSimulationMode()) {
+      var mat = appState.server.recommendations_matrix;
+      if (mat && mat[appState.size] && mat[appState.size][appState.role]) {
+        return decisionFromCanonical(mat[appState.size][appState.role], pools, nowMs);
+      }
+      if (appState.server.recommendation && appState.server.active_size === appState.size && appState.server.active_role === appState.role) {
+        return decisionFromCanonical(appState.server.recommendation, pools, nowMs);
+      }
+    }
+    return evaluateClientDecision(pools, nowMs);
   }
 
   function formatCountdown(targetMs, nowMs) {
@@ -2210,7 +2370,7 @@ const CLIENT_SCRIPT = String.raw`
     var t = I18N[appState.lang];
     var nowMs = Date.now();
     var pools = clonePoolsWithOverlays(appState.server.pools || [], nowMs);
-    var decision = evaluateClientDecision(pools, nowMs);
+    var decision = resolveCurrentDecision(pools, nowMs);
 
     // Header tier controls
     var dockBtns = document.querySelectorAll("#ev-size-dock .ev-tier-btn");
@@ -2341,7 +2501,9 @@ const CLIENT_SCRIPT = String.raw`
       simBtn.disabled = false;
     } else {
       vModel.textContent = t.deferHeadline;
-      vDet.textContent = decision.soonestResetMs ? formatCountdown(decision.soonestResetMs, nowMs) : t.noData;
+      vDet.textContent = decision.deferResetMs
+        ? formatCountdown(decision.deferResetMs, nowMs)
+        : (decision.deferNote || t.noData);
       simBtn.disabled = true;
     }
     var meds = decision.ranked.slice(0, 3);
@@ -2618,7 +2780,7 @@ const CLIENT_SCRIPT = String.raw`
     document.getElementById("ev-sim-dispatch-btn").addEventListener("click", function () {
       var nowMs = Date.now();
       var pools = clonePoolsWithOverlays(appState.server.pools || [], nowMs);
-      var decision = evaluateClientDecision(pools, nowMs);
+      var decision = resolveCurrentDecision(pools, nowMs);
       if (!decision.winner) return;
       var w = decision.winner;
       var cur = appState.simBurns[w.pool_id] || { w5: 0, w7: 0, w30: 0, count: 0 };

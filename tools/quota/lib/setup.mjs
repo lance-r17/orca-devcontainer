@@ -346,6 +346,63 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isLoopbackPortOccupiedSync(port) {
+  try {
+    execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `const net=require("node:net");const p=${Number(port)};const probe=(h)=>new Promise((r)=>{const s=net.createConnection({host:h,port:p});let done=false;const fin=(v)=>{if(done)return;done=true;try{s.destroy()}catch{}r(v)};s.setTimeout(250,()=>fin(false));s.on("connect",()=>fin(true));s.on("error",()=>fin(false))});Promise.all([probe("127.0.0.1"),probe("::1")]).then((rs)=>process.exit(rs.some(Boolean)?0:1));`,
+      ],
+      { timeout: 1500, stdio: ["ignore", "ignore", "ignore"] }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly match only our canonical quota-managed Claude statusLine hook command.
+ */
+export function isQuotaManagedStatusLine(existing, hookScript) {
+  if (
+    !existing ||
+    typeof existing !== "object" ||
+    Array.isArray(existing) ||
+    existing.type !== "command" ||
+    typeof existing.command !== "string"
+  ) {
+    return false;
+  }
+  const cmd = existing.command.trim();
+  if (!cmd || /[;&|`$<>()\r\n]/.test(cmd)) {
+    return false;
+  }
+
+  const candidates = new Set([shellSingleQuote(hookScript)]);
+  try {
+    candidates.add(shellSingleQuote(fs.realpathSync(hookScript)));
+  } catch {
+    // Ignore if hookScript does not exist yet.
+  }
+
+  for (const quoted of candidates) {
+    const pattern = new RegExp(`^${escapeRegExp(quoted)} --port ([1-9][0-9]{0,4})$`);
+    const match = cmd.match(pattern);
+    if (!match) continue;
+    const portNum = Number(match[1]);
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function resolveStatePath(childEnv, envKey, defaultRel, projState) {
   const cur = childEnv[envKey];
   if (!cur) return path.join(projState, defaultRel);
@@ -461,13 +518,7 @@ function configureClaudeStatusLine(resolvedHome, resolvedPort, toolDir, childEnv
     };
   }
 
-  const isQuotaOwned =
-    existing &&
-    typeof existing === "object" &&
-    !Array.isArray(existing) &&
-    existing.type === "command" &&
-    typeof existing.command === "string" &&
-    existing.command.includes("claude-statusline-hook.sh");
+  const isQuotaOwned = isQuotaManagedStatusLine(existing, hookScript);
 
   if (existing !== undefined && existing !== null && !isQuotaOwned) {
     return {
@@ -520,23 +571,66 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     PROJ_WEB_LOCK: resolveStatePath(childEnv, "PROJ_WEB_LOCK", "web.lock", projState),
   };
 
-  const readRegistered = () => {
+  const readAllRegistered = () => {
     const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
       env: projEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    const entries = regRaw ? JSON.parse(regRaw) : [];
-    return entries.find((e) => e.name === "quota-mcp");
+    return regRaw ? JSON.parse(regRaw) : [];
   };
 
-  let existing = readRegistered();
-  const desiredCmd = `${quotaCmd} serve --port ${port}`;
+  const readActiveListeners = () => {
+    try {
+      const listRaw = execFileSync(projBin, ["web", "list", "--json"], {
+        env: projEnv,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      return listRaw ? JSON.parse(listRaw) : [];
+    } catch {
+      return [];
+    }
+  };
 
-  if (existing && existing.status === "port-conflict" && String(existing.port) === String(port)) {
+  const registeredEntries = readAllRegistered();
+  let existing = registeredEntries.find((e) => e.name === "quota-mcp");
+  const desiredCmd = `${quotaCmd} serve --port ${port} --host 127.0.0.1`;
+
+  // Pre-check target port occupancy BEFORE touching or removing any healthy existing service.
+  const otherRegistered = registeredEntries.find(
+    (e) => e.name !== "quota-mcp" && String(e.port) === String(port)
+  );
+  if (otherRegistered) {
     throw new Error(
-      `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
+      `Cannot start quota-mcp on port ${port}: port-conflict with registered service '${otherRegistered.name}'`
     );
+  }
+
+  const targetNeedsBind =
+    !existing ||
+    String(existing.port) !== String(port) ||
+    existing.status !== "running";
+
+  if (targetNeedsBind) {
+    if (
+      existing &&
+      existing.status === "port-conflict" &&
+      String(existing.port) === String(port)
+    ) {
+      throw new Error(
+        `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
+      );
+    }
+    const activeListeners = readActiveListeners();
+    const listedConflict = activeListeners.some(
+      (entry) => String(entry.port) === String(port)
+    );
+    if (listedConflict || isLoopbackPortOccupiedSync(port)) {
+      throw new Error(
+        `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
+      );
+    }
   }
 
   if (existing && (existing.command !== desiredCmd || String(existing.port) !== String(port))) {
@@ -551,7 +645,19 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     try {
       execFileSync(
         projBin,
-        ["web", "start", "quota-mcp", String(port), "--", quotaCmd, "serve", "--port", String(port)],
+        [
+          "web",
+          "start",
+          "quota-mcp",
+          String(port),
+          "--",
+          quotaCmd,
+          "serve",
+          "--port",
+          String(port),
+          "--host",
+          "127.0.0.1",
+        ],
         { env: projEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
       );
     } catch (err) {

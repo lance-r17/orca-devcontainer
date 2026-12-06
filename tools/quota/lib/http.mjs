@@ -1,5 +1,6 @@
 // HTTP server for :6771 (GET /, /health, /api/state; POST /mcp, /statusline/claude).
 
+import crypto from "node:crypto";
 import http from "node:http";
 import { ingestClaudeStatusLine } from "./adapters/claude.mjs";
 import { collectQuota } from "./cache.mjs";
@@ -11,6 +12,7 @@ import {
 } from "./mcp.mjs";
 import { sanitizeErrorMessage } from "./normalize.mjs";
 import {
+  VALID_TASK_ROLES,
   VALID_TASK_SIZES,
   calibratePoolTaskDelta,
   evaluateRecommendation,
@@ -30,14 +32,175 @@ import {
 import { renderDashboardHtml } from "./ui.mjs";
 
 export const DEFAULT_QUOTA_PORT = 6771;
-export const DEFAULT_QUOTA_HOST = "0.0.0.0";
+export const DEFAULT_QUOTA_HOST = "127.0.0.1";
+export const MIN_HTTP_AUTH_TOKEN_LEN = 16;
 export const MAX_MCP_HTTP_BODY_BYTES = MAX_MCP_LINE_BYTES; // 1 MiB
 export const MAX_STATUSLINE_BODY_BYTES = 64 * 1024; // 64 KiB
 export const HTTP_BODY_TIMEOUT_MS = 15_000;
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const KNOWN_ROOT_PATH_RE =
+  /(~|\/(?:home|root|tmp|var|etc|usr|opt|workspaces|Users|private))(?:\/[^\s'",)}\]]+)+/g;
+const MULTI_SEG_ABS_PATH_RE = /(^|[\s(:=])\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g;
 const HTML_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+function usageError(message) {
+  const err = new Error(message);
+  err.isUsageError = true;
+  return err;
+}
+
+/**
+ * Return true iff `host` refers to loopback (127.0.0.1, ::1, or localhost).
+ */
+export function isLoopbackHost(host) {
+  const norm = String(host ?? "")
+    .trim()
+    .replace(/^\[(.*)\]$/, "$1")
+    .toLowerCase();
+  return norm === "127.0.0.1" || norm === "::1" || norm === "localhost";
+}
+
+function isLoopbackRemoteAddress(remoteAddress) {
+  const norm = String(remoteAddress ?? "").trim().toLowerCase();
+  return (
+    norm === "127.0.0.1" ||
+    norm === "::1" ||
+    norm === "::ffff:127.0.0.1"
+  );
+}
+
+/**
+ * Validate auth token policy: non-loopback binds require >= 16 char secret.
+ */
+export function validateAuthTokenConfig(host, rawToken) {
+  const hasToken =
+    rawToken !== null && rawToken !== undefined && String(rawToken) !== "";
+  if (!hasToken) {
+    if (!isLoopbackHost(host)) {
+      throw usageError(
+        `Refusing non-loopback bind on '${host}' without QUOTA_HTTP_TOKEN or --auth-token (>= ${MIN_HTTP_AUTH_TOKEN_LEN} chars)`
+      );
+    }
+    return null;
+  }
+  const token = String(rawToken);
+  if (
+    token.length < MIN_HTTP_AUTH_TOKEN_LEN ||
+    /[\s\x00-\x1f\x7f]/.test(token)
+  ) {
+    throw usageError(
+      `HTTP auth token must contain no whitespace or control characters and be at least ${MIN_HTTP_AUTH_TOKEN_LEN} characters`
+    );
+  }
+  return token;
+}
+
+function isAuthorizedBearer(req, expectedToken) {
+  if (!expectedToken) return true;
+  const authHeader = req.headers?.authorization;
+  if (typeof authHeader !== "string") return false;
+  const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+  if (!match) return false;
+  const expectedDigest = crypto
+    .createHash("sha256")
+    .update(expectedToken, "utf8")
+    .digest();
+  const providedDigest = crypto
+    .createHash("sha256")
+    .update(match[1], "utf8")
+    .digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function parseHostHeaderValue(rawHost) {
+  if (typeof rawHost !== "string") return null;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/@?#\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  let hostname;
+  let portStr = null;
+  if (trimmed.startsWith("[")) {
+    const m = trimmed.match(/^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$/);
+    if (!m) return null;
+    hostname = m[1].toLowerCase();
+    portStr = m[2] || null;
+  } else {
+    const m = trimmed.match(/^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/);
+    if (!m) return null;
+    hostname = m[1].toLowerCase();
+    portStr = m[2] || null;
+  }
+
+  let port = null;
+  if (portStr !== null) {
+    port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  }
+  return { hostname, port, raw: trimmed.toLowerCase() };
+}
+
+function normalizeAllowedHosts(rawAllowed) {
+  const list = Array.isArray(rawAllowed)
+    ? rawAllowed
+    : typeof rawAllowed === "string"
+      ? rawAllowed
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+  const out = [];
+  for (const entry of list) {
+    const parsed = parseHostHeaderValue(entry);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+
+/**
+ * Validate the HTTP Host header against trusted loopback, bound host, or QUOTA_ALLOWED_HOSTS.
+ */
+export function isAllowedHostHeader(
+  req,
+  { bindHost = DEFAULT_QUOTA_HOST, boundPort = DEFAULT_QUOTA_PORT, allowedHosts = [] } = {}
+) {
+  const hostHeader = req.headers?.host;
+  if (typeof hostHeader !== "string") return false;
+  const parsed = parseHostHeaderValue(hostHeader);
+  if (!parsed) return false;
+
+  const expectedPort = Number(boundPort) || DEFAULT_QUOTA_PORT;
+  if (parsed.port !== null && parsed.port !== expectedPort) return false;
+  if (parsed.port === null && expectedPort !== 80) return false;
+
+  if (isLoopbackHost(parsed.hostname)) {
+    return true;
+  }
+  if (isLoopbackHost(bindHost)) {
+    return false;
+  }
+
+  const normalizedBind = String(bindHost)
+    .trim()
+    .replace(/^\[(.*)\]$/, "$1")
+    .toLowerCase();
+  if (
+    normalizedBind !== "0.0.0.0" &&
+    normalizedBind !== "::" &&
+    parsed.hostname === normalizedBind
+  ) {
+    return true;
+  }
+
+  for (const allowed of allowedHosts) {
+    if (allowed.hostname !== parsed.hostname) continue;
+    if (allowed.port === null || allowed.port === expectedPort) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function securityHeaders(extraHeaders = {}) {
   return {
@@ -74,9 +237,61 @@ function sendHtml(res, statusCode, html) {
 
 function redactPublicText(input, maxLen = 240) {
   if (input === null || input === undefined) return null;
-  const cleaned = sanitizeErrorMessage(String(input), maxLen);
+  let cleaned = sanitizeErrorMessage(String(input), 512);
   if (!cleaned) return null;
-  return cleaned.replace(EMAIL_RE, "[REDACTED_EMAIL]");
+  cleaned = cleaned
+    .replace(EMAIL_RE, "[REDACTED_EMAIL]")
+    .replace(KNOWN_ROOT_PATH_RE, "[REDACTED_PATH]")
+    .replace(MULTI_SEG_ABS_PATH_RE, "$1[REDACTED_PATH]");
+  if (maxLen > 3 && cleaned.length > maxLen) {
+    return `${cleaned.slice(0, maxLen - 3)}...`;
+  }
+  return cleaned.slice(0, maxLen);
+}
+
+function sanitizeExtraForHttp(extra) {
+  if (!extra || typeof extra !== "object" || Array.isArray(extra)) return null;
+  const out = {};
+  if (typeof extra.observed_at_ms === "number" && Number.isFinite(extra.observed_at_ms)) {
+    out.observed_at_ms = Math.trunc(extra.observed_at_ms);
+  }
+  if (typeof extra.received_at_ms === "number" && Number.isFinite(extra.received_at_ms)) {
+    out.received_at_ms = Math.trunc(extra.received_at_ms);
+  }
+  if (extra.fable_weekly && typeof extra.fable_weekly === "object") {
+    out.fable_weekly = {
+      rem_pct: extra.fable_weekly.rem_pct ?? null,
+      used_pct: extra.fable_weekly.used_pct ?? null,
+      reset_at_ms: extra.fable_weekly.reset_at_ms ?? null,
+      window_mins: extra.fable_weekly.window_mins ?? null,
+      inactive: extra.fable_weekly.inactive ?? 0,
+    };
+  }
+  if (extra.extra_usage && typeof extra.extra_usage === "object") {
+    out.extra_usage = {
+      enabled: Boolean(extra.extra_usage.enabled),
+      used_pct: extra.extra_usage.used_pct ?? null,
+      rem_pct: extra.extra_usage.rem_pct ?? null,
+      spent: extra.extra_usage.spent ?? null,
+      spend_limit: extra.extra_usage.spend_limit ?? null,
+      balance: extra.extra_usage.balance ?? null,
+      currency:
+        typeof extra.extra_usage.currency === "string"
+          ? extra.extra_usage.currency
+          : null,
+      reset_at_ms: extra.extra_usage.reset_at_ms ?? null,
+    };
+  }
+  if (typeof extra.monthly_cap_usd === "number" && Number.isFinite(extra.monthly_cap_usd)) {
+    out.monthly_cap_usd = extra.monthly_cap_usd;
+  }
+  if (typeof extra.monthly_spend_usd === "number" && Number.isFinite(extra.monthly_spend_usd)) {
+    out.monthly_spend_usd = extra.monthly_spend_usd;
+  }
+  if (extra.stale_or_expired === true) {
+    out.stale_or_expired = true;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function sanitizePublicPool(pool) {
@@ -84,7 +299,6 @@ function sanitizePublicPool(pool) {
     provider: pool.provider,
     pool_id: pool.pool_id,
     pool_label: redactPublicText(pool.pool_label, 96) || pool.pool_id,
-    account_label: null,
     source_tier: pool.source_tier,
     precision: pool.precision,
     w5: pool.w5 ? { ...pool.w5 } : null,
@@ -94,13 +308,13 @@ function sanitizePublicPool(pool) {
     balance_amount: pool.balance_amount ?? null,
     balance_currency: pool.balance_currency ?? null,
     raw_status: pool.raw_status,
-    error_message: redactPublicText(pool.error_message, 180),
+    captured_at_ms: pool.captured_at_ms ?? pool.fetched_at_ms ?? null,
     fetched_at_ms: pool.fetched_at_ms ?? null,
     from_cache: Boolean(pool.from_cache),
     coalesced: Boolean(pool.coalesced),
     cooldown_active: Boolean(pool.cooldown_active),
     retry_at_ms: Number(pool.retry_at_ms || 0),
-    extra: pool.extra ? { ...pool.extra } : null,
+    extra: sanitizeExtraForHttp(pool.extra),
   };
 }
 
@@ -112,33 +326,326 @@ function sanitizePublicCollectors(collectors) {
       last_attempt_at_ms: st.last_attempt_at_ms ?? null,
       last_success_at_ms: st.last_success_at_ms ?? null,
       last_status: st.last_status || "unknown",
-      last_error: redactPublicText(st.last_error, 180),
       consecutive_failures: Number(st.consecutive_failures || 0),
       retry_at_ms: Number(st.retry_at_ms || 0),
-      retry_reason: redactPublicText(st.retry_reason, 80),
       cooldown_active: Boolean(st.cooldown_active),
     };
   }
   return out;
 }
 
+function sanitizeCandidateForHttp(c) {
+  if (!c || typeof c !== "object") return null;
+  return {
+    provider: c.provider,
+    pool_id: c.pool_id,
+    pool_label: redactPublicText(c.pool_label, 96) || c.pool_id,
+    model: redactPublicText(c.model, 96) || c.model,
+    effort: c.effort ?? null,
+    degrade_mode: c.degrade_mode ?? "none",
+    precision: c.precision ?? "exact",
+    source_tier: c.source_tier ?? "tier1_native",
+    win_5h_inactive: c.win_5h_inactive ? 1 : 0,
+    rem_pct: c.rem_pct ? { ...c.rem_pct } : { w5: null, w7: null, w30: null },
+    reset_at_ms: c.reset_at_ms
+      ? { ...c.reset_at_ms }
+      : { w5: null, w7: null, w30: null },
+    est_delta: c.est_delta ? { ...c.est_delta } : null,
+    calibration_samples: Number(c.calibration_samples || 0),
+    p75_delta: c.p75_delta ? { ...c.p75_delta } : null,
+    required_pct: c.required_pct ? { ...c.required_pct } : null,
+    gate1_status: c.gate1_status || "pass",
+    borderline_near_reset: Boolean(c.borderline_near_reset),
+    score: c.score ?? 0,
+    waste_urgency: c.waste_urgency ?? 0,
+    pressure_5h: c.pressure_5h ?? null,
+    pressure_7d: c.pressure_7d ?? null,
+    pressure_30d: c.pressure_30d ?? null,
+    capability_fit: c.capability_fit ?? 0,
+    headroom_margin: c.headroom_margin ?? 0,
+    is_preferred: Boolean(c.is_preferred),
+    ...(typeof c.burn_reduction_pct === "number"
+      ? { burn_reduction_pct: c.burn_reduction_pct }
+      : {}),
+    ...(typeof c.monthly_cap_usd === "number"
+      ? { monthly_cap_usd: c.monthly_cap_usd }
+      : {}),
+    ...(typeof c.monthly_spend_usd === "number"
+      ? { monthly_spend_usd: c.monthly_spend_usd }
+      : {}),
+    ...(typeof c.cap_remaining_pct === "number"
+      ? { cap_remaining_pct: c.cap_remaining_pct }
+      : {}),
+  };
+}
+
+function sanitizeRejectedForHttp(r) {
+  if (!r || typeof r !== "object") return null;
+  const status = r.gate1_status || "unavailable";
+  const failing = Array.isArray(r.failing_windows) ? [...r.failing_windows] : [];
+  let safeReasons;
+  if (status === "opt_in_required") {
+    safeReasons = ["overflow_api opt-in off"];
+  } else if (status === "budget_cap_exhausted") {
+    safeReasons = ["monthly budget cap exhausted"];
+  } else if (status === "balance_exhausted") {
+    safeReasons = ["API prepaid balance is $0.00"];
+  } else if (status === "no_windows") {
+    safeReasons = ["no active quota windows"];
+  } else if (status === "unavailable") {
+    safeReasons = ["pool unavailable"];
+  } else if (failing.length > 0) {
+    safeReasons = failing.map((w) => {
+      const reqVal = r.required_pct?.[w];
+      return reqVal !== null && reqVal !== undefined
+        ? `${w} headroom below required ${reqVal}%`
+        : `${w} headroom below required threshold`;
+    });
+  } else {
+    safeReasons = ["gate 1 headroom blocked"];
+  }
+
+  return {
+    provider: r.provider,
+    pool_id: r.pool_id,
+    pool_label: redactPublicText(r.pool_label, 96) || r.pool_id,
+    gate1_status: status,
+    failing_windows: failing,
+    required_pct: r.required_pct ? { ...r.required_pct } : null,
+    reasons: safeReasons,
+  };
+}
+
+function sanitizeRecommendationForHttp(rec) {
+  if (!rec || typeof rec !== "object") return null;
+  return {
+    action: rec.action,
+    degrade_level: Number(rec.degrade_level ?? 3),
+    task_size: rec.task_size,
+    task_role: rec.task_role,
+    caller: rec.caller ? redactPublicText(rec.caller, 64) : null,
+    preferred_agent: rec.preferred_agent
+      ? redactPublicText(rec.preferred_agent, 64)
+      : null,
+    preferred_agent_honored: Boolean(rec.preferred_agent_honored),
+    allow_degrade: Boolean(rec.allow_degrade),
+    borderline_near_reset: Boolean(rec.borderline_near_reset),
+    selected: rec.selected ? sanitizeCandidateForHttp(rec.selected) : null,
+    next_safe_at_ms: rec.next_safe_at_ms ?? null,
+    next_safe_at_iso: rec.next_safe_at_iso ?? null,
+    delay_minutes: rec.delay_minutes ?? null,
+    candidates: Array.isArray(rec.candidates)
+      ? rec.candidates.map(sanitizeCandidateForHttp).filter(Boolean)
+      : [],
+    rejected: Array.isArray(rec.rejected)
+      ? rec.rejected.map(sanitizeRejectedForHttp).filter(Boolean)
+      : [],
+    evaluated_at_ms: Number(rec.evaluated_at_ms || 0),
+  };
+}
+
+function sanitizeTaskRunForHttp(run) {
+  if (!run || typeof run !== "object") return null;
+  return {
+    task_id: redactPublicText(run.task_id, 128) || "run",
+    size_class: run.size_class ?? null,
+    role: run.role ?? null,
+    provider: run.provider ?? null,
+    pool_id: redactPublicText(run.pool_id, 128) || run.pool_id,
+    model: redactPublicText(run.model, 128) || run.model,
+    effort: run.effort ? redactPublicText(run.effort, 32) : null,
+    caller: run.caller ? redactPublicText(run.caller, 64) : null,
+    started_at_ms: run.started_at_ms ?? null,
+    finished_at_ms: run.finished_at_ms ?? null,
+    total_tokens: run.total_tokens ?? null,
+    pre_rem_5h_pct: run.pre_rem_5h_pct ?? null,
+    post_rem_5h_pct: run.post_rem_5h_pct ?? null,
+    pre_rem_7d_pct: run.pre_rem_7d_pct ?? null,
+    post_rem_7d_pct: run.post_rem_7d_pct ?? null,
+    pre_rem_30d_pct: run.pre_rem_30d_pct ?? null,
+    post_rem_30d_pct: run.post_rem_30d_pct ?? null,
+    delta_5h_pct: run.delta_5h_pct ?? null,
+    delta_7d_pct: run.delta_7d_pct ?? null,
+    delta_30d_pct: run.delta_30d_pct ?? null,
+    pre_reset_5h_at_ms: run.pre_reset_5h_at_ms ?? null,
+    post_reset_5h_at_ms: run.post_reset_5h_at_ms ?? null,
+    pre_reset_7d_at_ms: run.pre_reset_7d_at_ms ?? null,
+    post_reset_7d_at_ms: run.post_reset_7d_at_ms ?? null,
+    pre_reset_30d_at_ms: run.pre_reset_30d_at_ms ?? null,
+    post_reset_30d_at_ms: run.post_reset_30d_at_ms ?? null,
+    window_crossed: Number(run.window_crossed || 0),
+    outcome: run.outcome ?? null,
+    estimated_usd: run.estimated_usd ?? null,
+  };
+}
+
 /**
- * Reject untrusted cross-origin browser requests while permitting same-origin
- * requests and non-browser clients (CLI, curl, hooks) that omit Origin.
+ * HTTP-only transport allowlist sanitizer for all 4 MCP tools (preserves stdio MCP unchanged).
  */
-export function isAllowedOrigin(req) {
+export function sanitizeHttpMcpToolPayload(toolName, payload) {
+  if (!payload || typeof payload !== "object") return {};
+  switch (toolName) {
+    case "quota_status":
+      return {
+        collected_at_ms: Number(payload.collected_at_ms || 0),
+        ttl_ms: Number(payload.ttl_ms || 0),
+        fresh: Boolean(payload.fresh),
+        pools: Array.isArray(payload.pools)
+          ? payload.pools.map(sanitizePublicPool)
+          : [],
+        collectors: sanitizePublicCollectors(payload.collectors),
+      };
+    case "quota_recommend":
+      return sanitizeRecommendationForHttp(payload) || {};
+    case "quota_record_run":
+      return {
+        phase: payload.phase === "finish" ? "finish" : "start",
+        snapshot_captured: Boolean(payload.snapshot_captured),
+        ...(payload.snapshot_status !== undefined
+          ? { snapshot_status: payload.snapshot_status }
+          : {}),
+        ...(payload.window_crossed !== undefined
+          ? { window_crossed: Number(payload.window_crossed || 0) }
+          : {}),
+        run: sanitizeTaskRunForHttp(payload.run),
+      };
+    case "quota_history":
+      return {
+        days: Number(payload.days || 30),
+        group_by: payload.group_by || "model",
+        since_ms: Number(payload.since_ms || 0),
+        totals: payload.totals ? { ...payload.totals } : {},
+        groups: Array.isArray(payload.groups)
+          ? payload.groups.map((g) => ({
+              key: redactPublicText(g.key, 96) || "unknown",
+              runs: Number(g.runs || 0),
+              completed_runs: Number(g.completed_runs || 0),
+              success_runs: Number(g.success_runs || 0),
+              usage_limited_runs: Number(g.usage_limited_runs || 0),
+              failed_runs: Number(g.failed_runs || 0),
+              crossed_runs: Number(g.crossed_runs || 0),
+              total_tokens: Number(g.total_tokens || 0),
+              p75_delta_5h_pct: g.p75_delta_5h_pct ?? null,
+              p75_delta_7d_pct: g.p75_delta_7d_pct ?? null,
+              p75_delta_30d_pct: g.p75_delta_30d_pct ?? null,
+              avg_delta_5h_pct: g.avg_delta_5h_pct ?? null,
+              avg_delta_7d_pct: g.avg_delta_7d_pct ?? null,
+              avg_delta_30d_pct: g.avg_delta_30d_pct ?? null,
+              telemetry_rows: Number(g.telemetry_rows || 0),
+              telemetry_tokens: Number(g.telemetry_tokens || 0),
+              estimated_usd: Number(g.estimated_usd || 0),
+            }))
+          : [],
+        recent_runs: Array.isArray(payload.recent_runs)
+          ? payload.recent_runs.map(sanitizeTaskRunForHttp).filter(Boolean)
+          : [],
+      };
+    default:
+      return {};
+  }
+}
+
+function staticJsonRpcErrorMessage(code) {
+  switch (code) {
+    case -32700:
+      return "Parse error";
+    case -32600:
+      return "Invalid Request";
+    case -32601:
+      return "Method not found";
+    case -32602:
+      return "Invalid params";
+    default:
+      return "Internal error";
+  }
+}
+
+export function sanitizeHttpMcpReply(requestMsg, reply) {
+  if (!reply || typeof reply !== "object") return reply;
+  if (reply.error) {
+    const code =
+      typeof reply.error.code === "number" ? reply.error.code : -32603;
+    return {
+      jsonrpc: "2.0",
+      id: reply.id ?? null,
+      error: {
+        code,
+        message: staticJsonRpcErrorMessage(code),
+      },
+    };
+  }
+
+  if (reply.result?.isError) {
+    return {
+      jsonrpc: "2.0",
+      id: reply.id ?? null,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: "Tool execution failed" }],
+      },
+    };
+  }
+
+  if (requestMsg?.method === "tools/call" && reply.result) {
+    const toolName =
+      typeof requestMsg.params?.name === "string" ? requestMsg.params.name : "";
+    const cleanResult = { ...reply.result };
+    if (
+      cleanResult.structuredContent !== undefined &&
+      cleanResult.structuredContent !== null
+    ) {
+      cleanResult.structuredContent = sanitizeHttpMcpToolPayload(
+        toolName,
+        cleanResult.structuredContent
+      );
+    }
+    if (Array.isArray(cleanResult.content)) {
+      cleanResult.content = cleanResult.content.map((item) => {
+        if (!item || item.type !== "text" || typeof item.text !== "string") {
+          return item;
+        }
+        try {
+          const parsed = JSON.parse(item.text);
+          const clean = sanitizeHttpMcpToolPayload(toolName, parsed);
+          return { type: "text", text: JSON.stringify(clean, null, 2) };
+        } catch {
+          return { type: "text", text: "OK" };
+        }
+      });
+    }
+    return {
+      jsonrpc: "2.0",
+      id: reply.id ?? null,
+      result: cleanResult,
+    };
+  }
+
+  return reply;
+}
+
+/**
+ * Reject untrusted cross-origin browser requests while permitting non-browser
+ * clients (CLI, curl, hooks) that omit Origin unless `rejectAllOrigins` is true.
+ */
+export function isAllowedOrigin(
+  req,
+  { rejectAllOrigins = false, hostContext = null } = {}
+) {
   const originHeader = req.headers?.origin;
   if (originHeader === undefined) return true;
-  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
-  if (!origin || typeof origin !== "string") return false;
-  const hostHeader = Array.isArray(req.headers?.host)
-    ? req.headers.host[0]
-    : req.headers?.host;
-  if (!hostHeader || typeof hostHeader !== "string") return false;
+  if (rejectAllOrigins) return false;
+  if (typeof originHeader !== "string" || !originHeader) return false;
+
+  const hostHeader = req.headers?.host;
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return false;
+
+  if (hostContext && !isAllowedHostHeader(req, hostContext)) {
+    return false;
+  }
 
   let parsed;
   try {
-    parsed = new URL(origin);
+    parsed = new URL(originHeader);
   } catch {
     return false;
   }
@@ -287,16 +794,25 @@ export async function buildDashboardState({
       deepseek: getMonthlySpendUsd(db, "deepseek", evalNowMs),
       openrouter: getMonthlySpendUsd(db, "openrouter", evalNowMs),
     };
-    const recommendation = evaluateRecommendation({
-      pools: sanitizedPools,
-      collectors: sanitizedCollectors,
-      db,
-      config,
-      task_size: validSize,
-      task_role: validRole,
-      nowMs: evalNowMs,
-      monthlySpendByProvider,
-    });
+
+    const recommendationsMatrix = {};
+    for (const s of VALID_TASK_SIZES) {
+      recommendationsMatrix[s] = {};
+      for (const r of VALID_TASK_ROLES) {
+        const rec = evaluateRecommendation({
+          pools: sanitizedPools,
+          collectors: sanitizedCollectors,
+          db,
+          config,
+          task_size: s,
+          task_role: r,
+          nowMs: evalNowMs,
+          monthlySpendByProvider,
+        });
+        recommendationsMatrix[s][r] = sanitizeRecommendationForHttp(rec);
+      }
+    }
+    const recommendation = recommendationsMatrix[validSize][validRole];
 
     const calibrations = {};
     const poolIds = new Set(sanitizedPools.map((p) => p.pool_id));
@@ -331,11 +847,15 @@ export async function buildDashboardState({
       active_size: validSize,
       active_role: validRole,
       overflow_enabled: Boolean(config.overflow_api?.enabled),
+      overflow_providers: Array.isArray(config.overflow_api?.providers)
+        ? [...config.overflow_api.providers]
+        : [],
       allow_degrade: Boolean(config.default_allow_degrade),
       pools: sanitizedPools,
       collectors: sanitizedCollectors,
       calibrations,
       recommendation,
+      recommendations_matrix: recommendationsMatrix,
       ledger_summary: {
         runs: runs.length,
         completed_runs: runs.filter((r) => r.finished_at_ms !== null).length,
@@ -358,6 +878,10 @@ function parseBoolParam(raw, name) {
  */
 export function createHttpServer({
   stateDir = null,
+  host = DEFAULT_QUOTA_HOST,
+  port = DEFAULT_QUOTA_PORT,
+  authToken = undefined,
+  allowedHosts = undefined,
   env = process.env,
   now = Date.now,
   adapters = null,
@@ -365,6 +889,14 @@ export function createHttpServer({
   maxMcpBodyBytes = MAX_MCP_HTTP_BODY_BYTES,
   maxStatusLineBodyBytes = MAX_STATUSLINE_BODY_BYTES,
 } = {}) {
+  const effectiveHost = host || DEFAULT_QUOTA_HOST;
+  const resolvedAuthToken = validateAuthTokenConfig(
+    effectiveHost,
+    authToken !== undefined ? authToken : env?.QUOTA_HTTP_TOKEN
+  );
+  const parsedAllowedHosts = normalizeAllowedHosts(
+    allowedHosts !== undefined ? allowedHosts : env?.QUOTA_ALLOWED_HOSTS
+  );
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
   const initDb = openQuotaStore(resolvedStateDir);
   initDb.close();
@@ -376,10 +908,30 @@ export function createHttpServer({
     adapters,
   };
 
-  return http.createServer(async (req, res) => {
+  let server;
+  server = http.createServer(async (req, res) => {
     try {
       const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
       const pathname = parsedUrl.pathname;
+      const addr = server.address();
+      const boundPort =
+        addr && typeof addr === "object" && addr.port ? addr.port : port;
+      const hostContext = {
+        bindHost: effectiveHost,
+        boundPort,
+        allowedHosts: parsedAllowedHosts,
+      };
+
+      if (!isAllowedHostHeader(req, hostContext)) {
+        if (pathname === "/mcp") {
+          return sendJson(res, 403, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: "Forbidden host" },
+          });
+        }
+        return sendJson(res, 403, { error: "Forbidden host" });
+      }
 
       if (pathname === "/health") {
         if (req.method !== "GET") {
@@ -414,8 +966,16 @@ export function createHttpServer({
             { Allow: "GET" }
           );
         }
-        if (!isAllowedOrigin(req)) {
+        if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
+          return sendJson(
+            res,
+            401,
+            { error: "Unauthorized" },
+            { "WWW-Authenticate": "Bearer" }
+          );
         }
         const fresh = parseBoolParam(parsedUrl.searchParams.get("fresh"), "fresh");
         const sizeParam = parsedUrl.searchParams.get("size");
@@ -452,6 +1012,17 @@ export function createHttpServer({
             { Allow: "GET" }
           );
         }
+        if (!isAllowedOrigin(req, { hostContext })) {
+          return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
+          return sendJson(
+            res,
+            401,
+            { error: "Unauthorized" },
+            { "WWW-Authenticate": "Bearer" }
+          );
+        }
         const sizeParam = parsedUrl.searchParams.get("size");
         const roleParam = parsedUrl.searchParams.get("role");
         let size = "M";
@@ -479,12 +1050,24 @@ export function createHttpServer({
       }
 
       if (pathname === "/mcp") {
-        if (!isAllowedOrigin(req)) {
+        if (!isAllowedOrigin(req, { hostContext })) {
           return sendJson(res, 403, {
             jsonrpc: "2.0",
             id: null,
             error: { code: -32000, message: "Forbidden cross-origin request" },
           });
+        }
+        if (resolvedAuthToken && !isAuthorizedBearer(req, resolvedAuthToken)) {
+          return sendJson(
+            res,
+            401,
+            {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32001, message: "Unauthorized" },
+            },
+            { "WWW-Authenticate": "Bearer" }
+          );
         }
         if (req.method === "DELETE") {
           return sendJson(res, 200, { ok: true });
@@ -540,7 +1123,12 @@ export function createHttpServer({
               id: null,
               error: {
                 code: -32600,
-                message: err?.message || "Invalid request",
+                message:
+                  code === 413
+                    ? "Request entity too large"
+                    : code === 408
+                      ? "Request timeout"
+                      : "Invalid Request",
               },
             },
             headers
@@ -552,23 +1140,20 @@ export function createHttpServer({
             return sendJson(res, 400, {
               jsonrpc: "2.0",
               id: null,
-              error: { code: -32600, message: "Invalid empty JSON-RPC batch" },
+              error: { code: -32600, message: "Invalid Request" },
             });
           }
           if (body.length > MAX_MCP_BATCH_SIZE) {
             return sendJson(res, 400, {
               jsonrpc: "2.0",
               id: null,
-              error: {
-                code: -32600,
-                message: `Batch size exceeds maximum of ${MAX_MCP_BATCH_SIZE} requests`,
-              },
+              error: { code: -32600, message: "Invalid Request" },
             });
           }
           const replies = [];
           for (const msg of body) {
-            const r = await handleMcpMessage(msg, mcpCtx);
-            if (r) replies.push(r);
+            const rawReply = await handleMcpMessage(msg, mcpCtx);
+            if (rawReply) replies.push(sanitizeHttpMcpReply(msg, rawReply));
           }
           if (replies.length === 0) {
             res.writeHead(202, securityHeaders());
@@ -578,18 +1163,31 @@ export function createHttpServer({
           return sendJson(res, 200, replies);
         }
 
-        const reply = await handleMcpMessage(body, mcpCtx);
-        if (!reply) {
+        const rawReply = await handleMcpMessage(body, mcpCtx);
+        if (!rawReply) {
           res.writeHead(202, securityHeaders());
           res.end();
           return;
         }
-        return sendJson(res, 200, reply);
+        return sendJson(res, 200, sanitizeHttpMcpReply(body, rawReply));
       }
 
       if (pathname === "/statusline/claude") {
-        if (!isAllowedOrigin(req)) {
+        if (!isAllowedOrigin(req, { rejectAllOrigins: true, hostContext })) {
           return sendJson(res, 403, { error: "Forbidden cross-origin request" });
+        }
+        const fromLoopback = isLoopbackRemoteAddress(req.socket?.remoteAddress);
+        if (
+          resolvedAuthToken &&
+          !fromLoopback &&
+          !isAuthorizedBearer(req, resolvedAuthToken)
+        ) {
+          return sendJson(
+            res,
+            401,
+            { error: "Unauthorized" },
+            { "WWW-Authenticate": "Bearer" }
+          );
         }
         if (req.method !== "POST") {
           return sendJson(
@@ -617,7 +1215,14 @@ export function createHttpServer({
           return sendJson(
             res,
             code,
-            { error: err?.message || "Invalid request" },
+            {
+              error:
+                code === 413
+                  ? "Request entity too large"
+                  : code === 408
+                    ? "Request timeout"
+                    : "Invalid request",
+            },
             headers
           );
         }
@@ -636,7 +1241,7 @@ export function createHttpServer({
           return sendJson(res, statusCode, {
             error:
               statusCode === 400
-                ? err?.message || "Invalid Claude statusLine payload"
+                ? "Invalid Claude statusLine payload"
                 : "Failed to persist Claude statusLine telemetry",
           });
         }
@@ -652,6 +1257,7 @@ export function createHttpServer({
       return sendJson(res, code, { error: msg });
     }
   });
+  return server;
 }
 
 /**
@@ -661,12 +1267,23 @@ export async function runHttpServer({
   stateDir = null,
   port = DEFAULT_QUOTA_PORT,
   host = DEFAULT_QUOTA_HOST,
+  authToken = undefined,
+  allowedHosts = undefined,
   env = process.env,
   now = Date.now,
   adapters = null,
   installSignalHandlers = true,
 } = {}) {
-  const server = createHttpServer({ stateDir, env, now, adapters });
+  const server = createHttpServer({
+    stateDir,
+    host,
+    port,
+    authToken,
+    allowedHosts,
+    env,
+    now,
+    adapters,
+  });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;

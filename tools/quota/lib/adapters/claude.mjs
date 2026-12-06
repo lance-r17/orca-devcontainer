@@ -17,6 +17,7 @@ import {
   assertSafeRegularPath,
   defaultQuotaStateDir,
   ensureSafeStateDir,
+  getCollectorState,
   recordCollectorResult,
   saveSnapshots,
   withQuotaStore,
@@ -24,6 +25,7 @@ import {
 
 export const CLAUDE_STATUSLINE_FILENAME = "claude-statusline.json";
 export const CLAUDE_STATUSLINE_MAX_BYTES = 64 * 1024;
+export const MAX_CLAUDE_STATUSLINE_AGE_MS = 60 * 60 * 1000;
 export const CLAUDE_OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const CLAUDE_OAUTH_TIMEOUT_MS = 10_000;
 export const CLAUDE_OAUTH_MAX_BYTES = 64 * 1024;
@@ -100,12 +102,14 @@ function parseClaudeWindow(raw, defaultMins) {
   );
 }
 
-function parseFableWeeklyWindow(root, rateLimits) {
+function parseFableWeeklyWindow(root, rateLimits, windows = null) {
   const limits = Array.isArray(rateLimits?.limits)
     ? rateLimits.limits
-    : Array.isArray(root?.limits)
-      ? root.limits
-      : null;
+    : Array.isArray(windows?.limits)
+      ? windows.limits
+      : Array.isArray(root?.limits)
+        ? root.limits
+        : null;
 
   if (limits) {
     for (const item of limits) {
@@ -133,10 +137,13 @@ function parseFableWeeklyWindow(root, rateLimits) {
 
   const candidate =
     rateLimits?.fable_weekly ??
+    windows?.fable_weekly ??
     root?.fable_weekly ??
     rateLimits?.fable_seven_day ??
+    windows?.fable_seven_day ??
     root?.fable_seven_day ??
     rateLimits?.seven_day_fable ??
+    windows?.seven_day_fable ??
     root?.seven_day_fable;
   return parseClaudeWindow(candidate, WINDOW_MINUTES.w7);
 }
@@ -292,19 +299,35 @@ export function sanitizeClaudeStatusLinePayload(rawBody, nowMs = Date.now()) {
     root.rate_limits && typeof root.rate_limits === "object" && !Array.isArray(root.rate_limits)
       ? root.rate_limits
       : null;
+  const windows =
+    rateLimits?.windows && typeof rateLimits.windows === "object" && !Array.isArray(rateLimits.windows)
+      ? rateLimits.windows
+      : root.windows && typeof root.windows === "object" && !Array.isArray(root.windows)
+        ? root.windows
+        : null;
 
   const fiveHour = parseClaudeWindow(
-    rateLimits?.five_hour ?? root.five_hour ?? rateLimits?.["5h"] ?? root["5h"],
+    rateLimits?.five_hour ??
+      windows?.five_hour ??
+      root.five_hour ??
+      rateLimits?.["5h"] ??
+      windows?.["5h"] ??
+      root["5h"],
     WINDOW_MINUTES.w5
   );
   const sevenDay = parseClaudeWindow(
-    rateLimits?.seven_day ?? root.seven_day ?? rateLimits?.["7d"] ?? root["7d"],
+    rateLimits?.seven_day ??
+      windows?.seven_day ??
+      root.seven_day ??
+      rateLimits?.["7d"] ??
+      windows?.["7d"] ??
+      root["7d"],
     WINDOW_MINUTES.w7
   );
-  const fableWeekly = parseFableWeeklyWindow(root, rateLimits);
+  const fableWeekly = parseFableWeeklyWindow(root, rateLimits, windows);
   const extraUsage =
-    parseSpendExtraUsage(rateLimits?.spend ?? root.spend) ??
-    parseLegacyOrFlatExtraUsage(rateLimits?.extra_usage ?? root.extra_usage);
+    parseSpendExtraUsage(rateLimits?.spend ?? windows?.spend ?? root.spend) ??
+    parseLegacyOrFlatExtraUsage(rateLimits?.extra_usage ?? windows?.extra_usage ?? root.extra_usage);
 
   const hasExtraUsage =
     extraUsage !== null &&
@@ -318,9 +341,24 @@ export function sanitizeClaudeStatusLinePayload(rawBody, nowMs = Date.now()) {
     );
   }
 
+  const parsedObserved = parseTimestampMs(
+    rawBody.observed_at_ms ??
+      rawBody.received_at_ms ??
+      rawBody.timestamp ??
+      root.observed_at_ms ??
+      root.received_at_ms ??
+      root.timestamp
+  );
+  const nowTrunc = Math.trunc(nowMs);
+  const observedAtMs =
+    parsedObserved !== null && parsedObserved > 0
+      ? Math.min(nowTrunc, parsedObserved)
+      : nowTrunc;
+
   return {
     schema_version: 1,
-    received_at_ms: Math.trunc(nowMs),
+    observed_at_ms: observedAtMs,
+    received_at_ms: observedAtMs,
     five_hour: fiveHour,
     seven_day: sevenDay,
     fable_weekly: fableWeekly,
@@ -407,17 +445,71 @@ export function readClaudeStatusLineCache(stateDir) {
     throw new Error(`Invalid ${CLAUDE_STATUSLINE_FILENAME}: malformed JSON`);
   }
 
-  const preservedReceivedAt =
-    typeof parsed?.received_at_ms === "number" &&
-    Number.isFinite(parsed.received_at_ms) &&
-    parsed.received_at_ms > 0
-      ? Math.trunc(parsed.received_at_ms)
-      : Math.trunc(st.mtimeMs);
+  const preservedObservedAt =
+    parseTimestampMs(parsed?.observed_at_ms ?? parsed?.received_at_ms) ??
+    Math.trunc(st.mtimeMs);
 
-  const clean = sanitizeClaudeStatusLinePayload(parsed, preservedReceivedAt);
+  const clean = sanitizeClaudeStatusLinePayload(parsed, preservedObservedAt);
   return {
     record: clean,
     mtimeMs: Math.trunc(st.mtimeMs),
+  };
+}
+
+function isWindowExpired(win, nowMs) {
+  if (!win || typeof win !== "object") return true;
+  if (win.inactive === 1) return false;
+  if (typeof win.reset_at_ms === "number" && Number.isFinite(win.reset_at_ms) && win.reset_at_ms > 0) {
+    return win.reset_at_ms <= nowMs;
+  }
+  return false;
+}
+
+/**
+ * Drop expired rate-limit windows whose reset_at_ms <= nowMs.
+ */
+export function filterExpiredClaudeWindows(record, nowMs = Date.now()) {
+  const ts = Math.trunc(nowMs);
+  const fiveHour =
+    record?.five_hour && !isWindowExpired(record.five_hour, ts)
+      ? record.five_hour
+      : null;
+  const sevenDay =
+    record?.seven_day && !isWindowExpired(record.seven_day, ts)
+      ? record.seven_day
+      : null;
+  const fableWeekly =
+    record?.fable_weekly && !isWindowExpired(record.fable_weekly, ts)
+      ? record.fable_weekly
+      : null;
+
+  let extraUsage = record?.extra_usage || null;
+  if (
+    extraUsage &&
+    typeof extraUsage.reset_at_ms === "number" &&
+    Number.isFinite(extraUsage.reset_at_ms) &&
+    extraUsage.reset_at_ms > 0 &&
+    extraUsage.reset_at_ms <= ts
+  ) {
+    extraUsage = null;
+  }
+
+  const hasExtraUsage =
+    extraUsage !== null &&
+    (extraUsage.rem_pct !== null ||
+      extraUsage.balance !== null ||
+      extraUsage.spend_limit !== null);
+
+  const hasUsableWindow = Boolean(fiveHour || sevenDay || fableWeekly || hasExtraUsage);
+  return {
+    record: {
+      ...record,
+      five_hour: fiveHour,
+      seven_day: sevenDay,
+      fable_weekly: fableWeekly,
+      extra_usage: extraUsage,
+    },
+    hasUsableWindow,
   };
 }
 
@@ -450,8 +542,21 @@ export function claudeTelemetryToSnapshot(
         ? Math.max(0, Math.round((extraUsage.spend_limit - extraUsage.spent) * 10000) / 10000)
         : null;
 
+  const observedAtMs =
+    typeof record?.observed_at_ms === "number" &&
+    Number.isFinite(record.observed_at_ms) &&
+    record.observed_at_ms > 0
+      ? Math.trunc(record.observed_at_ms)
+      : typeof record?.received_at_ms === "number" &&
+          Number.isFinite(record.received_at_ms) &&
+          record.received_at_ms > 0
+        ? Math.trunc(record.received_at_ms)
+        : null;
+
   const extra = {
-    received_at_ms: record.received_at_ms,
+    ...(observedAtMs !== null
+      ? { observed_at_ms: observedAtMs, received_at_ms: observedAtMs }
+      : {}),
     ...(typeof mtimeMs === "number" && Number.isFinite(mtimeMs)
       ? { statusline_mtime_ms: Math.trunc(mtimeMs) }
       : {}),
@@ -473,13 +578,14 @@ export function claudeTelemetryToSnapshot(
     balance_currency: balanceAmount !== null ? (extraUsage?.currency || "USD") : null,
     raw_status: "ok",
     error_message: null,
+    captured_at_ms: observedAtMs,
     extra,
   });
 }
 
 /**
  * Ingest a Claude statusLine payload: sanitize via allowlist, persist 0600 cache,
- * and write a tier2_telemetry snapshot into the Quota ledger.
+ * and write a tier2_telemetry snapshot preserving observed_at_ms.
  */
 export async function ingestClaudeStatusLine({
   stateDir = null,
@@ -490,6 +596,7 @@ export async function ingestClaudeStatusLine({
   const resolvedStateDir = ensureSafeStateDir(stateDir || defaultQuotaStateDir(env));
   const nowMs = Math.trunc(now());
   const record = sanitizeClaudeStatusLinePayload(payload, nowMs);
+  const observedAtMs = record.observed_at_ms;
   const { mtimeMs } = writeClaudeStatusLineCache(resolvedStateDir, record);
   const snapshot = claudeTelemetryToSnapshot(record, {
     sourceTier: "tier2_telemetry",
@@ -497,12 +604,12 @@ export async function ingestClaudeStatusLine({
   });
 
   await withQuotaStore(resolvedStateDir, (db) => {
-    saveSnapshots(db, [snapshot], nowMs);
+    saveSnapshots(db, [snapshot], observedAtMs);
     recordCollectorResult(db, {
       provider: "claude",
       status: "ok",
       error: null,
-      nowMs,
+      nowMs: observedAtMs,
       retryAtMs: 0,
       retryReason: null,
     });
@@ -510,7 +617,8 @@ export async function ingestClaudeStatusLine({
 
   return {
     ok: true,
-    received_at_ms: nowMs,
+    observed_at_ms: observedAtMs,
+    received_at_ms: observedAtMs,
     snapshot,
   };
 }
@@ -556,6 +664,8 @@ function buildClaudeErrorResult({
   retryReason = null,
   token = "",
   sourceTier = "tier2_telemetry",
+  capturedAtMs = null,
+  extra = null,
 }) {
   let cleanMsg = String(message || "");
   if (token) {
@@ -599,19 +709,69 @@ function buildClaudeErrorResult({
         w5: null,
         w7: null,
         w30: null,
+        balance_amount: null,
+        balance_currency: null,
         raw_status: status,
         error_message: safeMsg,
+        captured_at_ms: capturedAtMs,
+        extra,
       }),
     ],
   };
 }
 
+async function readClaudeCollectorState(resolvedStateDir, db) {
+  if (db) {
+    return getCollectorState(db, "claude");
+  }
+  return await withQuotaStore(resolvedStateDir, (storeDb) =>
+    getCollectorState(storeDb, "claude")
+  );
+}
+
+async function persistClaudeCooldownImmediate({
+  db,
+  stateDir,
+  status,
+  error,
+  nowMs,
+  retryAtMs,
+  retryReason,
+}) {
+  if (db) {
+    recordCollectorResult(db, {
+      provider: "claude",
+      status,
+      error,
+      nowMs,
+      retryAtMs,
+      retryReason,
+    });
+    return;
+  }
+  await withQuotaStore(stateDir, (storeDb) => {
+    recordCollectorResult(storeDb, {
+      provider: "claude",
+      status,
+      error,
+      nowMs,
+      retryAtMs,
+      retryReason,
+    });
+  });
+}
+
 /**
- * Collect Claude quota: zero-429 passive statusLine cache first, with optional
- * disabled-by-default Tier-3 OAuth active probe requiring explicit env/injected token.
+ * Collect Claude quota:
+ * 1) Fresh non-expired passive statusLine telemetry -> return tier2_telemetry & skip OAuth.
+ * 2) Missing, age-stale (> MAX_CLAUDE_STATUSLINE_AGE_MS), or all-expired passive telemetry:
+ *    - If enable_claude_oauth_probe !== true -> skipped (if missing) or unavailable (if stale/expired).
+ *    - If enable_claude_oauth_probe === true -> invoke opt-in OAuth probe ONLY if explicit
+ *      env/injected token exists and SQLite cooldown is inactive, persisting Retry-After immediately.
  */
 export async function collectClaude({
   stateDir = null,
+  db = null,
   env = process.env,
   config = null,
   now = Date.now,
@@ -622,6 +782,7 @@ export async function collectClaude({
   previousFailures = 0,
 } = {}) {
   const resolvedStateDir = ensureSafeStateDir(stateDir || defaultQuotaStateDir(env));
+  const nowMs = Math.trunc(now());
 
   let cached = null;
   try {
@@ -630,30 +791,62 @@ export async function collectClaude({
     return buildClaudeErrorResult({
       status: "error",
       message: "Invalid or unsafe claude-statusline.json",
-      nowMs: now(),
+      nowMs,
       previousFailures,
       sourceTier: "tier2_telemetry",
     });
   }
 
+  let passiveUnavailableReason = null;
+  let fallbackObservedAtMs = null;
+  let passiveExtra = null;
+
   if (cached) {
-    return {
-      provider: "claude",
-      skipped: false,
-      status: "ok",
-      error: null,
-      retryAtMs: 0,
-      retryReason: null,
-      snapshots: [
-        claudeTelemetryToSnapshot(cached.record, {
-          sourceTier: "tier2_telemetry",
-          mtimeMs: cached.mtimeMs,
-        }),
-      ],
+    const observedAtMs = cached.record.observed_at_ms;
+    const isAgeStale = nowMs - observedAtMs > MAX_CLAUDE_STATUSLINE_AGE_MS;
+    const filtered = filterExpiredClaudeWindows(cached.record, nowMs);
+
+    if (!isAgeStale && filtered.hasUsableWindow) {
+      return {
+        provider: "claude",
+        skipped: false,
+        status: "ok",
+        error: null,
+        retryAtMs: 0,
+        retryReason: null,
+        snapshots: [
+          claudeTelemetryToSnapshot(filtered.record, {
+            sourceTier: "tier2_telemetry",
+            mtimeMs: cached.mtimeMs,
+          }),
+        ],
+      };
+    }
+
+    fallbackObservedAtMs = observedAtMs;
+    passiveUnavailableReason = isAgeStale
+      ? `Claude passive statusLine telemetry is stale (>${Math.round(MAX_CLAUDE_STATUSLINE_AGE_MS / 60_000)}m old)`
+      : "Claude passive statusLine windows have expired";
+    passiveExtra = {
+      observed_at_ms: observedAtMs,
+      received_at_ms: observedAtMs,
+      statusline_mtime_ms: cached.mtimeMs,
+      stale_or_expired: true,
     };
   }
 
   if (config?.enable_claude_oauth_probe !== true) {
+    if (cached) {
+      return buildClaudeErrorResult({
+        status: "unavailable",
+        message: passiveUnavailableReason,
+        nowMs,
+        previousFailures,
+        sourceTier: "tier2_telemetry",
+        capturedAtMs: fallbackObservedAtMs,
+        extra: passiveExtra,
+      });
+    }
     return {
       provider: "claude",
       skipped: true,
@@ -676,11 +869,49 @@ export async function collectClaude({
   if (!token) {
     return buildClaudeErrorResult({
       status: "unavailable",
-      message: "Claude OAuth probe enabled but CLAUDE_OAUTH_ACCESS_TOKEN is not set",
-      nowMs: now(),
+      message: passiveUnavailableReason
+        ? `${passiveUnavailableReason}; CLAUDE_OAUTH_ACCESS_TOKEN is not set`
+        : "Claude OAuth probe enabled but CLAUDE_OAUTH_ACCESS_TOKEN is not set",
+      nowMs,
       previousFailures,
       sourceTier: "tier3_oauth_optin",
+      capturedAtMs: fallbackObservedAtMs,
+      extra: passiveExtra,
     });
+  }
+
+  const collectorState = await readClaudeCollectorState(resolvedStateDir, db);
+  if (collectorState && collectorState.retry_at_ms > nowMs) {
+    return {
+      provider: "claude",
+      skipped: false,
+      status: "unavailable",
+      error: collectorState.last_error || "Claude OAuth probe in Retry-After cooldown",
+      retryAtMs: collectorState.retry_at_ms,
+      retryReason: collectorState.retry_reason || "cooldown_active",
+      collectorPersisted: true,
+      snapshots: [
+        normalizeSnapshot({
+          provider: "claude",
+          pool_id: "claude:default",
+          pool_label: "Claude Code",
+          account_label: null,
+          source_tier: "tier3_oauth_optin",
+          precision: "exact",
+          w5: null,
+          w7: null,
+          w30: null,
+          balance_amount: null,
+          balance_currency: null,
+          raw_status: "unavailable",
+          error_message:
+            collectorState.last_error || "Claude OAuth probe in Retry-After cooldown",
+          captured_at_ms:
+            fallbackObservedAtMs ?? collectorState.last_attempt_at_ms ?? null,
+          extra: passiveExtra,
+        }),
+      ],
+    };
   }
 
   let response;
@@ -698,7 +929,7 @@ export async function collectClaude({
       signal: timeoutSig,
     });
   } catch (err) {
-    const completedAtMs = now();
+    const completedAtMs = Math.trunc(now());
     const isTimeout = err?.name === "TimeoutError" || timeoutSig.aborted;
     return buildClaudeErrorResult({
       status: "error",
@@ -709,10 +940,11 @@ export async function collectClaude({
       previousFailures,
       token,
       sourceTier: "tier3_oauth_optin",
+      capturedAtMs: fallbackObservedAtMs ?? completedAtMs,
     });
   }
 
-  const completedAtMs = now();
+  const completedAtMs = Math.trunc(now());
 
   if (!response.ok) {
     const retryAfterMs = parseRetryAfterMs(
@@ -725,8 +957,9 @@ export async function collectClaude({
       retryAfterMs > 0;
     await response.body?.cancel?.().catch(() => {});
 
+    let errRes;
     if (response.status === 429) {
-      return buildClaudeErrorResult({
+      errRes = buildClaudeErrorResult({
         status: "rate_limited",
         message: "Claude OAuth usage request rate-limited (HTTP 429)",
         nowMs: completedAtMs,
@@ -738,10 +971,8 @@ export async function collectClaude({
         token,
         sourceTier: "tier3_oauth_optin",
       });
-    }
-
-    if (response.status === 401 || response.status === 403) {
-      return buildClaudeErrorResult({
+    } else if (response.status === 401 || response.status === 403) {
+      errRes = buildClaudeErrorResult({
         status: "unavailable",
         message: `Claude OAuth token rejected (HTTP ${response.status})`,
         nowMs: completedAtMs,
@@ -753,10 +984,8 @@ export async function collectClaude({
         token,
         sourceTier: "tier3_oauth_optin",
       });
-    }
-
-    if (response.status === 503) {
-      return buildClaudeErrorResult({
+    } else if (response.status === 503) {
+      errRes = buildClaudeErrorResult({
         status: "error",
         message: "Claude OAuth usage endpoint unavailable (HTTP 503)",
         nowMs: completedAtMs,
@@ -768,19 +997,33 @@ export async function collectClaude({
         token,
         sourceTier: "tier3_oauth_optin",
       });
+    } else {
+      errRes = buildClaudeErrorResult({
+        status: "error",
+        message: `Claude OAuth usage endpoint returned HTTP ${response.status}`,
+        nowMs: completedAtMs,
+        previousFailures,
+        cooldown: false,
+        retryAfterMs,
+        retryReason: hasRetryAfter ? `http_${response.status}_retry_after` : null,
+        token,
+        sourceTier: "tier3_oauth_optin",
+      });
     }
 
-    return buildClaudeErrorResult({
-      status: "error",
-      message: `Claude OAuth usage endpoint returned HTTP ${response.status}`,
-      nowMs: completedAtMs,
-      previousFailures,
-      cooldown: false,
-      retryAfterMs,
-      retryReason: hasRetryAfter ? `http_${response.status}_retry_after` : null,
-      token,
-      sourceTier: "tier3_oauth_optin",
-    });
+    if (errRes.retryAtMs > 0) {
+      await persistClaudeCooldownImmediate({
+        db,
+        stateDir: resolvedStateDir,
+        status: errRes.status,
+        error: errRes.error,
+        nowMs: completedAtMs,
+        retryAtMs: errRes.retryAtMs,
+        retryReason: errRes.retryReason,
+      });
+      errRes.collectorPersisted = true;
+    }
+    return errRes;
   }
 
   let payload;

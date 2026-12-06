@@ -362,13 +362,19 @@ export function saveSnapshots(db, snapshots, fetchedAtMs = Date.now()) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  const ts = Math.trunc(fetchedAtMs);
+  const fallbackTs = Math.trunc(fetchedAtMs);
   return runInTransaction(db, () => {
     let count = 0;
     for (const raw of snapshots) {
       const s = normalizeSnapshot(raw);
+      const rowTs =
+        typeof s.captured_at_ms === "number" &&
+        Number.isFinite(s.captured_at_ms) &&
+        s.captured_at_ms > 0
+          ? Math.trunc(s.captured_at_ms)
+          : fallbackTs;
       stmt.run(
-        ts,
+        rowTs,
         s.provider,
         s.pool_id,
         s.pool_label,
@@ -454,8 +460,16 @@ export function rowToSnapshot(row) {
     extra,
   });
 
+  const capturedAtMs =
+    typeof extra?.observed_at_ms === "number" &&
+    Number.isFinite(extra.observed_at_ms) &&
+    extra.observed_at_ms > 0
+      ? Math.trunc(extra.observed_at_ms)
+      : row.fetched_at_ms;
+
   return {
     ...normalized,
+    captured_at_ms: capturedAtMs,
     fetched_at_ms: row.fetched_at_ms,
   };
 }
@@ -471,12 +485,17 @@ export function getLatestSnapshots(db, { provider = null } = {}) {
           SELECT s.*
           FROM quota_snapshots s
           INNER JOIN (
-            SELECT provider, MAX(fetched_at_ms) AS max_ts
-            FROM quota_snapshots
-            WHERE provider = ?
-            GROUP BY provider
+            SELECT q.provider, q.pool_id, MAX(q.id) AS max_id
+            FROM quota_snapshots q
+            INNER JOIN (
+              SELECT provider, MAX(fetched_at_ms) AS max_ts
+              FROM quota_snapshots
+              WHERE provider = ?
+              GROUP BY provider
+            ) t ON q.provider = t.provider AND q.fetched_at_ms = t.max_ts
+            GROUP BY q.provider, q.pool_id
           ) latest
-          ON s.provider = latest.provider AND s.fetched_at_ms = latest.max_ts
+          ON s.id = latest.max_id
           ORDER BY s.provider ASC, s.pool_id ASC, s.id ASC
         `
         )
@@ -487,11 +506,16 @@ export function getLatestSnapshots(db, { provider = null } = {}) {
           SELECT s.*
           FROM quota_snapshots s
           INNER JOIN (
-            SELECT provider, MAX(fetched_at_ms) AS max_ts
-            FROM quota_snapshots
-            GROUP BY provider
+            SELECT q.provider, q.pool_id, MAX(q.id) AS max_id
+            FROM quota_snapshots q
+            INNER JOIN (
+              SELECT provider, MAX(fetched_at_ms) AS max_ts
+              FROM quota_snapshots
+              GROUP BY provider
+            ) t ON q.provider = t.provider AND q.fetched_at_ms = t.max_ts
+            GROUP BY q.provider, q.pool_id
           ) latest
-          ON s.provider = latest.provider AND s.fetched_at_ms = latest.max_ts
+          ON s.id = latest.max_id
           ORDER BY s.provider ASC, s.pool_id ASC, s.id ASC
         `
         )

@@ -46,7 +46,7 @@ Usage:
   quota history [--days 30] [--group-by model|task_size|day] [--json]
   quota config <get|set> [key] [val] [--json]
   quota mcp
-  quota serve [--port 6771] [--host 0.0.0.0]
+  quota serve [--port 6771] [--host 127.0.0.1] [--auth-token <token>]
   quota setup [--skip-web] [--port 6771] [--json]
   quota --help
 
@@ -414,7 +414,7 @@ export function parseQuotaArgs(argv) {
   }
 
   if (command === "serve") {
-    const flags = { port: null, host: null };
+    const flags = { port: null, host: null, authToken: null };
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
       if (arg === "-h" || arg === "--help") {
@@ -427,6 +427,12 @@ export function parseQuotaArgs(argv) {
         const { val, nextIdx } = readFlagValue(rest, i, "--host");
         i = nextIdx;
         flags.host = validateHost(val);
+      } else if (arg === "--auth-token" || arg.startsWith("--auth-token=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--auth-token", {
+          allowEmpty: true,
+        });
+        i = nextIdx;
+        flags.authToken = val.trim();
       } else {
         throw new CliUsageError(`Unknown argument for serve: '${arg}'`);
       }
@@ -863,10 +869,17 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const host =
       parsed.flags.host ??
       (env.QUOTA_HOST ? validateHost(env.QUOTA_HOST) : DEFAULT_QUOTA_HOST);
+    const authToken =
+      parsed.flags.authToken !== null
+        ? parsed.flags.authToken
+        : env.QUOTA_HTTP_TOKEN || null;
+    const allowedHosts = env.QUOTA_ALLOWED_HOSTS || null;
     const { waitForClose } = await runHttpServer({
       stateDir,
       port,
       host,
+      authToken,
+      allowedHosts,
       env,
     });
     await waitForClose;
