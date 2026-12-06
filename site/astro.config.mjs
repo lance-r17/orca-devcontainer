@@ -4,7 +4,7 @@ import markdownExportIntegration from './src/integrations/markdown-export.mjs';
 
 const SITE_TITLE = 'ORCA DEVCONTAINER';
 const SITE_DESCRIPTION =
-  'Open-source persistent devcontainer for Orca, proj workspace/skill/web runner CLI, kb FTS5/MCP Knowledge Vault, and userspace Tailscale mesh.';
+  'Open-source persistent devcontainer for Orca, proj workspace/skill/web runner CLI, kb FTS5/MCP Knowledge Vault, quota P75/MCP Broker, and userspace Tailscale mesh.';
 
 function normalizeBasePath(raw) {
   if (raw === undefined) return '/orca-devcontainer';
@@ -127,6 +127,11 @@ export default defineConfig({
               translations: { 'zh-CN': 'kb 知识库与双传输 MCP' },
               slug: 'kb-vault',
             },
+            {
+              label: 'Quota Broker & :6771 MCP',
+              translations: { 'zh-CN': 'Quota Broker 与 :6771 MCP' },
+              slug: 'quota-broker',
+            },
           ],
         },
         {
@@ -145,7 +150,7 @@ export default defineConfig({
     markdownExportIntegration({
       siteTitle: SITE_TITLE,
       siteDescription: SITE_DESCRIPTION,
-      routeOrder: ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/remote-access/'],
+      routeOrder: ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/quota-broker/', '/remote-access/'],
     }),
   ],
 });

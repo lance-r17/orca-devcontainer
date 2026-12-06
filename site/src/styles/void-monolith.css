@@ -276,6 +276,12 @@ html[lang='zh-CN'] .sl-markdown-content h3:not(:where(.not-content *)) {
   padding: 0.1rem 0.35rem;
 }
 
+.sl-markdown-content :not(pre) > code:not(:where(.not-content *, table *)) {
+  overflow-wrap: anywhere;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
 .sl-markdown-content a:not(:where(.not-content *)) {
   color: #38bdf8;
   text-decoration: underline;

@@ -653,7 +653,7 @@ export default function markdownExportIntegration(options = {}) {
   const {
     siteTitle = 'ORCA DEVCONTAINER',
     siteDescription = '',
-    routeOrder = ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/remote-access/'],
+    routeOrder = ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/quota-broker/', '/remote-access/'],
   } = options;
 
   let resolvedSiteUrl = (process.env.SITE_URL || DEFAULT_SITE_URL).replace(/\/+$/, '');

@@ -5,7 +5,7 @@ export interface BilingualText {
 
 export interface PortSpec {
   port: number;
-  id: 'orcad' | 'kb-mcp' | 'tailnet-health';
+  id: 'orcad' | 'kb-mcp' | 'quota-mcp' | 'tailnet-health';
   service: string;
   bind: string;
   envVar: string;
@@ -68,6 +68,35 @@ export interface KbEndpointSpec {
   endpoint: string;
   access: BilingualText;
   behavior: BilingualText;
+}
+
+export interface QuotaCollectorSpec {
+  provider: string;
+  method: string;
+  tierAndPrecision: BilingualText;
+  windowsAndPools: BilingualText;
+  notes: BilingualText;
+}
+
+export interface QuotaPriorSpec {
+  size: 'S' | 'M' | 'L' | 'XL';
+  w5Prior: string;
+  w7Prior: string;
+  w30Prior: string;
+  gate1Multipliers: string;
+  profile: BilingualText;
+}
+
+export interface QuotaEndpointSpec {
+  endpoint: string;
+  access: BilingualText;
+  behavior: BilingualText;
+}
+
+export interface QuotaMcpToolSpec {
+  name: string;
+  parameters: string;
+  returns: BilingualText;
 }
 
 export interface MonolithPillar {
@@ -163,10 +192,10 @@ export const BASE_IMAGE_SPEC = {
     },
     {
       component: 'Workspace CLIs',
-      location: 'proj (/usr/local/bin/proj), kb (/usr/local/bin/kb)',
+      location: 'proj (/usr/local/bin/proj), kb (/usr/local/bin/kb), quota (/usr/local/bin/quota)',
       details: {
-        en: 'Symlinked directly to /workspaces/orca/tools/proj/proj and /workspaces/orca/tools/kb/kb.',
-        'zh-cn': '直接软链至 /workspaces/orca/tools/proj/proj 与 /workspaces/orca/tools/kb/kb。',
+        en: 'Symlinked directly to /workspaces/orca/tools/proj/proj, /workspaces/orca/tools/kb/kb, and /workspaces/orca/tools/quota/quota.',
+        'zh-cn': '直接软链至 /workspaces/orca/tools/proj/proj、/workspaces/orca/tools/kb/kb 与 /workspaces/orca/tools/quota/quota。',
       },
     },
   ] satisfies readonly ToolchainComponent[],
@@ -200,6 +229,19 @@ export const PORTS: readonly PortSpec[] = [
     },
   },
   {
+    port: 6771,
+    id: 'quota-mcp',
+    service: 'quota serve',
+    bind: '127.0.0.1:6771 (proj web daemon)',
+    envVar: 'QUOTA_PORT',
+    logPath: '~/.config/proj/web-logs/quota-mcp.log',
+    protocol: 'EduView Bento UI GET / + Streamable HTTP POST /mcp + POST /statusline/claude',
+    summary: {
+      en: 'Loopback-only default supervised by proj web; serves the read-only v8.3 Bento dashboard, Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars) and QUOTA_ALLOWED_HOSTS.',
+      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.3 Bento 面板、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符）与 QUOTA_ALLOWED_HOSTS。',
+    },
+  },
+  {
     port: 16768,
     id: 'tailnet-health',
     service: 'tailscale-healthcheck.py',
@@ -227,12 +269,12 @@ export const VOLUMES: readonly VolumeSpec[] = [
       'zh-cn': '最先挂载为宿主级 home 父卷',
     },
     persistedContents: {
-      en: '~/.claude, ~/.codex, ~/.ssh, ~/.gitconfig, ~/.gemini/antigravity-cli, ~/.local/share/tailscale, ~/.config/proj, ~/.agents/skills, dotfiles & shell history',
-      'zh-cn': '~/.claude、~/.codex、~/.ssh、~/.gitconfig、~/.gemini/antigravity-cli、~/.local/share/tailscale、~/.config/proj、~/.agents/skills、dotfiles 与 Shell 历史',
+      en: '~/.claude, ~/.codex, ~/.ssh, ~/.gitconfig, ~/.gemini/antigravity-cli, ~/.local/share/tailscale, ~/.config/proj, ~/.config/quota, ~/.agents/skills, dotfiles & shell history',
+      'zh-cn': '~/.claude、~/.codex、~/.ssh、~/.gitconfig、~/.gemini/antigravity-cli、~/.local/share/tailscale、~/.config/proj、~/.config/quota、~/.agents/skills、dotfiles 与 Shell 历史',
     },
     rebuildNote: {
-      en: 'Preserves Tailscale node key, agent OAuth tokens, proj manifests, and shell history across rebuilds.',
-      'zh-cn': '跨容器重建保留 Tailscale 节点密钥、Agent OAuth 凭据、proj 清单与 Shell 历史记录。',
+      en: 'Preserves Tailscale node key, agent OAuth tokens, proj manifests, SQLite Quota ledger, and shell history across rebuilds.',
+      'zh-cn': '跨容器重建保留 Tailscale 节点密钥、Agent OAuth 凭据、proj 清单、SQLite Quota 账本与 Shell 历史记录。',
     },
   },
   {
@@ -413,6 +455,36 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
       'zh-cn': '可选 Bearer Token，用于授权 POST /mcp 执行知识库写入类工具。',
     },
   },
+  {
+    name: 'QUOTA_STATE / QUOTA_PORT',
+    defaultValue: '$HOME/.config/quota / 6771',
+    requiredInEnvFile: false,
+    sourceFile: '.devcontainer/.env.example & tools/quota/lib/store.mjs, http.mjs',
+    description: {
+      en: 'Overrides the Quota SQLite WAL state directory (quota.sqlite, config.json, claude-statusline.json) and HTTP/MCP server port.',
+      'zh-cn': '覆盖 Quota SQLite WAL 状态目录（含 quota.sqlite、config.json、claude-statusline.json）及 HTTP/MCP 服务监听端口。',
+    },
+  },
+  {
+    name: 'QUOTA_HTTP_TOKEN / QUOTA_ALLOWED_HOSTS',
+    defaultValue: '(unset — loopback only)',
+    requiredInEnvFile: false,
+    sourceFile: 'tools/quota/lib/http.mjs',
+    description: {
+      en: 'Optional Bearer secret (>=16 chars, mandatory when binding non-loopback --host) and comma-separated Host header allowlist for reverse-proxy or Tailnet access.',
+      'zh-cn': '可选 Bearer 鉴权密钥（>=16 字符，绑定非回环 --host 时强制校验）以及允许通过 Host 头访问的反向代理或 Tailnet 主机白名单（逗号分隔）。',
+    },
+  },
+  {
+    name: 'DEEPSEEK_API_KEY / OPENROUTER_API_KEY',
+    defaultValue: '(optional, unset — 0 HTTP calls)',
+    requiredInEnvFile: false,
+    sourceFile: '.devcontainer/.env.example & tools/quota/lib/adapters/api-balance.mjs',
+    description: {
+      en: 'Opt-in pay-as-you-go API keys for prepaid balance checks projected onto a 30d USD cap (default $30). Skipped with zero HTTP requests when unset.',
+      'zh-cn': '可选按量付费 API 密钥，用于查询预付余额并按月度美元上限（默认 $30）折算为 30d 窗口余量；未设置时完全跳过且不发起任何 HTTP 请求。',
+    },
+  },
 ];
 
 export const POST_CREATE_STEPS: readonly LifecycleStep[] = [
@@ -441,6 +513,15 @@ export const POST_CREATE_STEPS: readonly LifecycleStep[] = [
     description: {
       en: 'Clones KB_REMOTE if set, initializes the Git vault + SQLite FTS5 index, links kb, and wires MCP configs without starting HTTP yet.',
       'zh-cn': '若配置 KB_REMOTE 则优先克隆，随后初始化 Git 知识库与 SQLite FTS5 索引并注册 MCP 客户端（跳过 Web 启动）。',
+    },
+  },
+  {
+    order: '04',
+    scriptOrCommand: 'bash .devcontainer/../tools/quota/quota setup --skip-web',
+    logOrState: '$QUOTA_STATE/quota.sqlite, ~/.agents/skills/quota-broker',
+    description: {
+      en: 'Initializes the SQLite WAL Quota ledger, links quota, installs quota-broker skill, wires Antigravity/Codex/Pi stdio MCP, and installs the Claude statusLine hook without starting HTTP yet.',
+      'zh-cn': '初始化 SQLite WAL Quota 账本、软链 quota 命令、安装 quota-broker 技能、配置三大 Agent stdio MCP 并写入 Claude statusLine 钩子（暂不启动 HTTP 守护）。',
     },
   },
 ];
@@ -489,8 +570,8 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
     scriptOrCommand: 'bash tools/proj/proj web autostart',
     logOrState: '~/.config/proj/web.tsv',
     description: {
-      en: 'Replays all registered daemons in ~/.config/proj/web.tsv whose ports are not yet bound.',
-      'zh-cn': '自动拉起 ~/.config/proj/web.tsv 中已注册但尚未监听的持久化 Web 服务。',
+      en: 'Replays all registered daemons in ~/.config/proj/web.tsv whose ports are not yet bound (exits 2 as a non-fatal warning on port conflict so later steps still run).',
+      'zh-cn': '自动拉起 ~/.config/proj/web.tsv 中已注册但尚未监听的持久化 Web 服务（遇端口冲突时返回退出码 2 并发出非致命告警，不阻塞后续步骤）。',
     },
   },
   {
@@ -510,6 +591,16 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
     description: {
       en: `Ensures vault + researcher skill + Antigravity/Codex/Pi MCP entries and keeps kb-mcp running on :${PORT_BY_ID['kb-mcp'].port}.`,
       'zh-cn': `确保知识库、researcher 技能、三大 Agent MCP 注册及 :${PORT_BY_ID['kb-mcp'].port} 端口上的 kb-mcp 守护进程处于就绪状态。`,
+    },
+  },
+  {
+    order: '08',
+    scriptOrCommand: 'bash tools/quota/quota setup',
+    targetPort: PORT_BY_ID['quota-mcp'].port,
+    logOrState: `:${PORT_BY_ID['quota-mcp'].port} (${PORT_BY_ID['quota-mcp'].logPath})`,
+    description: {
+      en: `Ensures Quota ledger, quota-broker skill, agent MCP entries, passive Claude statusLine hook, and keeps quota-mcp listening on 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} (verified via GET /health).`,
+      'zh-cn': `确保 Quota 账本、quota-broker 技能、Agent MCP 注册与 Claude statusLine 钩子就绪，并托管运行在 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} 的 quota-mcp 服务（经 GET /health 探活）。`,
     },
   },
 ];
@@ -835,6 +926,85 @@ export const CLI_CONTRACTS = {
       },
     },
   ],
+  quota: [
+    {
+      command: 'quota status [--fresh] [--provider PROVIDER] [--json]',
+      description: {
+        en: 'Inspect normalized 5h/7d/30d remaining percentages, source tiers, and reset/cooldown timers (60s TTL cache under kernel flock(2) lock).',
+        'zh-cn': '查看归一化后的 5h/7d/30d 剩余配额百分比、来源层级与重置/冷却倒计时（带内核 flock(2) 单飞锁与 60s TTL 缓存）。',
+      },
+    },
+    {
+      command: 'quota sync-logs [--json]',
+      description: {
+        en: 'Incrementally scan local Pi, Codex, and Claude JSONL session logs by byte offset; persists numeric token/turn/USD counters plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) with zero prompt or message text.',
+        'zh-cn': '按字节游标增量扫描本地 Pi、Codex 与 Claude JSONL 会话日志；仅持久化数值 Token/轮次/估算美元计数及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），绝不留存任何提示词或消息文本。',
+      },
+    },
+    {
+      command: 'quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast [--preferred-agent AGENT_ID] [--allow-degrade] [--caller BOT_ID] [--fresh] [--json]',
+      description: {
+        en: 'Run P75 empirical shrinkage calibration, Gate 1 Hard Headroom check, Gate 2 expiry-aware anti-waste scoring, and 3-level degradation.',
+        'zh-cn': '执行 P75 经验收缩校准、Gate 1 硬余量门控、Gate 2 过期感知防浪费评分及 3 级降级决策。',
+      },
+    },
+    {
+      command: 'quota record start --run-id RUN_ID --size S|M|L|XL --role ROLE --pool POOL_ID --model MODEL_ID [--effort EFFORT_LEVEL] [--caller BOT_ID] [--json]',
+      description: {
+        en: 'Capture a fresh pre-run snapshot and insert an open task_runs row into $QUOTA_STATE/quota.sqlite.',
+        'zh-cn': '采集任务前实时配额快照，并在 $QUOTA_STATE/quota.sqlite 的 task_runs 表写入开始记录。',
+      },
+    },
+    {
+      command: 'quota record finish --run-id RUN_ID --outcome success|usage_limited|failed [--total-tokens N] [--json]',
+      description: {
+        en: 'Capture post-run snapshot, compute window burn deltas, and mark window_crossed=1 when a quota reset boundary occurred mid-run.',
+        'zh-cn': '采集任务后实时配额快照并计算各窗口消耗差值；若期间跨越了配额重置边界则自动标记 window_crossed=1 剔除 P75 样本。',
+      },
+    },
+    {
+      command: 'quota history [--days 30] [--group-by model|task_size|day] [--json]',
+      description: {
+        en: 'Aggregate calibrated P75/average deltas, run outcomes, and incremental session telemetry spend over the lookback window (1-365 days).',
+        'zh-cn': '按模型、任务规格或日期聚合历史任务消耗 P75/均值、运行结局分布及本地会话遥测估算开销（支持 1-365 天）。',
+      },
+    },
+    {
+      command: 'quota config get [CONFIG_KEY] [--json] | quota config set CONFIG_KEY CONFIG_VALUE [--json]',
+      description: {
+        en: 'Read or update allowlisted settings in $QUOTA_STATE/config.json; rejects secret-named keys and token-shaped values.',
+        'zh-cn': '读取或修改 $QUOTA_STATE/config.json 中的白名单配置项；拒绝任何密钥命名字段或令牌格式取值。',
+      },
+    },
+    {
+      command: 'quota mcp',
+      description: {
+        en: 'Start the bounded newline-delimited JSON-RPC 2.0 stdio MCP server exposing all 4 quota_* tools.',
+        'zh-cn': '启动带缓冲区背压保护的 stdio JSON-RPC 2.0 MCP 服务，暴露全部 4 个 quota_* 工具。',
+      },
+    },
+    {
+      command: `quota serve [--port ${PORT_BY_ID['quota-mcp'].port}] [--host 127.0.0.1] [--auth-token YOUR_HTTP_TOKEN]`,
+      description: {
+        en: `Serve the v8.3 EduView Bento dashboard (GET /), GET /health, GET /api/state, POST /mcp, and POST /statusline/claude on :${PORT_BY_ID['quota-mcp'].port}.`,
+        'zh-cn': `在 :${PORT_BY_ID['quota-mcp'].port} 启动 v8.3 EduView Bento 面板（GET /）、GET /health、GET /api/state、POST /mcp 与 POST /statusline/claude。`,
+      },
+    },
+    {
+      command: `quota setup [--skip-web] [--port ${PORT_BY_ID['quota-mcp'].port}] [--json]`,
+      description: {
+        en: `Idempotently initialize SQLite ledger, PATH links, quota-broker skill, agent MCP configs, Claude statusLine hook, and quota-mcp daemon on :${PORT_BY_ID['quota-mcp'].port}.`,
+        'zh-cn': `幂等初始化 SQLite 账本、命令软链、quota-broker 技能、各 Agent MCP 配置、Claude statusLine 钩子及 :${PORT_BY_ID['quota-mcp'].port} 守护进程。`,
+      },
+    },
+    {
+      command: 'proj quota SUBCOMMAND [ARGS...]',
+      description: {
+        en: 'Convenience wrapper in tools/proj/proj delegating directly to tools/quota/quota.',
+        'zh-cn': 'tools/proj/proj 内置透传入口，直接将子命令与参数转发给 tools/quota/quota。',
+      },
+    },
+  ],
   remotePreview: [
     {
       command: `cd /workspaces/orca/site && npm ci && BASE_PATH=/ npm run check`,
@@ -979,8 +1149,248 @@ export const KB_HTTP_ENDPOINTS: readonly KbEndpointSpec[] = [
   },
 ];
 
+export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
+  {
+    provider: 'Antigravity',
+    method: 'agy usage --json (min v1.1.11)',
+    tierAndPrecision: {
+      en: 'tier1_native / exact',
+      'zh-cn': 'tier1_native / exact（官方原生精确）',
+    },
+    windowsAndPools: {
+      en: 'antigravity:gemini, antigravity:claude_gpt (5h; standby 100% + epoch-0 sets win_5h_inactive=1)',
+      'zh-cn': 'antigravity:gemini、antigravity:claude_gpt（5h；待命 100% 且 epoch-0 标记 win_5h_inactive=1）',
+    },
+    notes: {
+      en: 'Invokes agy without --disable-slash-commands so /usage never triggers a billed model turn.',
+      'zh-cn': '严禁传入 --disable-slash-commands，避免 /usage 误触发计费模型对话轮次。',
+    },
+  },
+  {
+    provider: 'Codex',
+    method: 'codex app-server stdio JSON-RPC (account/rateLimits/read)',
+    tierAndPrecision: {
+      en: 'tier1_native / exact',
+      'zh-cn': 'tier1_native / exact（官方原生精确）',
+    },
+    windowsAndPools: {
+      en: 'codex:default (5h primary + 7d secondary + reset credits)',
+      'zh-cn': 'codex:default（5h 主窗口 + 7d 次窗口 + 重置额度信息）',
+    },
+    notes: {
+      en: 'Handshakes initialize -> initialized -> account/rateLimits/read; API-key-only auth degrades cleanly without failing other collectors.',
+      'zh-cn': '通过 initialize -> initialized -> account/rateLimits/read 握手指引读取；纯 API Key 登录状态会优雅降级而不影响其余采集器。',
+    },
+  },
+  {
+    provider: 'Copilot',
+    method: 'gh api --hostname github.com /copilot_internal/user',
+    tierAndPrecision: {
+      en: 'tier1_native / exact',
+      'zh-cn': 'tier1_native / exact（官方原生精确）',
+    },
+    windowsAndPools: {
+      en: 'copilot:premium (30d monthly premium_interactions entitlement)',
+      'zh-cn': 'copilot:premium（30d 月度高级请求额度）',
+    },
+    notes: {
+      en: 'Delegates auth entirely to gh CLI; surfaces Retry-After HTTP 429/401/403 cooldowns in collector_state.',
+      'zh-cn': '认证完全委托给 gh CLI；遇 HTTP 429/401/403 时解析 Retry-After 并在 collector_state 记录冷却期。',
+    },
+  },
+  {
+    provider: 'Claude Code',
+    method: 'Passive statusLine hook -> POST /statusline/claude -> claude-statusline.json',
+    tierAndPrecision: {
+      en: 'tier2_telemetry / exact (optional tier3_oauth_optin disabled by default)',
+      'zh-cn': 'tier2_telemetry / exact（可选 tier3_oauth_optin 默认关闭）',
+    },
+    windowsAndPools: {
+      en: 'claude:default (5h + 7d + optional Fable weekly & extra spend)',
+      'zh-cn': 'claude:default（5h + 7d + 可选 Fable 周限与额外消费字段）',
+    },
+    notes: {
+      en: '15s flock-throttled local POST with 60m staleness TTL. Tier-3 OAuth probe requires enable_claude_oauth_probe=true + explicit CLAUDE_OAUTH_ACCESS_TOKEN (never reads ~/.claude/.credentials.json).',
+      'zh-cn': '15s flock 节流本地推送，60m 过期保护；Tier-3 OAuth 探测仅在显式开启配置并提供 CLAUDE_OAUTH_ACCESS_TOKEN 时启用，绝不读取 ~/.claude/.credentials.json。',
+    },
+  },
+  {
+    provider: 'DeepSeek / OpenRouter',
+    method: 'GET api.deepseek.com/user/balance · openrouter.ai/api/v1/credits',
+    tierAndPrecision: {
+      en: 'manual_budget / exact balance + estimated 30d cap projection',
+      'zh-cn': 'manual_budget / 精确余额 + 30d 上限估算折算',
+    },
+    windowsAndPools: {
+      en: 'deepseek:api, openrouter:api (projected onto 30d UTC monthly cap, default $30)',
+      'zh-cn': 'deepseek:api、openrouter:api（按 UTC 自然月预算上限折算为 30d 窗口，默认 $30）',
+    },
+    notes: {
+      en: 'Skipped with zero HTTP requests when DEEPSEEK_API_KEY / OPENROUTER_API_KEY is unset.',
+      'zh-cn': '对应 API Key 未设置时直接跳过，不发起任何 HTTP 请求。',
+    },
+  },
+  {
+    provider: 'Session Telemetry',
+    method: 'quota sync-logs (JSONL byte-offset cursors)',
+    tierAndPrecision: {
+      en: 'telemetry_only / estimated',
+      'zh-cn': 'telemetry_only / estimated（纯遥测估算）',
+    },
+    windowsAndPools: {
+      en: 'Scans ~/.pi/agent/sessions, ~/.codex/sessions, ~/.claude/projects -> session_telemetry',
+      'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 写入 session_telemetry',
+    },
+    notes: {
+      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) — zero prompt, completion, or message text stored.',
+      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），零提示词或对话内容落盘。',
+    },
+  },
+];
+
+export const QUOTA_PRIORS: readonly QuotaPriorSpec[] = [
+  {
+    size: 'S',
+    w5Prior: '2.0%',
+    w7Prior: '0.5%',
+    w30Prior: '1.0%',
+    gate1Multipliers: '5h 1.25x · 7d 1.25x · 30d 1.15x',
+    profile: {
+      en: 'Quick lookup or single-file edit; Gate 2 applies a -0.20 capability_fit guard on scarce 7d frontier pools unless preferred or 7d pressure >= 0.6.',
+      'zh-cn': '快速检索或单文件微调；除非显式指定或 7d 过期压力 >= 0.6，否则 Gate 2 对稀缺 7d 前沿模型池施加 -0.20 保护降权。',
+    },
+  },
+  {
+    size: 'M',
+    w5Prior: '8.0%',
+    w7Prior: '2.0%',
+    w30Prior: '3.5%',
+    gate1Multipliers: '5h 1.25x · 7d 1.25x · 30d 1.15x',
+    profile: {
+      en: 'Multi-file feature work with tests; default baseline size used by the web dashboard.',
+      'zh-cn': '多文件功能开发与单元测试；也是 Web 仪表盘启动时的默认任务规格。',
+    },
+  },
+  {
+    size: 'L',
+    w5Prior: '20.0%',
+    w7Prior: '6.0%',
+    w30Prior: '9.5%',
+    gate1Multipliers: '5h 1.35x · 7d 1.25x · 30d 1.15x',
+    profile: {
+      en: 'Cross-module refactor and verification; tightens 5h headroom safety multiplier to 1.35x.',
+      'zh-cn': '跨模块重构与集成验证；将 5h 硬余量安全乘数收紧至 1.35x。',
+    },
+  },
+  {
+    size: 'XL',
+    w5Prior: '40.0%',
+    w7Prior: '12.0%',
+    w30Prior: '18.0%',
+    gate1Multipliers: '5h 1.35x · 7d 1.25x · 30d 1.15x',
+    profile: {
+      en: 'Full subsystem implementation or overnight run; rejects thin windows before mid-run truncation.',
+      'zh-cn': '大型子系统实现或长程无人值守任务；严格拦截薄弱窗口，防止运行中途触发限流。',
+    },
+  },
+];
+
+export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
+  {
+    endpoint: 'GET /',
+    access: {
+      en: 'Read-only; Host/Origin validated; when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token), requires Authorization: Bearer or a valid quota_session cookie (a valid Bearer request mints the 8h HttpOnly SameSite=Strict cookie, adding Secure over HTTPS)',
+      'zh-cn': '只读访问；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时，需携带 Authorization: Bearer 或有效 quota_session Cookie（合法 Bearer 请求会签发 8h HttpOnly SameSite=Strict Cookie，HTTPS 下附加 Secure）',
+    },
+    behavior: {
+      en: 'Serves the self-contained v8.3 EduView Tactile Bento HTML dashboard (?size=S|M|L|XL&role=...) with strict inline CSP and embedded #ev-boot-json.',
+      'zh-cn': '返回零外部 CDN 的单页 v8.3 EduView Bento 仪表盘（支持 ?size=S|M|L|XL&role=...），内置严格 CSP 与 #ev-boot-json 初始快照。',
+    },
+  },
+  {
+    endpoint: 'GET /health',
+    access: {
+      en: 'Host-validated healthcheck (no Bearer required)',
+      'zh-cn': '仅校验 Host 头（无需 Bearer Token）',
+    },
+    behavior: {
+      en: 'Returns { ok: true, service: "quota-mcp", version: "0.3.0", pools: N } used by quota setup readiness checks.',
+      'zh-cn': '返回 { ok: true, service: "quota-mcp", version: "0.3.0", pools: N }，供 quota setup 与外部探针做就绪检查。',
+    },
+  },
+  {
+    endpoint: 'GET /api/state',
+    access: {
+      en: 'Read-only JSON; Host/Origin validated; requires Authorization: Bearer or quota_session cookie when HTTP auth is enabled (QUOTA_HTTP_TOKEN or --auth-token)',
+      'zh-cn': '只读 JSON；校验 Host/Origin；启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或 quota_session Cookie',
+    },
+    behavior: {
+      en: 'Returns sanitized pools[], provider-keyed collectors object, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
+      'zh-cn': '返回脱敏后的 pools[]、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策矩阵与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
+    },
+  },
+  {
+    endpoint: 'POST /mcp | DELETE /mcp',
+    access: {
+      en: 'Host/Origin validated; Authorization: Bearer required whenever HTTP auth is configured (QUOTA_HTTP_TOKEN or --auth-token); session cookies are not accepted on /mcp',
+      'zh-cn': '校验 Host/Origin；配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer，/mcp 不接受会话 Cookie',
+    },
+    behavior: {
+      en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization; DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
+      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（限制 application/json、1 MiB 体积、32 条批处理与 15s HTTP 请求体读取超时，而非工具执行超时，并对响应做白名单脱敏）；DELETE /mcp 为无状态空操作，直接返回 { ok: true } 而不会终止任何服务端跟踪的 MCP 会话。',
+    },
+  },
+  {
+    endpoint: 'POST /statusline/claude',
+    access: {
+      en: 'Rejects ALL browser Origin headers; loopback bypasses Bearer, non-loopback requires Bearer (loopback reverse proxies must authenticate/block this path themselves)',
+      'zh-cn': '拒绝一切浏览器 Origin 请求头；回环地址免 Bearer，非回环请求强制要求 Bearer（经 127.0.0.1 转发的反向代理必须自行拦截或鉴权该路径）',
+    },
+    behavior: {
+      en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + tier2_telemetry SQLite snapshot.',
+      'zh-cn': '接收 claude-statusline-hook.sh 推送的 64 KiB 以内 JSON，剥离除数值窗口/花费/plan_tier 外全部字段后原子写入 claude-statusline.json 与 tier2_telemetry SQLite 快照。',
+    },
+  },
+];
+
+export const QUOTA_MCP_TOOLS: readonly QuotaMcpToolSpec[] = [
+  {
+    name: 'quota_status',
+    parameters: 'fresh?: boolean, provider?: antigravity|claude|codex|copilot|deepseek|openrouter',
+    returns: {
+      en: 'collected_at_ms, state_dir (omitted on HTTP), ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status), and collectors (object keyed by provider) backoff/cooldown state.',
+      'zh-cn': '返回 collected_at_ms、state_dir（HTTP 响应中脱敏省略）、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志与状态）及 collectors（按 provider 键索引的对象）冷却记录。',
+    },
+  },
+  {
+    name: 'quota_recommend',
+    parameters: 'task_size: S|M|L|XL (req), task_role: coding|reasoning|audit|design|fast (req), preferred_agent?: string, allow_degrade?: boolean, caller?: string',
+    returns: {
+      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[], and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (earliest reset or cooldown, or null when unknown).',
+      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[] 以及延后时的最早安全恢复时间（来自重置或冷却时间，未知时为 null）。',
+    },
+  },
+  {
+    name: 'quota_record_run',
+    parameters: 'phase: start|finish (req), run_id: string (req); start: task_size, task_role, pool_id, model_id, effort?, caller?; finish: outcome (success|usage_limited|failed), total_tokens?',
+    returns: {
+      en: 'phase, snapshot_captured, snapshot_status/window_crossed (0|1 on finish), and persisted task_runs row with pre/post remaining percentages and deltas.',
+      'zh-cn': '返回 phase、snapshot_captured、window_crossed（finish 阶段标记是否跨重置边界）以及包含任务前后余量与消耗差值的 task_runs 记录。',
+    },
+  },
+  {
+    name: 'quota_history',
+    parameters: 'days?: integer (1-365, default 30), group_by?: model|task_size|day (default model)',
+    returns: {
+      en: 'totals (runs, completed_runs, crossed_runs, telemetry_rows, telemetry_tokens, estimated_usd), per-group P75 and average deltas (groups[]), and up to 20 recent_runs[].',
+      'zh-cn': '返回 totals 汇总、按维度聚合的 groups[]（含各窗口 P75 与平均消耗差值、遥测 Token 与估算美元开销）及最多 20 条 recent_runs[]。',
+    },
+  },
+];
+
 const orcadPort = PORT_BY_ID.orcad;
 const kbPort = PORT_BY_ID['kb-mcp'];
+const quotaPort = PORT_BY_ID['quota-mcp'];
 const tailnetPort = PORT_BY_ID['tailnet-health'];
 const homeVol = VOLUME_BY_NAME['orca-node-home'];
 const piVol = VOLUME_BY_NAME['orca-pi-home'];
@@ -1229,6 +1639,20 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
   },
   {
     numeral: '06',
+    slugLabel: `QUOTA BROKER :${quotaPort.port}`,
+    route: '/quota-broker/',
+    meta: 'P75 ROUTER · STDIO + HTTP /mcp',
+    title: {
+      en: 'Quota Broker, P75 Calibration, Dual MCP & Bento UI',
+      'zh-cn': 'Quota Broker：P75 校准、双传输 MCP 与 Bento 面板',
+    },
+    summary: {
+      en: `Multi-provider quota ledger, P75 shrinkage & Gate 1/Gate 2 anti-waste routing, 4 MCP tools, and loopback-default :${quotaPort.port} EduView dashboard.`,
+      'zh-cn': `多 Provider 配额账本、P75 经验校准与防浪费双门控调度、4 个 MCP 工具以及默认回环监听 :${quotaPort.port} 的 EduView Bento 仪表盘。`,
+    },
+  },
+  {
+    numeral: '07',
     slugLabel: `TAILNET :${tailnetPort.port}`,
     route: '/remote-access/',
     meta: 'USERSPACE MESH · WIREGUARD + DERP',

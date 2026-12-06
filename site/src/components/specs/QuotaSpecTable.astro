@@ -1,0 +1,107 @@
+---
+import {
+  QUOTA_COLLECTORS,
+  QUOTA_HTTP_ENDPOINTS,
+  QUOTA_MCP_TOOLS,
+  QUOTA_PRIORS,
+} from '../../data/architecture';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+  kind: 'collectors' | 'priors' | 'endpoints' | 'mcp';
+}
+
+const { locale, kind } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  {kind === 'collectors' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? 'Provider / 来源' : 'Provider / Source'}</th>
+          <th>{isZh ? '采集方式' : 'Collection Method'}</th>
+          <th>{isZh ? '层级与精度' : 'Tier & Precision'}</th>
+          <th>{isZh ? '配额池与时间窗口' : 'Pools & Windows'}</th>
+          <th>{isZh ? '边界与说明' : 'Guards & Notes'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {QUOTA_COLLECTORS.map((row) => (
+          <tr>
+            <td><strong>{row.provider}</strong></td>
+            <td><code>{row.method}</code></td>
+            <td>{isZh ? row.tierAndPrecision['zh-cn'] : row.tierAndPrecision.en}</td>
+            <td>{isZh ? row.windowsAndPools['zh-cn'] : row.windowsAndPools.en}</td>
+            <td>{isZh ? row.notes['zh-cn'] : row.notes.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : kind === 'priors' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? '任务档位' : 'Task Size'}</th>
+          <th>{isZh ? '5h 先验' : '5h Prior'}</th>
+          <th>{isZh ? '7d 先验' : '7d Prior'}</th>
+          <th>{isZh ? '30d 先验' : '30d Prior'}</th>
+          <th>{isZh ? 'Gate 1 安全乘数' : 'Gate 1 Multipliers'}</th>
+          <th>{isZh ? '调度定位与说明' : 'Profile & Routing Notes'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {QUOTA_PRIORS.map((row) => (
+          <tr>
+            <td><code>{row.size}</code></td>
+            <td><code>{row.w5Prior}</code></td>
+            <td><code>{row.w7Prior}</code></td>
+            <td><code>{row.w30Prior}</code></td>
+            <td><code>{row.gate1Multipliers}</code></td>
+            <td>{isZh ? row.profile['zh-cn'] : row.profile.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : kind === 'endpoints' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? 'HTTP 端点' : 'Endpoint'}</th>
+          <th>{isZh ? '鉴权与访问控制' : 'Auth & Access'}</th>
+          <th>{isZh ? '行为说明' : 'Behavior'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {QUOTA_HTTP_ENDPOINTS.map((row) => (
+          <tr>
+            <td><code>{row.endpoint}</code></td>
+            <td>{isZh ? row.access['zh-cn'] : row.access.en}</td>
+            <td>{isZh ? row.behavior['zh-cn'] : row.behavior.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? 'MCP 工具名' : 'Tool Name'}</th>
+          <th>{isZh ? '输入参数 Schema' : 'Input Parameters'}</th>
+          <th>{isZh ? '返回字段与语义' : 'Returns & Semantics'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {QUOTA_MCP_TOOLS.map((row) => (
+          <tr>
+            <td><code>{row.name}</code></td>
+            <td><code>{row.parameters}</code></td>
+            <td>{isZh ? row.returns['zh-cn'] : row.returns.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )}
+</div>

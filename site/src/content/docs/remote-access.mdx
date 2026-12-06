@@ -35,7 +35,7 @@ Before serving `/workspaces/orca/site/dist` at `/` via `python3 -m http.server`,
 
 <CliReferenceTable locale="en" group="remotePreview" />
 
-You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader.
+You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader. Note that the `:6771` [Quota Broker](../quota-broker/) daemon binds `127.0.0.1` by default — exposing it over Tailnet requires `QUOTA_HTTP_TOKEN` (or `--auth-token`, `>= 16` chars) and `QUOTA_ALLOWED_HOSTS`. When auth is enabled, browser access uses an initial Bearer request to `GET /` to mint an 8h `HttpOnly`, `SameSite=Strict` `quota_session` cookie (with `; Secure` over HTTPS), and any reverse proxy forwarding over `127.0.0.1` must block or authenticate `POST /statusline/claude` itself.
 
 ## Operational Constraints
 
