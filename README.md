@@ -23,7 +23,7 @@ Opening the repository in Dev Containers auto-bootstraps gitignored `.devcontain
 | `orca-ide serve` | `:6768` | Headless Orca server (`forwardPorts: [6768]`) with pairing keys in `orca-server-data`. |
 | `proj` CLI / TUI | `/workspaces/projects` | Manages 6 repo categories (`experiments`, `learning`, `oss`, `personal`, `tools`, `work`), Agent Skills, and persistent web daemons. |
 | `kb` Vault & MCP | `:6770` | Git-backed Markdown vault with SQLite FTS5 indexing, `stdio` + HTTP `/mcp`, and Web Reader. |
-| `quota` Broker & MCP | `:6771` | Multi-provider quota ledger (`$HOME/.config/quota/quota.sqlite`), `P75` anti-waste router, `stdio` + HTTP `/mcp`, passive Claude `statusLine` receiver, and loopback-default `127.0.0.1:6771` v8.3 Bento UI. |
+| `quota` Broker & MCP | `:6771` | Multi-provider quota ledger (`$HOME/.config/quota/quota.sqlite`), `P75` anti-waste router, `stdio` + HTTP `/mcp`, passive Claude `statusLine` receiver, and loopback-default `127.0.0.1:6771` v8.4 Bento UI. |
 | Tailnet Healthcheck | `:16768` | Userspace `tailscaled` node (`--tun=userspace-networking`) reachable at `http://orca-devcontainer.YOUR_TAILNET.ts.net:16768`. |
 | Named Volumes | `/home/node`, `.pi`, `.config/orca`, `/workspaces` | Four layered Docker volumes (`orca-node-home`, `orca-pi-home`, `orca-server-data`, `orca-workspaces`). |
 

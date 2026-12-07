@@ -252,6 +252,28 @@ function checkDist() {
       }
     }
 
+    if (/\bv8\.3\b/i.test(html)) {
+      errors.push(`Stale v8.3 reference found in rendered HTML on ${route}`);
+    }
+
+    if (route === '/quota-broker/' || route === '/zh-cn/quota-broker/') {
+      for (const requiredToken of ['v8.4', 'kimi:default', 'kimi-coding', 'Token Sign-In', 'SIGN OUT']) {
+        if (!html.includes(requiredToken)) {
+          errors.push(`Rendered HTML on ${route} missing required v8.4/Kimi token "${requiredToken}"`);
+        }
+      }
+    }
+
+    const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
+    const proseScope = mainMatch ? mainMatch[0] : html;
+    const proseOnly = proseScope
+      .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, '')
+      .replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, '')
+      .replace(/<[^>]+>/g, ' ');
+    if (/\*\*/.test(proseOnly)) {
+      errors.push(`Unparsed Markdown bold delimiter ("**") found in rendered HTML prose on ${route}`);
+    }
+
     // Check href / src attributes
     for (const match of html.matchAll(/\b(href|src)\s*=\s*["']([^"']+)["']/gi)) {
       const attr = match[1].toLowerCase();
@@ -768,6 +790,9 @@ function checkShellSafeSourceSpecs() {
   for (const file of mdTargets) {
     const rel = toPosix(path.relative(REPO_ROOT, file));
     const text = fs.readFileSync(file, 'utf8');
+    if (/\bv8\.3\b/i.test(text)) {
+      errors.push(`${rel} contains stale v8.3 reference`);
+    }
     for (const fence of text.matchAll(/```(?:bash|sh|shell|zsh|dotenv|env)\b[^\n]*\n([\s\S]*?)```/gi)) {
       const hits = fence[1].match(ANGLE_PLACEHOLDER_RE);
       if (hits && hits.length > 0) {
@@ -1063,15 +1088,31 @@ function checkMarkdownAndLlms() {
     '/quota-broker/': [
       'quota.sqlite',
       ':6771',
+      'v8.4',
+      'kimi:default',
+      'kimi-coding',
+      'KIMI_CODE_BASE_URL',
+      '--min-expiry 1m',
+      'booster_wallet',
+      'tier1_native',
       'tier2_telemetry',
       'proceed',
+      'POST /auth/login',
+      'POST /auth/logout',
+      'Token Sign-In',
+      'SIGN OUT',
       'POST /mcp',
       'POST /statusline/claude',
+      'proj web restart quota-mcp',
       'quota_status',
       'quota_recommend',
       'quota_record_run',
       'quota_history',
+      '.ev-cap-pill',
       '.ev-cap-head',
+      '.ev-curtain',
+      '.ev-poster.sand',
+      '.ev-poster.sky',
       '> [!NOTE]',
       '> [!CAUTION]',
     ],
@@ -1132,6 +1173,9 @@ function checkMarkdownAndLlms() {
       const firstLine = md.split(/\r?\n/)[0] || '';
       if (!/^# \S+/.test(firstLine)) {
         errors.push(`${relMd} line 1 must begin with a Markdown H1 heading ("# <Title>")`);
+      }
+      if (/\bv8\.3\b/i.test(md)) {
+        errors.push(`${relMd} contains stale v8.3 reference`);
       }
 
       for (const chrome of FORBIDDEN_UI_CHROME) {
@@ -1300,6 +1344,10 @@ function checkMarkdownAndLlms() {
       if (!docRoutes.includes(refRoute)) {
         errors.push(`dist/llms.txt line ${lineNum} references an unexpected non-doc route`);
       }
+    }
+
+    if (/\bv8\.3\b/i.test(llmsText)) {
+      errors.push('dist/llms.txt contains stale v8.3 reference');
     }
 
     scanTextForPublicSafety(llmsText, 'dist/llms.txt', GENERATED_OUTPUT_PRIVACY_RULES, errors);

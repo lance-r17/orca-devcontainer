@@ -1,13 +1,13 @@
 ---
 title: Quota Broker、P75 路由与 :6771 MCP 参考
-description: 容器本地统一 LLM 配额采集器、SQLite WAL 账本、P75 经验校准、防浪费调度器、stdio 与 :6771 HTTP /mcp 双传输以及 v8.3 EduView Tactile Bento 面板。
+description: 容器本地统一 LLM 配额采集器、SQLite WAL 账本、P75 经验校准、防浪费调度器、stdio 与 :6771 HTTP /mcp 双传输以及 v8.4 EduView Tactile Bento 面板。
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 import QuotaSpecTable from '../../../components/specs/QuotaSpecTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`），结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`）替换为实际值。
+`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`），结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`、`YOUR_LAN_HOST`）替换为实际值。
 
 ## 采集器层级与增量会话遥测
 
@@ -16,7 +16,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 <QuotaSpecTable locale="zh-cn" kind="collectors" />
 
 <Aside type="note" title="Claude 被动 statusLine 钩子与自定义配置保护">
-执行 `quota setup` 时，仅当 `~/.claude/settings.json` 中尚未设置 `statusLine` 或原有配置由 `quota` 托管时，才会写入 `tools/quota/bin/claude-statusline-hook.sh --port 6771` —— 用户自定义的 `statusLine` 命令会被完整保留。该钩子使用 `flock(2)` 进行 `>= 15s` 节流（`claude-statusline.last_post`），清空所有代理环境变量（`http_proxy`、`https_proxy`、`NO_PROXY`、`CURL_HOME`），仅保留白名单数值窗口、消费与 `plan_tier` 字段后向 `http://127.0.0.1:6771/statusline/claude` 发起本地推送；被动快照有效期为 `60` 分钟（`MAX_CLAUDE_STATUSLINE_AGE_MS`），超时自动标注为过期。
+执行 `quota setup` 时，仅当 `~/.claude/settings.json` 中尚未设置 `statusLine` 或原有配置由 `quota` 托管时，才会写入 `tools/quota/bin/claude-statusline-hook.sh --port 6771` —— 用户自定义的 `statusLine` 命令会被完整保留。该钩子使用 `flock(2)` 进行 `>= 15s` 节流（`claude-statusline.last_post`），清空所有代理环境变量（`http_proxy`、`https_proxy`、`NO_PROXY`、`CURL_HOME`），仅保留白名单数值窗口、消费与 `plan_tier` 字段；当环境设置 `QUOTA_HTTP_TOKEN` 时直接从 Node 进程环境附加 `Authorization: Bearer` 请求头（绝不通过命令行 argv 传递）并向 `http://127.0.0.1:6771/statusline/claude` 发起本地推送；被动快照有效期为 `60` 分钟（`MAX_CLAUDE_STATUSLINE_AGE_MS`），超时自动标注为过期。
 </Aside>
 
 ## `S`/`M`/`L`/`XL` 校准、双门控调度与 3 级降级
@@ -40,7 +40,7 @@ est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
 1. **Gate 1 — 硬余量门控（Hard Headroom Gate）**：要求每个激活窗口均满足 `rem_pct >= est_delta_w * multiplier`（`5h` 窗口：`S`/`M` 为 `1.25x`，`L`/`XL` 为 `1.35x`；`7d` 窗口为 `1.25x`；`30d` 窗口为 `1.15x`）。仅在以下极窄边界条件下允许 `borderline_near_reset` 放行：仅激活中的 `5h` 未过线且 `rem_5h_pct > 0`、`rem_5h_pct >= 0.5 * est_delta_5h`、`0 < reset_5h_at_ms - now <= 15m`，同时所有 `7d`/`30d` 窗口通过校验。
 2. **Gate 2 — 过期感知防浪费评分（`[0, 1]`）**：
    - `waste_urgency`：未开启计时的 `5h` 待命窗口（`win_5h_inactive == 1`，例如 Antigravity epoch `0` 哨兵）默认取 `0.15`，避免无谓激活新窗口（除非 `7d` 紧迫）；激活窗口按 `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2` 计算紧迫度，双窗口池按 `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)` 合成。
-   - `capability_fit`：按角色能力矩阵评分；对于 `S` 级小任务，除非显式指定 `--preferred-agent` 或 `pressure_7d >= 0.6`，否则对稀缺的 `7d` 前沿模型池（`codex:default`、`antigravity:claude_gpt`、`claude:default`）施加 `-0.20` 保护降权（`--preferred-agent` 仅在 Gate 1 通过时生效）。
+   - `capability_fit`：按角色能力矩阵评分；对于 `S` 级小任务，除非显式指定 `--preferred-agent` 或 `pressure_7d >= 0.6`，否则对稀缺的 `7d` 前沿模型池（`codex:default`、`antigravity:claude_gpt`、`claude:default`、`kimi:default`）施加 `-0.20` 保护降权（`--preferred-agent` 仅在 Gate 1 通过时生效）。
    - `headroom_margin`：`min_w clip((rem_pct - required_pct) / 50, 0, 1)`。
    - 综合得分：`score = 0.45 * waste_urgency + 0.35 * capability_fit + 0.20 * headroom_margin`。
 
@@ -61,9 +61,10 @@ est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
 # 1. 查看归一化配额快照（传 --fresh 可绕过 60s 缓存）
 quota status --json
 proj quota status --provider codex --json
+proj quota status --provider kimi --json
 
-# 2. 启动编码任务前请求 P75 与防浪费路由建议
-quota recommend --size M --role coding --allow-degrade --caller orca --json
+# 2. 启动编码任务前请求 P75 与防浪费路由建议（可选 --preferred-agent）
+quota recommend --size M --role coding --preferred-agent kimi-coding --allow-degrade --caller orca --json
 
 # 3. 任务前后登记执行快照与实际消耗，用于 P75 自校准
 quota record start --run-id RUN_ID --size M --role coding \
@@ -75,7 +76,7 @@ quota sync-logs --json
 quota history --days 30 --group-by task_size --json
 ```
 
-通过 `quota config get|set` 管理 `$QUOTA_STATE/config.json` 时，仅允许以下白名单键名：`monthly_budget_usd`、`overflow_api.enabled`、`overflow_api.providers`、`overflow_api.monthly_budget_usd`、`default_allow_degrade`、`enable_claude_oauth_probe`、`preferred_agent`、`cache_ttl_ms`、`providers.PROVIDER.monthly_budget_usd` 与 `providers.PROVIDER.overflow_enabled`。
+通过 `quota config get|set` 管理 `$QUOTA_STATE/config.json` 时，仅允许以下白名单键名：`monthly_budget_usd`、`overflow_api.enabled`、`overflow_api.providers`、`overflow_api.monthly_budget_usd`、`default_allow_degrade`、`enable_claude_oauth_probe`、`preferred_agent`（支持规范 Provider/Pool ID 及 `kimi`、`kimi:default`、`kimi-coding`、`moonshot`、`agy`、`gemini`、`claude-gpt`、`openai`、`github-copilot`、`gh` 等别名）、`cache_ttl_ms`、`providers.PROVIDER.monthly_budget_usd` 与 `providers.PROVIDER.overflow_enabled`。
 
 ### Devcontainer 初始化与 `proj web` 托管集成
 
@@ -97,29 +98,55 @@ quota history --days 30 --group-by task_size --json
 
 <QuotaSpecTable locale="zh-cn" kind="endpoints" />
 
-## `v8.3` EduView Tactile Bento 仪表盘（`http://127.0.0.1:6771`）
+## `v8.4` EduView Tactile Bento 仪表盘（`http://127.0.0.1:6771`）
 
-`GET /` 返回零外部 CDN、纯只读的单页 `v8.3` EduView Tactile Bento 仪表盘，通过内嵌 `#ev-boot-json` 与严格 `Content-Security-Policy`（`default-src 'none'; connect-src 'self'`）完成离线水合：
+`GET /` 返回零外部 CDN、纯只读的单页 `v8.4` EduView Tactile Bento 仪表盘，通过内嵌 `#ev-boot-json` 与严格 `Content-Security-Policy`（`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）完成离线水合。当启用 HTTP 鉴权（`QUOTA_HTTP_TOKEN` 或 `--auth-token`）时，未登录浏览器请求 `GET /`（`Accept: text/html`）将返回 HTTP `401` 并展示 EduView **Token Sign-In** 表单（`POST /auth/login`）。
 
-- **顶部控制栏**：包含 5 层堆叠 `.vm-site-mark` 品牌标志、`S`/`M`/`L`/`XL` 任务规格切换组（`ev-size-dock`，窄屏下自动折叠为弹出菜单）、`Safe: N/M` 在线池状态指示灯、实时中英文切换按钮（`ev-lang-btn`：`中文 | EN`）、即时刷新按钮（请求 `GET /api/state?fresh=1&size=...&role=...`）以及纯前端只读的**极限压测模拟（Stress Drill）**开关。
-- **左列（焦点与派发决策）**：紫色 `Burn Priority Focus` 卡片（左下 `.ev-notch-bl` 按钮可平滑滚动定位到最快重置窗口卡片）、冷暖双 KPI 卡（`Peak 5h Quota` 与 `Safe Pools`）、2×2 角色按钮（`coding`、`reasoning`、`audit`、`fast`）以及深色裁决卡片（`PROCEED` / `DOWNGRADE` / `OVERFLOW API` / `DEFER`），内置一键 `Copy CLI`、候选池排名徽章和 `.ev-notch-br` `Simulate 1 dispatch` 模拟推演按钮。
-- **中列（实时配额能量柱与调度队列）**：`All` / `Subscriptions` / `Safe Only` 过滤胶囊（`ev-pool-filter-btn`）、`#FCA05A` 暖橙能量柱卡片（支持 `5h` / `7d/30d` 分段切换与 `Gemini`、`Claude`、`Codex`、`Copilot`、`DeepSeek` 5 槽位）、`Gate 1 + Gate 2 Active` 状态条以及实时调度优先级列表。每个槽位在凹槽轨道 `.ev-cap-track` 内渲染 3 区垂直胶囊：由 `--bar-frac` 驱动高度升降的 `.ev-cap-pill`（`420ms cubic-bezier(0.22, 1, 0.36, 1)` 平滑过渡，`.is-winner` 呈现深色斜纹填充，`.is-blocked`/`.is-inactive` 自动变灰降对比度）、严格保持 1:1 正圆比例的 `.ev-cap-head` 数值圆徽（`aspect-ratio: 1 / 1; border-radius: 50%; flex-shrink: 0`，数值变化经 `requestAnimationFrame` 缓动计数并尊重 `prefers-reduced-motion: reduce`）以及底部图标名称；由于 `mountPersistentGrids()` 仅挂载一次 DOM，后续切换 `5h` / `7d/30d` 或刷新数据时 `updateCapGridInPlace()` 就地更新 CSS 变量，实现无闪烁丝滑升降。
-- **右列（重置窗口与校准账本）**：支持单卡翻转查看 `5h`/`7d` 的横向 `Reset Windows` 卡片带、可切换 `Remaining`/`Consumed` 的 `Horizon Comparison` 垂帘柱状图、`Auto-Continue Safety Net`（`+10m` 重置宽限）横幅以及底部的 `:6771 HTTP MCP` 与 `P75 Ledger`（`S`/`M`/`L`/`XL` 校准柱状图）海报卡。
+- **顶部控制栏**：包含 5 层堆叠 `.vm-site-mark` 品牌标志、`S`/`M`/`L`/`XL` 任务规格切换组（`#ev-size-dock`，窄屏下自动折叠为 `.ev-tier-mobile` 弹出菜单）、`Safe: N/M Pools` 在线池状态指示灯、实时中英文切换按钮（`.ev-lang-btn`：`中文 | EN`）、即时刷新按钮（`#ev-refresh-btn`，请求 `GET /api/state?fresh=1&size=...&role=...`，遇 `401` 自动跳转 `/`）、纯前端只读的**极限压测模拟**（Stress Drill）开关（`#ev-stress-btn`），以及仅在 `authEnabled` 为 true 时渲染的条件退出按钮 `SIGN OUT`（中文界面显示“退出登录”，`#ev-signout-btn` / `.ev-signout-btn`；调用 `POST /auth/logout`，仅在 `2xx` 时重定向至 `/`，失败则展示 `#ev-refresh-alert` 提示并重新允许点击）。
+- **左列（焦点与派发决策）**：`#7C82EB` 紫色 `Burn Priority Focus` 卡片（`.ev-violet-card`，含 Ligne-Claire 沙漏插画 `.ev-violet-art` 与左下 `.ev-notch-bl` 跳转按钮定位到最快重置窗口卡片）、冷暖双 KPI 卡（`Peak Quota` 与 `Safe Pools`）、2×2 角色按钮（`coding`、`reasoning`、`audit`、`fast`）以及 `#232429` 深色裁决卡片（`.ev-dark-card`，带 `#31333D` 飘带装饰，展示 `PROCEED` / `DOWNGRADE` / `OVERFLOW API` / `DEFER`、一键 `Copy CLI`、官方 Provider 品牌矢量 SVG 徽章和 `.ev-notch-br` `Simulate 1 dispatch` 模拟推演按钮）。
+- **中列（实时配额能量柱与调度队列）**：`All Pools` / `Subscriptions` / `Safe Only` 过滤胶囊（`#ev-island-filter` / `.ev-drop-pill`）、`#FCA05A` 暖橙能量柱卡片（`.ev-orange-card`，带 `#DE7A31` 飘带装饰、支持 `5h` / `7d/30d` 分段切换与 `Gemini`、`Claude`、`Codex`、`Kimi`、`Copilot`、`DeepSeek` **6 个垂直槽位**）、`.ev-rating-pill`（`Gate 1 + Gate 2 Priority Order`）以及直接平铺在 `#ev-list-rows` 内的**无嵌套**（un-nested）优先级列表行 `.ev-list-item`（搭配官方品牌矢量 SVG `logoSvg()`）。每个槽位在凹槽轨道 `.ev-cap-rail` / `.ev-cap-bed` 内渲染 3 区垂直胶囊：由 `--bar-frac` 驱动高度升降的 `#8E542B` `.ev-cap-pill`（`420ms cubic-bezier(0.22, 1, 0.36, 1)` 平滑过渡，`.is-win` 呈现 `#8E542B` / `#CFA079` 焦糖斜纹填充，`.is-blk` 使用 `#B84239`，`.is-inactive` 自动降透明度）、严格保持 1:1 正圆比例的 `#543118` `.ev-cap-head` 数值圆徽（`aspect-ratio: 1 / 1; border-radius: 50%; flex-shrink: 0`，数值变化经 `requestAnimationFrame` 缓动计数并尊重 `prefers-reduced-motion: reduce`）以及底部图标名称；由于 `mountStaticChrome()` 仅挂载一次静态骨架，后续切换 `5h` / `7d/30d` 或刷新数据时 `updateCapGridInPlace()` 就地更新 CSS 变量，实现无闪烁丝滑升降。
+- **右列（重置窗口与校准账本）**：支持单卡翻转查看 `5h`/`7d` 与官方品牌 SVG 的横向滑动 `Reset & Quota Cards`（`.ev-cal-grid` / `.ev-cal-tile`）、可切换 `Remaining`/`Consumed`（`Show used`/`Show left`）的阶梯式 `.ev-curtain` 垂帘柱状图（覆盖 `5h Rolling`、`7d Weekly`、`30d Monthly`，由 `.ev-step-cap` 与 `.ev-step-veil` 构成）、纯色 `#7C82EB` 自动续跑横幅 `.ev-shield-banner`（`+10m` 重置宽限）以及底部的 `.ev-poster.sand`（`#F4E1C8`，`:6771 HTTP MCP` + `Claude statusLine passive`/`standby`）与 `.ev-poster.sky`（`#3B95EC`，`P75 Ledger`，`N runs · M logs`，不含 4 柱迷你图）双联海报卡。
 
 ## 隐私保障与 Tailnet 安全暴露
 
 <Aside type="caution" title="凭据边界、遥测脱敏与 :6771 默认回环绑定">
-- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）；而**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或浏览器 Cookie。
-- **配置拒密且账本零正文**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值；`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`），绝不留存任何提示词或对话正文。
-- **HTTP 出站脱敏与 Origin 隔离**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段并拒绝携带任何浏览器 `Origin` 头的跨域请求。
-- **安全远程绑定与回环反代注意事项**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符），且仅放行配置在 `QUOTA_ALLOWED_HOSTS` 中的 `Host` 头。启用 HTTP 鉴权后，浏览器访问 `GET /` 须凭 `Authorization: Bearer YOUR_HTTP_TOKEN`（例如由带鉴权的反向代理注入）换取 8 小时 `HttpOnly`、`SameSite=Strict` `quota_session` Cookie（HTTPS 下附加 `; Secure`），供后续 `GET /` 与 `GET /api/state` 自动携带；而 `POST /mcp` 与非回环 `POST /statusline/claude` 始终只接受 `Authorization: Bearer`。**回环反代风险提示**：通过 `127.0.0.1` 连接到 `quota serve` 的上游反向代理会被识别为回环对端，因此反向代理**必须**自行拦截或鉴权 `/statusline/claude`（并严格执行 `/` 与 `/api/state` 的认证校验）。
+- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）。**Kimi Code** 在环境变量设置了有效的非空且无空白字符 `KIMI_CODE_API_KEY` 时优先直接使用该密钥，仅在其未设置或无效时回退至受限 `pi auth` CLI 委托（`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` / `print-api-key`；传入 `--min-expiry 1m` 可适配 Kimi 15m OAuth TTL 与 `pi` 30m 默认阈值的差异避免误刷新，同时严格剥离 `booster_wallet` 与用户/订阅 ID）；**`KIMI_CODE_BASE_URL` 会直接接收该 `Authorization: Bearer` 凭据，必须仅指向可信端点**。**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或本地浏览器凭据存储。
+- **配置拒密、账本零正文与精确遥测映射**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值。`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`），绝不留存任何提示词或对话正文。按 `tools/quota/lib/adapters/session-logs.mjs` 逻辑，任意非空显式 `provider` 始终优先于模型名推断（显式 `kimi`/`moonshot` 归一化为 `kimi` → `kimi:default`，而归属其他显式 `provider` 的 Kimi 模型保留原 `provider`）；仅当 `provider` 缺失或为空时，模型名回退才将包含 `kimi` 或 `moonshot` 的模型名（如 `kimi-for-coding`、`kimi-k2-turbo-preview`）或精确以 `k2`/`k3` 后接 `.`、`_`、`-` 或字符串结尾（`/^k[23](?:[._-]|$)/i`，而非任意 `k2*`/`k3*` 前缀）归集到 `kimi:default`。
+- **HTTP 出站脱敏与精确拒绝优先级**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段，并拒绝**所有**携带任意浏览器 `Origin` 请求头的请求（包括同源请求，而非仅跨域请求，均返回 `403`）。全站最先执行全局 `Host` 校验（`403`）；在通过 `Host`（`403`）、对应 `Origin`（`403`）及 `/` 与 `/api/state` 上的 `GET` 方法（`405`）校验之后，`GET /` 与 `GET /api/state` 上的 `?token=...` 查询参数以及 `/mcp`、`/statusline/claude` 上携带的 `quota_session` Cookie（即使同时携带 Bearer，且优先于 `/mcp` 与 `/statusline/claude` 的 `405` 方法校验）**无论是否启用 HTTP 鉴权**，均以 `401` 拒绝。
+- **Token Sign-In 门禁、回环 fail-closed 与 Tailnet 威胁模型**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符）；`QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验且**不提供网络隔离**，在回环绑定下**仅**在同时配置 HTTP 鉴权时才放行对应主机头（未配置密钥时对非回环 `Host` 头 fail-closed 返回 `403 Forbidden host`）。启用 HTTP 鉴权后，`GET /` 对未认证 HTML 浏览器返回 **Token Sign-In** 表单（`POST /auth/login`：限制 `<= 4 KiB` JSON 或表单载荷、每 `60s` 最多 `5` 次失败触发 `429` + `Retry-After`、SHA-256 `timingSafeEqual` 校验，以及 `Sec-Fetch-Site: same-origin` / 规范 `Origin` / `Referer` CSRF 校验）或接受初始 `Authorization: Bearer YOUR_HTTP_TOKEN` 请求签发 8 小时 `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`），并通过页眉 `SIGN OUT`（`POST /auth/logout`）撤销会话；`/api/state` 则校验该 `quota_session` Cookie 或 `Authorization: Bearer`（未认证返回 `401` JSON）。`POST /mcp` 始终只接受 `Authorization: Bearer`，而 `POST /statusline/claude` 在对端 `remoteAddress` 或 `Host` 任一为非回环时均要求 `Authorization: Bearer`。**用户态 `tailscaled` L4 代理威胁模型**：`tailscaled` 在 L4 将 Tailnet TCP 连接转发至 `127.0.0.1:6771`（使对端 `remoteAddress` 表现为 `127.0.0.1`），因此务必保持 `:6771` 仅限私有 Tailnet 访问（严禁开启 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理上自行拦截或鉴权 `/statusline/claude`。
 </Aside>
 
-若确需将 `:6771` 暴露至 Tailnet 供其他设备访问，请务必同时配置强 Bearer 密钥与 `Host` 白名单：
+### 推荐方案：安全回环托管的 Tailnet 暴露方式（`127.0.0.1:6771`）
+
+由于容器内的用户态 `tailscaled` 会直接将 Tailnet 入站 TCP 连接转发至 `127.0.0.1:6771`，因此应让受托管的 `quota-mcp` 守护进程继续绑定在 `127.0.0.1:6771` —— 既无需暴露 `0.0.0.0` 通配监听，也不会与 `quota setup` 产生端口冲突。
+
+若需在**创建或重建容器时**持久化启用凭据，请将这两个变量写入 `.devcontainer/.env`（针对 `6771` 端口，`isAllowedHostHeader` 同样允许省略端口的裸主机名 `orca-devcontainer.YOUR_TAILNET.ts.net`）：
+
+```dotenv
+QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN
+QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
+```
+
+Docker **仅在创建或重建容器时**通过 `--env-file`（`.devcontainer/devcontainer.json`）读取 `.devcontainer/.env`（随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon` 在 `tools/proj/lib.sh` 中将环境变量透传给 `quota-mcp`）。相比之下，**重启或重新打开现有容器时**会沿用容器创建时捕获的环境，因此修改 `.devcontainer/.env` 后**不会**立即生效，直到重建或重新创建容器为止。
+
+若希望在**当前现有容器会话中**不重建容器即刻生效，请使用行内环境变量重启 `quota-mcp`（注意 `proj web restart` 仅继承当前调用 Shell 的环境变量，**不会**重新读取 `.devcontainer/.env`；仍请同步保存至 `.devcontainer/.env` 以便下次重建或重新创建容器时持久保留）：
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
+proj web restart quota-mcp
+```
+
+`QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验，**不构成网络隔离** —— 必须配合私有 Tailscale ACL 限制 `:6771` 访问，严禁对公网开放或开启 Tailscale Funnel。
+
+### 备选方案：非回环监听配置（`--host 0.0.0.0` 或指定 LAN IP）
+
+仅在不经由用户态 `tailscaled` 回环转发、且处于受控宿主机防火墙或私有 LAN/VLAN 环境中才使用非回环监听。直接绑定 `--port 6771` 会与 `quota setup` 托管的 `127.0.0.1:6771` `quota-mcp` 进程产生 `port-conflict` 冲突，因此必须先执行 `proj web stop quota-mcp`（或 `proj web rm quota-mcp --yes`）停止或移除托管服务，或改用其他 `--port`。请确保 `YOUR_LAN_HOST` 与客户端浏览器实际打开的局域网 DNS 主机名或局域网 IP 完全一致（否则 `isAllowedHostHeader` 会返回 `403 Forbidden host`；对于 `6771` 端口也接受不带端口的裸 `YOUR_LAN_HOST`）。同时 `QUOTA_ALLOWED_HOSTS` 自身**不提供网络隔离**，必须配置真实的网络访问控制（私有防火墙规则、VLAN 隔离或带鉴权的反向代理 ACL，严禁暴露至公网或 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理拦截或鉴权 `POST /statusline/claude`：
+
+```bash
+proj web stop quota-mcp
+QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
+QUOTA_ALLOWED_HOSTS=YOUR_LAN_HOST:6771 \
 quota serve --host 0.0.0.0 --port 6771
 ```
 
