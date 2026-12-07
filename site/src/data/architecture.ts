@@ -940,36 +940,50 @@ export const CLI_CONTRACTS = {
     {
       command: 'quota status [--fresh] [--provider PROVIDER] [--json]',
       description: {
-        en: 'Inspect normalized 5h/7d/30d remaining percentages, source tiers, and reset/cooldown timers across all 7 providers (antigravity, claude, codex, copilot, deepseek, kimi, openrouter) under a kernel flock(2) lock and 60s TTL cache.',
-        'zh-cn': '查看全部 7 个 Provider（antigravity、claude、codex、copilot、deepseek、kimi、openrouter）归一化后的 5h/7d/30d 剩余配额百分比、来源层级与重置/冷却倒计时（带内核 flock(2) 单飞锁与 60s TTL 缓存）。',
+        en: 'Inspect normalized 5h/7d/30d remaining percentages, source tiers, and reset/cooldown timers across all 7 providers (antigravity, claude, codex, copilot, deepseek, kimi, openrouter) under a kernel flock(2) lock and 60s TTL cache; triggers automatic 15s throttled session-log sync (bypassed on --fresh) and overlays active SQLite exhaustion latches (latched (WINDOW: REASON)).',
+        'zh-cn': '查看全部 7 个 Provider（antigravity、claude、codex、copilot、deepseek、kimi、openrouter）归一化后的 5h/7d/30d 剩余配额百分比、来源层级与重置/冷却倒计时（带内核 flock(2) 单飞锁与 60s TTL 缓存）；同步触发 15s 节流自动会话日志同步（--fresh 可绕过节流），并在采集后叠加生效的 SQLite 耗尽锁存状态（latched (WINDOW: REASON)）。',
       },
     },
     {
       command: 'quota sync-logs [--json]',
       description: {
-        en: 'Incrementally scan local Pi, Codex, and Claude JSONL session logs by byte offset; persists numeric token/turn/USD counters plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) with zero prompt or message text.',
-        'zh-cn': '按字节游标增量扫描本地 Pi、Codex 与 Claude JSONL 会话日志；仅持久化数值 Token/轮次/估算美元计数及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），绝不留存任何提示词或消息文本。',
+        en: 'Incrementally scan local Pi, Codex, and Claude JSONL session logs with symlink-safe containment (O_NOFOLLOW, realpathSync); atomically commits numeric token/turn/USD counters in session_telemetry, output_tokens > 0 recovery timestamps in pool_activity, passive allowlisted exhaustion latches in pool_latches, and log_cursors in one SQLite transaction under canonical allowlists with zero prompt or raw error text stored (also runs automatically every 15s inside collectQuota(), bypassed on --fresh).',
+        'zh-cn': '以防符号链接越界校验（O_NOFOLLOW、realpathSync）按字节游标增量扫描本地 Pi、Codex 与 Claude JSONL 会话日志；在单个 SQLite 事务内原子写入数值型 Token/轮次/美元计数（session_telemetry）、output_tokens > 0 成功推理恢复时间戳（pool_activity）、白名单被动耗尽锁存记录（pool_latches）与 log_cursors，遵循严格规范白名单且绝不留存任何提示词或原始报错文本（collectQuota() 内亦自动每 15s 节流执行，--fresh 可绕过）。',
+      },
+    },
+    {
+      command: 'quota latch list [--json]',
+      description: {
+        en: 'List persisted SQLite exhaustion latches from pool_latches ordered by pool and widest window (w30 > w7 > w5) with effective_reset_at_ms countdowns (direct SQL SELECT; expiry/auto-clear runs during collection).',
+        'zh-cn': '列出 pool_latches 中持久化的耗尽锁存记录，按配额池与最宽窗口（w30 > w7 > w5）排序并附 effective_reset_at_ms 倒计时（直接执行 SQL SELECT；过期与自动清除在采集阶段评估）。',
+      },
+    },
+    {
+      command: 'quota latch clear POOL_ID [--window 5h|7d|30d] [--json]',
+      description: {
+        en: 'Manually clear persisted exhaustion latch(es) for canonical POOL_ID (clears all windows when --window is omitted; --window also accepts canonical aliases w5|w7|w30).',
+        'zh-cn': '手动清除规范 POOL_ID 的持久化耗尽锁存记录（省略 --window 时清除该池全部窗口；--window 同时接受 w5|w7|w30 规范别名）。',
       },
     },
     {
       command: 'quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast [--preferred-agent AGENT_ID] [--allow-degrade] [--caller BOT_ID] [--fresh] [--json]',
       description: {
-        en: 'Run P75 empirical shrinkage calibration, Gate 1 Hard Headroom check, Gate 2 expiry-aware anti-waste scoring, and 3-level degradation.',
-        'zh-cn': '执行 P75 经验收缩校准、Gate 1 硬余量门控、Gate 2 过期感知防浪费评分及 3 级降级决策。',
+        en: 'Run P75 empirical shrinkage calibration, Gate 1 Hard Headroom check (raw_status !== "ok" rejects as unavailable before latch checks; raw_status: "ok" latched pools fail as quota_latched), Gate 2 expiry-aware anti-waste scoring, and 3-level degradation.',
+        'zh-cn': '执行 P75 经验收缩校准、Gate 1 硬余量门控（raw_status !== "ok" 先于锁存检查直接拦截为 unavailable；raw_status: "ok" 且持锁池拦截为 quota_latched）、Gate 2 过期感知防浪费评分及 3 级降级决策。',
       },
     },
     {
       command: 'quota record start --run-id RUN_ID --size S|M|L|XL --role ROLE --pool POOL_ID --model MODEL_ID [--effort EFFORT_LEVEL] [--caller BOT_ID] [--json]',
       description: {
-        en: 'Capture a fresh pre-run snapshot and insert an open task_runs row into $QUOTA_STATE/quota.sqlite.',
-        'zh-cn': '采集任务前实时配额快照，并在 $QUOTA_STATE/quota.sqlite 的 task_runs 表写入开始记录。',
+        en: 'Capture a raw unlatched pre-run snapshot (fresh: false, applyLatches: false; reuses TTL-valid cached snapshots or falls back to latest stored snapshots) and insert an open task_runs row into $QUOTA_STATE/quota.sqlite.',
+        'zh-cn': '采集未叠加锁存的原生任务前快照（fresh: false、applyLatches: false；优先复用 TTL 内缓存或回退至最近已落盘快照），并在 $QUOTA_STATE/quota.sqlite 的 task_runs 表写入开始记录。',
       },
     },
     {
-      command: 'quota record finish --run-id RUN_ID --outcome success|usage_limited|failed [--total-tokens N] [--json]',
+      command: 'quota record finish --run-id RUN_ID --outcome success|usage_limited|failed [--total-tokens N] [--window 5h|7d|30d] [--reset-at ISO_OR_EPOCH_MS] [--json]',
       description: {
-        en: 'Capture post-run snapshot, compute window burn deltas, and mark window_crossed=1 when a quota reset boundary occurred mid-run.',
-        'zh-cn': '采集任务后实时配额快照并计算各窗口消耗差值；若期间跨越了配额重置边界则自动标记 window_crossed=1 剔除 P75 样本。',
+        en: 'Capture raw unlatched post-run snapshot (applyLatches: false), compute window burn deltas, and mark window_crossed=1 on reset crossings; on usage_limited, upserts a task_run exhaustion latch (defaulting to w30 when native 5h/7d report > 0%, or honoring optional --window 5h|7d|30d|w5|w7|w30 and ISO-8601/epoch-ms --reset-at); on success (when total_tokens is unset or > 0), updates pool_activity.last_success_at_ms and clears active pool latches.',
+        'zh-cn': '采集未叠加锁存的原生任务后快照（applyLatches: false）并计算消耗差值，跨重置边界时标记 window_crossed=1；当 outcome 为 usage_limited 时写入 task_run 耗尽锁存（原生 5h/7d 仍大于 0% 时默认锁存 w30，亦可通过 --window 5h|7d|30d|w5|w7|w30 与 ISO-8601/毫秒时间戳 --reset-at 显式指定）；当 outcome 为 success 且 total_tokens 未设或大于 0 时更新 pool_activity.last_success_at_ms 并清除该池激活锁存。',
       },
     },
     {
@@ -1200,12 +1214,12 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': 'tier1_native / exact（官方原生精确）',
     },
     windowsAndPools: {
-      en: 'kimi:default (5h + 7d + optional 30d limit_month_total)',
-      'zh-cn': 'kimi:default（5h + 7d + 可选 30d limit_month_total）',
+      en: 'kimi:default (5h + 7d + optional 30d limit_month_total / limit_month_code; untouched 5h sets win_5h_inactive=1)',
+      'zh-cn': 'kimi:default（5h + 7d + 可选 30d limit_month_total / limit_month_code；未触及的 5h 标记 win_5h_inactive=1）',
     },
     notes: {
-      en: 'Prioritizes a valid non-empty whitespace-free KIMI_CODE_API_KEY env var before falling back to bounded pi auth subprocesses (uses --min-expiry 1m because Kimi Code OAuth tokens have a 15m TTL vs pi CLI 30m default to avoid spurious refreshes); KIMI_CODE_BASE_URL receives the Authorization: Bearer credential and must point only to a trusted endpoint. Strictly strips booster_wallet and user/account IDs, and never reads ~/.pi/agent/auth.json directly.',
-      'zh-cn': '优先使用有效的非空且无空白字符环境变量 KIMI_CODE_API_KEY，仅在其未设置或无效时回退至受限 pi auth 子进程（传入 --min-expiry 1m 是因 Kimi Code OAuth 令牌有效期为 15m 而 pi CLI 默认阈值为 30m，可避免误刷新）；KIMI_CODE_BASE_URL 会直接接收 Authorization: Bearer 凭据，必须仅指向可信端点；严格剥离 booster_wallet 及用户/订阅 ID，绝不直接读取 ~/.pi/agent/auth.json。',
+      en: 'Prioritizes a valid non-empty whitespace-free KIMI_CODE_API_KEY env var before falling back to bounded pi auth subprocesses (--min-expiry 1m prevents spurious refreshes caused by 15m OAuth TTL vs pi 30m default); KIMI_CODE_BASE_URL receives Authorization: Bearer and must point only to a trusted endpoint. Marks untouched 5h windows (rem_pct=100, used=0/absent, used_ratio=0/absent) as win_5h_inactive=1 (reset_at_ms=null), exposes strictly boolean extra.has_positive_booster (which never clears an exhaustion latch alone), strips booster_wallet/account IDs, never reads ~/.pi/agent/auth.json directly, and relies on the Dual-Source Exhaustion Latch for goods_version: 1 monthly blind spots where /usages omits monthly fields while 429 exceeded_current_quota_error rejects inference.',
+      'zh-cn': '优先使用有效的非空且无空白字符环境变量 KIMI_CODE_API_KEY，仅在其未设置或无效时回退至受限 pi auth 子进程（--min-expiry 1m 可避免 15m OAuth TTL 与 pi 默认 30m 阈值冲突引发误刷新）；KIMI_CODE_BASE_URL 会直接接收 Authorization: Bearer，必须仅指向可信端点。未触及的 5h 窗口（rem_pct=100、used=0/缺失、used_ratio=0/缺失）标记 win_5h_inactive=1（reset_at_ms=null），仅暴露布尔值 extra.has_positive_booster（不能单独解除耗尽锁存），严格剥离 booster_wallet 及用户/订阅 ID，绝不直接读取 ~/.pi/agent/auth.json；针对 goods_version: 1 下 /usages 省略月度字段而推理返回 429 exceeded_current_quota_error 的盲区场景，由双源耗尽锁存持续拦截。',
     },
   },
   {
@@ -1220,8 +1234,8 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
       'zh-cn': 'copilot:premium（30d 月度高级请求额度）',
     },
     notes: {
-      en: 'Delegates auth entirely to gh CLI; surfaces Retry-After HTTP 429/401/403 cooldowns in collector_state.',
-      'zh-cn': '认证完全委托给 gh CLI；遇 HTTP 429/401/403 时解析 Retry-After 并在 collector_state 记录冷却期。',
+      en: 'Delegates auth entirely to gh CLI; surfaces Retry-After HTTP 429/401/403 cooldowns in collector_state, while cleanly classifying access_type_sku: "subscription_ended" (or missing quota_snapshots with valid login + copilot_plan/SKU metadata) as unavailable (noCooldown: true) with consecutive_failures = 0 and zero retry cooldown escalation.',
+      'zh-cn': '认证完全委托给 gh CLI；遇 HTTP 429/401/403 时解析 Retry-After 并在 collector_state 记录冷却期，同时将 access_type_sku: "subscription_ended"（或具备有效 login 与 copilot_plan/SKU 元数据但缺失 quota_snapshots 的响应）干净归类为 unavailable（noCooldown: true），保持 consecutive_failures = 0 且不触发重试冷却退避。',
     },
   },
   {
@@ -1258,18 +1272,18 @@ export const QUOTA_COLLECTORS: readonly QuotaCollectorSpec[] = [
   },
   {
     provider: 'Session Telemetry',
-    method: 'quota sync-logs (JSONL byte-offset cursors)',
+    method: 'quota sync-logs + auto throttled syncSessionLogs() in collectQuota() (15s via quota_meta.last_log_sync_ms, bypassed on --fresh)',
     tierAndPrecision: {
       en: 'telemetry_only / estimated',
       'zh-cn': 'telemetry_only / estimated（纯遥测估算）',
     },
     windowsAndPools: {
-      en: 'Scans ~/.pi/agent/sessions, ~/.codex/sessions, ~/.claude/projects -> session_telemetry',
-      'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 写入 session_telemetry',
+      en: 'Scans ~/.pi/agent/sessions, ~/.codex/sessions, ~/.claude/projects -> session_telemetry, log_cursors, pool_latches, pool_activity (atomic SQLite tx)',
+      'zh-cn': '增量扫描 ~/.pi/agent/sessions、~/.codex/sessions 与 ~/.claude/projects 原子写入 session_telemetry、log_cursors、pool_latches 与 pool_activity',
     },
     notes: {
-      en: 'Persists numeric counters (turns, input/output/cache tokens, estimated_usd, timestamp_ms, line_offset) plus structured metadata (source, provider, model, pool_id, SHA-256 file_hash) with zero prompt, completion, or message text stored. In session-logs.mjs, any explicit non-empty provider takes precedence over model-name inference (kimi/moonshot normalizes to kimi -> kimi:default, whereas a Kimi model logged under another explicit provider remains attributed to that explicit provider); only when provider is absent/empty does model-name fallback map substrings kimi or moonshot (e.g., kimi-for-coding, kimi-k2-turbo-preview) or exact k2/k3 followed by ., _, -, or end of string (/^k[23](?:[._-]|$)/i, not arbitrary k2*/k3* prefixes) to kimi:default.',
-      'zh-cn': '持久化数值计数（turns、input/output/cache tokens、estimated_usd、timestamp_ms、line_offset）及结构化元数据（source、provider、model、pool_id、SHA-256 file_hash），零提示词、补全或对话正文落盘。按 session-logs.mjs 逻辑，任意非空显式 provider 优先于模型名推断（显式 kimi/moonshot 归一化为 kimi -> kimi:default，而归属于其他显式 provider 的 Kimi 模型保留原 provider）；仅当 provider 缺失或为空时，模型名回退才将包含 kimi 或 moonshot 的模型名（如 kimi-for-coding、kimi-k2-turbo-preview）或精确以 k2/k3 后接 .、_、- 或字符串结尾（/^k[23](?:[._-]|$)/i，而非任意 k2*/k3* 前缀）映射至 kimi:default。',
+      en: 'Runs automatically inside collectQuota() under collect.lock (15s throttle via quota_meta.last_log_sync_ms, bypassed on --fresh) and manually via quota sync-logs, failing closed on empty/nullish homeDir or env without HOME and enforcing symlink-safe path containment (O_NOFOLLOW, realpathSync). Atomically commits session_telemetry counters, pool_activity (output_tokens > 0 recovery), pool_latches (in-memory allowlisted quota-exhaustion classification ignoring transient 5xx/network/timeout blips), and log_cursors with zero prompt text, zero raw error strings, and zero zero-token error rows. Both session-logs.mjs and store.mjs enforce canonical allowlists (canonicalizeTelemetrySource/Provider/Model/PoolId + v2->v3 migration): recognized canonical provider aliases (e.g., kimi/kimi-coding/kimi-code/moonshot/moonshotai -> kimi, or openrouter) take precedence over model inference; when provider is absent or unrecognized, canonical Kimi models (kimi-*, /^k[23](?:[.-]|$)/, moonshot-*) infer kimi:default, while unrecognized providers/models normalize to unknown.',
+      'zh-cn': '既在 collectQuota() 持有 collect.lock 期间自动执行（由 quota_meta.last_log_sync_ms 控制 15s 节流，传 --fresh 时绕过），也可通过 quota sync-logs 手动运行；对空/无效 homeDir 或缺少 HOME 的 env 执行 fail-closed，并全程验证防符号链接越界（O_NOFOLLOW、realpathSync）。在单个 SQLite 事务内原子提交 session_telemetry 数值计数、pool_activity（output_tokens > 0 恢复时间戳）、pool_latches（内存白名单耗尽分类，忽略瞬态 5xx/网络/超时抖动）与 log_cursors，绝不留存提示词、原始报错文本或零 Token 错误行。session-logs.mjs 与 store.mjs 双端执行规范白名单（canonicalizeTelemetrySource/Provider/Model/PoolId 及 v2->v3 迁移规范化）：可识别的规范 Provider 别名（如 kimi/kimi-coding/kimi-code/moonshot/moonshotai -> kimi 或 openrouter）优先于模型推断；当 provider 缺失或不可识别时，规范 Kimi 模型（kimi-*、/^k[23](?:[.-]|$)/、moonshot-*）推断为 kimi:default，未收录的 provider 或模型统一归一化为 unknown。',
     },
   },
 ];
@@ -1373,8 +1387,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
       'zh-cn': '只读 JSON；校验顺序：Host（403；未配置 HTTP 鉴权时回环 QUOTA_ALLOWED_HOSTS fail-closed）-> 仅限 GET（405）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 ?token=... -> 启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或有效 quota_session Cookie（否则返回 401 JSON）',
     },
     behavior: {
-      en: 'Returns sanitized pools[], provider-keyed collectors object, P75 calibrations, active recommendation matrix, and 30d ledger summary (?fresh=1&size=...&role=...).',
-      'zh-cn': '返回脱敏后的 pools[]、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策矩阵与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
+      en: 'Returns sanitized pools[] (including allowlist-validated exhaustion_latch metadata attached even on non-ok snapshots, with window_kind, reason_code, source, timestamps, effective_reset_at_ms, max_effective_reset_at_ms, active_latches[], and preserved native_windows), provider-keyed collectors object, P75 calibrations, active recommendation / recommendations_matrix (rejected[] marks non-ok pools unavailable before latch checks and marks raw_status: "ok" latched pools gate1_status: "quota_latched" with static reasons and exhaustion_latch), and 30d ledger summary (?fresh=1&size=...&role=...).',
+      'zh-cn': '返回脱敏后的 pools[]（含经白名单校验的 exhaustion_latch 元数据，即使非 ok 快照也会附带：window_kind、reason_code、source、时间戳、effective_reset_at_ms、max_effective_reset_at_ms、active_latches[] 与保留的 native_windows）、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策与 recommendations_matrix（rejected[] 中非 ok 池先于锁存检查标记为 unavailable，仅 raw_status: "ok" 且持锁池标记 gate1_status: "quota_latched" 并附静态原因及 exhaustion_latch）与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
     },
   },
   {
@@ -1384,8 +1398,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
       'zh-cn': '校验顺序：Host（403）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 quota_session Cookie（即使同时携带 Bearer）-> 配置 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时强制校验 Authorization: Bearer（401）-> 方法校验（DELETE 返回 200，非 POST 返回 405）',
     },
     behavior: {
-      en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization; DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
-      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（限制 application/json、1 MiB 体积、32 条批处理与 15s HTTP 请求体读取超时，而非工具执行超时，并对响应做白名单脱敏）；DELETE /mcp 为无状态空操作，直接返回 { ok: true } 而不会终止任何服务端跟踪的 MCP 会话。',
+      en: 'Streamable HTTP JSON-RPC 2.0 MCP (application/json, 1 MiB body cap, max 32 batch, 15s HTTP request-body read timeout — not tool execution timeout) with allowlist payload sanitization across quota_status, quota_recommend, quota_record_run, and quota_history (forwarding validated exhaustion_latch / latch / latches_cleared metadata with static formatLatchStaticReason strings and zero raw error text); DELETE /mcp returns { ok: true } as a stateless no-op without terminating any server-side MCP session.',
+      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（限制 application/json、1 MiB 体积、32 条批处理与 15s HTTP 请求体读取超时，而非工具执行超时），对 quota_status、quota_recommend、quota_record_run 与 quota_history 执行白名单脱敏（仅透传经校验的 exhaustion_latch / latch / latches_cleared 元数据与静态 formatLatchStaticReason 文本，零原始错误外泄）；DELETE /mcp 为无状态空操作，直接返回 { ok: true } 而不会终止任何服务端跟踪的 MCP 会话。',
     },
   },
   {
@@ -1406,24 +1420,24 @@ export const QUOTA_MCP_TOOLS: readonly QuotaMcpToolSpec[] = [
     name: 'quota_status',
     parameters: 'fresh?: boolean, provider?: antigravity|claude|codex|copilot|deepseek|kimi|openrouter',
     returns: {
-      en: 'collected_at_ms, state_dir (omitted on HTTP), ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status), and collectors (object keyed by provider) backoff/cooldown state.',
-      'zh-cn': '返回 collected_at_ms、state_dir（HTTP 响应中脱敏省略）、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志与状态）及 collectors（按 provider 键索引的对象）冷却记录。',
+      en: 'collected_at_ms, state_dir (omitted on HTTP), ttl_ms, fresh, normalized pools[] (rem_pct, reset_at_ms, precision, source_tier, win_5h_inactive, raw_status, optional exhaustion_latch with active_latches[], effective_reset_at_ms, max_effective_reset_at_ms, native_windows), and collectors (object keyed by provider) backoff/cooldown state.',
+      'zh-cn': '返回 collected_at_ms、state_dir（HTTP 响应中脱敏省略）、ttl_ms、fresh、归一化 pools[]（含剩余百分比、重置时间戳、精度等级、待命标志、状态及可选 exhaustion_latch 含 active_latches[]、effective_reset_at_ms、max_effective_reset_at_ms、native_windows）及 collectors（按 provider 键索引的对象）冷却记录。',
     },
   },
   {
     name: 'quota_recommend',
     parameters: 'task_size: S|M|L|XL (req), task_role: coding|reasoning|audit|design|fast (req), preferred_agent?: string, allow_degrade?: boolean, caller?: string',
     returns: {
-      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[], and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (earliest reset or cooldown, or null when unknown).',
-      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[] 以及延后时的最早安全恢复时间（来自重置或冷却时间，未知时为 null）。',
+      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[] (raw_status !== "ok" rejects as gate1_status: "unavailable" before latch checks; only raw_status: "ok" latched pools fail with gate1_status: "quota_latched", static reason, and sanitized exhaustion_latch), and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (accounting for surviving latch expiries, independently failing native windows, and cooldown retry_at_ms, or null when unknown).',
+      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[]（raw_status !== "ok" 在检查锁存前即标记 gate1_status: "unavailable"；仅 raw_status: "ok" 的持锁池失败并标记 gate1_status: "quota_latched"、静态原因及脱敏 exhaustion_latch）以及延后时的最早安全恢复时间（综合存活锁存到期、独立未达标原生窗口与冷却 retry_at_ms，未知时为 null）。',
     },
   },
   {
     name: 'quota_record_run',
-    parameters: 'phase: start|finish (req), run_id: string (req); start: task_size, task_role, pool_id, model_id, effort?, caller?; finish: outcome (success|usage_limited|failed), total_tokens?',
+    parameters: 'phase: start|finish (req), run_id: string (req); start: task_size, task_role, pool_id, model_id, effort?, caller?; finish: outcome (success|usage_limited|failed), total_tokens?, window_kind? (5h|7d|30d|w5|w7|w30), reset_at?: string, reset_at_ms?: integer',
     returns: {
-      en: 'phase, snapshot_captured, snapshot_status/window_crossed (0|1 on finish), and persisted task_runs row with pre/post remaining percentages and deltas.',
-      'zh-cn': '返回 phase、snapshot_captured、window_crossed（finish 阶段标记是否跨重置边界）以及包含任务前后余量与消耗差值的 task_runs 记录。',
+      en: 'phase, snapshot_captured (using raw unlatched applyLatches: false snapshots for calibration), snapshot_status, window_crossed (0|1 on finish), optional latch (on usage_limited) or latches_cleared (when > 0 on success), and persisted task_runs row (HTTP hashes task_id as run_HASH12).',
+      'zh-cn': '返回 phase、snapshot_captured（校准采集使用未叠加锁存的原生快照 applyLatches: false）、snapshot_status、window_crossed（finish 阶段标记 0|1 是否跨重置边界）、可选 latch（usage_limited 时）或 latches_cleared（success 清除数量 > 0 时）以及包含任务前后余量与消耗差值的 task_runs 记录（HTTP 传输将 task_id 哈希脱敏为 run_HASH12）。',
     },
   },
   {

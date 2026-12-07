@@ -7,17 +7,45 @@ import { Aside } from '@astrojs/starlight/components';
 import QuotaSpecTable from '../../../components/specs/QuotaSpecTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`），结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`、`YOUR_LAN_HOST`）替换为实际值。
+`quota`（`tools/quota/quota` → `tools/quota/bin/quota.mjs`，也可通过 `proj quota` 调用）将容器内各 LLM Provider 的限额与预付余额归一化写入本地 SQLite WAL 账本（`${QUOTA_STATE:-$HOME/.config/quota}/quota.sqlite`，Schema v3），提供双源耗尽锁存（Dual-Source Exhaustion Latch）与自动增量会话日志同步，结合离散 `S`/`M`/`L`/`XL` 任务规格的 `P75` 经验收缩校准与过期感知防浪费评分完成派发前决策，并同时提供本地 `stdio` MCP（`quota mcp`）以及默认回环监听 `:6771` 的 HTTP/MCP 与可视化面板服务（`quota serve`）。运行示例命令前，请将大写占位符（`PROVIDER`、`RUN_ID`、`POOL_ID`、`MODEL_ID`、`AGENT_ID`、`BOT_ID`、`ISO_OR_EPOCH_MS`、`YOUR_HTTP_TOKEN`、`YOUR_TAILNET`、`YOUR_LAN_HOST`）替换为实际值。
 
-## 采集器层级与增量会话遥测
+## 采集器层级、自动会话日志同步与账本 Schema v3
 
-每次调用 `quota status` 或 `quota recommend` 都会先获取内核持有的 `flock(2)` 单飞锁（`$QUOTA_STATE/collect.lock`）；除非传入 `--fresh`，否则直接复用 `60s` TTL 缓存（`cache_ttl_ms`），并严格遵守记录在 `collector_state` 中的 `Retry-After` 与指数退避冷却期。
+每次调用 `quota status` 或 `quota recommend` 都会先获取内核持有的 `flock(2)` 单飞锁（`$QUOTA_STATE/collect.lock`），在锁保护下自动触发节流增量会话日志同步 `syncSessionLogs()`（由 `quota_meta.last_log_sync_ms` 控制 `15_000ms` 节流，传入 `--fresh` 时绕过节流，并隔离瞬态文件系统错误以免阻塞上游采集），在采集完成后叠加生效中的 SQLite 耗尽锁存；除非传入 `--fresh`，否则直接复用 `60s` TTL 缓存（`cache_ttl_ms`），并严格遵守记录在 `collector_state` 中的 `Retry-After` 与指数退避冷却期。
+
+- **自动增量 `session-logs` 同步**（`syncSessionLogs()`）：既可在 `collectQuota()` 持有 `collect.lock` 时以 `15s` 节流自动执行，也可通过 `quota sync-logs` 手动触发，无需额外配置外部 Cron 任务即可保持 `session_telemetry`（`logs` 计数）、`pool_activity`（`output_tokens > 0` 恢复时间戳）与被动 `pool_latches` 实时更新。
+- **Copilot `subscription_ended` 订阅失效处理**（`tools/quota/lib/adapters/copilot-gh.mjs`）：将 `access_type_sku: "subscription_ended"`（或包含有效 `login` 与 `copilot_plan`/SKU 元数据但缺失 `quota_snapshots` 的响应）干净归类为 `raw_status: "unavailable"`（`noCooldown: true`），保持 `consecutive_failures = 0` 且不升级重试冷却期。
+- **SQLite 账本 Schema v3**（`tools/quota/lib/store.mjs`）：在 `quota_meta`、`quota_snapshots`、`collector_state`、`session_telemetry`、`task_runs` 与 `log_cursors` 基础上新增 `pool_latches`（主键 `(pool_id, window_kind)`）与 `pool_activity`（主键 `pool_id`），在 `pool_latches`、`pool_activity` 与规范化后的 `session_telemetry` 字段上严格强制仅持久化枚举、数值计数及规范白名单标签（`task_runs` 则记录调用方传入的有界标识符，如 `task_id`、`model`、`effort`、`caller`——全库均绝不落盘提示词正文、原始错误文本或零 Token 错误行）。从 Schema v2 升级至 v3 时，会**尽力执行**（best-effort）开启 `PRAGMA secure_delete = ON`，以**事务方式**重置一次 `log_cursors` 以重新扫描回填锁存与活跃恢复记录、就地规范化历史 `session_telemetry` 标签列（`source`、`provider`、`model`、`pool_id`）并保留计数、文件哈希、偏移量与 `UNIQUE(file_hash, line_offset)` 去重（确保无盘上日志文件的孤立历史行同样完成脱敏）及写入 `schema_version = '3'`，随后**尽力执行** `wal_checkpoint(TRUNCATE)` 与 `VACUUM`。
 
 <QuotaSpecTable locale="zh-cn" kind="collectors" />
 
 <Aside type="note" title="Claude 被动 statusLine 钩子与自定义配置保护">
 执行 `quota setup` 时，仅当 `~/.claude/settings.json` 中尚未设置 `statusLine` 或原有配置由 `quota` 托管时，才会写入 `tools/quota/bin/claude-statusline-hook.sh --port 6771` —— 用户自定义的 `statusLine` 命令会被完整保留。该钩子使用 `flock(2)` 进行 `>= 15s` 节流（`claude-statusline.last_post`），清空所有代理环境变量（`http_proxy`、`https_proxy`、`NO_PROXY`、`CURL_HOME`），仅保留白名单数值窗口、消费与 `plan_tier` 字段；当环境设置 `QUOTA_HTTP_TOKEN` 时直接从 Node 进程环境附加 `Authorization: Bearer` 请求头（绝不通过命令行 argv 传递）并向 `http://127.0.0.1:6771/statusline/claude` 发起本地推送；被动快照有效期为 `60` 分钟（`MAX_CLAUDE_STATUSLINE_AGE_MS`），超时自动标注为过期。
 </Aside>
+
+## 双源耗尽锁存与 Kimi 月度盲区防护
+
+订阅计费接口可能只暴露滑动的 `5h` 与 `7d` 用量而隐藏月度总量配额。以 Kimi Code `goods_version: 1` 为例，`GET /usages` 响应会省略月度字段（`usages.limit_month_total` 与 `usages.limit_month_code`）；一旦触及月度上限，模型推理会被 HTTP `429`（`exceeded_current_quota_error`）拒绝，而 `GET /usages` 仍持续返回 `200 OK` 且滑动 `5h`/`7d` 窗口随时间回满至 `100%`。此外，Kimi 采集器（`tools/quota/lib/adapters/kimi.mjs`）会将未触及的 `5h` 窗口（`rem_pct === 100` 且 `detail.used === 0` 或缺失、同时 `limit_5h.used_ratio === 0` 或缺失）标记为 `win_5h_inactive = 1`（`reset_at_ms: null`），并仅提取布尔值 `extra.has_positive_booster`（`booster_wallet.balance.amountLeft > 0`），同时剥离所有 `booster_wallet` 标识字段。
+
+1. **双源锁存采集**（`pool_latches`）：
+   - **被动源**（`source: "session_log"`）：`syncSessionLogs()` 仅在内存中扫描本地 Pi、Codex 与 Claude JSONL 错误记录（`MAX_ERROR_SCAN_CHARS = 2048`；仅当错误记录 `output_tokens === 0` 时扫描 `content`），忽略瞬态 `500`/`502`/`503`/`504`、`ECONNRESET`/`ECONNREFUSED`/`ETIMEDOUT`/`ENOTFOUND`/`EAI_AGAIN`、`socket hang up`、`network error` 与 `timed out` 抖动（除非同时包含明确配额错误码），仅按白名单映射持久化 `(window_kind, reason_code)`，不在 `session_telemetry` 写入任何原始报错文本或零 Token 错误行：
+     - `exceeded_current_quota_error` / `monthly usage limit` / `billing cycle` / `monthly quota` → `w30`（`monthly_quota_exhausted`）
+     - `weekly usage limit` / `7-day` / `weekly quota` → `w7`（`weekly_quota_exhausted`）
+     - `usage_limit_reached` / `5-hour` / `five-hour` → `w5`（`window_5h_exhausted`）
+     - `insufficient_quota` / `insufficient_balance` → `w30`（`insufficient_quota`）
+   - **主动源**（`source: "task_run"`）：`quota record finish --outcome usage_limited`（及 MCP `quota_record_run` 的 `phase: "finish"`）写入 `reason_code: "usage_limited_run"`，支持可选 `--window 5h|7d|30d`（`window_kind`，亦接受 `w5|w7|w30`）与 `--reset-at ISO_OR_EPOCH_MS`（`reset_at` / `reset_at_ms`）。当省略 `--window` 时，按 `w30 → w7 → w5` 顺序检查未叠加锁存的原生后置快照（`applyLatches: false`）中是否存在 `0%` 窗口；若原生 `5h`/`7d` 仍显示 `> 0%`，则默认锁存 `w30`。
+2. **采集后嵌套包络钳位**（`5h ⊆ 7d ⊆ 30d`）：
+   - `applyPoolLatches()` 在采集后评估活跃锁存而不篡改已落盘的原生 `quota_snapshots` 行，并按最宽窗口优先级（`w30 > w7 > w5`）生效。
+   - 针对 `raw_status: "ok"` 快照——**包括冷却期内返回的缓存 `raw_status: "ok"` 快照**——仅对快照中**已存在**的窄窗口执行嵌套钳位：`w30 = 0% ⇒ w7 = 0%, w5 = 0%`；`w7 = 0% ⇒ w5 = 0%`（绝不凭空构造缺失的 `w5`/`w7` 字段，且仅在 `w5` 存在并遭钳位时将 `win_5h_inactive` 置为 `0`）。
+   - 上游原生读数完整保留在 `exhaustion_latch.native_windows`（`{ w5, w7, w30 }`）中，并附带 `active_latches[]` 与 `max_effective_reset_at_ms`。针对 `raw_status !== "ok"` 快照（含非 `ok` 冷却或空错误快照），同样附带 `exhaustion_latch` 元数据而不伪造归零剩余百分比，确保 `defer` 恢复时间仍能反映存活锁存到期。
+3. **Gate 1 锁存拦截**（`gate1_status: "unavailable"` 与 `"quota_latched"` 区分）：
+   - `evaluateGate1()` **先于** `exhaustion_latch.active` 检查 `!pool || pool.raw_status !== "ok"`：非 `ok` 配额池即便 `applyPoolLatches()` 在快照上附带了 `exhaustion_latch` 元数据，也始终在 Gate 1 失败并返回 `gate1_status: "unavailable"`。
+   - 仅 `raw_status: "ok"` 且 `exhaustion_latch.active === true` 的配额池无论上游 `5h`/`7d` 窗口是否回满，均在 Gate 1 立即拦截为 `gate1_status: "quota_latched"`（不享受 `borderline_near_reset` 宽限豁免），输出固定白名单静态原因（`formatLatchStaticReason`）并在 `rejected[]` 中携带脱敏后的 `exhaustion_latch`。
+4. **自动解除与手动清除规则**：
+   - **更新的成功推理**（`pool_activity.last_success_at_ms > latch.latched_at_ms`）：当 `session-logs.mjs` 解析到 `output_tokens > 0` 的轮次（在同一 SQLite 事务内清除早于 `last_success_at_ms` 的旧锁存），或 `quota record finish --outcome success`（`total_tokens` 未传或 `> 0`）时自动更新并解除锁存。
+   - **窗口重置或锚定 `first_latched_at_ms` 的兜底 TTL**（`now >= effective_reset_at_ms`）：优先采用显式 `reset_at_ms`（后续 `NULL` 更新绝不覆盖已知重置时间），否则按 `first_latched_at_ms + LATCH_DEFAULT_TTL_MS` 计算（`w30` 为 `31d`、`w7` 为 `7d`、`w5` 为 `5h`）。以 `MIN(first_latched_at_ms)` 为锚点可防止重复 `429` 重试无限顺延到期时间。
+   - **显式 Tier-1 `w5`/`w7` 恢复**：仅针对 `w5` 或 `w7` 锁存，当晚于 `latched_at_ms + 60_000ms`（`60s`）的新鲜 `tier1_native` `raw_status: "ok"` 快照显示该窗口处于激活态且 `rem_pct > 0`（`win_5h_inactive !== 1`），同时 `reset_at_ms` 已推进超过 `latch.reset_at_ms`（或超过 `latched_at_ms + 窗口时长`）时自动解除。**绝不**凭 Tier-1 轮询自动解除 `w30` 月度盲区锁存，也**绝不**仅因 `extra.has_positive_booster` 为真而解除锁存。
+   - **手动清除**：执行 `quota latch clear POOL_ID [--window 5h|7d|30d] [--json]`。
 
 ## `S`/`M`/`L`/`XL` 校准、双门控调度与 3 级降级
 
@@ -33,23 +61,23 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)
 ```
 
-若任务执行期间发生配额重置（任务后剩余百分比大于任务前，或 `reset_at_ms` 向后推进），`quota record finish` 会将其标记为 `window_crossed = 1`，自动排除出 `P75` 样本集。
+若任务执行期间发生配额重置（任务后剩余百分比大于任务前，或 `reset_at_ms` 向后推进），`quota record finish` 会将其标记为 `window_crossed = 1`，自动排除出 `P75` 样本集。`recordRunStart()` 与 `recordRunFinish()` 均查询未叠加锁存的原生快照（`applyLatches: false`），避免采集后包络钳位扭曲 `P75` 实测差值或 `usage_limited` 窗口推断。
 
 ### 派发前双门控决策
 
-1. **Gate 1 — 硬余量门控（Hard Headroom Gate）**：要求每个激活窗口均满足 `rem_pct >= est_delta_w * multiplier`（`5h` 窗口：`S`/`M` 为 `1.25x`，`L`/`XL` 为 `1.35x`；`7d` 窗口为 `1.25x`；`30d` 窗口为 `1.15x`）。仅在以下极窄边界条件下允许 `borderline_near_reset` 放行：仅激活中的 `5h` 未过线且 `rem_5h_pct > 0`、`rem_5h_pct >= 0.5 * est_delta_5h`、`0 < reset_5h_at_ms - now <= 15m`，同时所有 `7d`/`30d` 窗口通过校验。
-2. **Gate 2 — 过期感知防浪费评分（`[0, 1]`）**：
-   - `waste_urgency`：未开启计时的 `5h` 待命窗口（`win_5h_inactive == 1`，例如 Antigravity epoch `0` 哨兵）默认取 `0.15`，避免无谓激活新窗口（除非 `7d` 紧迫）；激活窗口按 `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2` 计算紧迫度，双窗口池按 `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)` 合成。
+1. **Gate 1 — 硬余量门控**（Hard Headroom Gate）：要求每个激活窗口均满足 `rem_pct >= est_delta_w * multiplier`（`5h` 窗口：`S`/`M` 为 `1.25x`，`L`/`XL` 为 `1.35x`；`7d` 窗口为 `1.25x`；`30d` 窗口为 `1.15x`）。`raw_status !== "ok"` 的配额池在检查锁存前即直接以 `gate1_status: "unavailable"` 拒绝（即便快照附带 `exhaustion_latch` 元数据）；仅 `raw_status: "ok"` 且带有活跃 SQLite 耗尽锁存的配额池无论上游 `5h`/`7d` 百分比如何，均直接以 `gate1_status: "quota_latched"` 拦截（且不适用临近重置豁免）。仅在以下极窄边界条件下允许 `borderline_near_reset` 放行：仅激活中的 `5h` 未过线且 `rem_5h_pct > 0`、`rem_5h_pct >= 0.5 * est_delta_5h`、`0 < reset_5h_at_ms - now <= 15m`，同时所有 `7d`/`30d` 窗口通过校验。
+2. **Gate 2 — 过期感知防浪费评分**（`[0, 1]`）：
+   - `waste_urgency`：未开启计时的 `5h` 待命窗口（`win_5h_inactive == 1`，例如 Antigravity epoch `0` 哨兵或 Kimi 未触及的 `5h` 窗口）默认取 `0.15`，避免无谓激活新窗口（除非 `7d` 紧迫）；激活窗口按 `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2` 计算紧迫度，双窗口池按 `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)` 合成。
    - `capability_fit`：按角色能力矩阵评分；对于 `S` 级小任务，除非显式指定 `--preferred-agent` 或 `pressure_7d >= 0.6`，否则对稀缺的 `7d` 前沿模型池（`codex:default`、`antigravity:claude_gpt`、`claude:default`、`kimi:default`）施加 `-0.20` 保护降权（`--preferred-agent` 仅在 Gate 1 通过时生效）。
    - `headroom_margin`：`min_w clip((rem_pct - required_pct) / 50, 0, 1)`。
    - 综合得分：`score = 0.45 * waste_urgency + 0.35 * capability_fit + 0.20 * headroom_margin`。
 
 ### 3 级降级链
 
-- **Level 0（`proceed`）**：**推荐**（而非直接派发）由 `pickWinningCandidate()` 选出的全额订阅配额池模型与推理强度 —— 若传入了通过 Gate 1 的 `--preferred-agent`（或全局配置的 `preferred_agent`），则会优先于综合得分最高池返回。
-- **Level 1（`downgrade`）**：开启 `--allow-degrade`（或配置 `default_allow_degrade=true`）且全额档位均被 Gate 1 拦截时，按各池配置的 `downgradeModel` / `downgradeEffort` 与消耗折减系数（`0.50`–`0.60`，预估消耗降低约 40–50%）重新校验余量。
-- **Level 2（`overflow_api`）**：仅当显式启用溢出通道 —— 包括全局开启 `overflow_api.enabled=true` **且**该 Provider 位于 `overflow_api.providers` 白名单中（默认即包含 `["deepseek", "openrouter"]`，因此执行 `quota config set overflow_api.enabled true` 在默认配置下即可生效），或单独设置 `providers.PROVIDER.overflow_enabled=true` —— 且存在正向预付余额、当月 `session_telemetry` 花费尚未触达有效月度美元上限（优先级：`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`）时，才启用 `deepseek:api` 或 `openrouter:api`。
-- **Level 3（`defer`）**：当所有合规池均无法满足安全余量时，基于最早可安全恢复的窗口重置时间或现存重试冷却期（`collector_state.retry_at_ms` / 池级 `retry_at_ms`）返回 `next_safe_at_ms`、`next_safe_at_iso` 与 `delay_minutes`；若无已知恢复时间，则返回 `null`。
+- **Level 0**（`proceed`）：**推荐**（而非直接派发）由 `pickWinningCandidate()` 选出的全额订阅配额池模型与推理强度 —— 若传入了通过 Gate 1 的 `--preferred-agent`（或全局配置的 `preferred_agent`），则会优先于综合得分最高池返回。
+- **Level 1**（`downgrade`）：开启 `--allow-degrade`（或配置 `default_allow_degrade=true`）且全额档位均被 Gate 1 拦截时，按各池配置的 `downgradeModel` / `downgradeEffort` 与消耗折减系数（`0.50`–`0.60`，预估消耗降低约 40–50%）重新校验余量。
+- **Level 2**（`overflow_api`）：仅当显式启用溢出通道 —— 包括全局开启 `overflow_api.enabled=true` **且**该 Provider 位于 `overflow_api.providers` 白名单中（默认即包含 `["deepseek", "openrouter"]`，因此执行 `quota config set overflow_api.enabled true` 在默认配置下即可生效），或单独设置 `providers.PROVIDER.overflow_enabled=true` —— 且存在正向预付余额、当月 `session_telemetry` 花费尚未触达有效月度美元上限（优先级：`providers.PROVIDER.monthly_budget_usd` > `overflow_api.monthly_budget_usd` > `monthly_budget_usd` > `$30`）时，才启用 `deepseek:api` 或 `openrouter:api`。
+- **Level 3**（`defer`）：当所有合规池均无法满足安全余量时，由 `computeNextSafeAt()` 综合全部存活锁存的 `effective_reset_at_ms`、独立未达标原生窗口（`native_windows`）与现存重试冷却期（`collector_state.retry_at_ms` / 池级 `retry_at_ms`，含冷却回退路径并持续排除永久不可用池）返回 `next_safe_at_ms`、`next_safe_at_iso` 与 `delay_minutes`；若无已知恢复时间，则返回 `null`。
 
 ## `quota` CLI 与 `proj quota` 完整参考
 
@@ -66,12 +94,16 @@ proj quota status --provider kimi --json
 # 2. 启动编码任务前请求 P75 与防浪费路由建议（可选 --preferred-agent）
 quota recommend --size M --role coding --preferred-agent kimi-coding --allow-degrade --caller orca --json
 
-# 3. 任务前后登记执行快照与实际消耗，用于 P75 自校准
+# 3. 任务前后登记执行快照与实际消耗（同一个开放态 RUN_ID 仅能 finish 一次）
 quota record start --run-id RUN_ID --size M --role coding \
   --pool POOL_ID --model MODEL_ID --effort high --caller orca --json
 quota record finish --run-id RUN_ID --outcome success --total-tokens 42000 --json
+# 若某次开放运行在盲区触发限额耗尽，可改用以下替代终点标记：
+# quota record finish --run-id RUN_ID --outcome usage_limited --window 30d --reset-at ISO_OR_EPOCH_MS --json
 
-# 4. 增量同步本地 JSONL 会话遥测并查看 30 天历史汇总
+# 4. 查看或手动清除耗尽锁存、增量同步 JSONL 会话遥测并查看 30 天历史汇总
+quota latch list --json
+quota latch clear POOL_ID --window 30d --json
 quota sync-logs --json
 quota history --days 30 --group-by task_size --json
 ```
@@ -102,17 +134,17 @@ quota history --days 30 --group-by task_size --json
 
 `GET /` 返回零外部 CDN、纯只读的单页 `v8.4` EduView Tactile Bento 仪表盘，通过内嵌 `#ev-boot-json` 与严格 `Content-Security-Policy`（`default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）完成离线水合。当启用 HTTP 鉴权（`QUOTA_HTTP_TOKEN` 或 `--auth-token`）时，未登录浏览器请求 `GET /`（`Accept: text/html`）将返回 HTTP `401` 并展示 EduView **Token Sign-In** 表单（`POST /auth/login`）。
 
-- **顶部控制栏**：包含 5 层堆叠 `.vm-site-mark` 品牌标志、`S`/`M`/`L`/`XL` 任务规格切换组（`#ev-size-dock`，窄屏下自动折叠为 `.ev-tier-mobile` 弹出菜单）、`Safe: N/M Pools` 在线池状态指示灯、实时中英文切换按钮（`.ev-lang-btn`：`中文 | EN`）、即时刷新按钮（`#ev-refresh-btn`，请求 `GET /api/state?fresh=1&size=...&role=...`，遇 `401` 自动跳转 `/`）、纯前端只读的**极限压测模拟**（Stress Drill）开关（`#ev-stress-btn`），以及仅在 `authEnabled` 为 true 时渲染的条件退出按钮 `SIGN OUT`（中文界面显示“退出登录”，`#ev-signout-btn` / `.ev-signout-btn`；调用 `POST /auth/logout`，仅在 `2xx` 时重定向至 `/`，失败则展示 `#ev-refresh-alert` 提示并重新允许点击）。
-- **左列（焦点与派发决策）**：`#7C82EB` 紫色 `Burn Priority Focus` 卡片（`.ev-violet-card`，含 Ligne-Claire 沙漏插画 `.ev-violet-art` 与左下 `.ev-notch-bl` 跳转按钮定位到最快重置窗口卡片）、冷暖双 KPI 卡（`Peak Quota` 与 `Safe Pools`）、2×2 角色按钮（`coding`、`reasoning`、`audit`、`fast`）以及 `#232429` 深色裁决卡片（`.ev-dark-card`，带 `#31333D` 飘带装饰，展示 `PROCEED` / `DOWNGRADE` / `OVERFLOW API` / `DEFER`、一键 `Copy CLI`、官方 Provider 品牌矢量 SVG 徽章和 `.ev-notch-br` `Simulate 1 dispatch` 模拟推演按钮）。
-- **中列（实时配额能量柱与调度队列）**：`All Pools` / `Subscriptions` / `Safe Only` 过滤胶囊（`#ev-island-filter` / `.ev-drop-pill`）、`#FCA05A` 暖橙能量柱卡片（`.ev-orange-card`，带 `#DE7A31` 飘带装饰、支持 `5h` / `7d/30d` 分段切换与 `Gemini`、`Claude`、`Codex`、`Kimi`、`Copilot`、`DeepSeek` **6 个垂直槽位**）、`.ev-rating-pill`（`Gate 1 + Gate 2 Priority Order`）以及直接平铺在 `#ev-list-rows` 内的**无嵌套**（un-nested）优先级列表行 `.ev-list-item`（搭配官方品牌矢量 SVG `logoSvg()`）。每个槽位在凹槽轨道 `.ev-cap-rail` / `.ev-cap-bed` 内渲染 3 区垂直胶囊：由 `--bar-frac` 驱动高度升降的 `#8E542B` `.ev-cap-pill`（`420ms cubic-bezier(0.22, 1, 0.36, 1)` 平滑过渡，`.is-win` 呈现 `#8E542B` / `#CFA079` 焦糖斜纹填充，`.is-blk` 使用 `#B84239`，`.is-inactive` 自动降透明度）、严格保持 1:1 正圆比例的 `#543118` `.ev-cap-head` 数值圆徽（`aspect-ratio: 1 / 1; border-radius: 50%; flex-shrink: 0`，数值变化经 `requestAnimationFrame` 缓动计数并尊重 `prefers-reduced-motion: reduce`）以及底部图标名称；由于 `mountStaticChrome()` 仅挂载一次静态骨架，后续切换 `5h` / `7d/30d` 或刷新数据时 `updateCapGridInPlace()` 就地更新 CSS 变量，实现无闪烁丝滑升降。
-- **右列（重置窗口与校准账本）**：支持单卡翻转查看 `5h`/`7d` 与官方品牌 SVG 的横向滑动 `Reset & Quota Cards`（`.ev-cal-grid` / `.ev-cal-tile`）、可切换 `Remaining`/`Consumed`（`Show used`/`Show left`）的阶梯式 `.ev-curtain` 垂帘柱状图（覆盖 `5h Rolling`、`7d Weekly`、`30d Monthly`，由 `.ev-step-cap` 与 `.ev-step-veil` 构成）、纯色 `#7C82EB` 自动续跑横幅 `.ev-shield-banner`（`+10m` 重置宽限）以及底部的 `.ev-poster.sand`（`#F4E1C8`，`:6771 HTTP MCP` + `Claude statusLine passive`/`standby`）与 `.ev-poster.sky`（`#3B95EC`，`P75 Ledger`，`N runs · M logs`，不含 4 柱迷你图）双联海报卡。
+- **顶部控制栏**：包含 5 层堆叠 `.vm-site-mark` 品牌标志、`S`/`M`/`L`/`XL` 任务规格切换组（`#ev-size-dock`，窄屏下自动折叠为 `.ev-tier-mobile` 弹出菜单）、`Safe: N/M Pools` 在线池状态指示灯、实时中英文切换按钮（`.ev-lang-btn`：`中文 | EN`）、即时刷新按钮（`#ev-refresh-btn`，请求 `GET /api/state?fresh=1&size=...&role=...`，遇 `401` 自动跳转 `/`）、纯前端只读的**极限压测模拟**（Stress Drill）开关（`#ev-stress-btn`，跳过现有已锁存或非 `ok` 的池，而不会一并跳过所有 Gate-1 被拦截池），以及仅在 `authEnabled` 为 true 时渲染的条件退出按钮 `SIGN OUT`（中文界面显示“退出登录”，`#ev-signout-btn` / `.ev-signout-btn`；调用 `POST /auth/logout`，仅在 `2xx` 时重定向至 `/` ，失败则展示 `#ev-refresh-alert` 提示并重新允许点击）。
+- **左列**（焦点与派发决策）：`#7C82EB` 紫色 `Burn Priority Focus` 卡片（`.ev-violet-card`，含 Ligne-Claire 沙漏插画 `.ev-violet-art` 与左下 `.ev-notch-bl` 跳转按钮定位到最快重置窗口卡片，自动排除非 `ok`、已锁存、无窗口或任意窗口为 `0%` 的配额池）、冷暖双 KPI 卡（`Peak Quota` 要求 `raw_status === "ok"`、未锁存且 `w5.rem_pct > 0`——因此未锁存的 `ok` 池即使 `7d` 为 `0%` 但 `5h > 0%` 仍可提供 `Peak Quota`——搭配 `Safe Pools`）、2×2 角色按钮（`coding`、`reasoning`、`audit`、`fast`）以及 `#232429` 深色裁决卡片（`.ev-dark-card`，带 `#31333D` 飘带装饰，展示 `PROCEED` / `DOWNGRADE` / `OVERFLOW API` / `DEFER`、一键 `Copy CLI`、官方 Provider 品牌矢量 SVG 徽章和 `.ev-notch-br` `Simulate 1 dispatch` 模拟推演按钮）。
+- **中列**（实时配额能量柱与调度队列）：`All Pools` / `Subscriptions` / `Safe Only` 过滤胶囊（`#ev-island-filter` / `.ev-drop-pill`）、`#FCA05A` 暖橙能量柱卡片（`.ev-orange-card`，带 `#DE7A31` 飘带装饰、支持 `5h` / `7d/30d` 分段切换与 `Gemini`、`Claude`、`Codex`、`Kimi`、`Copilot`、`DeepSeek` **6 个垂直槽位**）、`.ev-rating-pill`（`Gate 1 + Gate 2 Priority Order`）以及直接平铺在 `#ev-list-rows` 内的**无嵌套**（un-nested）优先级列表行 `.ev-list-item`（搭配官方品牌矢量 SVG `logoSvg()`）。每个槽位在凹槽轨道 `.ev-cap-rail` / `.ev-cap-bed` 内渲染 3 区垂直胶囊：由 `--bar-frac`（`metric.inactive ? 0 : pct / 100`）驱动高度升降的 `#8E542B` `.ev-cap-pill`（`420ms cubic-bezier(0.22, 1, 0.36, 1)` 平滑过渡，`.is-win` 呈现 `#8E542B` / `#CFA079` 焦糖斜纹填充，非优胜的 Gate-1 被拦截或已锁存激活槽位渲染 `#B84239` `.is-blk`——而 `#ev-ob-peak` 峰值读数仅排除未激活与**已锁存**的池，并非排除所有 Gate-1 被拦截池——`.is-inactive` 自动降透明度）、严格保持 1:1 正圆比例的 `#543118` `.ev-cap-head` 数值圆徽（`aspect-ratio: 1 / 1; border-radius: 50%; flex-shrink: 0`，数值变化经 `requestAnimationFrame` 缓动计数并尊重 `prefers-reduced-motion: reduce`）以及底部图标名称；由于 `mountStaticChrome()` 仅挂载一次静态骨架，后续切换 `5h` / `7d/30d` 或刷新数据时 `updateCapGridInPlace()` 就地更新 CSS 变量，实现无闪烁丝滑升降。
+- **右列**（重置窗口与校准账本）：支持单卡翻转查看 `5h`/`7d` 与官方品牌 SVG 的横向滑动 `Reset & Quota Cards`（`.ev-cal-grid` / `.ev-cal-tile`；锁存池渲染 `.ev-cal-tile.is-blk` 样式呈现 `#FFF2F1` 浅红底色、`#B84239` 文案与 `#EF5A52` 进度条，显示有效锁存恢复倒计时并在回退兜底 TTL 估算时加注前缀 `~`，`data-tip` 追加静态锁存原因）、可切换 `Remaining`/`Consumed`（`Show used`/`Show left`）的阶梯式 `.ev-curtain` 垂帘柱状图（覆盖 `5h Rolling`、`7d Weekly`、`30d Monthly`，由 `.ev-step-cap` 与 `.ev-step-veil` 构成）、纯色 `#7C82EB` 自动续跑横幅 `.ev-shield-banner`（`+10m` 重置宽限，纳入活跃锁存到期时间）以及底部的 `.ev-poster.sand`（`#F4E1C8`，`:6771 HTTP MCP` + `Claude statusLine passive`/`standby`）与 `.ev-poster.sky`（`#3B95EC`，`P75 Ledger`，`N runs · M logs`，由 `15s` 节流 `syncSessionLogs()` 自动保鲜，不含 4 柱迷你图）双联海报卡。
 
 ## 隐私保障与 Tailnet 安全暴露
 
 <Aside type="caution" title="凭据边界、遥测脱敏与 :6771 默认回环绑定">
-- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）。**Kimi Code** 在环境变量设置了有效的非空且无空白字符 `KIMI_CODE_API_KEY` 时优先直接使用该密钥，仅在其未设置或无效时回退至受限 `pi auth` CLI 委托（`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` / `print-api-key`；传入 `--min-expiry 1m` 可适配 Kimi 15m OAuth TTL 与 `pi` 30m 默认阈值的差异避免误刷新，同时严格剥离 `booster_wallet` 与用户/订阅 ID）；**`KIMI_CODE_BASE_URL` 会直接接收该 `Authorization: Bearer` 凭据，必须仅指向可信端点**。**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或本地浏览器凭据存储。
-- **配置拒密、账本零正文与精确遥测映射**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值。`quota sync-logs` 仅落盘数值计数（`turns`、输入/输出/缓存 Token 计数、`estimated_usd`、时间戳与字节/行偏移）以及结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`），绝不留存任何提示词或对话正文。按 `tools/quota/lib/adapters/session-logs.mjs` 逻辑，任意非空显式 `provider` 始终优先于模型名推断（显式 `kimi`/`moonshot` 归一化为 `kimi` → `kimi:default`，而归属其他显式 `provider` 的 Kimi 模型保留原 `provider`）；仅当 `provider` 缺失或为空时，模型名回退才将包含 `kimi` 或 `moonshot` 的模型名（如 `kimi-for-coding`、`kimi-k2-turbo-preview`）或精确以 `k2`/`k3` 后接 `.`、`_`、`-` 或字符串结尾（`/^k[23](?:[._-]|$)/i`，而非任意 `k2*`/`k3*` 前缀）归集到 `kimi:default`。
-- **HTTP 出站脱敏与精确拒绝优先级**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径及未知标识；`POST /statusline/claude` 丢弃所有非白名单字段，并拒绝**所有**携带任意浏览器 `Origin` 请求头的请求（包括同源请求，而非仅跨域请求，均返回 `403`）。全站最先执行全局 `Host` 校验（`403`）；在通过 `Host`（`403`）、对应 `Origin`（`403`）及 `/` 与 `/api/state` 上的 `GET` 方法（`405`）校验之后，`GET /` 与 `GET /api/state` 上的 `?token=...` 查询参数以及 `/mcp`、`/statusline/claude` 上携带的 `quota_session` Cookie（即使同时携带 Bearer，且优先于 `/mcp` 与 `/statusline/claude` 的 `405` 方法校验）**无论是否启用 HTTP 鉴权**，均以 `401` 拒绝。
+- **分层的凭据隔离边界**：**Antigravity、Codex 与 Copilot** 将登录鉴权完全委托给官方本地 CLI（`agy`、`codex app-server`、`gh`）。**Kimi Code** 在环境变量设置了有效的非空且无空白字符 `KIMI_CODE_API_KEY` 时优先直接使用该密钥，仅在其未设置或无效时回退至受限 `pi auth` CLI 委托（`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` / `print-api-key`；传入 `--min-expiry 1m` 可适配 Kimi 15m OAuth TTL 与 `pi` 30m 默认阈值的差异避免误刷新，未触及的 `5h` 窗口标记 `win_5h_inactive = 1`，`extra.has_positive_booster` 严格为布尔值，同时严格剥离 `booster_wallet` 与用户/订阅 ID）；**`KIMI_CODE_BASE_URL` 会直接接收该 `Authorization: Bearer` 凭据，必须仅指向可信端点**。**按需启用的 API 余额探测**（`DEEPSEEK_API_KEY`、`OPENROUTER_API_KEY`）以及**默认关闭的 Tier-3 Claude OAuth 探测**（`enable_claude_oauth_probe=true` + `CLAUDE_OAUTH_ACCESS_TOKEN`）则直接使用显式注入的环境变量凭据。无论何种模式，`tools/quota/` 均**绝不**直接读取 `~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.pi/agent/auth.json`、`.devcontainer/.env` 或本地浏览器凭据存储。
+- **配置拒密、账本零正文零报错与规范白名单**：`quota config set` 拒绝任何包含密钥/令牌/密码关键词的键名及 `sk-`、`ghp_`、`github_pat_`、`Bearer` 格式取值。`syncSessionLogs()`（`quota sync-logs` 与 `collectQuota()` 内 `15s` 自动同步）对空/无效 `homeDir` 或缺少 `HOME` 的 `env` 执行 fail-closed，全程执行防符号链接越界校验（`O_NOFOLLOW`、`realpathSync`），并在单一事务内将数值计数与结构化元数据（`source`、`provider`、`model`、`pool_id`、SHA-256 `file_hash`）写入 `session_telemetry`、将成功推理恢复时间戳写入 `pool_activity`、将枚举级耗尽锁存写入 `pool_latches`（`window_kind`、`reason_code`、`source`），绝不留存任何提示词正文、原始错误文本或零 Token 错误行。`session-logs.mjs` 与 `store.mjs` 双端执行严格规范白名单（`canonicalizeTelemetrySource`、`canonicalizeTelemetryProvider`、`canonicalizeTelemetryModel`、`canonicalizeTelemetryPoolId` 及原子 v2 → v3 迁移规范化）：可识别的规范 Provider 别名（`kimi`/`kimi-coding`/`kimi-code`/`moonshot`/`moonshotai` → `kimi`，或 `openrouter` 等其他规范 Provider）优先于模型推断；当 `provider` 缺失或不可识别时，规范 Kimi 模型（`kimi-*`、`/^k[23](?:[.-]|$)/`、`moonshot-*`）归集到 `kimi:default`，未收录的 Provider 或模型统一归一化为 `unknown`。
+- **HTTP 出站脱敏与精确拒绝优先级**：`GET /api/state` 与 HTTP `POST /mcp` 会自动剥离邮箱、本机绝对路径、原始报错与未知标识，仅经白名单校验透传 `exhaustion_latch` / `latch` / `latches_cleared` 元数据与静态 `formatLatchStaticReason` 文本；`POST /statusline/claude` 丢弃所有非白名单字段，并拒绝**所有**携带任意浏览器 `Origin` 请求头的请求（包括同源请求，而非仅跨域请求，均返回 `403`）。全站最先执行全局 `Host` 校验（`403`）；在通过 `Host`（`403`）、对应 `Origin`（`403`）及 `/` 与 `/api/state` 上的 `GET` 方法（`405`）校验之后，`GET /` 与 `GET /api/state` 上的 `?token=...` 查询参数以及 `/mcp`、`/statusline/claude` 上携带的 `quota_session` Cookie（即使同时携带 Bearer，且优先于 `/mcp` 与 `/statusline/claude` 的 `405` 方法校验）**无论是否启用 HTTP 鉴权**，均以 `401` 拒绝。
 - **Token Sign-In 门禁、回环 fail-closed 与 Tailnet 威胁模型**：`:6771` 默认仅绑定 `127.0.0.1`。向非回环 `--host` 监听时，`quota serve` 强制要求设置 `QUOTA_HTTP_TOKEN`（或 `--auth-token`，至少 `16` 个非空白字符）；`QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验且**不提供网络隔离**，在回环绑定下**仅**在同时配置 HTTP 鉴权时才放行对应主机头（未配置密钥时对非回环 `Host` 头 fail-closed 返回 `403 Forbidden host`）。启用 HTTP 鉴权后，`GET /` 对未认证 HTML 浏览器返回 **Token Sign-In** 表单（`POST /auth/login`：限制 `<= 4 KiB` JSON 或表单载荷、每 `60s` 最多 `5` 次失败触发 `429` + `Retry-After`、SHA-256 `timingSafeEqual` 校验，以及 `Sec-Fetch-Site: same-origin` / 规范 `Origin` / `Referer` CSRF 校验）或接受初始 `Authorization: Bearer YOUR_HTTP_TOKEN` 请求签发 8 小时 `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`），并通过页眉 `SIGN OUT`（`POST /auth/logout`）撤销会话；`/api/state` 则校验该 `quota_session` Cookie 或 `Authorization: Bearer`（未认证返回 `401` JSON）。`POST /mcp` 始终只接受 `Authorization: Bearer`，而 `POST /statusline/claude` 在对端 `remoteAddress` 或 `Host` 任一为非回环时均要求 `Authorization: Bearer`。**用户态 `tailscaled` L4 代理威胁模型**：`tailscaled` 在 L4 将 Tailnet TCP 连接转发至 `127.0.0.1:6771`（使对端 `remoteAddress` 表现为 `127.0.0.1`），因此务必保持 `:6771` 仅限私有 Tailnet 访问（严禁开启 Tailscale Funnel），并在任何经由 `127.0.0.1` 转发的 L7 反向代理上自行拦截或鉴权 `/statusline/claude`。
 </Aside>
 
