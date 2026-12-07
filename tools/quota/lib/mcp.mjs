@@ -212,7 +212,7 @@ async function executeTool(name, args, ctx) {
     now = Date.now,
     adapters = null,
     syncLogs = null,
-    homeDir = null,
+    homeDir = undefined,
   } = ctx;
 
   try {
@@ -226,7 +226,7 @@ async function executeTool(name, args, ctx) {
           now,
           adapters,
           syncLogs,
-          homeDir,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return toolOk(res);
       }
@@ -242,7 +242,7 @@ async function executeTool(name, args, ctx) {
           now,
           adapters,
           syncLogs,
-          homeDir,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return toolOk(res);
       }
@@ -277,7 +277,7 @@ async function executeTool(name, args, ctx) {
             now,
             adapters,
             syncLogs,
-            homeDir,
+            ...(homeDir !== undefined ? { homeDir } : {}),
           });
           return toolOk(res);
         }
@@ -401,7 +401,7 @@ export function runStdioServer({
   now = Date.now,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
   input = process.stdin,
   output = process.stdout,
   maxLineBytes = MAX_MCP_LINE_BYTES,
@@ -422,7 +422,7 @@ export function runStdioServer({
     now,
     adapters,
     syncLogs,
-    homeDir,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   };
 
   const effectivePauseBytes =

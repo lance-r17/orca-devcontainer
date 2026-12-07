@@ -802,7 +802,13 @@ function projectOverflowEffectiveRemPct(pool, policy, nowMs) {
   return null;
 }
 
-function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
+function computePoolSafeResetMs(
+  pool,
+  estDelta,
+  size,
+  nowMs,
+  { collectorRetryAtMs = 0 } = {}
+) {
   if (!pool || pool.raw_status !== "ok") return null;
   if (!pool.w5 && !pool.w7 && !pool.w30 && !pool.exhaustion_latch?.active) {
     return null;
@@ -819,11 +825,88 @@ function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
     }
   }
 
+  const effectiveRetryAtMs = Math.max(
+    Number(pool?.retry_at_ms || 0),
+    Number(collectorRetryAtMs || 0)
+  );
+
   if (gate1.gate1_status === "quota_latched") {
-    const latchResetMs = computeEffectiveLatchResetMs(pool.exhaustion_latch);
-    return typeof latchResetMs === "number" && latchResetMs > nowMs
-      ? latchResetMs
-      : null;
+    const blockingTimes = [];
+    const activeLatches =
+      Array.isArray(pool.exhaustion_latch?.active_latches) &&
+      pool.exhaustion_latch.active_latches.length > 0
+        ? pool.exhaustion_latch.active_latches
+        : pool.exhaustion_latch
+          ? [pool.exhaustion_latch]
+          : [];
+    for (const l of activeLatches) {
+      const effMs =
+        typeof l?.effective_reset_at_ms === "number" &&
+        Number.isFinite(l.effective_reset_at_ms) &&
+        l.effective_reset_at_ms > 0
+          ? Math.trunc(l.effective_reset_at_ms)
+          : computeEffectiveLatchResetMs(l);
+      if (typeof effMs !== "number" || effMs <= nowMs) {
+        return null;
+      }
+      blockingTimes.push(effMs);
+    }
+
+    const nativeWinMap = pool.exhaustion_latch?.native_windows;
+    if (nativeWinMap && typeof nativeWinMap === "object") {
+      for (const w of ["w5", "w7", "w30"]) {
+        const nw = nativeWinMap[w];
+        const reqW = gate1.required[w];
+        if (
+          nw &&
+          typeof nw.rem_pct === "number" &&
+          reqW !== null &&
+          nw.rem_pct < reqW
+        ) {
+          const resetMs = nw.reset_at_ms ?? null;
+          if (typeof resetMs === "number" && resetMs > nowMs) {
+            blockingTimes.push(resetMs);
+          } else {
+            return null;
+          }
+        }
+      }
+    } else {
+      const covered = new Set();
+      for (const l of activeLatches) {
+        if (l?.window_kind === "w30") {
+          covered.add("w30");
+          covered.add("w7");
+          covered.add("w5");
+        } else if (l?.window_kind === "w7") {
+          covered.add("w7");
+          covered.add("w5");
+        } else if (l?.window_kind === "w5") {
+          covered.add("w5");
+        }
+      }
+      for (const w of ["w5", "w7", "w30"]) {
+        const win = pool[w];
+        const reqW = gate1.required[w];
+        if (!win || typeof win.rem_pct !== "number" || reqW === null) continue;
+        const independentlyFails =
+          (win.rem_pct > 0 && win.rem_pct < reqW) ||
+          (win.rem_pct === 0 && !covered.has(w));
+        if (independentlyFails) {
+          const resetMs = win.reset_at_ms ?? null;
+          if (typeof resetMs === "number" && resetMs > nowMs) {
+            blockingTimes.push(resetMs);
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+
+    if (effectiveRetryAtMs > nowMs) {
+      blockingTimes.push(effectiveRetryAtMs);
+    }
+    return blockingTimes.length > 0 ? Math.max(...blockingTimes) : null;
   }
 
   if (gate1.failing_windows.length === 0) {
@@ -838,6 +921,9 @@ function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
     } else {
       return null;
     }
+  }
+  if (effectiveRetryAtMs > nowMs) {
+    windowResetTimes.push(effectiveRetryAtMs);
   }
   return windowResetTimes.length > 0 ? Math.max(...windowResetTimes) : null;
 }
@@ -858,9 +944,12 @@ function computeNextSafeAt({
   for (const pool of subscriptionPools) {
     const profile = getPoolProfile(pool);
     const cal = calibrations.get(pool.pool_id);
+    const collectorRetryAtMs = Number(collectors?.[pool.provider]?.retry_at_ms || 0);
 
     // Path A: full-effort subscription recovery
-    const fullSafe = computePoolSafeResetMs(pool, cal.est_delta, size, nowMs);
+    const fullSafe = computePoolSafeResetMs(pool, cal.est_delta, size, nowMs, {
+      collectorRetryAtMs,
+    });
     if (fullSafe !== null) {
       safeCandidateTimes.push(fullSafe);
     }
@@ -873,7 +962,9 @@ function computeNextSafeAt({
         w7: roundN(cal.est_delta.w7 * factor, 4),
         w30: roundN(cal.est_delta.w30 * factor, 4),
       };
-      const degradeSafe = computePoolSafeResetMs(pool, reducedDelta, size, nowMs);
+      const degradeSafe = computePoolSafeResetMs(pool, reducedDelta, size, nowMs, {
+        collectorRetryAtMs,
+      });
       if (degradeSafe !== null) {
         safeCandidateTimes.push(degradeSafe);
       }
@@ -888,14 +979,63 @@ function computeNextSafeAt({
     optedInOverflowPools.push(pool);
     if (pool.raw_status !== "ok") continue;
 
-    const resetMs = pool.exhaustion_latch?.active
-      ? computeEffectiveLatchResetMs(pool.exhaustion_latch)
-      : pool.w30?.reset_at_ms ?? null;
+    if (typeof pool.balance_amount === "number" && Number.isFinite(pool.balance_amount) && pool.balance_amount <= 0) {
+      continue;
+    }
+
+    const cal = calibrations.get(pool.pool_id);
+    const required30d = roundN(cal.est_delta.w30 * 1.15, 4);
+    const effectiveRetryAtMs = Math.max(
+      Number(pool?.retry_at_ms || 0),
+      Number(collectors?.[pool.provider]?.retry_at_ms || 0)
+    );
+    const overflowBlocking = [];
+
+    if (pool.exhaustion_latch?.active) {
+      const activeLatches =
+        Array.isArray(pool.exhaustion_latch.active_latches) &&
+        pool.exhaustion_latch.active_latches.length > 0
+          ? pool.exhaustion_latch.active_latches
+          : [pool.exhaustion_latch];
+      let missingReset = false;
+      for (const l of activeLatches) {
+        const effMs =
+          typeof l?.effective_reset_at_ms === "number" &&
+          Number.isFinite(l.effective_reset_at_ms) &&
+          l.effective_reset_at_ms > 0
+            ? Math.trunc(l.effective_reset_at_ms)
+            : computeEffectiveLatchResetMs(l);
+        if (typeof effMs !== "number" || effMs <= nowMs) {
+          missingReset = true;
+          break;
+        }
+        overflowBlocking.push(effMs);
+      }
+      if (missingReset) continue;
+    }
+
+    const nativeW30 =
+      pool.exhaustion_latch?.native_windows?.w30 !== undefined
+        ? pool.exhaustion_latch.native_windows.w30
+        : pool.w30;
+    const nativeW30Fails =
+      policy.cap_remaining_pct < required30d ||
+      (typeof nativeW30?.rem_pct === "number" && nativeW30.rem_pct < required30d);
+
+    if (!pool.exhaustion_latch?.active || nativeW30Fails) {
+      const w30ResetMs = nativeW30?.reset_at_ms ?? pool.w30?.reset_at_ms ?? null;
+      if (typeof w30ResetMs !== "number" || w30ResetMs <= nowMs) continue;
+      overflowBlocking.push(w30ResetMs);
+    }
+
+    if (effectiveRetryAtMs > nowMs) {
+      overflowBlocking.push(effectiveRetryAtMs);
+    }
+    const resetMs = overflowBlocking.length > 0 ? Math.max(...overflowBlocking) : null;
     if (typeof resetMs !== "number" || resetMs <= nowMs) continue;
 
     let postResetRemPct = 100;
     if (typeof pool.balance_amount === "number" && Number.isFinite(pool.balance_amount)) {
-      if (pool.balance_amount <= 0) continue;
       postResetRemPct = projectMonthlyCapWindow({
         balanceAmount: pool.balance_amount,
         balanceCurrency: pool.balance_currency || "USD",
@@ -905,8 +1045,6 @@ function computeNextSafeAt({
       }).rem_pct;
     }
 
-    const cal = calibrations.get(pool.pool_id);
-    const required30d = roundN(cal.est_delta.w30 * 1.15, 4);
     if (required30d <= 100 && postResetRemPct >= required30d) {
       safeCandidateTimes.push(resetMs);
     }
@@ -1288,7 +1426,7 @@ export async function recommendQuota({
   now = Date.now,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
 } = {}) {
   const size = validateTaskSize(task_size);
   const role = validateTaskRole(task_role);
@@ -1303,7 +1441,7 @@ export async function recommendQuota({
     now,
     adapters,
     syncLogs,
-    homeDir,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   });
 
   const evalNowMs = now();
@@ -1376,6 +1514,7 @@ export async function recordRunStart({
       env,
       now,
       adapters,
+      applyLatches: false,
     });
     preSnap = findMatchingOkPool(collected.pools, poolId);
   }
@@ -1454,7 +1593,7 @@ export async function recordRunFinish({
   adapters = null,
   skipCollect = false,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
 } = {}) {
   const runId = cleanLabel(run_id, "run_id", { required: true, maxLen: 128 });
   const validOutcome = validateRunOutcome(outcome);
@@ -1521,7 +1660,8 @@ export async function recordRunFinish({
       now,
       adapters,
       syncLogs,
-      homeDir,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      applyLatches: false,
     });
     const candidate = findMatchingOkPool(collected.pools, existing.pool_id);
     if (candidate) {

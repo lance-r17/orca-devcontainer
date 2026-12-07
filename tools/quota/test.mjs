@@ -97,9 +97,13 @@ import {
 import { isQuotaManagedStatusLine, runSetup } from "./lib/setup.mjs";
 import {
   SCHEMA_VERSION,
+  canonicalizeTelemetryModel,
+  canonicalizeTelemetryPoolId,
+  canonicalizeTelemetryProvider,
   clearPoolLatch,
   computeEffectiveLatchResetMs,
   countTelemetryRows,
+  getLogCursor,
   getPoolActivityMap,
   getQuotaConfigValue,
   getQuotaMeta,
@@ -1489,6 +1493,19 @@ await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000 });
 process.stdout.write("LOCKED\\n");
 setInterval(() => {}, 1000);
 `;
+      const crashWaiterScript = `
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath] = process.argv.slice(1);
+const lock = await acquireSingleFlightLock(lockPath, {
+  timeoutMs: 10_000,
+  staleLockMs: 50,
+  onWaiting: () => process.stdout.write("WAITING\\n"),
+});
+const enterNs = process.hrtime.bigint();
+const exitNs = process.hrtime.bigint();
+lock.release();
+process.stdout.write(JSON.stringify({ waited: lock.waited, enterNs: String(enterNs), exitNs: String(exitNs) }) + "\\n");
+`;
       const crashChild = spawn(
         process.execPath,
         ["--input-type=module", "-e", crashOwnerScript, lockPath],
@@ -1502,16 +1519,59 @@ setInterval(() => {}, 1000);
           if (crashOut.includes("LOCKED\n")) resolve();
         });
       });
-      const crashWaiterProm = execFileAsync(
+      const crashWaiterChild = spawn(
         process.execPath,
-        ["--input-type=module", "-e", waiterScript, lockPath],
-        { env }
+        ["--input-type=module", "-e", crashWaiterScript, lockPath],
+        { env, stdio: ["ignore", "pipe", "pipe"] }
       );
-      await new Promise((r) => setTimeout(r, 80));
+      let crashWaiterOut = "";
+      let crashWaiterErr = "";
+      crashWaiterChild.stdout.on("data", (chunk) => {
+        crashWaiterOut += chunk.toString("utf8");
+      });
+      crashWaiterChild.stderr.on("data", (chunk) => {
+        crashWaiterErr += chunk.toString("utf8");
+      });
+      const crashWaiterExit = new Promise((resolve, reject) => {
+        crashWaiterChild.on("error", reject);
+        crashWaiterChild.once("close", (code) => {
+          if (code === 0) resolve(crashWaiterOut);
+          else reject(new Error(`Crash waiter exited ${code}: ${crashWaiterErr}`));
+        });
+      });
+      await new Promise((resolve, reject) => {
+        if (crashWaiterOut.includes("WAITING\n")) {
+          resolve();
+          return;
+        }
+        const cleanup = () => {
+          crashWaiterChild.stdout.off("data", onData);
+          crashWaiterChild.off("close", onClose);
+          crashWaiterChild.off("error", onErr);
+        };
+        const onData = () => {
+          if (crashWaiterOut.includes("WAITING\n")) {
+            cleanup();
+            resolve();
+          }
+        };
+        const onClose = (code) => {
+          cleanup();
+          if (crashWaiterOut.includes("WAITING\n")) resolve();
+          else reject(new Error(`Crash waiter exited (${code}) before WAITING handshake: ${crashWaiterErr}`));
+        };
+        const onErr = (err) => {
+          cleanup();
+          reject(err);
+        };
+        crashWaiterChild.stdout.on("data", onData);
+        crashWaiterChild.once("close", onClose);
+        crashWaiterChild.once("error", onErr);
+      });
       crashChild.kill("SIGKILL");
       await new Promise((resolve) => crashChild.once("close", resolve));
-      const crashWaiterRes = await crashWaiterProm;
-      const crashWaiterInfo = JSON.parse(crashWaiterRes.stdout.trim());
+      const crashWaiterLines = (await crashWaiterExit).trim().split("\n");
+      const crashWaiterInfo = JSON.parse(crashWaiterLines[crashWaiterLines.length - 1]);
       assert.equal(crashWaiterInfo.waited, true);
       assert.equal(fs.lstatSync(lockPath).ino, lockInoBefore, "collect.lock must stay intact after SIGKILL recovery");
 
@@ -9490,6 +9550,662 @@ exit 1
       } finally {
         await closeHttp();
       }
+    });
+  });
+
+  // 26. Round 1 Audit Regressions: raw calibration/inference, multi-latch next_safe_at, atomic cursors, symlink/env isolation, canonical persistence, UI Reset card is-blk
+  await runTest("audit-round1: raw run calibration/inference, multi-latch next_safe_at, atomic log cursors, fail-closed/symlink isolation, canonical allowlists, UI Reset is-blk", async () => {
+    const T0 = Date.parse("2026-12-06T20:00:00Z");
+    const H = 3_600_000;
+
+    // 1. Raw native observations in recordRunStart / recordRunFinish (calibration & usage_limited window inference)
+    await withSandbox(async ({ stateDir, env }) => {
+      const nativeState = { kimi5: 80, kimi7: 70, codex5: 0, codex7: 60 };
+      const rawAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [
+            {
+              provider: "kimi",
+              pool_id: "kimi:default",
+              pool_label: "Kimi Code",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: nativeState.kimi5, reset_at_ms: T0 + 2 * H, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: nativeState.kimi7, reset_at_ms: T0 + 48 * H, window_mins: 10080, inactive: 0 },
+              w30: null,
+              raw_status: "ok",
+            },
+          ],
+        }),
+        codex: async () => ({
+          provider: "codex",
+          status: "ok",
+          snapshots: [
+            {
+              provider: "codex",
+              pool_id: "codex:default",
+              pool_label: "Codex",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: nativeState.codex5, reset_at_ms: T0 + H, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: nativeState.codex7, reset_at_ms: T0 + 24 * H, window_mins: 10080, inactive: 0 },
+              w30: null,
+              raw_status: "ok",
+            },
+          ],
+        }),
+      };
+
+      // Pre-seed w30 latch before start while native stays at 80%
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 10_000,
+          reset_at_ms: T0 + 10 * H,
+          updated_at_ms: T0 - 10_000,
+        });
+      });
+
+      const s1 = await recordRunStart({
+        stateDir,
+        run_id: "raw-calib-1",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0,
+        adapters: rawAdapters,
+      });
+      assert.equal(s1.run.pre_rem_5h_pct, 80, "recordRunStart must use raw native w5=80%, not latched 0%");
+      assert.equal(s1.run.pre_rem_7d_pct, 70);
+
+      const f1 = await recordRunFinish({
+        stateDir,
+        run_id: "raw-calib-1",
+        outcome: "success",
+        total_tokens: 0,
+        env,
+        now: () => T0 + 2_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(f1.run.post_rem_5h_pct, 80, "recordRunFinish must use raw native w5=80%, not latched 0%");
+      assert.equal(f1.run.delta_5h_pct, 0);
+      assert.equal(f1.window_crossed, 0);
+
+      // Start unlatched at 80%, latch mid-run, finish success -> still delta=0 (no bogus 80-pt P75!)
+      await withQuotaStore(stateDir, (db) => clearPoolLatch(db, "kimi:default"));
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-calib-2",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0 + 3_000,
+        adapters: rawAdapters,
+      });
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 + 4_000,
+          reset_at_ms: T0 + 10 * H,
+          updated_at_ms: T0 + 4_000,
+        });
+      });
+      const f2 = await recordRunFinish({
+        stateDir,
+        run_id: "raw-calib-2",
+        outcome: "success",
+        total_tokens: 150,
+        env,
+        now: () => T0 + 5_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(f2.run.post_rem_5h_pct, 80);
+      assert.equal(f2.run.delta_5h_pct, 0);
+      await withQuotaStore(stateDir, (db) => {
+        const cal = calibratePoolTaskDelta(db, "kimi:default", "M", T0 + 6_000);
+        assert.equal(cal.p75.w5, 0, "P75 calibration must not be polluted by synthetic latch zeroes");
+      });
+
+      // usage_limited window inference uses raw observations even when an existing latch is active:
+      // (a) existing w7 latch on codex while native w5=0, w7=60 -> infers w5 (not w7)
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "codex:default",
+          window_kind: "w7",
+          provider: "codex",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0,
+          reset_at_ms: T0 + 24 * H,
+          updated_at_ms: T0,
+        });
+      });
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-infer-codex",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "codex:default",
+        model_id: "gpt-5.3-codex",
+        env,
+        now: () => T0 + 10_000,
+        adapters: rawAdapters,
+      });
+      const infCodex = await recordRunFinish({
+        stateDir,
+        run_id: "raw-infer-codex",
+        outcome: "usage_limited",
+        env,
+        now: () => T0 + 11_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(infCodex.latch.window_kind, "w5", "Must infer w5 from raw w5=0 even under existing w7 latch");
+
+      // (b) existing w7 latch on kimi while native w5=80, w7=90 -> infers w30 (not w7!)
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 + 12_000,
+          reset_at_ms: T0 + 24 * H,
+          updated_at_ms: T0 + 12_000,
+        });
+      });
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-infer-kimi",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0 + 13_000,
+        adapters: rawAdapters,
+      });
+      const infKimi = await recordRunFinish({
+        stateDir,
+        run_id: "raw-infer-kimi",
+        outcome: "usage_limited",
+        env,
+        now: () => T0 + 14_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(infKimi.latch.window_kind, "w30", "Must infer w30 when raw w5=80 and w7=90 despite active w7 latch");
+    });
+
+    // 2. next_safe_at across multiple surviving latches, independently failing native windows, and cooldowns + UI Reset is-blk
+    await withSandbox(async ({ stateDir, env }) => {
+      const baseKimi = {
+        provider: "kimi",
+        pool_id: "kimi:default",
+        pool_label: "Kimi Code",
+        source_tier: "tier1_native",
+        precision: "exact",
+        w5: { rem_pct: 90, reset_at_ms: T0 + 2 * H, window_mins: 300, inactive: 0 },
+        w7: { rem_pct: 85, reset_at_ms: T0 + 48 * H, window_mins: 10080, inactive: 0 },
+        w30: null,
+        raw_status: "ok",
+        captured_at_ms: T0,
+        fetched_at_ms: T0,
+      };
+      await withQuotaStore(stateDir, (db) => {
+        // w30 latch expires in 1h (primary for display), while surviving w7 latch expires in 8h
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 1_000,
+          reset_at_ms: T0 + H,
+          updated_at_ms: T0 - 1_000,
+        });
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 - 500,
+          reset_at_ms: T0 + 8 * H,
+          updated_at_ms: T0 - 500,
+        });
+
+        const overlaid = applyPoolLatches(db, [baseKimi], T0)[0];
+        assert.equal(overlaid.exhaustion_latch.window_kind, "w30");
+        assert.equal(overlaid.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+        assert.equal(overlaid.exhaustion_latch.active_latches.length, 2);
+
+        const recMultiLatch = evaluateRecommendation({
+          pools: [overlaid],
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(recMultiLatch.action, "defer");
+        assert.equal(
+          recMultiLatch.next_safe_at_ms,
+          T0 + 8 * H,
+          "next_safe_at must use MAX across all surviving latches (8h), not shorter w30 latch (1h)"
+        );
+
+        // Now remove w7 latch and test latch expiring in 1h + independently failing native w7 (1% < 2.5% req) resetting in 8h
+        clearPoolLatch(db, "kimi:default", { windowKind: "w7" });
+        const failingNativePool = {
+          ...baseKimi,
+          w7: { rem_pct: 1, reset_at_ms: T0 + 8 * H, window_mins: 10080, inactive: 0 },
+        };
+        const overlaidNativeFail = applyPoolLatches(db, [failingNativePool], T0)[0];
+        assert.equal(overlaidNativeFail.exhaustion_latch.native_windows.w7.rem_pct, 1);
+        const recNativeFail = evaluateRecommendation({
+          pools: [overlaidNativeFail],
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(
+          recNativeFail.next_safe_at_ms,
+          T0 + 8 * H,
+          "next_safe_at must include independently failing native window reset (8h)"
+        );
+
+        // Cooldown retry_at_ms at 4h alongside 1h latch -> 4h
+        const overlaidCooldown = applyPoolLatches(db, [baseKimi], T0)[0];
+        const recCooldown = evaluateRecommendation({
+          pools: [overlaidCooldown],
+          collectors: { kimi: { retry_at_ms: T0 + 4 * H } },
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(recCooldown.next_safe_at_ms, T0 + 4 * H);
+
+        // Re-add 8h w7 latch and verify HTTP /api/state + SSR HTML preserve max_effective_reset_at_ms, next_safe_at_ms, & Reset is-blk CSS/logic
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 - 500,
+          reset_at_ms: T0 + 8 * H,
+          updated_at_ms: T0 - 500,
+        });
+      });
+
+      const httpAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [baseKimi],
+        }),
+      };
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => T0,
+        adapters: httpAdapters,
+        syncLogs: false,
+        installSignalHandlers: false,
+      });
+      try {
+        const apiState = await fetch(`http://127.0.0.1:${port}/api/state`).then((r) => r.json());
+        const apiKimi = apiState.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(apiKimi.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+        assert.equal(apiState.recommendation.next_safe_at_ms, T0 + 8 * H);
+
+        const html = await fetch(`http://127.0.0.1:${port}/`, {
+          headers: { Accept: "text/html" },
+        }).then((r) => r.text());
+        assert.ok(html.includes(".ev-cal-tile.is-blk"));
+        assert.ok(html.includes("max_effective_reset_at_ms"));
+      } finally {
+        await close();
+      }
+    });
+
+    // 3. Atomic cursor advancement + latch/activity reconciliation under simulated write failure
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      const piSess = path.join(homeDir, ".pi", "agent", "sessions", "atomic-s");
+      fs.mkdirSync(piSess, { recursive: true });
+      const logFile = path.join(piSess, "atomic.jsonl");
+      fs.writeFileSync(
+        logFile,
+        [
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 100, output: 20 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 10_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: "429 exceeded_current_quota_error",
+              usage: { input: 0, output: 0 },
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      await withQuotaStore(stateDir, (db) => {
+        db.exec(`
+          CREATE TEMP TRIGGER abort_latch_write
+          BEFORE INSERT ON pool_latches
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated latch write failure');
+          END;
+        `);
+        assert.throws(
+          () => syncSessionLogs({ db, homeDir, env, now: () => T0 + 20_000 }),
+          /simulated latch write failure/
+        );
+        assert.equal(getLogCursor(db, logFile), null, "Cursor must NOT advance when latch write fails");
+        assert.equal(countTelemetryRows(db), 0, "Telemetry must roll back with cursor on failure");
+        assert.equal(getPoolActivityMap(db).size, 0, "Activity must roll back on failure");
+        assert.equal(listActivePoolLatches(db).length, 0);
+
+        // Retry cleanly after clearing simulated fault
+        db.exec("DROP TRIGGER temp.abort_latch_write;");
+        const recovered = syncSessionLogs({ db, homeDir, env, now: () => T0 + 25_000 });
+        assert.equal(recovered.rows_added, 1);
+        assert.equal(recovered.latches_upserted, 1);
+        assert.ok(getLogCursor(db, logFile));
+        const cursorBeforeAppend = getLogCursor(db, logFile).byte_offset;
+
+        // Mid-sync append fault on pool_activity update leaves previous cursor untouched
+        fs.appendFileSync(
+          logFile,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 30_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 50, output: 15 },
+            },
+          }) + "\n"
+        );
+        db.exec(`
+          CREATE TEMP TRIGGER abort_activity_update
+          BEFORE UPDATE ON pool_activity
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated mid-sync interruption');
+          END;
+        `);
+        assert.throws(
+          () => syncSessionLogs({ db, homeDir, env, now: () => T0 + 35_000 }),
+          /simulated mid-sync interruption/
+        );
+        assert.equal(getLogCursor(db, logFile).byte_offset, cursorBeforeAppend);
+        assert.equal(countTelemetryRows(db), 1);
+        assert.equal(listActivePoolLatches(db).length, 1);
+
+        db.exec("DROP TRIGGER temp.abort_activity_update;");
+        const retryAppend = syncSessionLogs({ db, homeDir, env, now: () => T0 + 40_000 });
+        assert.equal(retryAppend.rows_added, 1);
+        assert.equal(retryAppend.latches_cleared, 1);
+        assert.equal(countTelemetryRows(db), 2);
+        assert.equal(listActivePoolLatches(db).length, 0);
+      });
+    });
+
+    // 4a & 4b. Fail-closed explicit env: {} / homeDir isolation & intermediate symlink component rejection
+    await withSandbox(async ({ stateDir, homeDir, sandbox }) => {
+      const sandboxRoot = sandbox;
+      const realSess = path.join(homeDir, ".pi", "agent", "sessions", "iso");
+      fs.mkdirSync(realSess, { recursive: true });
+      fs.writeFileSync(
+        path.join(realSess, "decoy.jsonl"),
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date(T0).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "kimi-coding",
+            model: "kimi-for-coding",
+            usage: { input: 100, output: 10 },
+          },
+        }) + "\n"
+      );
+
+      // Fail-closed: env: {} without HOME, empty string homeDir, null homeDir
+      assert.deepEqual(discoverSessionFiles(undefined, { env: {} }), []);
+      assert.deepEqual(discoverSessionFiles(""), []);
+      assert.deepEqual(discoverSessionFiles(null), []);
+      assert.deepEqual(discoverSessionFiles(null, { env: { HOME: homeDir } }), []);
+
+      const prevEnvHome = process.env.HOME;
+      const prevEnvPi = process.env.PI_CODING_AGENT_DIR;
+      process.env.HOME = homeDir;
+      process.env.PI_CODING_AGENT_DIR = path.join(homeDir, ".pi", "agent");
+      try {
+        await withQuotaStore(stateDir, (db) => {
+          assert.equal(syncSessionLogs({ db, env: {} }).scanned_files, 0);
+          assert.equal(syncSessionLogs({ db, homeDir: "" }).scanned_files, 0);
+          assert.equal(syncSessionLogs({ db, homeDir: null }).scanned_files, 0);
+        });
+      } finally {
+        if (prevEnvHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevEnvHome;
+        if (prevEnvPi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevEnvPi;
+      }
+
+      // Symlinked ancestor component ($HOME/.pi and $HOME/.pi/agent) must be rejected
+      const outsideTarget = path.join(sandboxRoot, "outside-pi");
+      fs.mkdirSync(path.join(outsideTarget, "agent", "sessions", "leak"), { recursive: true });
+      fs.writeFileSync(
+        path.join(outsideTarget, "agent", "sessions", "leak", "evil.jsonl"),
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date(T0).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "kimi-coding",
+            model: "kimi-for-coding",
+            usage: { input: 200, output: 40 },
+          },
+        }) + "\n"
+      );
+
+      const symHome1 = path.join(sandboxRoot, "sym-home-1");
+      fs.mkdirSync(symHome1, { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(symHome1, ".pi"));
+      assert.deepEqual(discoverSessionFiles(symHome1), []);
+
+      const symHome2 = path.join(sandboxRoot, "sym-home-2");
+      fs.mkdirSync(path.join(symHome2, ".pi"), { recursive: true });
+      fs.symlinkSync(path.join(outsideTarget, "agent"), path.join(symHome2, ".pi", "agent"));
+      assert.deepEqual(discoverSessionFiles(symHome2), []);
+
+      // OS-level symlink ABOVE homeDir MUST continue working
+      const linkAbove = path.join(sandboxRoot, "os-tmp-alias");
+      fs.symlinkSync(path.dirname(homeDir), linkAbove);
+      const aliasedHome = path.join(linkAbove, path.basename(homeDir));
+      const discoveredViaAlias = discoverSessionFiles(aliasedHome);
+      assert.equal(discoveredViaAlias.length, 1);
+    });
+
+    // 5. Strict canonical persistence allowlist (session_telemetry, log_cursors.state_json, pool_latches, pool_activity)
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      assert.equal(canonicalizeTelemetryProvider("kimi-coding"), "kimi");
+      assert.equal(canonicalizeTelemetryProvider("https://evil.example/tok"), "unknown");
+      assert.equal(canonicalizeTelemetryModel("claude-sonnet-4-6"), "claude-sonnet-4-6");
+      assert.equal(canonicalizeTelemetryModel("claude-sonnet-secret-wallet-999"), "unknown");
+      assert.equal(canonicalizeTelemetryModel("user@secret.org/gpt-5"), "unknown");
+      assert.equal(canonicalizeTelemetryPoolId("evil:custom", "unknown"), "unknown:default");
+
+      const secretUrl = "https://priv.example/api?key=sk-secret-abc123";
+      const secretEmail = "alice@private-corp.example";
+      const secretModel = "custom-model-sk-tok-xyz";
+      const piSess = path.join(homeDir, ".pi", "agent", "sessions", "canon-s");
+      fs.mkdirSync(piSess, { recursive: true });
+      const logFile = path.join(piSess, "rogue.jsonl");
+      fs.writeFileSync(
+        logFile,
+        [
+          JSON.stringify({
+            type: "model_change",
+            timestamp: new Date(T0).toISOString(),
+            provider: secretUrl,
+            modelId: secretModel,
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 1_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: secretEmail,
+              model: secretModel,
+              stopReason: "stop",
+              usage: { input: 100, output: 25 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 2_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: secretUrl,
+              model: secretModel,
+              stopReason: "error",
+              errorMessage: "429 exceeded_current_quota_error",
+              usage: { input: 0, output: 0 },
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      await withQuotaStore(stateDir, (db) => {
+        const res = syncSessionLogs({ db, homeDir, env, now: () => T0 + 10_000 });
+        assert.equal(res.rows_added, 1);
+        assert.equal(res.latches_upserted, 0, "Unrecognized provider error must not create latches");
+
+        insertTelemetryRows(db, [
+          {
+            source: "untrusted-source",
+            file_hash: "direct-canon-hash",
+            line_offset: 0,
+            timestamp_ms: T0 + 5_000,
+            provider: secretEmail,
+            model: "claude-sonnet-secret-leak-1",
+            pool_id: "evil:pool",
+            turns: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_usd: 0,
+          },
+        ]);
+
+        const rows = db
+          .prepare("SELECT source, provider, model, pool_id FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(rows.length, 2);
+        for (const r of rows) {
+          assert.equal(r.provider, "unknown");
+          assert.equal(r.model, "unknown");
+          assert.equal(r.pool_id, "unknown:default");
+        }
+        assert.equal(rows[1].source, "unknown");
+
+        const cursor = getLogCursor(db, logFile);
+        assert.equal(cursor.state_json, null, "Unrecognized model/provider must never persist to state_json");
+
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "unknown:default",
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "manual",
+              latched_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "kimi:default",
+              provider: secretEmail,
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "manual",
+              latched_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolSuccessActivity(db, {
+              pool_id: "custom:evil",
+              provider: secretEmail,
+              last_success_at_ms: T0,
+              updated_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+      });
+
+      assertDbFreeOfStrings(stateDir, [
+        secretUrl,
+        secretEmail,
+        secretModel,
+        "priv.example",
+        "sk-secret-abc123",
+        "private-corp.example",
+        "secret-leak",
+        "untrusted-source",
+        "evil:pool",
+      ]);
     });
   });
 

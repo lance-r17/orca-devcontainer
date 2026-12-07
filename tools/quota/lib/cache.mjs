@@ -197,6 +197,7 @@ export async function acquireSingleFlightLock(
   {
     now = Date.now,
     timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    onWaiting = null,
   } = {}
 ) {
   const parentDir = ensureSafeStateDir(path.dirname(lockPath));
@@ -235,6 +236,9 @@ export async function acquireSingleFlightLock(
 
     if (nb.code === FLOCK_CONFLICT_CODE) {
       waited = true;
+      if (typeof onWaiting === "function") {
+        onWaiting();
+      }
       const remainingMs = timeoutMs - (Date.now() - wallStartMs);
       if (remainingMs <= 0) {
         throw new Error(
@@ -552,6 +556,45 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
       next.win_5h_inactive = 0;
     }
 
+    const nativeWindowMeta = (win) =>
+      win && typeof win.rem_pct === "number" && Number.isFinite(win.rem_pct)
+        ? {
+            rem_pct: win.rem_pct,
+            reset_at_ms:
+              typeof win.reset_at_ms === "number" &&
+              Number.isFinite(win.reset_at_ms) &&
+              win.reset_at_ms > 0
+                ? Math.trunc(win.reset_at_ms)
+                : null,
+            inactive: win.inactive ? 1 : 0,
+          }
+        : null;
+
+    const activeLatches = surviving.map((l) => ({
+      window_kind: l.window_kind,
+      reason_code: l.reason_code,
+      source: l.source,
+      first_latched_at_ms: l.first_latched_at_ms,
+      latched_at_ms: l.latched_at_ms,
+      reset_at_ms: l.reset_at_ms ?? null,
+      effective_reset_at_ms: computeEffectiveLatchResetMs(l),
+    }));
+    let maxEffectiveResetMs = null;
+    for (const l of activeLatches) {
+      if (
+        typeof l.effective_reset_at_ms === "number" &&
+        Number.isFinite(l.effective_reset_at_ms) &&
+        l.effective_reset_at_ms > 0
+      ) {
+        if (
+          maxEffectiveResetMs === null ||
+          l.effective_reset_at_ms > maxEffectiveResetMs
+        ) {
+          maxEffectiveResetMs = l.effective_reset_at_ms;
+        }
+      }
+    }
+
     next.exhaustion_latch = {
       active: true,
       window_kind: primary.window_kind,
@@ -561,6 +604,13 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
       latched_at_ms: primary.latched_at_ms,
       reset_at_ms: primary.reset_at_ms ?? null,
       effective_reset_at_ms: computeEffectiveLatchResetMs(primary),
+      max_effective_reset_at_ms: maxEffectiveResetMs,
+      active_latches: activeLatches,
+      native_windows: {
+        w5: nativeWindowMeta(pool.w5),
+        w7: nativeWindowMeta(pool.w7),
+        w30: nativeWindowMeta(pool.w30),
+      },
     };
 
     return next;
@@ -582,7 +632,8 @@ export async function collectQuota({
   env = process.env,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
+  applyLatches = true,
 } = {}) {
   const targetProvider =
     provider !== null && provider !== undefined && String(provider).trim() !== ""
@@ -629,7 +680,12 @@ export async function collectQuota({
           syncNowMs - lastSyncMs >= DEFAULT_LOG_SYNC_INTERVAL_MS;
         if (dueForLogSync) {
           try {
-            syncSessionLogs({ db, homeDir, env, now });
+            syncSessionLogs({
+              db,
+              ...(homeDir !== undefined ? { homeDir } : {}),
+              env,
+              now,
+            });
           } catch {
             // Transient session-log FS errors must not block quota collection.
           }
@@ -925,7 +981,9 @@ export async function collectQuota({
         const list = byProviderPools.get(p) || [];
         rawPools.push(...list);
       }
-      const pools = applyPoolLatches(db, rawPools, now());
+      const pools = applyLatches
+        ? applyPoolLatches(db, rawPools, now())
+        : rawPools;
 
       const collectorRows = getAllCollectorStates(db);
       const collectors = {};

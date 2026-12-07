@@ -668,6 +668,10 @@ button:focus-visible { outline: 2px solid #7C82EB; outline-offset: 2px; }
 .ev-cal-tile.is-dual { cursor: pointer; }
 .ev-cal-tile.is-dual:hover { background: #EFEFF5; transform: translateY(-1px); }
 .ev-cal-tile.is-focused { box-shadow: inset 0 0 0 2px #7C82EB; background: #EFEFFF; }
+.ev-cal-tile.is-blk { background: #FFF2F1; box-shadow: inset 0 0 0 1px rgba(239, 90, 82, 0.35); }
+.ev-cal-tile.is-blk .ev-cal-time,
+.ev-cal-tile.is-blk .ev-cal-pct { color: #B84239; }
+.ev-cal-tile.is-blk.is-focused { box-shadow: inset 0 0 0 2px #7C82EB; background: #FFF2F1; }
 
 .ev-cal-head { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
 .ev-win-seg { display: inline-flex; background: #E5E7EE; border-radius: 999px; padding: 2px; gap: 1px; }
@@ -1407,10 +1411,12 @@ const CLIENT_SCRIPT = String.raw`
       var pk = pools[k];
       if (pk.raw_status !== "ok") continue;
       if (isPoolLatched(pk)) {
-        var lRst = pk.exhaustion_latch.reset_at_ms || pk.exhaustion_latch.effective_reset_at_ms;
+        var el = pk.exhaustion_latch;
+        var lRst = el.max_effective_reset_at_ms || el.effective_reset_at_ms || el.reset_at_ms;
         if (typeof lRst === "number" && lRst > nowMs) {
           if (soonestResetMs === null || lRst < soonestResetMs) soonestResetMs = lRst;
         }
+        continue;
       }
       ["w5", "w7", "w30"].forEach(function (wk) {
         var w = pk[wk];
@@ -2066,24 +2072,54 @@ const CLIENT_SCRIPT = String.raw`
         calGrid.insertBefore(tile, calGrid.children[idx] || null);
       }
 
+      var latched = isPoolLatched(p);
       var activeWin = dual ? (appState.resetCardWin[p.pool_id] || "w5") : (p.w5 ? "w5" : (p.w7 ? "w7" : "w30"));
       var wObj = p[activeWin] || p.w5 || p.w7 || p.w30;
-      var isIdle = activeWin === "w5" && (p.win_5h_inactive === 1 || (wObj && wObj.inactive === 1));
+      var isIdle = !latched && activeWin === "w5" && (p.win_5h_inactive === 1 || (wObj && wObj.inactive === 1));
       var remPct = wObj && typeof wObj.rem_pct === "number" ? Math.round(wObj.rem_pct) : 0;
-      var rstMs = (wObj && wObj.reset_at_ms)
-        ? wObj.reset_at_ms
-        : (isPoolLatched(p) ? (p.exhaustion_latch.reset_at_ms || p.exhaustion_latch.effective_reset_at_ms || null) : null);
+      var latchRstInfo = null;
+      if (latched) {
+        var el = p.exhaustion_latch;
+        var latchList = Array.isArray(el.active_latches) && el.active_latches.length > 0 ? el.active_latches : [el];
+        var bestMs = null;
+        var bestEstimated = false;
+        for (var li = 0; li < latchList.length; li++) {
+          var lItem = latchList[li];
+          var eff = lItem && typeof lItem.effective_reset_at_ms === "number" && lItem.effective_reset_at_ms > 0
+            ? lItem.effective_reset_at_ms
+            : (lItem && typeof lItem.reset_at_ms === "number" && lItem.reset_at_ms > 0 ? lItem.reset_at_ms : null);
+          if (eff !== null && (bestMs === null || eff > bestMs)) {
+            bestMs = eff;
+            bestEstimated = !(lItem && typeof lItem.reset_at_ms === "number" && lItem.reset_at_ms > 0);
+          }
+        }
+        if (typeof el.max_effective_reset_at_ms === "number" && el.max_effective_reset_at_ms > 0 && (bestMs === null || el.max_effective_reset_at_ms > bestMs)) {
+          bestMs = el.max_effective_reset_at_ms;
+          bestEstimated = !(typeof el.reset_at_ms === "number" && el.reset_at_ms > 0);
+        }
+        if (bestMs !== null) {
+          latchRstInfo = { ms: bestMs, estimated: bestEstimated };
+        }
+      }
+      var rstMs = latched
+        ? ((latchRstInfo && latchRstInfo.ms) || (wObj && wObj.reset_at_ms) || null)
+        : ((wObj && wObj.reset_at_ms) || null);
       var rstDisplay = isIdle
         ? t.idleTxt
-        : (rstMs ? formatCountdown(rstMs, nowMs) : (activeWin === "w30" ? "30d" : "--"));
-      var fillCol = remPct < 25 ? "#EF5A52" : (activeWin === "w7" && remPct >= 90 ? "#FCA05A" : "#232429");
+        : (rstMs
+            ? ((latched && latchRstInfo && latchRstInfo.estimated ? "~" : "") + formatCountdown(rstMs, nowMs))
+            : (activeWin === "w30" ? "30d" : "--"));
+      var fillCol = (latched || remPct < 25) ? "#EF5A52" : (activeWin === "w7" && remPct >= 90 ? "#FCA05A" : "#232429");
       var winName = activeWin === "w5" ? "5h" : (activeWin === "w7" ? "7d" : "30d");
       var displayName = p.pool_label || shortNameForPool(p);
       var tipText = dual
         ? t.calTipDual(displayName, winName, remPct, rstDisplay)
         : t.calTipSingle(displayName, winName, remPct, rstDisplay);
+      if (latched) {
+        tipText += " — " + formatLatchReasonClient(p.exhaustion_latch);
+      }
 
-      tile.className = "ev-cal-tile" + (dual ? " is-dual" : "") + (appState.focusCard === p.pool_id ? " is-focused" : "");
+      tile.className = "ev-cal-tile" + (dual ? " is-dual" : "") + (latched ? " is-blk" : "") + (appState.focusCard === p.pool_id ? " is-focused" : "");
       tile.setAttribute("data-tip", tipText);
       if (dual) {
         var segBtns = tile.querySelectorAll("[data-cw-win]");

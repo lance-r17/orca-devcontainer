@@ -525,6 +525,71 @@ function sanitizeExhaustionLatchForHttp(latch) {
   }
   const cleanPosInt = (v) =>
     typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null;
+
+  const primaryEffReset = cleanPosInt(latch.effective_reset_at_ms);
+
+  let activeLatches = null;
+  if (Array.isArray(latch.active_latches)) {
+    activeLatches = [];
+    for (const item of latch.active_latches) {
+      if (!item || typeof item !== "object") continue;
+      const wk = sanitizeEnumForHttp(item.window_kind, ALLOWED_LATCH_WINDOWS, null);
+      const rc = sanitizeEnumForHttp(item.reason_code, ALLOWED_LATCH_REASONS, null);
+      const src = sanitizeEnumForHttp(item.source, ALLOWED_LATCH_SOURCES, null);
+      if (!wk || !rc || !src) continue;
+      activeLatches.push({
+        window_kind: wk,
+        reason_code: rc,
+        source: src,
+        first_latched_at_ms: cleanPosInt(item.first_latched_at_ms),
+        latched_at_ms: cleanPosInt(item.latched_at_ms),
+        reset_at_ms: cleanPosInt(item.reset_at_ms),
+        effective_reset_at_ms: cleanPosInt(item.effective_reset_at_ms),
+      });
+    }
+  }
+
+  let maxEffectiveReset = cleanPosInt(latch.max_effective_reset_at_ms);
+  if (maxEffectiveReset === null) {
+    const candidates = [];
+    if (primaryEffReset !== null) candidates.push(primaryEffReset);
+    if (activeLatches) {
+      for (const item of activeLatches) {
+        if (item.effective_reset_at_ms !== null) {
+          candidates.push(item.effective_reset_at_ms);
+        }
+      }
+    }
+    if (candidates.length > 0) {
+      maxEffectiveReset = Math.max(...candidates);
+    }
+  }
+
+  const sanitizeNativeWindow = (win) => {
+    if (!win || typeof win !== "object") return null;
+    if (typeof win.rem_pct !== "number" || !Number.isFinite(win.rem_pct)) {
+      return null;
+    }
+    return {
+      rem_pct: Math.max(0, Math.min(100, Math.round(win.rem_pct * 10000) / 10000)),
+      reset_at_ms: cleanPosInt(win.reset_at_ms),
+      inactive: win.inactive ? 1 : 0,
+    };
+  };
+
+  let nativeWindows = null;
+  if (
+    latch.native_windows &&
+    typeof latch.native_windows === "object" &&
+    !Array.isArray(latch.native_windows)
+  ) {
+    nativeWindows = {
+      w5: sanitizeNativeWindow(latch.native_windows.w5),
+      w7: sanitizeNativeWindow(latch.native_windows.w7),
+      w30: sanitizeNativeWindow(latch.native_windows.w30),
+    };
+  }
+
   return {
     active: true,
     window_kind: windowKind,
@@ -533,7 +598,12 @@ function sanitizeExhaustionLatchForHttp(latch) {
     first_latched_at_ms: cleanPosInt(latch.first_latched_at_ms),
     latched_at_ms: cleanPosInt(latch.latched_at_ms),
     reset_at_ms: cleanPosInt(latch.reset_at_ms),
-    effective_reset_at_ms: cleanPosInt(latch.effective_reset_at_ms),
+    effective_reset_at_ms: primaryEffReset,
+    ...(maxEffectiveReset !== null
+      ? { max_effective_reset_at_ms: maxEffectiveReset }
+      : {}),
+    ...(activeLatches ? { active_latches: activeLatches } : {}),
+    ...(nativeWindows ? { native_windows: nativeWindows } : {}),
   };
 }
 
@@ -1149,7 +1219,7 @@ export async function buildDashboardState({
   now = Date.now,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
 } = {}) {
   const validSize = validateTaskSize(size);
   const validRole = validateTaskRole(role);
@@ -1163,7 +1233,7 @@ export async function buildDashboardState({
     now,
     adapters,
     syncLogs,
-    homeDir,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   });
 
   const evalNowMs = Math.trunc(now());
@@ -1269,7 +1339,7 @@ export function createHttpServer({
   now = Date.now,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
   bodyTimeoutMs = HTTP_BODY_TIMEOUT_MS,
   maxMcpBodyBytes = MAX_MCP_HTTP_BODY_BYTES,
   maxStatusLineBodyBytes = MAX_STATUSLINE_BODY_BYTES,
@@ -1446,7 +1516,7 @@ export function createHttpServer({
     now,
     adapters,
     syncLogs,
-    homeDir,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   };
 
   let server;
@@ -1556,7 +1626,7 @@ export function createHttpServer({
           now,
           adapters,
           syncLogs,
-          homeDir,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return sendJson(res, 200, state);
       }
@@ -1627,7 +1697,7 @@ export function createHttpServer({
           now,
           adapters,
           syncLogs,
-          homeDir,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return sendHtml(
           res,
@@ -2040,7 +2110,7 @@ export async function runHttpServer({
   now = Date.now,
   adapters = null,
   syncLogs = null,
-  homeDir = null,
+  homeDir = undefined,
   installSignalHandlers = true,
   maxAuthLoginBodyBytes = MAX_AUTH_LOGIN_BODY_BYTES,
   authRateLimitMaxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
@@ -2058,7 +2128,7 @@ export async function runHttpServer({
     now,
     adapters,
     syncLogs,
-    homeDir,
+    ...(homeDir !== undefined ? { homeDir } : {}),
     maxAuthLoginBodyBytes,
     authRateLimitMaxFailures,
     authRateLimitWindowMs,

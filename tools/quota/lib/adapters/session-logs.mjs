@@ -7,12 +7,17 @@ import path from "node:path";
 import { parseTimestampMs } from "../normalize.mjs";
 import {
   ALLOWED_CONFIG_PROVIDERS,
+  CANONICAL_PROVIDER_SET,
+  canonicalizeTelemetryModel,
+  canonicalizeTelemetryPoolId,
+  canonicalizeTelemetryProvider,
   clearStalePoolLatchesBefore,
   countTelemetryRows,
   deleteTelemetryForFile,
   getLogCursor,
   getPoolActivityMap,
   insertTelemetryRows,
+  runInTransaction,
   upsertLogCursor,
   upsertPoolLatch,
   upsertPoolSuccessActivity,
@@ -50,49 +55,67 @@ function nonNegFloat(value) {
     : 0;
 }
 
-function cleanLabel(value, fallback, maxLen = 128) {
-  if (typeof value !== "string") return fallback;
-  const cleaned = value.replace(/[\r\n\t\0]/g, "").trim();
-  return cleaned ? cleaned.slice(0, maxLen) : fallback;
-}
-
-function normalizeTelemetryProvider(rawProvider, model, fallback) {
-  const p = cleanLabel(rawProvider, "", 64).toLowerCase();
-  const m = cleanLabel(model, "", 128).toLowerCase();
-  if (p.includes("codex") || p === "openai" || p === "openai-codex") return "codex";
-  if (p.includes("anthropic") || p.includes("claude")) return "claude";
-  if (p.includes("gemini") || p.includes("google") || p.includes("antigravity")) {
-    return "antigravity";
+function inferProviderFromCanonicalModel(canonicalModel) {
+  if (typeof canonicalModel !== "string" || canonicalModel === "unknown") {
+    return "unknown";
   }
-  if (p.includes("kimi") || p.includes("moonshot")) return "kimi";
-  if (p.includes("deepseek")) return "deepseek";
-  if (p.includes("openrouter")) return "openrouter";
-  if (p.includes("copilot")) return "copilot";
-  if (p) return p;
-
-  if (m.includes("claude")) return "claude";
-  if (m.includes("gpt") || m.includes("codex") || /^o\d/.test(m)) return "codex";
-  if (m.includes("gemini")) return "antigravity";
-  if (m.includes("kimi") || m.includes("moonshot") || /^k[23](?:[._-]|$)/i.test(m)) {
+  if (canonicalModel.startsWith("claude-")) return "claude";
+  if (
+    canonicalModel.startsWith("gpt-") ||
+    /^o[134](?:-|$)/.test(canonicalModel) ||
+    canonicalModel === "codex" ||
+    canonicalModel.startsWith("codex-")
+  ) {
+    return "codex";
+  }
+  if (canonicalModel.startsWith("gemini-")) return "antigravity";
+  if (
+    canonicalModel.startsWith("kimi-") ||
+    /^k[23](?:[.-]|$)/.test(canonicalModel) ||
+    canonicalModel.startsWith("moonshot-")
+  ) {
     return "kimi";
   }
-  if (m.includes("deepseek")) return "deepseek";
-  return fallback;
+  if (canonicalModel.startsWith("deepseek-")) return "deepseek";
+  if (canonicalModel.startsWith("copilot-")) return "copilot";
+  if (canonicalModel.startsWith("openrouter/")) return "openrouter";
+  return "unknown";
 }
 
-function derivePoolId(provider, model) {
-  const m = String(model || "").toLowerCase();
+function normalizeTelemetryProvider(rawProvider, canonicalModel, fallback) {
+  if (typeof rawProvider === "string" && rawProvider.trim() !== "") {
+    const mapped = canonicalizeTelemetryProvider(rawProvider);
+    if (CANONICAL_PROVIDER_SET.has(mapped)) {
+      return mapped;
+    }
+    const byModel = inferProviderFromCanonicalModel(canonicalModel);
+    if (CANONICAL_PROVIDER_SET.has(byModel)) {
+      return byModel;
+    }
+    return "unknown";
+  }
+
+  const byModel = inferProviderFromCanonicalModel(canonicalModel);
+  if (CANONICAL_PROVIDER_SET.has(byModel)) {
+    return byModel;
+  }
+  if (CANONICAL_PROVIDER_SET.has(fallback)) {
+    return fallback;
+  }
+  return "unknown";
+}
+
+function derivePoolId(provider, canonicalModel) {
   if (provider === "antigravity") {
-    if (m.includes("claude") || m.includes("gpt")) return "antigravity:claude_gpt";
+    if (
+      typeof canonicalModel === "string" &&
+      (canonicalModel.startsWith("claude-") || canonicalModel.startsWith("gpt-"))
+    ) {
+      return "antigravity:claude_gpt";
+    }
     return "antigravity:gemini";
   }
-  if (provider === "codex") return "codex:default";
-  if (provider === "claude") return "claude:default";
-  if (provider === "kimi") return "kimi:default";
-  if (provider === "deepseek") return "deepseek:api";
-  if (provider === "openrouter") return "openrouter:api";
-  if (provider === "copilot") return "copilot:premium";
-  return `${provider}:default`;
+  return canonicalizeTelemetryPoolId(null, provider);
 }
 
 function estimateUsd(provider, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }) {
@@ -155,10 +178,16 @@ function addCodexSnapshot(base, inc) {
 function sanitizeParserState(state) {
   const clean = {};
   if (typeof state?.model === "string" && state.model.trim()) {
-    clean.model = cleanLabel(state.model, "unknown", 128);
+    const cm = canonicalizeTelemetryModel(state.model);
+    if (cm !== "unknown") {
+      clean.model = cm;
+    }
   }
   if (typeof state?.provider === "string" && state.provider.trim()) {
-    clean.provider = cleanLabel(state.provider, "", 64);
+    const cp = canonicalizeTelemetryProvider(state.provider);
+    if (CANONICAL_PROVIDER_SET.has(cp)) {
+      clean.provider = cp;
+    }
   }
   if (state?.previousTotals && typeof state.previousTotals === "object") {
     clean.previousTotals = normalizeCodexSnapshot(state.previousTotals);
@@ -265,11 +294,15 @@ export function extractLineSignals(
   if (source === "codex" && obj.type === "turn_context" && obj.payload) {
     const m = obj.payload.model ?? obj.payload.modelId;
     if (typeof m === "string" && m.trim()) {
-      parserState.model = cleanLabel(m, "unknown", 128);
+      const cm = canonicalizeTelemetryModel(m);
+      if (cm !== "unknown") parserState.model = cm;
+      else delete parserState.model;
     }
     const p = obj.payload.provider;
     if (typeof p === "string" && p.trim()) {
-      parserState.provider = cleanLabel(p, "", 64);
+      const cp = canonicalizeTelemetryProvider(p);
+      if (CANONICAL_PROVIDER_SET.has(cp)) parserState.provider = cp;
+      else delete parserState.provider;
     }
     return empty;
   }
@@ -295,10 +328,8 @@ export function extractLineSignals(
       .join(" ");
     const cls = classifyQuotaErrorText(errText);
     if (!cls) return empty;
-    const model = cleanLabel(
-      obj.payload?.model ?? obj.model ?? parserState.model,
-      "codex-unknown",
-      128
+    const model = canonicalizeTelemetryModel(
+      obj.payload?.model ?? obj.model ?? parserState.model
     );
     const provider = normalizeTelemetryProvider(
       obj.payload?.provider ?? obj.provider ?? parserState.provider,
@@ -346,17 +377,25 @@ export function extractLineSignals(
       return empty;
     }
 
-    const model = cleanLabel(
-      obj.payload.model ?? info.model ?? parserState.model,
-      "codex-unknown",
-      128
+    const explicitCodexModel = obj.payload.model ?? info.model;
+    const model = canonicalizeTelemetryModel(
+      explicitCodexModel ?? parserState.model
     );
-    parserState.model = model;
+    if (model !== "unknown") parserState.model = model;
+    else if (typeof explicitCodexModel === "string" && explicitCodexModel.trim()) {
+      delete parserState.model;
+    }
     const rawProv = obj.payload.provider ?? info.provider;
     if (typeof rawProv === "string" && rawProv.trim()) {
-      parserState.provider = cleanLabel(rawProv, "", 64);
+      const cp = canonicalizeTelemetryProvider(rawProv);
+      if (CANONICAL_PROVIDER_SET.has(cp)) parserState.provider = cp;
+      else delete parserState.provider;
     }
-    const provider = normalizeTelemetryProvider(rawProv, model, "codex");
+    const provider = normalizeTelemetryProvider(
+      rawProv ?? (!explicitCodexModel ? parserState.provider : undefined),
+      model,
+      "codex"
+    );
     const nonCachedInput = Math.max(
       0,
       delta.inputTokens - delta.cachedInputTokens
@@ -399,10 +438,14 @@ export function extractLineSignals(
   // Pi / Claude / generic assistant & error records.
   if (source === "pi" && obj.type === "model_change") {
     if (obj.modelId) {
-      parserState.model = cleanLabel(obj.modelId, "unknown", 128);
+      const cm = canonicalizeTelemetryModel(obj.modelId);
+      if (cm !== "unknown") parserState.model = cm;
+      else delete parserState.model;
     }
     if (obj.provider) {
-      parserState.provider = cleanLabel(obj.provider, "", 64);
+      const cp = canonicalizeTelemetryProvider(obj.provider);
+      if (CANONICAL_PROVIDER_SET.has(cp)) parserState.provider = cp;
+      else delete parserState.provider;
     }
     return empty;
   }
@@ -470,10 +513,14 @@ export function extractLineSignals(
   const explicitModel = msg?.model ?? obj.model;
   const explicitProvider = msg?.provider ?? obj.provider;
   if (typeof explicitModel === "string" && explicitModel.trim()) {
-    parserState.model = cleanLabel(explicitModel, `${source}-unknown`, 128);
+    const cm = canonicalizeTelemetryModel(explicitModel);
+    if (cm !== "unknown") parserState.model = cm;
+    else delete parserState.model;
   }
   if (typeof explicitProvider === "string" && explicitProvider.trim()) {
-    parserState.provider = cleanLabel(explicitProvider, "", 64);
+    const cp = canonicalizeTelemetryProvider(explicitProvider);
+    if (CANONICAL_PROVIDER_SET.has(cp)) parserState.provider = cp;
+    else delete parserState.provider;
   }
 
   if (isErrorRecord) {
@@ -495,11 +542,7 @@ export function extractLineSignals(
     const cls = classifyQuotaErrorText(errCandidates.join(" "));
     if (!cls) return empty;
 
-    const model = cleanLabel(
-      explicitModel ?? parserState.model,
-      `${source}-unknown`,
-      128
-    );
+    const model = canonicalizeTelemetryModel(explicitModel ?? parserState.model);
     const provider = normalizeTelemetryProvider(
       explicitProvider ?? (!explicitModel ? parserState.provider : undefined),
       model,
@@ -523,11 +566,7 @@ export function extractLineSignals(
     return empty;
   }
 
-  const model = cleanLabel(
-    explicitModel ?? parserState.model,
-    `${source}-unknown`,
-    128
-  );
+  const model = canonicalizeTelemetryModel(explicitModel ?? parserState.model);
   const provider = normalizeTelemetryProvider(
     explicitProvider ?? (!explicitModel ? parserState.provider : undefined),
     model,
@@ -582,45 +621,213 @@ export function extractTelemetryFromLine(
     .telemetry;
 }
 
-/**
- * Discover `.jsonl` session transcript files across pi, codex, and claude roots (skipping symlinks).
- * Strictly honors explicit `homeDir` without leaking to ambient host directories.
- */
-export function discoverSessionFiles(homeDir = null, { env = null } = {}) {
-  const explicitHome =
-    typeof homeDir === "string" && homeDir.trim() !== ""
-      ? path.resolve(homeDir)
-      : null;
-  const resolvedHome =
-    explicitHome || path.resolve(env?.HOME || os.homedir());
+function isStrictlyInside(candidateRealPath, rootRealPath) {
+  const rel = path.relative(rootRealPath, candidateRealPath);
+  return (
+    rel !== "" &&
+    rel !== "." &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
 
-  const piRoot =
-    !explicitHome &&
-    typeof env?.PI_CODING_AGENT_DIR === "string" &&
-    env.PI_CODING_AGENT_DIR.trim()
-      ? path.join(path.resolve(env.PI_CODING_AGENT_DIR), "sessions")
-      : path.join(resolvedHome, ".pi", "agent", "sessions");
-  const codexRoot =
-    !explicitHome &&
-    typeof env?.CODEX_HOME === "string" &&
-    env.CODEX_HOME.trim()
-      ? path.join(path.resolve(env.CODEX_HOME), "sessions")
-      : path.join(resolvedHome, ".codex", "sessions");
-  const claudeRoot =
-    !explicitHome &&
-    typeof env?.CLAUDE_CONFIG_DIR === "string" &&
-    env.CLAUDE_CONFIG_DIR.trim()
-      ? path.join(path.resolve(env.CLAUDE_CONFIG_DIR), "projects")
-      : path.join(resolvedHome, ".claude", "projects");
+function resolveSafeSessionRoot(baseDir, relSegments) {
+  let baseStat;
+  try {
+    baseStat = fs.lstatSync(baseDir);
+  } catch {
+    return null;
+  }
+  if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    return null;
+  }
+  let canonicalBase;
+  try {
+    canonicalBase = fs.realpathSync(baseDir);
+  } catch {
+    return null;
+  }
 
-  const roots = [
-    { source: "pi", dir: piRoot },
-    { source: "codex", dir: codexRoot },
-    { source: "claude", dir: claudeRoot },
-  ];
+  let cur = baseDir;
+  for (const seg of relSegments) {
+    cur = path.join(cur, seg);
+    let segStat;
+    try {
+      segStat = fs.lstatSync(cur);
+    } catch {
+      return null;
+    }
+    if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+      return null;
+    }
+  }
+
+  let canonicalRoot;
+  try {
+    canonicalRoot = fs.realpathSync(cur);
+  } catch {
+    return null;
+  }
+  if (!isStrictlyInside(canonicalRoot, canonicalBase)) {
+    return null;
+  }
+  return { rootDir: cur, canonicalRoot };
+}
+
+function isPathChainSafeWithinRoot(
+  rootDir,
+  canonicalRoot,
+  targetPath,
+  { expectFile = false } = {}
+) {
+  if (typeof targetPath !== "string" || !targetPath) return false;
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(rootDir);
+  } catch {
+    return false;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return false;
+  }
+  let currentCanonicalRoot;
+  try {
+    currentCanonicalRoot = fs.realpathSync(rootDir);
+  } catch {
+    return false;
+  }
+  if (currentCanonicalRoot !== canonicalRoot) {
+    return false;
+  }
+
+  const rel = path.relative(rootDir, targetPath);
+  if (
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    return false;
+  }
+  if (rel === "" || rel === ".") {
+    return !expectFile;
+  }
+
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = rootDir;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return false;
+    }
+    const isLast = i === parts.length - 1;
+    if (st.isSymbolicLink()) return false;
+    if (isLast && expectFile) {
+      if (!st.isFile()) return false;
+    } else if (!st.isDirectory()) {
+      return false;
+    }
+  }
+
+  let targetReal;
+  try {
+    targetReal = fs.realpathSync(targetPath);
+  } catch {
+    return false;
+  }
+  return isStrictlyInside(targetReal, canonicalRoot);
+}
+
+function discoverSessionFilesWithRoots(hasHomeArg, homeDir, hasEnvArg, env) {
+  const roots = [];
+
+  if (hasHomeArg) {
+    if (typeof homeDir !== "string" || homeDir.trim() === "") {
+      return [];
+    }
+    const resolvedHome = path.resolve(homeDir);
+    roots.push(
+      { source: "pi", baseDir: resolvedHome, relSegments: [".pi", "agent", "sessions"] },
+      { source: "codex", baseDir: resolvedHome, relSegments: [".codex", "sessions"] },
+      { source: "claude", baseDir: resolvedHome, relSegments: [".claude", "projects"] }
+    );
+  } else if (hasEnvArg) {
+    if (!env || typeof env !== "object") {
+      return [];
+    }
+    const resolvedHome =
+      typeof env.HOME === "string" && env.HOME.trim() !== ""
+        ? path.resolve(env.HOME)
+        : null;
+    const piBase =
+      typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim() !== ""
+        ? path.resolve(env.PI_CODING_AGENT_DIR)
+        : resolvedHome;
+    const piSegs =
+      typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim() !== ""
+        ? ["sessions"]
+        : [".pi", "agent", "sessions"];
+    const codexBase =
+      typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim() !== ""
+        ? path.resolve(env.CODEX_HOME)
+        : resolvedHome;
+    const codexSegs =
+      typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim() !== ""
+        ? ["sessions"]
+        : [".codex", "sessions"];
+    const claudeBase =
+      typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim() !== ""
+        ? path.resolve(env.CLAUDE_CONFIG_DIR)
+        : resolvedHome;
+    const claudeSegs =
+      typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim() !== ""
+        ? ["projects"]
+        : [".claude", "projects"];
+
+    if (piBase) roots.push({ source: "pi", baseDir: piBase, relSegments: piSegs });
+    if (codexBase) roots.push({ source: "codex", baseDir: codexBase, relSegments: codexSegs });
+    if (claudeBase) roots.push({ source: "claude", baseDir: claudeBase, relSegments: claudeSegs });
+  } else {
+    const resolvedHome = path.resolve(
+      (typeof process.env.HOME === "string" && process.env.HOME.trim() !== ""
+        ? process.env.HOME
+        : null) || os.homedir()
+    );
+    const piOverride =
+      typeof process.env.PI_CODING_AGENT_DIR === "string" &&
+      process.env.PI_CODING_AGENT_DIR.trim() !== "";
+    const codexOverride =
+      typeof process.env.CODEX_HOME === "string" &&
+      process.env.CODEX_HOME.trim() !== "";
+    const claudeOverride =
+      typeof process.env.CLAUDE_CONFIG_DIR === "string" &&
+      process.env.CLAUDE_CONFIG_DIR.trim() !== "";
+    roots.push(
+      {
+        source: "pi",
+        baseDir: piOverride ? path.resolve(process.env.PI_CODING_AGENT_DIR) : resolvedHome,
+        relSegments: piOverride ? ["sessions"] : [".pi", "agent", "sessions"],
+      },
+      {
+        source: "codex",
+        baseDir: codexOverride ? path.resolve(process.env.CODEX_HOME) : resolvedHome,
+        relSegments: codexOverride ? ["sessions"] : [".codex", "sessions"],
+      },
+      {
+        source: "claude",
+        baseDir: claudeOverride ? path.resolve(process.env.CLAUDE_CONFIG_DIR) : resolvedHome,
+        relSegments: claudeOverride ? ["projects"] : [".claude", "projects"],
+      }
+    );
+  }
+
+  if (roots.length === 0) return [];
 
   const found = [];
-  const walk = (source, dir) => {
+  const walk = (source, rootDir, canonicalRoot, dir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -631,29 +838,66 @@ export function discoverSessionFiles(homeDir = null, { env = null } = {}) {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(source, full);
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        found.push({ source, filePath: full });
+      let st;
+      let realFull;
+      try {
+        st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        realFull = fs.realpathSync(full);
+      } catch {
+        continue;
+      }
+      if (!isStrictlyInside(realFull, canonicalRoot)) {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(source, rootDir, canonicalRoot, full);
+      } else if (st.isFile() && entry.name.endsWith(".jsonl")) {
+        found.push({ source, filePath: full, rootDir, canonicalRoot });
       }
     }
   };
 
   for (const r of roots) {
-    try {
-      const st = fs.lstatSync(r.dir);
-      if (st.isSymbolicLink() || !st.isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    walk(r.source, r.dir);
+    const safeRoot = resolveSafeSessionRoot(r.baseDir, r.relSegments);
+    if (!safeRoot) continue;
+    walk(r.source, safeRoot.rootDir, safeRoot.canonicalRoot, safeRoot.rootDir);
   }
 
   return found;
 }
 
+/**
+ * Discover `.jsonl` session transcript files across pi, codex, and claude roots (skipping symlinks).
+ * Fails closed when explicit `homeDir` is empty/nullish or explicit `env` omits `HOME`.
+ */
+export function discoverSessionFiles(homeDir, options) {
+  const hasHomeArg = arguments.length >= 1 && homeDir !== undefined;
+  const hasEnvArg = Boolean(
+    options &&
+      typeof options === "object" &&
+      Object.prototype.hasOwnProperty.call(options, "env") &&
+      options.env !== undefined
+  );
+  if (arguments.length >= 1 && homeDir === undefined && !hasEnvArg) {
+    return [];
+  }
+  return discoverSessionFilesWithRoots(
+    hasHomeArg,
+    homeDir,
+    hasEnvArg,
+    hasEnvArg ? options.env : null
+  ).map(({ source, filePath }) => ({ source, filePath }));
+}
+
 function scanFileFromOffset(source, filePath, fileHash, startOffset, fileSize, mtimeMs, initialState) {
-  const fd = fs.openSync(filePath, "r");
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(filePath, openFlags);
+  const fdStat = fs.fstatSync(fd);
+  if (!fdStat.isFile()) {
+    fs.closeSync(fd);
+    throw new Error("Refusing non-regular session log file");
+  }
   const rows = [];
   const latchEvents = [];
   const successEvents = [];
@@ -766,24 +1010,25 @@ function scanFileFromOffset(source, filePath, fileHash, startOffset, fileSize, m
 
 /**
  * Incrementally scan local agent session JSONL logs into `session_telemetry`, `log_cursors`,
- * `pool_latches`, and `pool_activity` (chronologically reconciling multi-file scans).
+ * `pool_latches`, and `pool_activity` atomically inside a single SQLite transaction.
  */
-export function syncSessionLogs({
-  db,
-  homeDir = null,
-  env = process.env,
-  now = Date.now,
-} = {}) {
+export function syncSessionLogs(opts = {}) {
+  const { db, now = Date.now } = opts || {};
   if (!db) {
     throw new Error("syncSessionLogs requires an open SQLite store");
   }
-  const hasExplicitHome = typeof homeDir === "string" && homeDir.trim() !== "";
-  const resolvedHome = path.resolve(
-    hasExplicitHome ? homeDir : env?.HOME || os.homedir()
+  const hasHomeArg = Boolean(
+    opts && Object.prototype.hasOwnProperty.call(opts, "homeDir")
   );
-  const files = hasExplicitHome
-    ? discoverSessionFiles(resolvedHome)
-    : discoverSessionFiles(null, { env });
+  const hasEnvArg = Boolean(
+    opts && Object.prototype.hasOwnProperty.call(opts, "env")
+  );
+  const files = discoverSessionFilesWithRoots(
+    hasHomeArg,
+    opts?.homeDir,
+    hasEnvArg,
+    opts?.env
+  );
 
   let scannedFiles = 0;
   let updatedFiles = 0;
@@ -792,19 +1037,14 @@ export function syncSessionLogs({
   let rowsAdded = 0;
 
   const syncNowMs = Math.trunc(now());
-  const existingActivity = getPoolActivityMap(db);
-  const maxSuccessByPool = new Map();
-  for (const [poolId, row] of existingActivity.entries()) {
-    maxSuccessByPool.set(poolId, {
-      pool_id: poolId,
-      provider: row.provider,
-      last_success_at_ms: row.last_success_at_ms,
-    });
-  }
-  const dirtySuccessPools = new Set();
-  const latchEventsByKey = new Map();
+  const stagedFiles = [];
+  const allSuccessEvents = [];
+  const allLatchEvents = [];
 
-  for (const { source, filePath } of files) {
+  for (const { source, filePath, rootDir, canonicalRoot } of files) {
+    if (!isPathChainSafeWithinRoot(rootDir, canonicalRoot, filePath, { expectFile: true })) {
+      continue;
+    }
     let st;
     try {
       st = fs.lstatSync(filePath);
@@ -830,10 +1070,10 @@ export function syncSessionLogs({
     }
 
     let startOffset = cursor ? cursor.byte_offset : 0;
+    let truncated = false;
     let initialState = {};
     if (cursor && fileSize < cursor.byte_offset) {
-      truncatedFiles++;
-      deleteTelemetryForFile(db, fileHash);
+      truncated = true;
       startOffset = 0;
       initialState = {};
     } else if (cursor?.state_json) {
@@ -855,85 +1095,126 @@ export function syncSessionLogs({
         initialState
       );
 
-    const added = insertTelemetryRows(db, rows);
-    rowsAdded += added;
-    updatedFiles++;
-
-    for (const ev of successEvents) {
-      const prev = maxSuccessByPool.get(ev.pool_id);
-      if (!prev || ev.timestamp_ms > prev.last_success_at_ms) {
-        maxSuccessByPool.set(ev.pool_id, {
-          pool_id: ev.pool_id,
-          provider: ev.provider,
-          last_success_at_ms: ev.timestamp_ms,
-        });
-        dirtySuccessPools.add(ev.pool_id);
-      }
-    }
-
-    for (const ev of latchEvents) {
-      const key = `${ev.pool_id}|${ev.window_kind}`;
-      let list = latchEventsByKey.get(key);
-      if (!list) {
-        list = [];
-        latchEventsByKey.set(key, list);
-      }
-      list.push(ev);
-    }
-
-    upsertLogCursor(db, {
-      file_path: filePath,
+    stagedFiles.push({
+      filePath,
+      fileHash,
       source,
-      mtime_ms: mtimeMs,
-      file_size: fileSize,
-      byte_offset: newByteOffset,
-      state_json:
-        Object.keys(newState).length > 0 ? JSON.stringify(newState) : null,
-      updated_at_ms: now(),
+      mtimeMs,
+      fileSize,
+      truncated,
+      rows,
+      newByteOffset,
+      newState,
     });
+    for (const ev of successEvents) allSuccessEvents.push(ev);
+    for (const ev of latchEvents) allLatchEvents.push(ev);
   }
 
   let latchesUpserted = 0;
   let latchesCleared = 0;
 
-  for (const poolId of dirtySuccessPools) {
-    const info = maxSuccessByPool.get(poolId);
-    if (!info) continue;
-    upsertPoolSuccessActivity(db, {
-      pool_id: poolId,
-      provider: info.provider,
-      last_success_at_ms: info.last_success_at_ms,
-      updated_at_ms: syncNowMs,
-    });
-    latchesCleared += clearStalePoolLatchesBefore(
-      db,
-      poolId,
-      info.last_success_at_ms
-    );
-  }
+  if (stagedFiles.length > 0) {
+    runInTransaction(db, () => {
+      for (const item of stagedFiles) {
+        if (item.truncated) {
+          truncatedFiles++;
+          deleteTelemetryForFile(db, item.fileHash);
+        }
+        rowsAdded += insertTelemetryRows(db, item.rows);
+        updatedFiles++;
+      }
 
-  for (const events of latchEventsByKey.values()) {
-    const poolId = events[0].pool_id;
-    const latestSuccess = maxSuccessByPool.get(poolId)?.last_success_at_ms ?? 0;
-    const surviving = events
-      .filter((ev) => ev.timestamp_ms >= latestSuccess)
-      .sort((a, b) => a.timestamp_ms - b.timestamp_ms);
-    if (surviving.length === 0) continue;
+      const existingActivity = getPoolActivityMap(db);
+      const maxSuccessByPool = new Map();
+      for (const [poolId, row] of existingActivity.entries()) {
+        maxSuccessByPool.set(poolId, {
+          pool_id: poolId,
+          provider: row.provider,
+          last_success_at_ms: row.last_success_at_ms,
+        });
+      }
+      const dirtySuccessPools = new Set();
 
-    const earliestTs = surviving[0].timestamp_ms;
-    const latestEv = surviving[surviving.length - 1];
-    upsertPoolLatch(db, {
-      pool_id: latestEv.pool_id,
-      window_kind: latestEv.window_kind,
-      provider: latestEv.provider,
-      reason_code: latestEv.reason_code,
-      source: "session_log",
-      first_latched_at_ms: earliestTs,
-      latched_at_ms: latestEv.timestamp_ms,
-      reset_at_ms: null,
-      updated_at_ms: syncNowMs,
+      for (const ev of allSuccessEvents) {
+        const prev = maxSuccessByPool.get(ev.pool_id);
+        if (!prev || ev.timestamp_ms > prev.last_success_at_ms) {
+          maxSuccessByPool.set(ev.pool_id, {
+            pool_id: ev.pool_id,
+            provider: ev.provider,
+            last_success_at_ms: ev.timestamp_ms,
+          });
+          dirtySuccessPools.add(ev.pool_id);
+        }
+      }
+
+      for (const poolId of dirtySuccessPools) {
+        const info = maxSuccessByPool.get(poolId);
+        if (!info) continue;
+        upsertPoolSuccessActivity(db, {
+          pool_id: poolId,
+          provider: info.provider,
+          last_success_at_ms: info.last_success_at_ms,
+          updated_at_ms: syncNowMs,
+        });
+        latchesCleared += clearStalePoolLatchesBefore(
+          db,
+          poolId,
+          info.last_success_at_ms
+        );
+      }
+
+      const latchEventsByKey = new Map();
+      for (const ev of allLatchEvents) {
+        const key = `${ev.pool_id}|${ev.window_kind}`;
+        let list = latchEventsByKey.get(key);
+        if (!list) {
+          list = [];
+          latchEventsByKey.set(key, list);
+        }
+        list.push(ev);
+      }
+
+      for (const events of latchEventsByKey.values()) {
+        const poolId = events[0].pool_id;
+        const latestSuccess = maxSuccessByPool.get(poolId)?.last_success_at_ms ?? 0;
+        const surviving = events
+          .filter((ev) => ev.timestamp_ms >= latestSuccess)
+          .sort((a, b) => a.timestamp_ms - b.timestamp_ms);
+        if (surviving.length === 0) continue;
+
+        const earliestTs = surviving[0].timestamp_ms;
+        const latestEv = surviving[surviving.length - 1];
+        upsertPoolLatch(db, {
+          pool_id: latestEv.pool_id,
+          window_kind: latestEv.window_kind,
+          provider: latestEv.provider,
+          reason_code: latestEv.reason_code,
+          source: "session_log",
+          first_latched_at_ms: earliestTs,
+          latched_at_ms: latestEv.timestamp_ms,
+          reset_at_ms: null,
+          updated_at_ms: syncNowMs,
+        });
+        latchesUpserted++;
+      }
+
+      // Commit file cursors last inside the same transaction so any failure leaves
+      // cursors unchanged for clean idempotent recovery on retry.
+      for (const item of stagedFiles) {
+        upsertLogCursor(db, {
+          file_path: item.filePath,
+          source: item.source,
+          mtime_ms: item.mtimeMs,
+          file_size: item.fileSize,
+          byte_offset: item.newByteOffset,
+          state_json:
+            Object.keys(item.newState).length > 0
+              ? JSON.stringify(item.newState)
+              : null,
+          updated_at_ms: syncNowMs,
+        });
+      }
     });
-    latchesUpserted++;
   }
 
   return {

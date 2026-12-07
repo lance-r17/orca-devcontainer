@@ -32,9 +32,6 @@ export const LATCH_DEFAULT_TTL_MS = Object.freeze({
   w30: 31 * 86_400_000,
 });
 
-const POOL_ID_RE = /^[a-z0-9_-]{1,32}:[a-z0-9._-]{1,48}$/i;
-const PROVIDER_RE = /^[a-z0-9_-]{1,32}$/;
-
 const DEFAULT_MONTHLY_BUDGET_USD = 30;
 const MAX_MONTHLY_BUDGET_USD = 100_000;
 const DEFAULT_CACHE_TTL_MS = 60_000;
@@ -52,6 +49,83 @@ export const ALLOWED_CONFIG_PROVIDERS = Object.freeze([
   "kimi",
   "openrouter",
 ]);
+
+export const CANONICAL_PROVIDER_SET = new Set(ALLOWED_CONFIG_PROVIDERS);
+
+export const CANONICAL_POOL_IDS = Object.freeze([
+  "antigravity:gemini",
+  "antigravity:claude_gpt",
+  "antigravity:default",
+  "claude:default",
+  "codex:default",
+  "copilot:premium",
+  "deepseek:api",
+  "kimi:default",
+  "openrouter:api",
+]);
+
+export const CANONICAL_POOL_ID_SET = new Set(CANONICAL_POOL_IDS);
+
+const DEFAULT_POOL_BY_PROVIDER = Object.freeze({
+  antigravity: "antigravity:gemini",
+  claude: "claude:default",
+  codex: "codex:default",
+  copilot: "copilot:premium",
+  deepseek: "deepseek:api",
+  kimi: "kimi:default",
+  openrouter: "openrouter:api",
+});
+
+const PROVIDER_ALIAS_MAP = new Map([
+  ["antigravity", "antigravity"],
+  ["gemini", "antigravity"],
+  ["google", "antigravity"],
+  ["google-gemini", "antigravity"],
+  ["google-antigravity", "antigravity"],
+  ["agy", "antigravity"],
+  ["claude", "claude"],
+  ["anthropic", "claude"],
+  ["claude-code", "claude"],
+  ["codex", "codex"],
+  ["openai", "codex"],
+  ["openai-codex", "codex"],
+  ["kimi", "kimi"],
+  ["kimi-coding", "kimi"],
+  ["kimi-code", "kimi"],
+  ["moonshot", "kimi"],
+  ["moonshotai", "kimi"],
+  ["copilot", "copilot"],
+  ["github-copilot", "copilot"],
+  ["gh-copilot", "copilot"],
+  ["deepseek", "deepseek"],
+  ["openrouter", "openrouter"],
+]);
+
+const ALLOWED_TELEMETRY_SOURCES = new Set(["pi", "codex", "claude", "unknown"]);
+const MODEL_FORBIDDEN_CHAR_RE = /[\s@:?#&=\\\x00-\x1f\x7f]/;
+const CLAUDE_MODEL_RE =
+  /^(?:anthropic\/)?(claude-(?:opus|sonnet|haiku)(?:-\d{1,2}(?:[.-]\d{1,2})?)?)(?:-\d{8})?$/;
+const CLAUDE_REV_MODEL_RE =
+  /^(?:anthropic\/)?claude-(\d{1,2})[.-](\d{1,2})-(opus|sonnet|haiku)(?:-\d{8})?$/;
+const OPENAI_GPT_MODEL_RE =
+  /^(?:openai\/)?(gpt-\d{1,2}(?:\.\d{1,2})?o?(?:-(?:codex|mini|nano|turbo|pro|chat|max)){0,2})$/;
+const OPENAI_O_SERIES_RE =
+  /^(?:openai\/)?(o[134](?:-(?:mini|pro|high))?)$/;
+const OPENAI_CODEX_MODEL_RE =
+  /^(?:openai\/)?(codex(?:-(?:mini|max|latest)){0,2})$/;
+const GEMINI_MODEL_RE =
+  /^(?:(?:google|antigravity)\/)?(gemini-\d{1,2}(?:\.\d{1,2})?-(?:pro|flash|ultra)(?:-(?:lite|preview|thinking|exp)){0,2})$/;
+const KIMI_FOR_CODING_RE =
+  /^(?:(?:kimi|kimi-coding|moonshot)\/)?(kimi-for-coding)$/;
+const KIMI_K_SERIES_RE =
+  /^(?:(?:kimi|kimi-coding|moonshot)\/)?((?:kimi-)?k[23](?:\.\d{1,2})?(?:-(?:turbo|thinking|preview|instruct|coding)){0,2})$/;
+const KIMI_MOONSHOT_RE =
+  /^(?:(?:kimi|kimi-coding|moonshot)\/)?(moonshot-v\d{1,2}-(?:8k|32k|128k))$/;
+const DEEPSEEK_MODEL_RE =
+  /^(?:deepseek\/)?(deepseek-(?:chat|reasoner|coder|r1|v\d{1,2}(?:\.\d{1,2})?)(?:-(?:lite|distill|exp))?)$/;
+const COPILOT_MODEL_RE =
+  /^(?:copilot\/)?(copilot-(?:premium|standard|fast|default))$/;
+const OPENROUTER_MODEL_RE = /^openrouter\/(auto|auto-fast|free)$/;
 
 export const OVERFLOW_API_PROVIDERS = Object.freeze([
   "deepseek",
@@ -194,33 +268,104 @@ export function formatLatchStaticReason(latch) {
   }
 }
 
+export function canonicalizeTelemetrySource(rawSource) {
+  if (typeof rawSource !== "string") return "unknown";
+  const norm = rawSource.trim().toLowerCase();
+  return ALLOWED_TELEMETRY_SOURCES.has(norm) ? norm : "unknown";
+}
+
+export function canonicalizeTelemetryProvider(rawProvider) {
+  if (typeof rawProvider !== "string") return "unknown";
+  const norm = rawProvider.trim().toLowerCase();
+  if (!norm) return "unknown";
+  return PROVIDER_ALIAS_MAP.get(norm) || "unknown";
+}
+
+export function canonicalizeTelemetryPoolId(rawPoolId, canonicalProvider = "unknown") {
+  const prov = CANONICAL_PROVIDER_SET.has(canonicalProvider)
+    ? canonicalProvider
+    : canonicalizeTelemetryProvider(canonicalProvider);
+  if (typeof rawPoolId === "string") {
+    const clean = rawPoolId.trim().toLowerCase();
+    if (CANONICAL_POOL_ID_SET.has(clean)) {
+      if (prov === "unknown" || clean.startsWith(`${prov}:`)) {
+        return clean;
+      }
+    }
+  }
+  return DEFAULT_POOL_BY_PROVIDER[prov] || "unknown:default";
+}
+
+export function canonicalizeTelemetryModel(rawModel) {
+  if (typeof rawModel !== "string") return "unknown";
+  const trimmed = rawModel.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 64 || MODEL_FORBIDDEN_CHAR_RE.test(trimmed)) {
+    return "unknown";
+  }
+
+  let match = trimmed.match(OPENROUTER_MODEL_RE);
+  if (match) return `openrouter/${match[1]}`;
+
+  const candidate = trimmed.startsWith("openrouter/")
+    ? trimmed.slice("openrouter/".length)
+    : trimmed;
+  if (!candidate) return "unknown";
+
+  if ((match = candidate.match(CLAUDE_MODEL_RE))) return match[1];
+  if ((match = candidate.match(CLAUDE_REV_MODEL_RE))) {
+    return `claude-${match[1]}-${match[2]}-${match[3]}`;
+  }
+  if ((match = candidate.match(OPENAI_GPT_MODEL_RE))) return match[1];
+  if ((match = candidate.match(OPENAI_O_SERIES_RE))) return match[1];
+  if ((match = candidate.match(OPENAI_CODEX_MODEL_RE))) return match[1];
+  if ((match = candidate.match(GEMINI_MODEL_RE))) return match[1];
+  if ((match = candidate.match(KIMI_FOR_CODING_RE))) return match[1];
+  if ((match = candidate.match(KIMI_K_SERIES_RE))) return match[1];
+  if ((match = candidate.match(KIMI_MOONSHOT_RE))) return match[1];
+  if ((match = candidate.match(DEEPSEEK_MODEL_RE))) return match[1];
+  if ((match = candidate.match(COPILOT_MODEL_RE))) return match[1];
+
+  return "unknown";
+}
+
 export function isValidLatchPoolId(poolId) {
-  return typeof poolId === "string" && POOL_ID_RE.test(poolId.trim());
+  return (
+    typeof poolId === "string" &&
+    CANONICAL_POOL_ID_SET.has(poolId.trim().toLowerCase())
+  );
 }
 
 function validateLatchPoolId(poolId) {
   if (typeof poolId !== "string") {
-    throw usageError("pool_id must be a string in '<provider>:<pool>' format");
+    throw usageError("pool_id must be a string in canonical '<provider>:<pool>' format");
   }
-  const clean = poolId.trim();
-  if (!POOL_ID_RE.test(clean)) {
+  const clean = poolId.trim().toLowerCase();
+  if (!CANONICAL_POOL_ID_SET.has(clean)) {
     throw usageError(
-      `Invalid pool_id '${clean.slice(0, 32)}': expected '<provider>:<pool>'`
+      `Invalid pool_id: expected one of ${CANONICAL_POOL_IDS.join(", ")}`
     );
   }
   return clean;
 }
 
-function validateLatchProvider(provider, poolId) {
-  const derived = poolId.split(":")[0].trim().toLowerCase();
-  const clean =
-    provider !== null && provider !== undefined && String(provider).trim() !== ""
-      ? String(provider).trim().toLowerCase()
-      : derived;
-  if (!PROVIDER_RE.test(clean)) {
-    throw usageError(`Invalid latch provider '${clean.slice(0, 32)}'`);
+function validateLatchProvider(provider, cleanPoolId) {
+  const derived = cleanPoolId.split(":")[0];
+  if (!CANONICAL_PROVIDER_SET.has(derived)) {
+    throw usageError("Invalid latch pool provider");
   }
-  return clean;
+  if (
+    provider !== null &&
+    provider !== undefined &&
+    String(provider).trim() !== ""
+  ) {
+    const mapped = canonicalizeTelemetryProvider(String(provider));
+    if (mapped !== derived) {
+      throw usageError(
+        `Invalid latch provider for pool '${cleanPoolId}': expected '${derived}'`
+      );
+    }
+  }
+  return derived;
 }
 
 function validateLatchReasonCode(reasonCode) {
@@ -529,22 +674,49 @@ export async function withQuotaStore(stateDir, fn) {
   }
 }
 
+const TX_DEPTH = new WeakMap();
+
 /**
- * Execute statements inside an immediate SQLite transaction.
+ * Execute statements inside an immediate SQLite transaction (re-entrant via SAVEPOINT).
  */
 export function runInTransaction(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
+  const depth = TX_DEPTH.get(db) || 0;
+  if (depth === 0) {
+    db.exec("BEGIN IMMEDIATE");
+    TX_DEPTH.set(db, 1);
+    try {
+      const res = fn();
+      db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback errors if connection already rolled back.
+      }
+      throw err;
+    } finally {
+      TX_DEPTH.delete(db);
+    }
+  }
+
+  const spName = `quota_sp_${depth}`;
+  db.exec(`SAVEPOINT ${spName}`);
+  TX_DEPTH.set(db, depth + 1);
   try {
     const res = fn();
-    db.exec("COMMIT");
+    db.exec(`RELEASE SAVEPOINT ${spName}`);
     return res;
   } catch (err) {
     try {
-      db.exec("ROLLBACK");
+      db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+      db.exec(`RELEASE SAVEPOINT ${spName}`);
     } catch {
-      // Ignore rollback errors if connection already rolled back.
+      // Ignore savepoint rollback errors if outer transaction aborted.
     }
     throw err;
+  } finally {
+    TX_DEPTH.set(db, depth);
   }
 }
 
@@ -912,14 +1084,18 @@ export function insertTelemetryRows(db, rows) {
   return runInTransaction(db, () => {
     let added = 0;
     for (const r of rows) {
+      const cleanSource = canonicalizeTelemetrySource(r?.source);
+      const cleanProvider = canonicalizeTelemetryProvider(r?.provider);
+      const cleanModel = canonicalizeTelemetryModel(r?.model);
+      const cleanPoolId = canonicalizeTelemetryPoolId(r?.pool_id, cleanProvider);
       const res = stmt.run(
-        String(r.source),
+        cleanSource,
         String(r.file_hash),
         Math.trunc(r.line_offset),
         Math.trunc(r.timestamp_ms),
-        String(r.provider),
-        String(r.model),
-        String(r.pool_id),
+        cleanProvider,
+        cleanModel,
+        cleanPoolId,
         Math.max(1, Math.trunc(r.turns ?? 1)),
         Math.max(0, Math.trunc(r.input_tokens ?? 0)),
         Math.max(0, Math.trunc(r.output_tokens ?? 0)),
@@ -1725,9 +1901,9 @@ export function listActivePoolLatches(
     provider !== undefined &&
     String(provider).trim() !== ""
   ) {
-    const cleanProv = String(provider).trim().toLowerCase();
-    if (!PROVIDER_RE.test(cleanProv)) {
-      throw usageError(`Invalid latch provider '${cleanProv.slice(0, 32)}'`);
+    const cleanProv = canonicalizeTelemetryProvider(String(provider));
+    if (!CANONICAL_PROVIDER_SET.has(cleanProv)) {
+      throw usageError("Invalid latch provider");
     }
     clauses.push("provider = ?");
     params.push(cleanProv);
@@ -1818,12 +1994,22 @@ export function upsertPoolSuccessActivity(
  * Load all `pool_activity` rows keyed by `pool_id`.
  */
 export function getPoolActivityMap(db, { provider = null } = {}) {
-  const rows =
-    provider !== null && provider !== undefined && String(provider).trim() !== ""
-      ? db
-          .prepare("SELECT * FROM pool_activity WHERE provider = ?")
-          .all(String(provider).trim().toLowerCase())
-      : db.prepare("SELECT * FROM pool_activity").all();
+  let rows;
+  if (
+    provider !== null &&
+    provider !== undefined &&
+    String(provider).trim() !== ""
+  ) {
+    const cleanProv = canonicalizeTelemetryProvider(String(provider));
+    if (!CANONICAL_PROVIDER_SET.has(cleanProv)) {
+      throw usageError("Invalid activity provider");
+    }
+    rows = db
+      .prepare("SELECT * FROM pool_activity WHERE provider = ?")
+      .all(cleanProv);
+  } else {
+    rows = db.prepare("SELECT * FROM pool_activity").all();
+  }
   const map = new Map();
   for (const row of rows) {
     map.set(row.pool_id, row);
