@@ -257,9 +257,22 @@ function checkDist() {
     }
 
     if (route === '/quota-broker/' || route === '/zh-cn/quota-broker/') {
-      for (const requiredToken of ['v8.4', 'kimi:default', 'kimi-coding', 'Token Sign-In', 'SIGN OUT']) {
+      for (const requiredToken of [
+        'v8.4',
+        'kimi:default',
+        'kimi-coding',
+        'Token Sign-In',
+        'SIGN OUT',
+        'quota latch list',
+        'quota latch clear',
+        'pool_latches',
+        'pool_activity',
+        'quota_latched',
+        'subscription_ended',
+        'last_log_sync_ms',
+      ]) {
         if (!html.includes(requiredToken)) {
-          errors.push(`Rendered HTML on ${route} missing required v8.4/Kimi token "${requiredToken}"`);
+          errors.push(`Rendered HTML on ${route} missing required v8.4/Kimi/Latch token "${requiredToken}"`);
         }
       }
     }
@@ -1108,8 +1121,21 @@ function checkMarkdownAndLlms() {
       'quota_recommend',
       'quota_record_run',
       'quota_history',
+      'quota latch list',
+      'quota latch clear',
+      'pool_latches',
+      'pool_activity',
+      'quota_latched',
+      'exceeded_current_quota_error',
+      'has_positive_booster',
+      'subscription_ended',
+      'last_log_sync_ms',
+      'window_kind',
+      'reset_at_ms',
+      'native_windows',
       '.ev-cap-pill',
       '.ev-cap-head',
+      '.ev-cal-tile.is-blk',
       '.ev-curtain',
       '.ev-poster.sand',
       '.ev-poster.sky',
