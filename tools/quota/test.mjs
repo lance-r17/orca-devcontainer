@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -10205,6 +10206,405 @@ exit 1
         "secret-leak",
         "untrusted-source",
         "evil:pool",
+      ]);
+    });
+  });
+
+  // 27. Round 2 Audit Regressions: cooldown/no-snapshot latch next_safe_at & v2->v3 historical session_telemetry canonicalization
+  await runTest("audit-round2: cooldown/no-snapshot latch next_safe_at & v2->v3 historical session_telemetry canonicalization", async () => {
+    const T0 = Date.parse("2026-12-06T22:00:00Z");
+    const H = 3_600_000;
+
+    // 1(a). Sole eligible pool with NO last-good snapshot, 8h w30 latch, 1h probe cooldown, plus permanently unavailable Copilot -> next_safe_at = 8h
+    for (const emptyErrorSnaps of [false, true]) {
+      await withSandbox(async ({ stateDir, env }) => {
+        await withQuotaStore(stateDir, (db) => {
+          upsertPoolLatch(db, {
+            pool_id: "kimi:default",
+            window_kind: "w30",
+            provider: "kimi",
+            reason_code: "monthly_quota_exhausted",
+            source: "session_log",
+            latched_at_ms: T0 - 60_000,
+            reset_at_ms: T0 + 8 * H,
+            updated_at_ms: T0 - 60_000,
+          });
+        });
+
+        let kimiCalls = 0;
+        let clock = T0;
+        const cooldownAdapters = {
+          antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          copilot: async () => ({
+            provider: "copilot",
+            status: "unavailable",
+            error: "Copilot subscription inactive or ended",
+            retryAtMs: 0,
+            retryReason: null,
+            noCooldown: true,
+            snapshots: [
+              {
+                provider: "copilot",
+                pool_id: "copilot:premium",
+                pool_label: "GitHub Copilot",
+                source_tier: "tier1_native",
+                precision: "exact",
+                w5: null,
+                w7: null,
+                w30: null,
+                raw_status: "unavailable",
+                error_message: "Copilot subscription inactive or ended",
+              },
+            ],
+          }),
+          kimi: async () => {
+            kimiCalls++;
+            return {
+              provider: "kimi",
+              status: "error",
+              error: "Kimi upstream 503",
+              retryAtMs: T0 + H,
+              retryReason: "http_503",
+              snapshots: emptyErrorSnaps
+                ? []
+                : [
+                    {
+                      provider: "kimi",
+                      pool_id: "kimi:default",
+                      pool_label: "Kimi Code",
+                      source_tier: "tier1_native",
+                      precision: "exact",
+                      w5: null,
+                      w7: null,
+                      w30: null,
+                      raw_status: "error",
+                      error_message: "Kimi upstream 503",
+                    },
+                  ],
+            };
+          },
+        };
+
+        const recInitial = await recommendQuota({
+          stateDir,
+          task_size: "M",
+          task_role: "coding",
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        assert.equal(kimiCalls, 1);
+        assert.equal(recInitial.action, "defer");
+        assert.equal(
+          recInitial.next_safe_at_ms,
+          T0 + 8 * H,
+          `Initial failed probe (emptySnaps=${emptyErrorSnaps}) must honor 8h latch over 1h cooldown`
+        );
+
+        // Repeat call during active cooldown (cached/synthesized snapshot, zero new upstream probe)
+        clock = T0 + 120_000;
+        const recCached = await recommendQuota({
+          stateDir,
+          task_size: "M",
+          task_role: "coding",
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        assert.equal(kimiCalls, 1, "Cooldown must prevent second upstream probe");
+        assert.equal(recCached.action, "defer");
+        assert.equal(
+          recCached.next_safe_at_ms,
+          T0 + 8 * H,
+          `Cached cooldown (emptySnaps=${emptyErrorSnaps}) must keep 8h latch over 1h cooldown`
+        );
+
+        const colCheck = await collectQuota({
+          stateDir,
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        const kimiSnap = colCheck.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(kimiSnap.raw_status, "error");
+        assert.equal(kimiSnap.w5, null, "Must not fabricate fake 0% windows on error snapshot");
+        assert.equal(kimiSnap.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+      });
+    }
+
+    // 1(b). Symmetric case: 8h probe cooldown > 1h w30 latch -> next_safe_at = 8h; Copilot subscription_ended alone -> null
+    await withSandbox(async ({ stateDir, env }) => {
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 60_000,
+          reset_at_ms: T0 + H,
+          updated_at_ms: T0 - 60_000,
+        });
+      });
+
+      const symAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "error",
+          error: "Kimi upstream 503",
+          retryAtMs: T0 + 8 * H,
+          retryReason: "http_503",
+          snapshots: [
+            {
+              provider: "kimi",
+              pool_id: "kimi:default",
+              pool_label: "Kimi Code",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: null,
+              w7: null,
+              w30: null,
+              raw_status: "error",
+              error_message: "Kimi upstream 503",
+            },
+          ],
+        }),
+      };
+
+      const symRec = await recommendQuota({
+        stateDir,
+        task_size: "M",
+        task_role: "coding",
+        env,
+        now: () => T0,
+        adapters: symAdapters,
+        syncLogs: false,
+      });
+      assert.equal(symRec.action, "defer");
+      assert.equal(
+        symRec.next_safe_at_ms,
+        T0 + 8 * H,
+        "Symmetric cooldown (8h) exceeding latch (1h) must return 8h"
+      );
+
+      // Copilot subscription_ended alone (no latch, no cooldown) -> next_safe_at_ms = null
+      const copOnly = evaluateRecommendation({
+        pools: [
+          {
+            provider: "copilot",
+            pool_id: "copilot:premium",
+            pool_label: "GitHub Copilot",
+            source_tier: "tier1_native",
+            precision: "exact",
+            w5: null,
+            w7: null,
+            w30: null,
+            raw_status: "unavailable",
+            error_message: "Copilot subscription inactive or ended",
+            cooldown_active: false,
+            retry_at_ms: 0,
+          },
+        ],
+        task_size: "M",
+        task_role: "coding",
+        nowMs: T0,
+      });
+      assert.equal(copOnly.action, "defer");
+      assert.equal(copOnly.next_safe_at_ms, null);
+    });
+
+    // 2. v2 -> v3 migration canonicalizes historical session_telemetry labels (including orphaned rows without JSONL files)
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      const piSessDir = path.join(homeDir, ".pi", "agent", "sessions", "v2-mig");
+      fs.mkdirSync(piSessDir, { recursive: true });
+      const matchingLog = path.join(piSessDir, "matching.jsonl");
+      const line1Json = JSON.stringify({
+        type: "message",
+        timestamp: new Date(T0 - 30_000).toISOString(),
+        message: {
+          role: "assistant",
+          provider: "evil@corp.example",
+          model: "local-custom-model",
+          stopReason: "stop",
+          usage: { input: 300, output: 75 },
+        },
+      });
+      const line2Json = JSON.stringify({
+        type: "message",
+        timestamp: new Date(T0 - 10_000).toISOString(),
+        message: {
+          role: "assistant",
+          provider: "kimi-coding",
+          model: "kimi-for-coding",
+          stopReason: "stop",
+          usage: { input: 50, output: 15 },
+        },
+      });
+      fs.writeFileSync(matchingLog, `${line1Json}\n${line2Json}\n`, "utf8");
+      const matchingHash = crypto.createHash("sha256").update(matchingLog).digest("hex");
+
+      const dbPath = path.join(stateDir, "quota.sqlite");
+      const v2Db = new DatabaseSync(dbPath);
+      v2Db.exec(`
+        CREATE TABLE quota_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO quota_meta (key, value) VALUES ('schema_version', '2');
+        CREATE TABLE session_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL,
+          file_hash TEXT NOT NULL,
+          line_offset INTEGER NOT NULL,
+          timestamp_ms INTEGER NOT NULL,
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          pool_id TEXT NOT NULL,
+          turns INTEGER NOT NULL DEFAULT 1,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_usd REAL NOT NULL DEFAULT 0,
+          UNIQUE(file_hash, line_offset)
+        );
+        INSERT INTO session_telemetry (
+          source, file_hash, line_offset, timestamp_ms, provider, model, pool_id, input_tokens, output_tokens
+        ) VALUES
+          ('legacy-src', 'orphan-hash-1', 0, ${T0 - 120_000}, 'https://user@evil.example/api', 'local-custom-model', 'https://user@evil.example/api:default', 123, 45),
+          ('pi', 'orphan-hash-2', 42, ${T0 - 60_000}, 'kimi-coding', 'alice@corp.example/secret-model', 'kimi:default', 200, 60),
+          ('pi', '${matchingHash}', 0, ${T0 - 30_000}, 'evil@corp.example', 'local-custom-model', 'evil:pool', 300, 75);
+        CREATE TABLE log_cursors (
+          file_path TEXT PRIMARY KEY, source TEXT NOT NULL, mtime_ms INTEGER NOT NULL,
+          file_size INTEGER NOT NULL DEFAULT 0, byte_offset INTEGER NOT NULL DEFAULT 0,
+          state_json TEXT, updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO log_cursors (
+          file_path, source, mtime_ms, file_size, byte_offset, state_json, updated_at_ms
+        ) VALUES ('${matchingLog.replace(/'/g, "''")}', 'pi', 1000, 50, 50, '{"model":"local-custom-model"}', 1000);
+      `);
+      v2Db.close();
+
+      await withQuotaStore(stateDir, (db) => {
+        assert.equal(getQuotaMeta(db, "schema_version"), "3");
+        assert.equal(
+          db.prepare("SELECT COUNT(*) AS cnt FROM log_cursors").get().cnt,
+          0,
+          "v2->v3 upgrade resets log_cursors once"
+        );
+
+        // Immediately after openQuotaStore (BEFORE syncSessionLogs), all 3 rows—including orphans—must be canonicalized
+        const preSyncRows = db
+          .prepare("SELECT id, source, file_hash, line_offset, timestamp_ms, provider, model, pool_id, input_tokens, output_tokens FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(preSyncRows.length, 3);
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[0].source,
+            provider: preSyncRows[0].provider,
+            model: preSyncRows[0].model,
+            pool_id: preSyncRows[0].pool_id,
+            file_hash: preSyncRows[0].file_hash,
+            line_offset: preSyncRows[0].line_offset,
+            input_tokens: preSyncRows[0].input_tokens,
+            output_tokens: preSyncRows[0].output_tokens,
+          },
+          {
+            source: "unknown",
+            provider: "unknown",
+            model: "unknown",
+            pool_id: "unknown:default",
+            file_hash: "orphan-hash-1",
+            line_offset: 0,
+            input_tokens: 123,
+            output_tokens: 45,
+          }
+        );
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[1].source,
+            provider: preSyncRows[1].provider,
+            model: preSyncRows[1].model,
+            pool_id: preSyncRows[1].pool_id,
+            file_hash: preSyncRows[1].file_hash,
+            line_offset: preSyncRows[1].line_offset,
+            input_tokens: preSyncRows[1].input_tokens,
+            output_tokens: preSyncRows[1].output_tokens,
+          },
+          {
+            source: "pi",
+            provider: "kimi",
+            model: "unknown",
+            pool_id: "kimi:default",
+            file_hash: "orphan-hash-2",
+            line_offset: 42,
+            input_tokens: 200,
+            output_tokens: 60,
+          }
+        );
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[2].source,
+            provider: preSyncRows[2].provider,
+            model: preSyncRows[2].model,
+            pool_id: preSyncRows[2].pool_id,
+            file_hash: preSyncRows[2].file_hash,
+            line_offset: preSyncRows[2].line_offset,
+            input_tokens: preSyncRows[2].input_tokens,
+            output_tokens: preSyncRows[2].output_tokens,
+          },
+          {
+            source: "pi",
+            provider: "unknown",
+            model: "unknown",
+            pool_id: "unknown:default",
+            file_hash: matchingHash,
+            line_offset: 0,
+            input_tokens: 300,
+            output_tokens: 75,
+          }
+        );
+
+        // Re-scan matchingLog: line 1 (offset 0) deduplicates via UNIQUE(file_hash, line_offset), line 2 is added cleanly
+        const syncRes = syncSessionLogs({ db, homeDir, env, now: () => T0 });
+        assert.equal(syncRes.rows_added, 1);
+        assert.equal(syncRes.total_rows, 4);
+
+        const afterRows = db
+          .prepare("SELECT source, file_hash, line_offset, provider, model, pool_id, input_tokens, output_tokens FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(afterRows.length, 4);
+        assert.equal(afterRows[2].file_hash, matchingHash);
+        assert.equal(afterRows[2].line_offset, 0);
+        assert.equal(afterRows[2].input_tokens, 300);
+        assert.equal(afterRows[3].file_hash, matchingHash);
+        assert.equal(afterRows[3].provider, "kimi");
+        assert.equal(afterRows[3].model, "kimi-for-coding");
+        assert.equal(afterRows[3].pool_id, "kimi:default");
+        assert.equal(afterRows[3].input_tokens, 50);
+      });
+
+      assertDbFreeOfStrings(stateDir, [
+        "local-custom-model",
+        "evil.example",
+        "alice@corp.example",
+        "evil@corp.example",
+        "legacy-src",
+        "evil:pool",
+        "secret-model",
       ]);
     });
   });

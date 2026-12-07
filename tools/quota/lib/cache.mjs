@@ -363,11 +363,18 @@ function defaultAdapters() {
   };
 }
 
+function defaultErrorPoolId(provider) {
+  if (provider === "copilot") return "copilot:premium";
+  if (provider === "deepseek") return "deepseek:api";
+  if (provider === "openrouter") return "openrouter:api";
+  return `${provider}:default`;
+}
+
 function synthesizeCooldownSnapshot(provider, state) {
   return {
     ...normalizeSnapshot({
       provider,
-      pool_id: `${provider}:default`,
+      pool_id: defaultErrorPoolId(provider),
       pool_label: provider,
       account_label: null,
       source_tier: "tier1_native",
@@ -500,60 +507,62 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
     const primary = surviving[0];
     const next = { ...pool };
 
-    if (primary.window_kind === "w30") {
-      next.w30 = {
-        ...(pool.w30 || {}),
-        rem_pct: 0,
-        used_pct: 100,
-        reset_at_ms: primary.reset_at_ms ?? pool.w30?.reset_at_ms ?? null,
-        window_mins: pool.w30?.window_mins || WINDOW_MINUTES.w30,
-        inactive: 0,
-      };
-      if (pool.w7) {
+    if (pool.raw_status === "ok") {
+      if (primary.window_kind === "w30") {
+        next.w30 = {
+          ...(pool.w30 || {}),
+          rem_pct: 0,
+          used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w30?.reset_at_ms ?? null,
+          window_mins: pool.w30?.window_mins || WINDOW_MINUTES.w30,
+          inactive: 0,
+        };
+        if (pool.w7) {
+          next.w7 = {
+            ...pool.w7,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+        }
+        if (pool.w5) {
+          next.w5 = {
+            ...pool.w5,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+          next.win_5h_inactive = 0;
+        }
+      } else if (primary.window_kind === "w7") {
         next.w7 = {
-          ...pool.w7,
+          ...(pool.w7 || {}),
           rem_pct: 0,
           used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w7?.reset_at_ms ?? null,
+          window_mins: pool.w7?.window_mins || WINDOW_MINUTES.w7,
           inactive: 0,
         };
-      }
-      if (pool.w5) {
+        if (pool.w5) {
+          next.w5 = {
+            ...pool.w5,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+          next.win_5h_inactive = 0;
+        }
+      } else if (primary.window_kind === "w5") {
         next.w5 = {
-          ...pool.w5,
+          ...(pool.w5 || {}),
           rem_pct: 0,
           used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w5?.reset_at_ms ?? null,
+          window_mins: pool.w5?.window_mins || WINDOW_MINUTES.w5,
           inactive: 0,
         };
         next.win_5h_inactive = 0;
       }
-    } else if (primary.window_kind === "w7") {
-      next.w7 = {
-        ...(pool.w7 || {}),
-        rem_pct: 0,
-        used_pct: 100,
-        reset_at_ms: primary.reset_at_ms ?? pool.w7?.reset_at_ms ?? null,
-        window_mins: pool.w7?.window_mins || WINDOW_MINUTES.w7,
-        inactive: 0,
-      };
-      if (pool.w5) {
-        next.w5 = {
-          ...pool.w5,
-          rem_pct: 0,
-          used_pct: 100,
-          inactive: 0,
-        };
-        next.win_5h_inactive = 0;
-      }
-    } else if (primary.window_kind === "w5") {
-      next.w5 = {
-        ...(pool.w5 || {}),
-        rem_pct: 0,
-        used_pct: 100,
-        reset_at_ms: primary.reset_at_ms ?? pool.w5?.reset_at_ms ?? null,
-        window_mins: pool.w5?.window_mins || WINDOW_MINUTES.w5,
-        inactive: 0,
-      };
-      next.win_5h_inactive = 0;
     }
 
     const nativeWindowMeta = (win) =>
@@ -908,9 +917,22 @@ export async function collectQuota({
               fetched_at_ms: effectiveTs,
             };
           });
+          const finalSnaps =
+            hydrated.length > 0
+              ? hydrated
+              : retryAtMs > settledAtMs
+                ? [
+                    synthesizeCooldownSnapshot(p, {
+                      last_status: status,
+                      last_error: res.error ?? null,
+                      last_attempt_at_ms: settledAtMs,
+                      updated_at_ms: settledAtMs,
+                    }),
+                  ]
+                : [];
           byProviderPools.set(
             p,
-            annotateSnapshots(hydrated, {
+            annotateSnapshots(finalSnaps, {
               from_cache: false,
               coalesced: false,
               cooldown_active: retryAtMs > settledAtMs,
@@ -955,7 +977,7 @@ export async function collectQuota({
                   snapshots: [
                     normalizeSnapshot({
                       provider: p,
-                      pool_id: `${p}:default`,
+                      pool_id: defaultErrorPoolId(p),
                       pool_label: p,
                       account_label: null,
                       source_tier: "tier1_native",

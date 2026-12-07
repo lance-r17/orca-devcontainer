@@ -645,11 +645,47 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
   const isUpgradeToV3 =
     prevVersionRow !== undefined && (!Number.isFinite(prevNum) || prevNum < 3);
 
+  if (isUpgradeToV3) {
+    try {
+      db.exec("PRAGMA secure_delete = ON;");
+    } catch {
+      // Ignore if PRAGMA is unsupported.
+    }
+  }
+
+  let upgradedTelemetryRows = 0;
   runInTransaction(db, () => {
     if (isUpgradeToV3) {
       // One-time cursor reset when upgrading from schema < 3 so existing session
       // transcripts are re-scanned for exhaustion latches and activity recovery.
       db.exec("DELETE FROM log_cursors");
+
+      // Canonicalize historical session_telemetry labels in-place (preserving ids,
+      // tokens, hashes, offsets, timestamps, and UNIQUE deduplication) so orphan rows
+      // without on-disk JSONL files are sanitized cleanly during v2 -> v3 upgrade.
+      const historicalRows = db
+        .prepare("SELECT id, source, provider, model, pool_id FROM session_telemetry")
+        .all();
+      const updateStmt = db.prepare(`
+        UPDATE session_telemetry
+        SET source = ?, provider = ?, model = ?, pool_id = ?
+        WHERE id = ?
+      `);
+      for (const row of historicalRows) {
+        const cleanSource = canonicalizeTelemetrySource(row.source);
+        const cleanProvider = canonicalizeTelemetryProvider(row.provider);
+        const cleanModel = canonicalizeTelemetryModel(row.model);
+        const cleanPoolId = canonicalizeTelemetryPoolId(row.pool_id, cleanProvider);
+        if (
+          cleanSource !== row.source ||
+          cleanProvider !== row.provider ||
+          cleanModel !== row.model ||
+          cleanPoolId !== row.pool_id
+        ) {
+          updateStmt.run(cleanSource, cleanProvider, cleanModel, cleanPoolId, row.id);
+          upgradedTelemetryRows++;
+        }
+      }
     }
     db.prepare(
       `
@@ -658,6 +694,16 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
     `
     ).run(SCHEMA_VERSION);
   });
+
+  if (isUpgradeToV3 || upgradedTelemetryRows > 0) {
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      db.exec("VACUUM;");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // Best-effort compaction if another connection holds a lock.
+    }
+  }
 
   return db;
 }
