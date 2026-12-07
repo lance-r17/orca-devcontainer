@@ -63,9 +63,15 @@ Serve Environment:
   $QUOTA_STATE/http.env (0600)
                        Auto-persisted by \`quota setup\` when QUOTA_HTTP_TOKEN /
                        QUOTA_ALLOWED_HOSTS are set; auto-loaded by \`quota serve\`
-                       and claude-statusline-hook.sh. Precedence:
-                       --auth-token > non-empty env > http.env > off.
-                       Remove: rm -f "\${QUOTA_STATE:-\$HOME/.config/quota}/http.env" && proj web restart quota-mcp
+                       and claude-statusline-hook.sh.
+                       Token precedence: --auth-token > non-empty QUOTA_HTTP_TOKEN
+                         env > \$QUOTA_STATE/http.env > disabled.
+                       Host-list precedence: explicit allowedHosts > non-empty
+                         QUOTA_ALLOWED_HOSTS env > \$QUOTA_STATE/http.env > []
+                         (honored on loopback only when auth is active).
+                       Remove fallback: rm -f "\${QUOTA_STATE:-\$HOME/.config/quota}/http.env" && proj web restart quota-mcp
+                       (removes persisted fallback only; non-empty env vars still
+                       apply on restart and re-persist on future \`quota setup\`).
 
 Providers:
   ${ALL_PROVIDERS.join(", ")}

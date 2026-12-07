@@ -11371,10 +11371,436 @@ exit 1
           200
         );
 
-        // 10) CLI --help documents http.env and removal command
+        // 10) CLI --help documents http.env, full token/host precedence, and fallback-only removal semantics
         const helpText = execFileSync(QUOTA_BIN, ["--help"], { env, encoding: "utf8" });
         assert.match(helpText, /http\.env/);
+        assert.match(helpText, /Token precedence:/);
+        assert.match(helpText, /Host-list precedence:/);
         assert.match(helpText, /proj web restart quota-mcp/);
+        assert.match(helpText, /persisted fallback only/i);
+      } finally {
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+            env,
+            stdio: "ignore",
+          });
+        } catch {
+          // Best-effort cleanup of test daemon.
+        }
+      }
+    });
+
+    // 24d. Blocking 1: Race-safe stateDir + ancestor trust verification (http-env.mjs read/write, runSetup, & hook)
+    await withSandbox(async ({ sandbox, homeDir, sysBin, env }) => {
+      const hookScript = path.join(QUOTA_DIR, "bin", "claude-statusline-hook.sh");
+      const hookSecret = "dir_trust_hook_secret_token_2026";
+      const hookPayload = JSON.stringify({
+        rate_limits: {
+          five_hour: { used_percentage: 15, resets_at: "2026-12-30T00:00:00Z" },
+        },
+      });
+      const mockAuths = [];
+      const mockPort = await allocFreePort();
+      const mockSrv = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          mockAuths.push(req.headers.authorization || null);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+        });
+      });
+      await new Promise((r) => mockSrv.listen(mockPort, "127.0.0.1", r));
+      const runHookWithStateDir = (targetStateDir) =>
+        new Promise((resolve, reject) => {
+          const ch = spawn(hookScript, ["--port", String(mockPort)], {
+            env: { ...env, QUOTA_STATE: targetStateDir },
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          ch.on("error", reject);
+          ch.on("close", (code) => resolve(code));
+          ch.stdin.end(hookPayload);
+        });
+
+      try {
+        // 1) Untrusted group/world-writable stateDir (0775 / 0777) rejected on read, write, runSetup (never chmodded!), and hook
+        for (const badDirMode of [0o775, 0o777]) {
+          const badStateDir = path.join(sandbox, `bad-state-${badDirMode.toString(8)}`);
+          fs.mkdirSync(badStateDir, { mode: 0o700 });
+          fs.writeFileSync(
+            path.join(badStateDir, "http.env"),
+            `QUOTA_HTTP_TOKEN="${hookSecret}"\n`,
+            { mode: 0o600 }
+          );
+          fs.chmodSync(badStateDir, badDirMode);
+
+          assert.throws(() => loadHttpEnvFile(badStateDir), /group\/world-writable/i);
+          assert.throws(
+            () => persistHttpEnvFile(badStateDir, { QUOTA_HTTP_TOKEN: hookSecret }),
+            /group\/world-writable/i
+          );
+          assert.throws(
+            () =>
+              runSetup({
+                stateDir: badStateDir,
+                skipWeb: true,
+                homeDir,
+                sysBin,
+                env: { ...env, QUOTA_HTTP_TOKEN: hookSecret },
+              }),
+            /group\/world-writable/i
+          );
+          assert.equal(
+            fs.statSync(badStateDir).mode & 0o777,
+            badDirMode,
+            "runSetup must fail closed instead of silently chmodding an untrusted writable stateDir"
+          );
+
+          const beforeLen = mockAuths.length;
+          assert.equal(await runHookWithStateDir(badStateDir), 0);
+          assert.equal(mockAuths.length, beforeLen + 1);
+          assert.equal(mockAuths[beforeLen], null);
+        }
+
+        // 2) Safe 0755 stateDir accepted on read + hook, and tightened to 0700 by persistHttpEnvFile
+        const ok755Dir = path.join(sandbox, "ok-755-state");
+        fs.mkdirSync(ok755Dir, { mode: 0o700 });
+        fs.writeFileSync(
+          path.join(ok755Dir, "http.env"),
+          `QUOTA_HTTP_TOKEN="${hookSecret}"\n`,
+          { mode: 0o600 }
+        );
+        fs.chmodSync(ok755Dir, 0o755);
+        assert.equal(loadHttpEnvFile(ok755Dir).QUOTA_HTTP_TOKEN, hookSecret);
+        const before755 = mockAuths.length;
+        assert.equal(await runHookWithStateDir(ok755Dir), 0);
+        assert.equal(mockAuths[before755], `Bearer ${hookSecret}`);
+        persistHttpEnvFile(ok755Dir, { QUOTA_HTTP_TOKEN: hookSecret });
+        assert.equal(fs.statSync(ok755Dir).mode & 0o777, 0o700);
+
+        // 3) Symlinked stateDir rejected on read, write, runSetup, and hook
+        const symTarget = path.join(sandbox, "sym-target-state");
+        fs.mkdirSync(symTarget, { mode: 0o700 });
+        fs.writeFileSync(
+          path.join(symTarget, "http.env"),
+          `QUOTA_HTTP_TOKEN="${hookSecret}"\n`,
+          { mode: 0o600 }
+        );
+        const symStateDir = path.join(sandbox, "sym-leaf-state");
+        fs.symlinkSync(symTarget, symStateDir);
+        assert.throws(() => loadHttpEnvFile(symStateDir), /symlinked/i);
+        assert.throws(
+          () => persistHttpEnvFile(symStateDir, { QUOTA_HTTP_TOKEN: hookSecret }),
+          /symlinked/i
+        );
+        assert.throws(
+          () => runSetup({ stateDir: symStateDir, skipWeb: true, homeDir, sysBin, env }),
+          /symlinked/i
+        );
+        const beforeSymLeaf = mockAuths.length;
+        assert.equal(await runHookWithStateDir(symStateDir), 0);
+        assert.equal(mockAuths.length, beforeSymLeaf);
+
+        // 4) Untrusted symlinked ancestor directory rejected on read, write, runSetup, and hook
+        const realParent = path.join(sandbox, "real-anc-parent");
+        fs.mkdirSync(path.join(realParent, "nested"), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(
+          path.join(realParent, "nested", "http.env"),
+          `QUOTA_HTTP_TOKEN="${hookSecret}"\n`,
+          { mode: 0o600 }
+        );
+        const symAncParent = path.join(sandbox, "sym-anc-parent");
+        fs.symlinkSync(realParent, symAncParent);
+        const underSymAnc = path.join(symAncParent, "nested");
+        assert.throws(() => loadHttpEnvFile(underSymAnc), /untrusted symlink/i);
+        assert.throws(
+          () => persistHttpEnvFile(underSymAnc, { QUOTA_HTTP_TOKEN: hookSecret }),
+          /untrusted symlink/i
+        );
+        assert.throws(
+          () => runSetup({ stateDir: underSymAnc, skipWeb: true, homeDir, sysBin, env }),
+          /untrusted symlink/i
+        );
+        const beforeSymAnc = mockAuths.length;
+        assert.equal(await runHookWithStateDir(underSymAnc), 0);
+        assert.equal(mockAuths[beforeSymAnc], null);
+
+        // 5) Untrusted non-sticky group/world-writable ancestor directory (0775 / 0777) rejected without creating child dirs
+        for (const badAncMode of [0o775, 0o777]) {
+          const badAnc = path.join(sandbox, `writable-anc-${badAncMode.toString(8)}`);
+          fs.mkdirSync(path.join(badAnc, "existing-child"), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(
+            path.join(badAnc, "existing-child", "http.env"),
+            `QUOTA_HTTP_TOKEN="${hookSecret}"\n`,
+            { mode: 0o600 }
+          );
+          fs.chmodSync(badAnc, badAncMode);
+
+          const existingChild = path.join(badAnc, "existing-child");
+          const uncreatedChild = path.join(badAnc, "new-child");
+          assert.throws(() => loadHttpEnvFile(existingChild), /writable ancestor/i);
+          assert.throws(
+            () => persistHttpEnvFile(uncreatedChild, { QUOTA_HTTP_TOKEN: hookSecret }),
+            /writable ancestor/i
+          );
+          assert.equal(
+            fs.existsSync(uncreatedChild),
+            false,
+            "Must fail ancestor verification BEFORE creating missing child directories"
+          );
+          assert.throws(
+            () => runSetup({ stateDir: uncreatedChild, skipWeb: true, homeDir, sysBin, env }),
+            /writable ancestor/i
+          );
+          const beforeBadAnc = mockAuths.length;
+          assert.equal(await runHookWithStateDir(existingChild), 0);
+          assert.equal(mockAuths[beforeBadAnc], null);
+        }
+      } finally {
+        await new Promise((r) => mockSrv.close(r));
+      }
+    });
+
+    // 24e. Blocking 2 (>16 KiB pre-write cap) & Blocking 3 (pending reload across --skip-web and failed restart)
+    await withSandbox(async ({ sandbox, homeDir, stateDir, sysBin, env }) => {
+      const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
+      const portA = await allocFreePort();
+      const token1 = "pending_reload_secret_token_one_2026";
+      const token2 = "pending_reload_secret_token_two_2026";
+      const token3 = "pending_reload_secret_token_three_2026";
+      const httpEnvPath = path.join(stateDir, "http.env");
+
+      const getDaemonPid = () => {
+        const st = JSON.parse(
+          execFileSync(repoProj, ["web", "status", "quota-mcp", "--json"], {
+            env,
+            encoding: "utf8",
+          })
+        );
+        assert.equal(st.status, "running");
+        return Number(st.pid);
+      };
+
+      const readPendingFlag = async () =>
+        withQuotaStore(stateDir, (db) => getQuotaMeta(db, "http_env_reload_pending"));
+
+      try {
+        // Initial setup starts quota-mcp serving token1 + tailnetHost
+        const initRes = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env: { ...env, QUOTA_HTTP_TOKEN: token1, QUOTA_ALLOWED_HOSTS: tailnetHost },
+        });
+        assert.equal(initRes.httpEnv.status, "written");
+        assert.equal(initRes.web.status, "started");
+        assert.equal(await readPendingFlag(), "0");
+        const pid1 = getDaemonPid();
+        const savedBytesBeforeOversize = fs.readFileSync(httpEnvPath);
+
+        // Blocking 2: > 16 KiB serialized http.env fails before touching disk, ledger flag, or running daemon
+        const hugeHostList = Array.from(
+          { length: 700 },
+          (_, i) => `node-${String(i).padStart(4, "0")}.tailnet.ts.net`
+        ).join(",");
+        const oversizedSecretCanary = "OVERSIZED_TOKEN_DO_NOT_LEAK_CANARY_2026";
+
+        assert.throws(
+          () =>
+            persistHttpEnvFile(stateDir, {
+              QUOTA_HTTP_TOKEN: oversizedSecretCanary,
+              QUOTA_ALLOWED_HOSTS: hugeHostList,
+            }),
+          (err) =>
+            err?.isUsageError === true &&
+            /16384 bytes/.test(err.message) &&
+            !err.message.includes(oversizedSecretCanary) &&
+            !err.message.includes("node-0000")
+        );
+
+        for (const skipFlag of [true, false]) {
+          assert.throws(
+            () =>
+              runSetup({
+                stateDir,
+                skipWeb: skipFlag,
+                port: portA,
+                homeDir,
+                sysBin,
+                env: {
+                  ...env,
+                  QUOTA_HTTP_TOKEN: oversizedSecretCanary,
+                  QUOTA_ALLOWED_HOSTS: hugeHostList,
+                },
+              }),
+            (err) =>
+              err?.isUsageError === true &&
+              /16384 bytes/.test(err.message) &&
+              !err.message.includes(oversizedSecretCanary)
+          );
+        }
+        assert.deepEqual(fs.readFileSync(httpEnvPath), savedBytesBeforeOversize);
+        assert.deepEqual(
+          fs.readdirSync(stateDir).filter((f) => f.includes(".http.env.tmp")),
+          []
+        );
+        assert.equal(getDaemonPid(), pid1, "Oversized setup failure must never restart quota-mcp");
+        assert.equal(await readPendingFlag(), "0");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token1}` },
+          })).status,
+          200
+        );
+
+        // Blocking 3a: Update via --skip-web while quota-mcp is running -> next normal setup restarts even on stripped env
+        const skippedUpdate = runSetup({
+          stateDir,
+          skipWeb: true,
+          port: portA,
+          homeDir,
+          sysBin,
+          env: { ...env, QUOTA_HTTP_TOKEN: token2, QUOTA_ALLOWED_HOSTS: secondHost },
+        });
+        assert.equal(skippedUpdate.httpEnv.status, "updated");
+        assert.equal(skippedUpdate.web.status, "skipped (--skip-web)");
+        assert.equal(getDaemonPid(), pid1);
+        assert.equal(await readPendingFlag(), "1");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token1}` },
+          })).status,
+          200,
+          "Old running daemon should still serve old config until restarted"
+        );
+
+        const catchupRestart = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env,
+        });
+        assert.equal(catchupRestart.httpEnv.status, "unchanged");
+        assert.equal(catchupRestart.web.status, "restarted");
+        const pid2 = getDaemonPid();
+        assert.notEqual(pid2, pid1);
+        assert.equal(await readPendingFlag(), "0");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token1}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+          })).status,
+          200
+        );
+
+        const steadyAfterCatchup = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env,
+        });
+        assert.equal(steadyAfterCatchup.httpEnv.status, "unchanged");
+        assert.equal(steadyAfterCatchup.web.status, "running");
+        assert.equal(getDaemonPid(), pid2, "Cleared pending flag must not cause redundant restarts");
+
+        // Blocking 3b: Failed restart leaves pending flag intact so a subsequent normal setup finishes reload
+        const fakeToolsRoot = path.join(sandbox, "fake-tools");
+        const fakeQuotaDir = path.join(fakeToolsRoot, "quota");
+        const fakeProjDir = path.join(fakeToolsRoot, "proj");
+        fs.mkdirSync(fakeQuotaDir, { recursive: true });
+        fs.mkdirSync(fakeProjDir, { recursive: true });
+        fs.symlinkSync(path.join(QUOTA_DIR, "quota"), path.join(fakeQuotaDir, "quota"));
+        fs.symlinkSync(path.join(QUOTA_DIR, "bin"), path.join(fakeQuotaDir, "bin"));
+        fs.symlinkSync(path.join(QUOTA_DIR, "skills"), path.join(fakeQuotaDir, "skills"));
+        writeExecutable(
+          path.join(fakeProjDir, "proj"),
+          `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "web" ] && [ "\${2:-}" = "restart" ]; then
+  echo "simulated proj web restart failure" >&2
+  exit 1
+fi
+exec ${JSON.stringify(repoProj)} "$@"
+`
+        );
+
+        assert.throws(
+          () =>
+            runSetup({
+              stateDir,
+              skipWeb: false,
+              port: portA,
+              homeDir,
+              sysBin,
+              toolDir: fakeQuotaDir,
+              env: { ...env, QUOTA_HTTP_TOKEN: token3 },
+            }),
+          /simulated proj web restart failure|Command failed/
+        );
+        assert.equal(loadHttpEnvFile(stateDir).QUOTA_HTTP_TOKEN, token3);
+        assert.equal(await readPendingFlag(), "1");
+        assert.equal(getDaemonPid(), pid2);
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+          })).status,
+          200
+        );
+
+        const recoverySetup = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env,
+        });
+        assert.equal(recoverySetup.httpEnv.status, "unchanged");
+        assert.equal(recoverySetup.web.status, "restarted");
+        const pid3 = getDaemonPid();
+        assert.notEqual(pid3, pid2);
+        assert.equal(await readPendingFlag(), "0");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token3}` },
+          })).status,
+          200
+        );
+
+        const steadyAfterRecovery = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env,
+        });
+        assert.equal(steadyAfterRecovery.httpEnv.status, "unchanged");
+        assert.equal(steadyAfterRecovery.web.status, "running");
+        assert.equal(getDaemonPid(), pid3);
       } finally {
         try {
           execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {

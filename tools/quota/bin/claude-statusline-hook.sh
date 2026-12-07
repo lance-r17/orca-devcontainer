@@ -296,43 +296,133 @@ const headers = {
   "Content-Length": bodyBuf.length,
 };
 const MAX_HTTP_ENV_BYTES = 16 * 1024;
+const MAX_ANCESTOR_SYMLINK_DEPTH = 8;
 const SQ = "\x27";
 const ALLOWED_HTTP_ENV_KEYS = new Set(["QUOTA_HTTP_TOKEN", "QUOTA_ALLOWED_HOSTS"]);
+
+const verifyAncestorDirStat = (st, myUid) => {
+  if (!st.isDirectory()) return false;
+  if (process.platform !== "win32") {
+    if (myUid !== null && st.uid !== 0 && st.uid !== myUid) return false;
+    if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) return false;
+  }
+  return true;
+};
+
+const verifyAncestorChain = (ancestorDir, depth = 0) => {
+  if (process.platform === "win32") return ancestorDir;
+  if (depth > MAX_ANCESTOR_SYMLINK_DEPTH) return null;
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const rootDir = path.parse(ancestorDir).root || "/";
+  let parentSt;
+  try {
+    parentSt = fs.lstatSync(rootDir);
+  } catch {
+    return null;
+  }
+  if (parentSt.isSymbolicLink() || !verifyAncestorDirStat(parentSt, myUid)) return null;
+
+  const rel = path.relative(rootDir, ancestorDir);
+  const parts = rel ? rel.split(path.sep).filter(Boolean) : [];
+  let cur = rootDir;
+  for (const seg of parts) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return null;
+    }
+    if (st.isSymbolicLink()) {
+      if (st.uid !== 0 || parentSt.uid !== 0 || (parentSt.mode & 0o022) !== 0) return null;
+      const linkTarget = fs.readlinkSync(cur);
+      const resolvedLink = path.resolve(path.dirname(cur), linkTarget);
+      const canonical = verifyAncestorChain(resolvedLink, depth + 1);
+      if (!canonical) return null;
+      cur = canonical;
+      parentSt = fs.lstatSync(cur);
+      if (!verifyAncestorDirStat(parentSt, myUid)) return null;
+      continue;
+    }
+    if (!verifyAncestorDirStat(st, myUid)) return null;
+    parentSt = st;
+  }
+  return cur;
+};
 
 const readHttpEnvToken = (dir) => {
   try {
     const resolvedDir = path.resolve(dir);
-    const dirSt = fs.lstatSync(resolvedDir);
-    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return "";
-    const envPath = path.join(resolvedDir, "http.env");
-    const openFlags =
+    const rootDir = path.parse(resolvedDir).root || "/";
+    if (resolvedDir === rootDir) return "";
+    const canonicalAncestor = verifyAncestorChain(path.dirname(resolvedDir));
+    if (!canonicalAncestor) return "";
+    const leafPath = path.join(canonicalAncestor, path.basename(resolvedDir));
+    const dirOpenFlags =
       fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
-    const envFd = fs.openSync(envPath, openFlags);
+      (fs.constants.O_DIRECTORY ?? 0) |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const dirFd = fs.openSync(leafPath, dirOpenFlags);
     let rawText = "";
     try {
-      const st = fs.fstatSync(envFd);
-      if (!st.isFile() || st.size > MAX_HTTP_ENV_BYTES) return "";
+      const dirSt = fs.fstatSync(dirFd);
+      if (!dirSt.isDirectory()) return "";
       if (process.platform !== "win32") {
-        if (typeof process.getuid === "function" && st.uid !== process.getuid()) return "";
-        if ((st.mode & 0o077) !== 0) return "";
+        const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+        if (myUid !== null && dirSt.uid !== myUid) return "";
+        if ((dirSt.mode & 0o022) !== 0) return "";
       }
-      const chunks = [];
-      let totalBytes = 0;
-      const readBuf = Buffer.allocUnsafe(4096);
-      while (true) {
-        const rem = MAX_HTTP_ENV_BYTES + 1 - totalBytes;
-        if (rem <= 0) return "";
-        const n = fs.readSync(envFd, readBuf, 0, Math.min(readBuf.length, rem), null);
-        if (n <= 0) break;
-        totalBytes += n;
-        if (totalBytes > MAX_HTTP_ENV_BYTES) return "";
-        chunks.push(Buffer.from(readBuf.subarray(0, n)));
+      let anchorDir = leafPath;
+      if (process.platform === "linux") {
+        const procDir = `/proc/self/fd/${dirFd}`;
+        let procSt = null;
+        try {
+          procSt = fs.statSync(procDir);
+        } catch (err) {
+          if (err && err.code === "ENOENT" && !fs.existsSync("/proc/self/fd")) {
+            procSt = null;
+          } else {
+            return "";
+          }
+        }
+        if (procSt !== null) {
+          if (!procSt.isDirectory() || procSt.dev !== dirSt.dev || procSt.ino !== dirSt.ino) {
+            return "";
+          }
+          anchorDir = procDir;
+        }
       }
-      rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+      const envPath = `${anchorDir}/http.env`;
+      const openFlags =
+        fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+      const envFd = fs.openSync(envPath, openFlags);
+      try {
+        const st = fs.fstatSync(envFd);
+        if (!st.isFile() || st.size > MAX_HTTP_ENV_BYTES) return "";
+        if (process.platform !== "win32") {
+          if (typeof process.getuid === "function" && st.uid !== process.getuid()) return "";
+          if ((st.mode & 0o077) !== 0) return "";
+        }
+        const chunks = [];
+        let totalBytes = 0;
+        const readBuf = Buffer.allocUnsafe(4096);
+        while (true) {
+          const rem = MAX_HTTP_ENV_BYTES + 1 - totalBytes;
+          if (rem <= 0) return "";
+          const n = fs.readSync(envFd, readBuf, 0, Math.min(readBuf.length, rem), null);
+          if (n <= 0) break;
+          totalBytes += n;
+          if (totalBytes > MAX_HTTP_ENV_BYTES) return "";
+          chunks.push(Buffer.from(readBuf.subarray(0, n)));
+        }
+        rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+      } finally {
+        try { fs.closeSync(envFd); } catch {}
+      }
     } finally {
-      try { fs.closeSync(envFd); } catch {}
+      try { fs.closeSync(dirFd); } catch {}
     }
 
     const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
