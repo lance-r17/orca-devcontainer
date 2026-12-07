@@ -14,21 +14,29 @@ import {
 import { collectCodexRpc } from "./adapters/codex-rpc.mjs";
 import { collectCopilotGh } from "./adapters/copilot-gh.mjs";
 import { collectKimi } from "./adapters/kimi.mjs";
-import { normalizeSnapshot } from "./normalize.mjs";
+import { syncSessionLogs } from "./adapters/session-logs.mjs";
+import { WINDOW_MINUTES, normalizeSnapshot } from "./normalize.mjs";
 import {
   assertSafeRegularPath,
+  clearPoolLatch,
+  computeEffectiveLatchResetMs,
   defaultQuotaStateDir,
   ensureSafeStateDir,
   getAllCollectorStates,
   getCollectorState,
   getLatestSnapshots,
+  getPoolActivityMap,
+  getQuotaMeta,
+  listActivePoolLatches,
   readQuotaConfig,
   recordCollectorResult,
   saveSnapshots,
+  setQuotaMeta,
   withQuotaStore,
 } from "./store.mjs";
 
 export const DEFAULT_TTL_MS = 60_000;
+export const DEFAULT_LOG_SYNC_INTERVAL_MS = 15_000;
 export const DEFAULT_STALE_LOCK_MS = 60_000;
 export const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 export const DEFAULT_LOCK_POLL_MS = 25;
@@ -189,6 +197,7 @@ export async function acquireSingleFlightLock(
   {
     now = Date.now,
     timeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
+    onWaiting = null,
   } = {}
 ) {
   const parentDir = ensureSafeStateDir(path.dirname(lockPath));
@@ -227,6 +236,9 @@ export async function acquireSingleFlightLock(
 
     if (nb.code === FLOCK_CONFLICT_CODE) {
       waited = true;
+      if (typeof onWaiting === "function") {
+        onWaiting();
+      }
       const remainingMs = timeoutMs - (Date.now() - wallStartMs);
       if (remainingMs <= 0) {
         throw new Error(
@@ -351,11 +363,18 @@ function defaultAdapters() {
   };
 }
 
+function defaultErrorPoolId(provider) {
+  if (provider === "copilot") return "copilot:premium";
+  if (provider === "deepseek") return "deepseek:api";
+  if (provider === "openrouter") return "openrouter:api";
+  return `${provider}:default`;
+}
+
 function synthesizeCooldownSnapshot(provider, state) {
   return {
     ...normalizeSnapshot({
       provider,
-      pool_id: `${provider}:default`,
+      pool_id: defaultErrorPoolId(provider),
       pool_label: provider,
       account_label: null,
       source_tier: "tier1_native",
@@ -380,6 +399,233 @@ function annotateSnapshots(snapshots, meta) {
   }));
 }
 
+const LATCH_WINDOW_PRECEDENCE = Object.freeze({ w30: 0, w7: 1, w5: 2 });
+
+function isExplicitTier1WindowRecovered(latch, pool) {
+  // Never auto-clear monthly (`w30`) blind-spot latches from Tier-1 polling.
+  if (latch.window_kind !== "w5" && latch.window_kind !== "w7") {
+    return false;
+  }
+  if (!pool || pool.raw_status !== "ok" || pool.source_tier !== "tier1_native") {
+    return false;
+  }
+  const snapTs = Number(pool.captured_at_ms ?? pool.fetched_at_ms ?? 0);
+  if (!Number.isFinite(snapTs) || snapTs <= latch.latched_at_ms + 60_000) {
+    return false;
+  }
+  const win = pool[latch.window_kind];
+  if (!win || typeof win.rem_pct !== "number" || win.rem_pct <= 0) {
+    return false;
+  }
+  if (
+    latch.window_kind === "w5" &&
+    (pool.win_5h_inactive === 1 || win.inactive === 1)
+  ) {
+    return false;
+  }
+  const winResetMs =
+    typeof win.reset_at_ms === "number" &&
+    Number.isFinite(win.reset_at_ms) &&
+    win.reset_at_ms > 0
+      ? Math.trunc(win.reset_at_ms)
+      : null;
+  if (winResetMs === null) {
+    return false;
+  }
+  if (
+    typeof latch.reset_at_ms === "number" &&
+    Number.isFinite(latch.reset_at_ms) &&
+    latch.reset_at_ms > 0
+  ) {
+    return winResetMs > Math.trunc(latch.reset_at_ms);
+  }
+  const winDurationMs =
+    (win.window_mins || WINDOW_MINUTES[latch.window_kind]) * 60_000;
+  return winResetMs > latch.latched_at_ms + winDurationMs;
+}
+
+/**
+ * Evaluate active SQLite exhaustion latches against auto-clear rules and overlay
+ * nested envelope clamping (`5h <= 7d <= 30d`) onto collected pool snapshots
+ * without mutating persisted raw `quota_snapshots` rows.
+ */
+export function applyPoolLatches(db, pools, nowMs = Date.now()) {
+  if (!db || !Array.isArray(pools) || pools.length === 0) {
+    return pools;
+  }
+  const allLatches = listActivePoolLatches(db);
+  if (allLatches.length === 0) {
+    return pools;
+  }
+
+  const latchesByPool = new Map();
+  for (const latch of allLatches) {
+    let list = latchesByPool.get(latch.pool_id);
+    if (!list) {
+      list = [];
+      latchesByPool.set(latch.pool_id, list);
+    }
+    list.push(latch);
+  }
+
+  const activityMap = getPoolActivityMap(db);
+  const evalNow = Math.trunc(nowMs);
+
+  return pools.map((pool) => {
+    const poolLatches = latchesByPool.get(pool.pool_id);
+    if (!poolLatches || poolLatches.length === 0) {
+      return pool;
+    }
+
+    const lastSuccessAtMs = activityMap.get(pool.pool_id)?.last_success_at_ms ?? 0;
+    const surviving = [];
+
+    for (const latch of poolLatches) {
+      const effectiveResetMs = computeEffectiveLatchResetMs(latch);
+      const clearedByActivity = lastSuccessAtMs > latch.latched_at_ms;
+      const clearedByExpiry =
+        effectiveResetMs !== null && evalNow >= effectiveResetMs;
+      const clearedByTier1 = isExplicitTier1WindowRecovered(latch, pool);
+
+      if (clearedByActivity || clearedByExpiry || clearedByTier1) {
+        clearPoolLatch(db, latch.pool_id, { windowKind: latch.window_kind });
+      } else {
+        surviving.push(latch);
+      }
+    }
+
+    if (surviving.length === 0) {
+      return pool;
+    }
+
+    surviving.sort(
+      (a, b) =>
+        (LATCH_WINDOW_PRECEDENCE[a.window_kind] ?? 9) -
+          (LATCH_WINDOW_PRECEDENCE[b.window_kind] ?? 9) ||
+        b.latched_at_ms - a.latched_at_ms
+    );
+    const primary = surviving[0];
+    const next = { ...pool };
+
+    if (pool.raw_status === "ok") {
+      if (primary.window_kind === "w30") {
+        next.w30 = {
+          ...(pool.w30 || {}),
+          rem_pct: 0,
+          used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w30?.reset_at_ms ?? null,
+          window_mins: pool.w30?.window_mins || WINDOW_MINUTES.w30,
+          inactive: 0,
+        };
+        if (pool.w7) {
+          next.w7 = {
+            ...pool.w7,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+        }
+        if (pool.w5) {
+          next.w5 = {
+            ...pool.w5,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+          next.win_5h_inactive = 0;
+        }
+      } else if (primary.window_kind === "w7") {
+        next.w7 = {
+          ...(pool.w7 || {}),
+          rem_pct: 0,
+          used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w7?.reset_at_ms ?? null,
+          window_mins: pool.w7?.window_mins || WINDOW_MINUTES.w7,
+          inactive: 0,
+        };
+        if (pool.w5) {
+          next.w5 = {
+            ...pool.w5,
+            rem_pct: 0,
+            used_pct: 100,
+            inactive: 0,
+          };
+          next.win_5h_inactive = 0;
+        }
+      } else if (primary.window_kind === "w5") {
+        next.w5 = {
+          ...(pool.w5 || {}),
+          rem_pct: 0,
+          used_pct: 100,
+          reset_at_ms: primary.reset_at_ms ?? pool.w5?.reset_at_ms ?? null,
+          window_mins: pool.w5?.window_mins || WINDOW_MINUTES.w5,
+          inactive: 0,
+        };
+        next.win_5h_inactive = 0;
+      }
+    }
+
+    const nativeWindowMeta = (win) =>
+      win && typeof win.rem_pct === "number" && Number.isFinite(win.rem_pct)
+        ? {
+            rem_pct: win.rem_pct,
+            reset_at_ms:
+              typeof win.reset_at_ms === "number" &&
+              Number.isFinite(win.reset_at_ms) &&
+              win.reset_at_ms > 0
+                ? Math.trunc(win.reset_at_ms)
+                : null,
+            inactive: win.inactive ? 1 : 0,
+          }
+        : null;
+
+    const activeLatches = surviving.map((l) => ({
+      window_kind: l.window_kind,
+      reason_code: l.reason_code,
+      source: l.source,
+      first_latched_at_ms: l.first_latched_at_ms,
+      latched_at_ms: l.latched_at_ms,
+      reset_at_ms: l.reset_at_ms ?? null,
+      effective_reset_at_ms: computeEffectiveLatchResetMs(l),
+    }));
+    let maxEffectiveResetMs = null;
+    for (const l of activeLatches) {
+      if (
+        typeof l.effective_reset_at_ms === "number" &&
+        Number.isFinite(l.effective_reset_at_ms) &&
+        l.effective_reset_at_ms > 0
+      ) {
+        if (
+          maxEffectiveResetMs === null ||
+          l.effective_reset_at_ms > maxEffectiveResetMs
+        ) {
+          maxEffectiveResetMs = l.effective_reset_at_ms;
+        }
+      }
+    }
+
+    next.exhaustion_latch = {
+      active: true,
+      window_kind: primary.window_kind,
+      reason_code: primary.reason_code,
+      source: primary.source,
+      first_latched_at_ms: primary.first_latched_at_ms,
+      latched_at_ms: primary.latched_at_ms,
+      reset_at_ms: primary.reset_at_ms ?? null,
+      effective_reset_at_ms: computeEffectiveLatchResetMs(primary),
+      max_effective_reset_at_ms: maxEffectiveResetMs,
+      active_latches: activeLatches,
+      native_windows: {
+        w5: nativeWindowMeta(pool.w5),
+        w7: nativeWindowMeta(pool.w7),
+        w30: nativeWindowMeta(pool.w30),
+      },
+    };
+
+    return next;
+  });
+}
+
 /**
  * Collect or return cached quota snapshots across providers under a single-flight lock.
  */
@@ -394,6 +640,9 @@ export async function collectQuota({
   now = Date.now,
   env = process.env,
   adapters = null,
+  syncLogs = null,
+  homeDir = undefined,
+  applyLatches = true,
 } = {}) {
   const targetProvider =
     provider !== null && provider !== undefined && String(provider).trim() !== ""
@@ -424,6 +673,39 @@ export async function collectQuota({
   try {
     return await withQuotaStore(resolvedStateDir, async (db) => {
       const config = readQuotaConfig(resolvedStateDir);
+      const shouldSyncLogs =
+        syncLogs !== null && syncLogs !== undefined
+          ? Boolean(syncLogs)
+          : adapters === null;
+      if (shouldSyncLogs) {
+        const syncNowMs = Math.trunc(now());
+        const lastRaw = getQuotaMeta(db, "last_log_sync_ms");
+        const lastSyncMs = lastRaw !== null ? Number(lastRaw) : NaN;
+        const dueForLogSync =
+          Boolean(fresh) ||
+          !Number.isFinite(lastSyncMs) ||
+          lastSyncMs <= 0 ||
+          syncNowMs < lastSyncMs ||
+          syncNowMs - lastSyncMs >= DEFAULT_LOG_SYNC_INTERVAL_MS;
+        if (dueForLogSync) {
+          try {
+            syncSessionLogs({
+              db,
+              ...(homeDir !== undefined ? { homeDir } : {}),
+              env,
+              now,
+            });
+          } catch {
+            // Transient session-log FS errors must not block quota collection.
+          }
+          try {
+            setQuotaMeta(db, "last_log_sync_ms", String(syncNowMs));
+          } catch {
+            // Best-effort throttle timestamp persistence.
+          }
+        }
+      }
+
       const adapterMap = {
         ...defaultAdapters(),
         ...(adapters || {}),
@@ -635,9 +917,22 @@ export async function collectQuota({
               fetched_at_ms: effectiveTs,
             };
           });
+          const finalSnaps =
+            hydrated.length > 0
+              ? hydrated
+              : retryAtMs > settledAtMs
+                ? [
+                    synthesizeCooldownSnapshot(p, {
+                      last_status: status,
+                      last_error: res.error ?? null,
+                      last_attempt_at_ms: settledAtMs,
+                      updated_at_ms: settledAtMs,
+                    }),
+                  ]
+                : [];
           byProviderPools.set(
             p,
-            annotateSnapshots(hydrated, {
+            annotateSnapshots(finalSnaps, {
               from_cache: false,
               coalesced: false,
               cooldown_active: retryAtMs > settledAtMs,
@@ -682,7 +977,7 @@ export async function collectQuota({
                   snapshots: [
                     normalizeSnapshot({
                       provider: p,
-                      pool_id: `${p}:default`,
+                      pool_id: defaultErrorPoolId(p),
                       pool_label: p,
                       account_label: null,
                       source_tier: "tier1_native",
@@ -703,11 +998,14 @@ export async function collectQuota({
         );
       }
 
-      const pools = [];
+      const rawPools = [];
       for (const p of providersToCheck) {
         const list = byProviderPools.get(p) || [];
-        pools.push(...list);
+        rawPools.push(...list);
       }
+      const pools = applyLatches
+        ? applyPoolLatches(db, rawPools, now())
+        : rawPools;
 
       const collectorRows = getAllCollectorStates(db);
       const collectors = {};

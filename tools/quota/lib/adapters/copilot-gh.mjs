@@ -191,11 +191,52 @@ function extractDiagnosticBodyMessage(parsedHttp) {
  * Parse a `/copilot_internal/user` JSON payload into a normalized 30d snapshot.
  */
 export function parseCopilotUserPayload(payload) {
-  if (!payload || typeof payload !== "object") {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return null;
   }
-  const snapshots = payload.quota_snapshots;
-  if (!snapshots || typeof snapshots !== "object") {
+  const sku =
+    typeof payload.access_type_sku === "string"
+      ? payload.access_type_sku.trim().toLowerCase()
+      : "";
+  const plan = formatCopilotPlan(payload);
+  const login =
+    typeof payload.login === "string" && payload.login.trim()
+      ? payload.login.trim()
+      : null;
+  const snapshots =
+    payload.quota_snapshots &&
+    typeof payload.quota_snapshots === "object" &&
+    !Array.isArray(payload.quota_snapshots)
+      ? payload.quota_snapshots
+      : null;
+  const hasPlanOrSku =
+    (typeof payload.copilot_plan === "string" &&
+      payload.copilot_plan.trim().length > 0) ||
+    sku.length > 0;
+
+  if (sku === "subscription_ended" || (!snapshots && login && hasPlanOrSku)) {
+    const staticMsg = "Copilot subscription inactive or ended";
+    return {
+      ok: false,
+      status: "unavailable",
+      error: staticMsg,
+      noCooldown: true,
+      snapshot: normalizeSnapshot({
+        provider: "copilot",
+        pool_id: "copilot:premium",
+        pool_label: plan ? `Copilot (${plan})` : "Copilot",
+        account_label: login ? `@${login}` : null,
+        source_tier: "tier1_native",
+        precision: "exact",
+        w5: null,
+        w7: null,
+        w30: null,
+        raw_status: "unavailable",
+        error_message: staticMsg,
+      }),
+    };
+  }
+  if (!snapshots) {
     return null;
   }
   const primary =
@@ -204,11 +245,6 @@ export function parseCopilotUserPayload(payload) {
   const resetAtMs = parseTimestampMs(
     payload.quota_reset_date_utc ?? payload.quota_reset_date
   );
-  const plan = formatCopilotPlan(payload);
-  const login =
-    typeof payload.login === "string" && payload.login.trim()
-      ? payload.login.trim()
-      : null;
 
   if (remPct === null) {
     return {
@@ -476,6 +512,16 @@ export async function collectCopilotGh({
   }
 
   if (!mapped.ok) {
+    if (mapped.noCooldown) {
+      return {
+        provider: "copilot",
+        status: mapped.status,
+        error: mapped.error,
+        retryAtMs: 0,
+        retryReason: null,
+        snapshots: [mapped.snapshot],
+      };
+    }
     return {
       provider: "copilot",
       status: mapped.status,

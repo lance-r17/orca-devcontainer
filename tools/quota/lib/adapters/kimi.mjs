@@ -206,8 +206,8 @@ function mapRatioWindow(entry, windowMins) {
 }
 
 /**
- * Normalize Kimi Code `/usages` response into `w5`, `w7`, and optional `w30` windows,
- * strictly stripping `booster_wallet` and all account/user/subscription identifiers.
+ * Normalize Kimi Code `/usages` response into `w5`, `w7`, and optional `w30` windows
+ * plus strictly boolean `hasPositiveBooster`, stripping `booster_wallet` and all identifiers.
  */
 export function mapKimiUsagePayload(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -215,6 +215,7 @@ export function mapKimiUsagePayload(data) {
   }
 
   let w5 = null;
+  let w5Detail = null;
   let bestDiff = Infinity;
   if (Array.isArray(data.limits)) {
     for (const entry of data.limits) {
@@ -226,6 +227,7 @@ export function mapKimiUsagePayload(data) {
       const diff = Math.abs(mins - WINDOW_MINUTES.w5);
       if (w5 === null || diff < bestDiff) {
         w5 = mapped;
+        w5Detail = entry.detail;
         bestDiff = diff;
       }
     }
@@ -234,19 +236,42 @@ export function mapKimiUsagePayload(data) {
     w5 = mapRatioWindow(data.usages?.limit_5h, WINDOW_MINUTES.w5);
   }
 
+  const detailUsed = toFiniteNumber(w5Detail?.used);
+  const limit5hUsedRatio = toFiniteNumber(data.usages?.limit_5h?.used_ratio);
+  if (
+    w5 !== null &&
+    w5.rem_pct === 100 &&
+    (detailUsed === null || detailUsed === 0) &&
+    (limit5hUsedRatio === null || limit5hUsedRatio === 0)
+  ) {
+    w5 = {
+      ...w5,
+      rem_pct: 100,
+      used_pct: 0,
+      reset_at_ms: null,
+      inactive: 1,
+    };
+  }
+
   const w7 =
     mapDetailWindow(data.usage, WINDOW_MINUTES.w7) ??
     mapRatioWindow(data.usages?.limit_7d, WINDOW_MINUTES.w7);
 
-  const w30 = mapRatioWindow(
-    data.usages?.limit_month_total,
-    WINDOW_MINUTES.w30
-  );
+  const w30 =
+    mapRatioWindow(data.usages?.limit_month_total, WINDOW_MINUTES.w30) ??
+    mapRatioWindow(data.usages?.limit_month_code, WINDOW_MINUTES.w30);
 
   if (!w5 && !w7 && !w30) {
     return null;
   }
-  return { w5, w7, w30 };
+
+  const boosterAmountLeft = toFiniteNumber(
+    data.booster_wallet?.balance?.amountLeft
+  );
+  const hasPositiveBooster =
+    boosterAmountLeft !== null && boosterAmountLeft > 0;
+
+  return { w5, w7, w30, hasPositiveBooster };
 }
 
 /**
@@ -454,6 +479,7 @@ function buildKimiResult({
   w5 = null,
   w7 = null,
   w30 = null,
+  extra = null,
   retryAtMs = 0,
   retryReason = null,
 }) {
@@ -483,7 +509,7 @@ function buildKimiResult({
         w30,
         raw_status: status,
         error_message: safeMsg,
-        extra: null,
+        extra,
       }),
     ],
   };
@@ -698,6 +724,9 @@ export async function collectKimi({
       w5: mapped.w5,
       w7: mapped.w7,
       w30: mapped.w30,
+      extra: {
+        has_positive_booster: Boolean(mapped.hasPositiveBooster),
+      },
       retryAtMs: 0,
       retryReason: null,
     });

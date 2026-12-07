@@ -668,6 +668,10 @@ button:focus-visible { outline: 2px solid #7C82EB; outline-offset: 2px; }
 .ev-cal-tile.is-dual { cursor: pointer; }
 .ev-cal-tile.is-dual:hover { background: #EFEFF5; transform: translateY(-1px); }
 .ev-cal-tile.is-focused { box-shadow: inset 0 0 0 2px #7C82EB; background: #EFEFFF; }
+.ev-cal-tile.is-blk { background: #FFF2F1; box-shadow: inset 0 0 0 1px rgba(239, 90, 82, 0.35); }
+.ev-cal-tile.is-blk .ev-cal-time,
+.ev-cal-tile.is-blk .ev-cal-pct { color: #B84239; }
+.ev-cal-tile.is-blk.is-focused { box-shadow: inset 0 0 0 2px #7C82EB; background: #FFF2F1; }
 
 .ev-cal-head { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
 .ev-win-seg { display: inline-flex; background: #E5E7EE; border-radius: 999px; padding: 2px; gap: 1px; }
@@ -1233,7 +1237,7 @@ const CLIENT_SCRIPT = String.raw`
             balance_currency: "USD"
           };
           list.push(existing);
-        } else if (existing && existing.raw_status === "ok") {
+        } else if (existing && existing.raw_status === "ok" && !isPoolLatched(existing)) {
           if (sp.w5 !== undefined) {
             existing.win_5h_inactive = 0;
             existing.w5 = { rem_pct: sp.w5, used_pct: 100 - sp.w5, reset_at_ms: sp.reset5, window_mins: 300, inactive: 0 };
@@ -1315,6 +1319,9 @@ const CLIENT_SCRIPT = String.raw`
     if (pool.raw_status !== "ok" || (!pool.w5 && !pool.w7 && !pool.w30)) {
       return { passed: false, status: pool.raw_status || "unavailable", req: req, reasons: ["Pool " + (pool.raw_status || "unavailable")] };
     }
+    if (isPoolLatched(pool)) {
+      return { passed: false, status: "quota_latched", req: req, reasons: [formatLatchReasonClient(pool.exhaustion_latch)] };
+    }
     if (typeof pool.balance_amount === "number" && pool.balance_amount <= 0) {
       return { passed: false, status: "balance_exhausted", req: req, reasons: ["API prepaid balance is $0.00"] };
     }
@@ -1367,6 +1374,22 @@ const CLIENT_SCRIPT = String.raw`
     return Boolean(appState.stressDrill || simRunCount() > 0);
   }
 
+  function isPoolLatched(pool) {
+    return Boolean(pool && pool.exhaustion_latch && pool.exhaustion_latch.active);
+  }
+
+  function formatLatchReasonClient(latch) {
+    var code = latch && latch.reason_code;
+    var wk = latch && latch.window_kind;
+    if (code === "monthly_quota_exhausted") return "monthly quota exhausted (latched)";
+    if (code === "weekly_quota_exhausted") return "weekly quota exhausted (latched)";
+    if (code === "window_5h_exhausted") return "5h quota exhausted (latched)";
+    if (code === "insufficient_quota") return "insufficient quota (latched)";
+    if (wk === "w7") return "weekly quota exhausted (latched)";
+    if (wk === "w5") return "5h quota exhausted (latched)";
+    return "monthly quota exhausted (latched)";
+  }
+
   function isApiPoolObj(p) {
     var prof = PROFILES[p.pool_id] || { api: p.source_tier === "manual_budget" };
     return Boolean(prof.api || p.source_tier === "manual_budget");
@@ -1387,6 +1410,14 @@ const CLIENT_SCRIPT = String.raw`
     for (var k = 0; k < pools.length; k++) {
       var pk = pools[k];
       if (pk.raw_status !== "ok") continue;
+      if (isPoolLatched(pk)) {
+        var el = pk.exhaustion_latch;
+        var lRst = el.max_effective_reset_at_ms || el.effective_reset_at_ms || el.reset_at_ms;
+        if (typeof lRst === "number" && lRst > nowMs) {
+          if (soonestResetMs === null || lRst < soonestResetMs) soonestResetMs = lRst;
+        }
+        continue;
+      }
       ["w5", "w7", "w30"].forEach(function (wk) {
         var w = pk[wk];
         if (w && !w.inactive && typeof w.reset_at_ms === "number" && w.reset_at_ms > nowMs) {
@@ -1902,7 +1933,7 @@ const CLIENT_SCRIPT = String.raw`
       var pool = findSlotPool(slot.key, pools);
       var metric = pickWindowValue(pool, appState.energyWin);
       var pct = Math.max(0, Math.min(100, metric.pct));
-      if (!metric.inactive && pct > peakPct) peakPct = pct;
+      if (!metric.inactive && !isPoolLatched(pool) && pct > peakPct) peakPct = pct;
       var frac = metric.inactive ? 0 : pct / 100;
 
       var pill = cell.querySelector(".ev-cap-pill");
@@ -1910,7 +1941,7 @@ const CLIENT_SCRIPT = String.raw`
       var foot = cell.querySelector(".ev-cap-foot");
 
       var isWin = Boolean(pool && winnerPid === pool.pool_id);
-      var isBlk = Boolean(pool && !isWin && blockedSet[pool.pool_id]);
+      var isBlk = Boolean(pool && !isWin && (blockedSet[pool.pool_id] || isPoolLatched(pool)));
 
       if (pill) {
         pill.className = "ev-cap-pill" + (isWin ? " is-win" : "") + (!isWin && isBlk && !metric.inactive ? " is-blk" : "") + (metric.inactive ? " is-inactive" : "");
@@ -2041,21 +2072,54 @@ const CLIENT_SCRIPT = String.raw`
         calGrid.insertBefore(tile, calGrid.children[idx] || null);
       }
 
+      var latched = isPoolLatched(p);
       var activeWin = dual ? (appState.resetCardWin[p.pool_id] || "w5") : (p.w5 ? "w5" : (p.w7 ? "w7" : "w30"));
       var wObj = p[activeWin] || p.w5 || p.w7 || p.w30;
-      var isIdle = activeWin === "w5" && (p.win_5h_inactive === 1 || (wObj && wObj.inactive === 1));
+      var isIdle = !latched && activeWin === "w5" && (p.win_5h_inactive === 1 || (wObj && wObj.inactive === 1));
       var remPct = wObj && typeof wObj.rem_pct === "number" ? Math.round(wObj.rem_pct) : 0;
+      var latchRstInfo = null;
+      if (latched) {
+        var el = p.exhaustion_latch;
+        var latchList = Array.isArray(el.active_latches) && el.active_latches.length > 0 ? el.active_latches : [el];
+        var bestMs = null;
+        var bestEstimated = false;
+        for (var li = 0; li < latchList.length; li++) {
+          var lItem = latchList[li];
+          var eff = lItem && typeof lItem.effective_reset_at_ms === "number" && lItem.effective_reset_at_ms > 0
+            ? lItem.effective_reset_at_ms
+            : (lItem && typeof lItem.reset_at_ms === "number" && lItem.reset_at_ms > 0 ? lItem.reset_at_ms : null);
+          if (eff !== null && (bestMs === null || eff > bestMs)) {
+            bestMs = eff;
+            bestEstimated = !(lItem && typeof lItem.reset_at_ms === "number" && lItem.reset_at_ms > 0);
+          }
+        }
+        if (typeof el.max_effective_reset_at_ms === "number" && el.max_effective_reset_at_ms > 0 && (bestMs === null || el.max_effective_reset_at_ms > bestMs)) {
+          bestMs = el.max_effective_reset_at_ms;
+          bestEstimated = !(typeof el.reset_at_ms === "number" && el.reset_at_ms > 0);
+        }
+        if (bestMs !== null) {
+          latchRstInfo = { ms: bestMs, estimated: bestEstimated };
+        }
+      }
+      var rstMs = latched
+        ? ((latchRstInfo && latchRstInfo.ms) || (wObj && wObj.reset_at_ms) || null)
+        : ((wObj && wObj.reset_at_ms) || null);
       var rstDisplay = isIdle
         ? t.idleTxt
-        : (wObj && wObj.reset_at_ms ? formatCountdown(wObj.reset_at_ms, nowMs) : (activeWin === "w30" ? "30d" : "--"));
-      var fillCol = remPct < 25 ? "#EF5A52" : (activeWin === "w7" && remPct >= 90 ? "#FCA05A" : "#232429");
+        : (rstMs
+            ? ((latched && latchRstInfo && latchRstInfo.estimated ? "~" : "") + formatCountdown(rstMs, nowMs))
+            : (activeWin === "w30" ? "30d" : "--"));
+      var fillCol = (latched || remPct < 25) ? "#EF5A52" : (activeWin === "w7" && remPct >= 90 ? "#FCA05A" : "#232429");
       var winName = activeWin === "w5" ? "5h" : (activeWin === "w7" ? "7d" : "30d");
       var displayName = p.pool_label || shortNameForPool(p);
       var tipText = dual
         ? t.calTipDual(displayName, winName, remPct, rstDisplay)
         : t.calTipSingle(displayName, winName, remPct, rstDisplay);
+      if (latched) {
+        tipText += " — " + formatLatchReasonClient(p.exhaustion_latch);
+      }
 
-      tile.className = "ev-cal-tile" + (dual ? " is-dual" : "") + (appState.focusCard === p.pool_id ? " is-focused" : "");
+      tile.className = "ev-cal-tile" + (dual ? " is-dual" : "") + (latched ? " is-blk" : "") + (appState.focusCard === p.pool_id ? " is-focused" : "");
       tile.setAttribute("data-tip", tipText);
       if (dual) {
         var segBtns = tile.querySelectorAll("[data-cw-win]");
@@ -2252,11 +2316,32 @@ const CLIENT_SCRIPT = String.raw`
     }
 
     // Left Hero Card (persistent DOM update in place)
+    var quotaLatchedMap = {};
+    for (var ql = 0; ql < decision.blocked.length; ql++) {
+      var bItem = decision.blocked[ql];
+      if (bItem.gate1 && bItem.gate1.status === "quota_latched") {
+        quotaLatchedMap[bItem.pool_id] = true;
+      }
+    }
+    function isPoolExhaustedOrLatched(cand) {
+      if (!cand || isPoolLatched(cand) || quotaLatchedMap[cand.pool_id]) return true;
+      var hasPositiveWin = false;
+      var winKeys = ["w5", "w7", "w30"];
+      for (var wi = 0; wi < winKeys.length; wi++) {
+        var wObj = cand[winKeys[wi]];
+        if (wObj && typeof wObj.rem_pct === "number") {
+          if (wObj.rem_pct <= 0) return true;
+          hasPositiveWin = true;
+        }
+      }
+      return !hasPositiveWin;
+    }
+
     var focusPool = null;
     var maxUrg = -1;
     for (var fp = 0; fp < pools.length; fp++) {
       var cand = pools[fp];
-      if (cand.raw_status !== "ok") continue;
+      if (cand.raw_status !== "ok" || isPoolExhaustedOrLatched(cand)) continue;
       var u = computeUrgency(cand, nowMs).waste_urgency;
       if (u > maxUrg) { maxUrg = u; focusPool = cand; }
     }
@@ -2294,9 +2379,17 @@ const CLIENT_SCRIPT = String.raw`
     // Twin KPI cards
     var peak5 = null;
     for (var k = 0; k < pools.length; k++) {
-      if (pools[k].raw_status === "ok" && pools[k].w5 && typeof pools[k].w5.rem_pct === "number") {
-        if (peak5 === null || pools[k].w5.rem_pct > peak5.val) {
-          peak5 = { val: Math.round(pools[k].w5.rem_pct), label: pools[k].pool_label || shortNameForPool(pools[k]) };
+      var pk5 = pools[k];
+      if (
+        pk5.raw_status === "ok" &&
+        !isPoolLatched(pk5) &&
+        !quotaLatchedMap[pk5.pool_id] &&
+        pk5.w5 &&
+        typeof pk5.w5.rem_pct === "number" &&
+        pk5.w5.rem_pct > 0
+      ) {
+        if (peak5 === null || pk5.w5.rem_pct > peak5.val) {
+          peak5 = { val: Math.round(pk5.w5.rem_pct), label: pk5.pool_label || shortNameForPool(pk5) };
         }
       }
     }

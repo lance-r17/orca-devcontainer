@@ -3,20 +3,28 @@
 
 import { projectMonthlyCapWindow } from "./adapters/api-balance.mjs";
 import { ALL_PROVIDERS, collectQuota } from "./cache.mjs";
-import { WINDOW_MINUTES } from "./normalize.mjs";
+import { WINDOW_MINUTES, parseTimestampMs } from "./normalize.mjs";
 import {
+  clearPoolLatch,
+  computeEffectiveLatchResetMs,
   defaultQuotaConfig,
   defaultQuotaStateDir,
+  formatLatchStaticReason,
   getCalibrationSamples,
   getLatestSnapshots,
   getMonthlySpendUsd,
   getTaskRun,
   insertTaskRunStart,
+  isValidLatchPoolId,
+  listActivePoolLatches,
   listTaskRunsSince,
   listTelemetrySince,
+  normalizeLatchWindowKind,
   readQuotaConfig,
   resolveEffectiveMonthlyCapUsd,
   updateTaskRunFinish,
+  upsertPoolLatch,
+  upsertPoolSuccessActivity,
   withQuotaStore,
 } from "./store.mjs";
 
@@ -466,6 +474,19 @@ export function evaluateGate1(
     };
   }
 
+  if (pool.exhaustion_latch?.active) {
+    const latchWin = pool.exhaustion_latch.window_kind || "w30";
+    return {
+      passed: false,
+      borderline_near_reset: false,
+      gate1_status: "quota_latched",
+      required,
+      failing_windows: [latchWin],
+      failure_reasons: [formatLatchStaticReason(pool.exhaustion_latch)],
+      exhaustion_latch: pool.exhaustion_latch,
+    };
+  }
+
   const w30Rem =
     typeof overrideW30RemPct === "number" && Number.isFinite(overrideW30RemPct)
       ? overrideW30RemPct
@@ -782,9 +803,58 @@ function projectOverflowEffectiveRemPct(pool, policy, nowMs) {
   return null;
 }
 
-function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
+function collectPoolLatchResetTimes(pool, nowMs) {
+  if (!pool?.exhaustion_latch?.active) {
+    return { hasActiveLatch: false, maxResetMs: null, missingReset: false };
+  }
+  const list =
+    Array.isArray(pool.exhaustion_latch.active_latches) &&
+    pool.exhaustion_latch.active_latches.length > 0
+      ? pool.exhaustion_latch.active_latches
+      : [pool.exhaustion_latch];
+  let maxResetMs = null;
+  for (const l of list) {
+    const effMs =
+      typeof l?.effective_reset_at_ms === "number" &&
+      Number.isFinite(l.effective_reset_at_ms) &&
+      l.effective_reset_at_ms > 0
+        ? Math.trunc(l.effective_reset_at_ms)
+        : computeEffectiveLatchResetMs(l);
+    if (typeof effMs !== "number" || effMs <= nowMs) {
+      return { hasActiveLatch: true, maxResetMs: null, missingReset: true };
+    }
+    if (maxResetMs === null || effMs > maxResetMs) {
+      maxResetMs = effMs;
+    }
+  }
+  if (
+    typeof pool.exhaustion_latch.max_effective_reset_at_ms === "number" &&
+    Number.isFinite(pool.exhaustion_latch.max_effective_reset_at_ms) &&
+    pool.exhaustion_latch.max_effective_reset_at_ms > nowMs
+  ) {
+    const m = Math.trunc(pool.exhaustion_latch.max_effective_reset_at_ms);
+    if (maxResetMs === null || m > maxResetMs) {
+      maxResetMs = m;
+    }
+  }
+  return {
+    hasActiveLatch: maxResetMs !== null,
+    maxResetMs,
+    missingReset: false,
+  };
+}
+
+function computePoolSafeResetMs(
+  pool,
+  estDelta,
+  size,
+  nowMs,
+  { collectorRetryAtMs = 0 } = {}
+) {
   if (!pool || pool.raw_status !== "ok") return null;
-  if (!pool.w5 && !pool.w7 && !pool.w30) return null;
+  if (!pool.w5 && !pool.w7 && !pool.w30 && !pool.exhaustion_latch?.active) {
+    return null;
+  }
 
   const gate1 = evaluateGate1(pool, estDelta, size, nowMs, {
     allowNearReset: false,
@@ -795,6 +865,90 @@ function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
     if (gate1.required[w] !== null && gate1.required[w] > 100) {
       return null;
     }
+  }
+
+  const effectiveRetryAtMs = Math.max(
+    Number(pool?.retry_at_ms || 0),
+    Number(collectorRetryAtMs || 0)
+  );
+
+  if (gate1.gate1_status === "quota_latched") {
+    const blockingTimes = [];
+    const activeLatches =
+      Array.isArray(pool.exhaustion_latch?.active_latches) &&
+      pool.exhaustion_latch.active_latches.length > 0
+        ? pool.exhaustion_latch.active_latches
+        : pool.exhaustion_latch
+          ? [pool.exhaustion_latch]
+          : [];
+    for (const l of activeLatches) {
+      const effMs =
+        typeof l?.effective_reset_at_ms === "number" &&
+        Number.isFinite(l.effective_reset_at_ms) &&
+        l.effective_reset_at_ms > 0
+          ? Math.trunc(l.effective_reset_at_ms)
+          : computeEffectiveLatchResetMs(l);
+      if (typeof effMs !== "number" || effMs <= nowMs) {
+        return null;
+      }
+      blockingTimes.push(effMs);
+    }
+
+    const nativeWinMap = pool.exhaustion_latch?.native_windows;
+    if (nativeWinMap && typeof nativeWinMap === "object") {
+      for (const w of ["w5", "w7", "w30"]) {
+        const nw = nativeWinMap[w];
+        const reqW = gate1.required[w];
+        if (
+          nw &&
+          typeof nw.rem_pct === "number" &&
+          reqW !== null &&
+          nw.rem_pct < reqW
+        ) {
+          const resetMs = nw.reset_at_ms ?? null;
+          if (typeof resetMs === "number" && resetMs > nowMs) {
+            blockingTimes.push(resetMs);
+          } else {
+            return null;
+          }
+        }
+      }
+    } else {
+      const covered = new Set();
+      for (const l of activeLatches) {
+        if (l?.window_kind === "w30") {
+          covered.add("w30");
+          covered.add("w7");
+          covered.add("w5");
+        } else if (l?.window_kind === "w7") {
+          covered.add("w7");
+          covered.add("w5");
+        } else if (l?.window_kind === "w5") {
+          covered.add("w5");
+        }
+      }
+      for (const w of ["w5", "w7", "w30"]) {
+        const win = pool[w];
+        const reqW = gate1.required[w];
+        if (!win || typeof win.rem_pct !== "number" || reqW === null) continue;
+        const independentlyFails =
+          (win.rem_pct > 0 && win.rem_pct < reqW) ||
+          (win.rem_pct === 0 && !covered.has(w));
+        if (independentlyFails) {
+          const resetMs = win.reset_at_ms ?? null;
+          if (typeof resetMs === "number" && resetMs > nowMs) {
+            blockingTimes.push(resetMs);
+          } else {
+            return null;
+          }
+        }
+      }
+    }
+
+    if (effectiveRetryAtMs > nowMs) {
+      blockingTimes.push(effectiveRetryAtMs);
+    }
+    return blockingTimes.length > 0 ? Math.max(...blockingTimes) : null;
   }
 
   if (gate1.failing_windows.length === 0) {
@@ -810,6 +964,9 @@ function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
       return null;
     }
   }
+  if (effectiveRetryAtMs > nowMs) {
+    windowResetTimes.push(effectiveRetryAtMs);
+  }
   return windowResetTimes.length > 0 ? Math.max(...windowResetTimes) : null;
 }
 
@@ -822,6 +979,7 @@ function computeNextSafeAt({
   effectiveConfig,
   monthlySpendByProvider,
   collectors,
+  db = null,
   nowMs,
 }) {
   const safeCandidateTimes = [];
@@ -829,9 +987,12 @@ function computeNextSafeAt({
   for (const pool of subscriptionPools) {
     const profile = getPoolProfile(pool);
     const cal = calibrations.get(pool.pool_id);
+    const collectorRetryAtMs = Number(collectors?.[pool.provider]?.retry_at_ms || 0);
 
     // Path A: full-effort subscription recovery
-    const fullSafe = computePoolSafeResetMs(pool, cal.est_delta, size, nowMs);
+    const fullSafe = computePoolSafeResetMs(pool, cal.est_delta, size, nowMs, {
+      collectorRetryAtMs,
+    });
     if (fullSafe !== null) {
       safeCandidateTimes.push(fullSafe);
     }
@@ -844,7 +1005,9 @@ function computeNextSafeAt({
         w7: roundN(cal.est_delta.w7 * factor, 4),
         w30: roundN(cal.est_delta.w30 * factor, 4),
       };
-      const degradeSafe = computePoolSafeResetMs(pool, reducedDelta, size, nowMs);
+      const degradeSafe = computePoolSafeResetMs(pool, reducedDelta, size, nowMs, {
+        collectorRetryAtMs,
+      });
       if (degradeSafe !== null) {
         safeCandidateTimes.push(degradeSafe);
       }
@@ -859,12 +1022,63 @@ function computeNextSafeAt({
     optedInOverflowPools.push(pool);
     if (pool.raw_status !== "ok") continue;
 
-    const resetMs = pool.w30?.reset_at_ms ?? null;
+    if (typeof pool.balance_amount === "number" && Number.isFinite(pool.balance_amount) && pool.balance_amount <= 0) {
+      continue;
+    }
+
+    const cal = calibrations.get(pool.pool_id);
+    const required30d = roundN(cal.est_delta.w30 * 1.15, 4);
+    const effectiveRetryAtMs = Math.max(
+      Number(pool?.retry_at_ms || 0),
+      Number(collectors?.[pool.provider]?.retry_at_ms || 0)
+    );
+    const overflowBlocking = [];
+
+    if (pool.exhaustion_latch?.active) {
+      const activeLatches =
+        Array.isArray(pool.exhaustion_latch.active_latches) &&
+        pool.exhaustion_latch.active_latches.length > 0
+          ? pool.exhaustion_latch.active_latches
+          : [pool.exhaustion_latch];
+      let missingReset = false;
+      for (const l of activeLatches) {
+        const effMs =
+          typeof l?.effective_reset_at_ms === "number" &&
+          Number.isFinite(l.effective_reset_at_ms) &&
+          l.effective_reset_at_ms > 0
+            ? Math.trunc(l.effective_reset_at_ms)
+            : computeEffectiveLatchResetMs(l);
+        if (typeof effMs !== "number" || effMs <= nowMs) {
+          missingReset = true;
+          break;
+        }
+        overflowBlocking.push(effMs);
+      }
+      if (missingReset) continue;
+    }
+
+    const nativeW30 =
+      pool.exhaustion_latch?.native_windows?.w30 !== undefined
+        ? pool.exhaustion_latch.native_windows.w30
+        : pool.w30;
+    const nativeW30Fails =
+      policy.cap_remaining_pct < required30d ||
+      (typeof nativeW30?.rem_pct === "number" && nativeW30.rem_pct < required30d);
+
+    if (!pool.exhaustion_latch?.active || nativeW30Fails) {
+      const w30ResetMs = nativeW30?.reset_at_ms ?? pool.w30?.reset_at_ms ?? null;
+      if (typeof w30ResetMs !== "number" || w30ResetMs <= nowMs) continue;
+      overflowBlocking.push(w30ResetMs);
+    }
+
+    if (effectiveRetryAtMs > nowMs) {
+      overflowBlocking.push(effectiveRetryAtMs);
+    }
+    const resetMs = overflowBlocking.length > 0 ? Math.max(...overflowBlocking) : null;
     if (typeof resetMs !== "number" || resetMs <= nowMs) continue;
 
     let postResetRemPct = 100;
     if (typeof pool.balance_amount === "number" && Number.isFinite(pool.balance_amount)) {
-      if (pool.balance_amount <= 0) continue;
       postResetRemPct = projectMonthlyCapWindow({
         balanceAmount: pool.balance_amount,
         balanceCurrency: pool.balance_currency || "USD",
@@ -874,8 +1088,6 @@ function computeNextSafeAt({
       }).rem_pct;
     }
 
-    const cal = calibrations.get(pool.pool_id);
-    const required30d = roundN(cal.est_delta.w30 * 1.15, 4);
     if (required30d <= 100 && postResetRemPct >= required30d) {
       safeCandidateTimes.push(resetMs);
     }
@@ -885,16 +1097,125 @@ function computeNextSafeAt({
     return Math.min(...safeCandidateTimes);
   }
 
+  const computeRequiredWindows = (pool) => {
+    const cal = calibrations.get(pool.pool_id);
+    if (!cal) return { w5: null, w7: null, w30: null };
+    const est = effectiveAllowDegrade
+      ? (() => {
+          const factor = getPoolProfile(pool).downgradeFactor ?? 0.55;
+          return {
+            w5: roundN(cal.est_delta.w5 * factor, 4),
+            w7: roundN(cal.est_delta.w7 * factor, 4),
+            w30: roundN(cal.est_delta.w30 * factor, 4),
+          };
+        })()
+      : cal.est_delta;
+    const mult5 = size === "S" || size === "M" ? 1.25 : 1.35;
+    return {
+      w5: roundN(est.w5 * mult5, 4),
+      w7: roundN(est.w7 * 1.25, 4),
+      w30: roundN(est.w30 * 1.15, 4),
+    };
+  };
+
   const retryTimes = [];
+  const representedProviders = new Set();
+
   for (const p of [...subscriptionPools, ...optedInOverflowPools]) {
-    if (typeof p.retry_at_ms === "number" && p.retry_at_ms > nowMs) {
-      retryTimes.push(p.retry_at_ms);
+    representedProviders.add(p.provider);
+    if (
+      typeof p.balance_amount === "number" &&
+      Number.isFinite(p.balance_amount) &&
+      p.balance_amount <= 0
+    ) {
+      continue;
     }
+    const effectiveRetryAtMs = Math.max(
+      Number(p.retry_at_ms || 0),
+      Number(collectors?.[p.provider]?.retry_at_ms || 0)
+    );
+    if (effectiveRetryAtMs <= nowMs) continue;
+
+    const blockingTimes = [effectiveRetryAtMs];
+    const latchInfo = collectPoolLatchResetTimes(p, nowMs);
+    if (latchInfo.hasActiveLatch) {
+      if (latchInfo.missingReset) continue;
+      blockingTimes.push(latchInfo.maxResetMs);
+    } else if (p.pool_id === "antigravity:default" && db) {
+      const agyLatches = listActivePoolLatches(db, { provider: "antigravity" });
+      const maxBySub = new Map();
+      for (const l of agyLatches) {
+        const eff = computeEffectiveLatchResetMs(l);
+        if (typeof eff !== "number" || eff <= nowMs) continue;
+        const cur = maxBySub.get(l.pool_id) ?? 0;
+        if (eff > cur) maxBySub.set(l.pool_id, eff);
+      }
+      const gemMax = maxBySub.get("antigravity:gemini") ?? 0;
+      const cgMax = maxBySub.get("antigravity:claude_gpt") ?? 0;
+      if (gemMax > nowMs && cgMax > nowMs) {
+        blockingTimes.push(Math.min(gemMax, cgMax));
+      }
+    }
+
+    const req = computeRequiredWindows(p);
+    const nativeWins = p.exhaustion_latch?.native_windows;
+    for (const w of ["w5", "w7", "w30"]) {
+      const win = nativeWins ? nativeWins[w] : p[w];
+      const reqW = req[w];
+      if (!win || typeof win.rem_pct !== "number" || reqW === null) continue;
+      if (win.rem_pct < reqW) {
+        const rMs = win.reset_at_ms ?? null;
+        if (typeof rMs === "number" && rMs > nowMs) {
+          blockingTimes.push(rMs);
+        }
+      }
+    }
+
+    retryTimes.push(Math.max(...blockingTimes));
   }
-  for (const st of Object.values(collectors || {})) {
-    if (typeof st?.retry_at_ms === "number" && st.retry_at_ms > nowMs) {
-      retryTimes.push(st.retry_at_ms);
+
+  for (const [prov, st] of Object.entries(collectors || {})) {
+    if (representedProviders.has(prov)) continue;
+    const normProv = String(prov || "").toLowerCase();
+    if (normProv === "deepseek" || normProv === "openrouter") {
+      const policy = resolveOverflowPolicy(
+        { provider: normProv },
+        effectiveConfig,
+        monthlySpendByProvider
+      );
+      if (!policy.opted_in) continue;
     }
+    const retryMs = Number(st?.retry_at_ms || 0);
+    if (retryMs <= nowMs) continue;
+
+    let candidateMs = retryMs;
+    if (db) {
+      const provLatches = listActivePoolLatches(db, { provider: normProv });
+      if (normProv === "antigravity") {
+        const maxByPool = new Map();
+        for (const l of provLatches) {
+          const eff = computeEffectiveLatchResetMs(l);
+          if (typeof eff !== "number" || eff <= nowMs) continue;
+          const cur = maxByPool.get(l.pool_id) ?? 0;
+          if (eff > cur) maxByPool.set(l.pool_id, eff);
+        }
+        const defMax = maxByPool.get("antigravity:default") ?? 0;
+        const gemMax = maxByPool.get("antigravity:gemini") ?? 0;
+        const cgMax = maxByPool.get("antigravity:claude_gpt") ?? 0;
+        if (defMax > candidateMs) candidateMs = defMax;
+        if (gemMax > nowMs && cgMax > nowMs) {
+          candidateMs = Math.max(candidateMs, Math.min(gemMax, cgMax));
+        }
+      } else {
+        for (const l of provLatches) {
+          const eff = computeEffectiveLatchResetMs(l);
+          if (typeof eff === "number" && eff > candidateMs) {
+            candidateMs = eff;
+          }
+        }
+      }
+    }
+    retryTimes.push(candidateMs);
   }
   if (retryTimes.length > 0) {
     return Math.min(...retryTimes);
@@ -983,6 +1304,9 @@ export function evaluateRecommendation({
         failing_windows: gate1.failing_windows,
         required_pct: gate1.required,
         reasons: gate1.failure_reasons,
+        ...(gate1.exhaustion_latch
+          ? { exhaustion_latch: gate1.exhaustion_latch }
+          : {}),
       });
     }
   }
@@ -1170,6 +1494,9 @@ export function evaluateRecommendation({
         failing_windows: gate1.failing_windows,
         required_pct: gate1.required,
         reasons: gate1.failure_reasons,
+        ...(gate1.exhaustion_latch
+          ? { exhaustion_latch: gate1.exhaustion_latch }
+          : {}),
       });
     }
   }
@@ -1209,6 +1536,7 @@ export function evaluateRecommendation({
     effectiveConfig,
     monthlySpendByProvider,
     collectors,
+    db,
     nowMs,
   });
   const delayMinutes =
@@ -1250,6 +1578,8 @@ export async function recommendQuota({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = undefined,
 } = {}) {
   const size = validateTaskSize(task_size);
   const role = validateTaskRole(task_role);
@@ -1263,6 +1593,8 @@ export async function recommendQuota({
     env,
     now,
     adapters,
+    syncLogs,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   });
 
   const evalNowMs = now();
@@ -1335,6 +1667,7 @@ export async function recordRunStart({
       env,
       now,
       adapters,
+      applyLatches: false,
     });
     preSnap = findMatchingOkPool(collected.pools, poolId);
   }
@@ -1396,20 +1729,50 @@ function computeWindowDelta(preRem, postRem, preReset, postReset) {
 
 /**
  * Capture a fresh post-run snapshot (respecting adapter/cache/cooldown architecture),
- * compute delta %, flag crossed windows so they never enter P75, and finalize task_runs.
+ * compute delta %, flag crossed windows so they never enter P75, update exhaustion
+ * latches/activity, and finalize task_runs.
  */
 export async function recordRunFinish({
   stateDir = null,
   run_id,
   outcome,
   total_tokens = null,
+  window_kind = null,
+  window = null,
+  reset_at = null,
+  reset_at_ms = null,
   env = process.env,
   now = Date.now,
   adapters = null,
   skipCollect = false,
+  syncLogs = null,
+  homeDir = undefined,
 } = {}) {
   const runId = cleanLabel(run_id, "run_id", { required: true, maxLen: 128 });
   const validOutcome = validateRunOutcome(outcome);
+
+  const rawWindow = window_kind ?? window;
+  const normalizedLatchWindow =
+    rawWindow !== null &&
+    rawWindow !== undefined &&
+    String(rawWindow).trim() !== ""
+      ? normalizeLatchWindowKind(String(rawWindow))
+      : null;
+
+  const rawResetAt = reset_at_ms ?? reset_at;
+  let explicitResetAtMs = null;
+  if (
+    rawResetAt !== null &&
+    rawResetAt !== undefined &&
+    String(rawResetAt).trim() !== ""
+  ) {
+    explicitResetAtMs = parseTimestampMs(rawResetAt);
+    if (explicitResetAtMs === null) {
+      throw usageError(
+        "Invalid reset_at timestamp: expected ISO-8601 string or positive epoch ms"
+      );
+    }
+  }
 
   let parsedTokens = null;
   if (total_tokens !== null && total_tokens !== undefined && total_tokens !== "") {
@@ -1449,6 +1812,9 @@ export async function recordRunFinish({
       env,
       now,
       adapters,
+      syncLogs,
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      applyLatches: false,
     });
     const candidate = findMatchingOkPool(collected.pools, existing.pool_id);
     if (candidate) {
@@ -1515,12 +1881,57 @@ export async function recordRunFinish({
       estimated_usd: null,
     });
 
+    let latch = null;
+    let latchesCleared = 0;
+
+    if (validOutcome === "usage_limited" && isValidLatchPoolId(existing.pool_id)) {
+      let targetWindow = normalizedLatchWindow;
+      if (!targetWindow) {
+        if (postSnap?.w30?.rem_pct === 0) {
+          targetWindow = "w30";
+        } else if (postSnap?.w7?.rem_pct === 0) {
+          targetWindow = "w7";
+        } else if (postSnap?.w5?.rem_pct === 0) {
+          targetWindow = "w5";
+        } else {
+          // Catch unexposed monthly billing limits when native 5h/7d windows still show > 0%.
+          targetWindow = "w30";
+        }
+      }
+      const latchResetAtMs =
+        explicitResetAtMs ?? postSnap?.[targetWindow]?.reset_at_ms ?? null;
+      latch = upsertPoolLatch(db, {
+        pool_id: existing.pool_id,
+        window_kind: targetWindow,
+        provider: existing.provider,
+        reason_code: "usage_limited_run",
+        source: "task_run",
+        latched_at_ms: finishedAtMs,
+        reset_at_ms: latchResetAtMs,
+        updated_at_ms: finishedAtMs,
+      });
+    } else if (
+      validOutcome === "success" &&
+      (parsedTokens === null || parsedTokens > 0) &&
+      isValidLatchPoolId(existing.pool_id)
+    ) {
+      upsertPoolSuccessActivity(db, {
+        pool_id: existing.pool_id,
+        provider: existing.provider,
+        last_success_at_ms: finishedAtMs,
+        updated_at_ms: finishedAtMs,
+      });
+      latchesCleared = clearPoolLatch(db, existing.pool_id);
+    }
+
     return {
       phase: "finish",
       state_dir: resolvedStateDir,
       snapshot_captured: Boolean(postSnap),
       snapshot_status: snapshotStatus,
       window_crossed: windowCrossed,
+      ...(latch ? { latch } : {}),
+      ...(latchesCleared > 0 ? { latches_cleared: latchesCleared } : {}),
       run: updated,
     };
   });

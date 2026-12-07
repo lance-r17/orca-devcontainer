@@ -79,6 +79,16 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   **Quota pool** snapshots (`quota_snapshots`), per-provider backoff state
   (`collector_state`), incremental JSONL byte cursors (`log_cursors`), and
   numeric-only token/cost counters (`session_telemetry`, `task_runs`).
+- **Exhaustion latch** — a zero-PII enforcement override persisted in
+  `pool_latches` inside the **Quota ledger** (driven passively by local JSONL
+  session logs as `session_log` or actively by `quota record finish` /
+  `quota_record_run` as `task_run`) and applied post-collection with nested
+  envelope clamping (`5h ⊆ 7d ⊆ 30d`) so blind-spot monthly or weekly limits
+  keep affected **Quota pools** gated (`quota_latched`) across clean `200 OK`
+  polls until cleared by newer successful inference
+  (`pool_activity.last_success_at_ms`), window expiry anchored to
+  `first_latched_at_ms`, explicit Tier-1 `w5`/`w7` recovery, or
+  `quota latch clear`.
 - **`quota`** — the zero-dependency Node ESM CLI (`tools/quota/quota`, also
   invoked via `proj quota`) that collects **Quota pool** state under a
   kernel-held `flock(2)` single-flight lock (delegating live probe auth to each

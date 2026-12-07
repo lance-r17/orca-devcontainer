@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -36,6 +37,7 @@ import {
 import {
   COPILOT_GH_ARGS,
   collectCopilotGh,
+  parseCopilotUserPayload,
   parseHttpIncludeOutput,
 } from "./lib/adapters/copilot-gh.mjs";
 import {
@@ -46,8 +48,18 @@ import {
   kimiWindowToMinutes,
   mapKimiUsagePayload,
 } from "./lib/adapters/kimi.mjs";
-import { syncSessionLogs } from "./lib/adapters/session-logs.mjs";
-import { acquireSingleFlightLock, collectQuota } from "./lib/cache.mjs";
+import {
+  classifyQuotaErrorText,
+  discoverSessionFiles,
+  extractLineSignals,
+  syncSessionLogs,
+} from "./lib/adapters/session-logs.mjs";
+import {
+  DEFAULT_LOG_SYNC_INTERVAL_MS,
+  acquireSingleFlightLock,
+  applyPoolLatches,
+  collectQuota,
+} from "./lib/cache.mjs";
 import {
   AUTH_RATE_LIMIT_MAX_FAILURES,
   AUTH_RATE_LIMIT_WINDOW_MS,
@@ -85,12 +97,26 @@ import {
 } from "./lib/router.mjs";
 import { isQuotaManagedStatusLine, runSetup } from "./lib/setup.mjs";
 import {
+  SCHEMA_VERSION,
+  canonicalizeTelemetryModel,
+  canonicalizeTelemetryPoolId,
+  canonicalizeTelemetryProvider,
+  clearPoolLatch,
+  computeEffectiveLatchResetMs,
   countTelemetryRows,
+  getLogCursor,
+  getPoolActivityMap,
   getQuotaConfigValue,
+  getQuotaMeta,
   insertTelemetryRows,
+  listActivePoolLatches,
+  normalizeLatchWindowKind,
   openQuotaStore,
   readQuotaConfig,
+  recordCollectorResult,
   setQuotaConfigValue,
+  upsertPoolLatch,
+  upsertPoolSuccessActivity,
   withQuotaStore,
 } from "./lib/store.mjs";
 import { renderDashboardHtml, renderLoginHtml, serializeSafeJson } from "./lib/ui.mjs";
@@ -1468,6 +1494,19 @@ await acquireSingleFlightLock(lockPath, { timeoutMs: 10_000 });
 process.stdout.write("LOCKED\\n");
 setInterval(() => {}, 1000);
 `;
+      const crashWaiterScript = `
+import { acquireSingleFlightLock } from ${JSON.stringify(cacheModuleUrl)};
+const [lockPath] = process.argv.slice(1);
+const lock = await acquireSingleFlightLock(lockPath, {
+  timeoutMs: 10_000,
+  staleLockMs: 50,
+  onWaiting: () => process.stdout.write("WAITING\\n"),
+});
+const enterNs = process.hrtime.bigint();
+const exitNs = process.hrtime.bigint();
+lock.release();
+process.stdout.write(JSON.stringify({ waited: lock.waited, enterNs: String(enterNs), exitNs: String(exitNs) }) + "\\n");
+`;
       const crashChild = spawn(
         process.execPath,
         ["--input-type=module", "-e", crashOwnerScript, lockPath],
@@ -1481,16 +1520,59 @@ setInterval(() => {}, 1000);
           if (crashOut.includes("LOCKED\n")) resolve();
         });
       });
-      const crashWaiterProm = execFileAsync(
+      const crashWaiterChild = spawn(
         process.execPath,
-        ["--input-type=module", "-e", waiterScript, lockPath],
-        { env }
+        ["--input-type=module", "-e", crashWaiterScript, lockPath],
+        { env, stdio: ["ignore", "pipe", "pipe"] }
       );
-      await new Promise((r) => setTimeout(r, 80));
+      let crashWaiterOut = "";
+      let crashWaiterErr = "";
+      crashWaiterChild.stdout.on("data", (chunk) => {
+        crashWaiterOut += chunk.toString("utf8");
+      });
+      crashWaiterChild.stderr.on("data", (chunk) => {
+        crashWaiterErr += chunk.toString("utf8");
+      });
+      const crashWaiterExit = new Promise((resolve, reject) => {
+        crashWaiterChild.on("error", reject);
+        crashWaiterChild.once("close", (code) => {
+          if (code === 0) resolve(crashWaiterOut);
+          else reject(new Error(`Crash waiter exited ${code}: ${crashWaiterErr}`));
+        });
+      });
+      await new Promise((resolve, reject) => {
+        if (crashWaiterOut.includes("WAITING\n")) {
+          resolve();
+          return;
+        }
+        const cleanup = () => {
+          crashWaiterChild.stdout.off("data", onData);
+          crashWaiterChild.off("close", onClose);
+          crashWaiterChild.off("error", onErr);
+        };
+        const onData = () => {
+          if (crashWaiterOut.includes("WAITING\n")) {
+            cleanup();
+            resolve();
+          }
+        };
+        const onClose = (code) => {
+          cleanup();
+          if (crashWaiterOut.includes("WAITING\n")) resolve();
+          else reject(new Error(`Crash waiter exited (${code}) before WAITING handshake: ${crashWaiterErr}`));
+        };
+        const onErr = (err) => {
+          cleanup();
+          reject(err);
+        };
+        crashWaiterChild.stdout.on("data", onData);
+        crashWaiterChild.once("close", onClose);
+        crashWaiterChild.once("error", onErr);
+      });
       crashChild.kill("SIGKILL");
       await new Promise((resolve) => crashChild.once("close", resolve));
-      const crashWaiterRes = await crashWaiterProm;
-      const crashWaiterInfo = JSON.parse(crashWaiterRes.stdout.trim());
+      const crashWaiterLines = (await crashWaiterExit).trim().split("\n");
+      const crashWaiterInfo = JSON.parse(crashWaiterLines[crashWaiterLines.length - 1]);
       assert.equal(crashWaiterInfo.waited, true);
       assert.equal(fs.lstatSync(lockPath).ino, lockInoBefore, "collect.lock must stay intact after SIGKILL recovery");
 
@@ -1956,7 +2038,7 @@ exit 1
       const nowMs = 1764000060000 + 3600_000;
       await withQuotaStore(stateDir, (db) => {
         const ver = db.prepare("SELECT value FROM quota_meta WHERE key = 'schema_version'").get();
-        assert.equal(ver.value, "2");
+        assert.equal(ver.value, "3");
         const legacy = db.prepare("SELECT * FROM task_runs WHERE task_id = 'legacy-run-1'").get();
         assert.equal(legacy.window_crossed, 0);
         assert.equal(legacy.delta_5h_pct, 4.0);
@@ -7534,7 +7616,7 @@ exit 2
       assert.equal(oauthRes.snapshots[0].w5.rem_pct, 64);
       assert.equal(oauthRes.snapshots[0].w7.rem_pct, 82);
       assert.equal(oauthRes.snapshots[0].w30.rem_pct, 88);
-      assert.equal(oauthRes.snapshots[0].extra, null);
+      assert.deepEqual(oauthRes.snapshots[0].extra, { has_positive_booster: false });
 
       const rawSnap = JSON.stringify(oauthRes);
       for (const secret of [oauthTokenCanary, piiUser, piiId, piiSub, "booster_wallet", ...DECOY_SECRETS]) {
@@ -8318,6 +8400,2212 @@ exit 1
       } finally {
         await close();
       }
+    });
+  });
+
+  // 22. Schema v2 -> v3 migration, one-time cursor reset, zero-PII enum validation, & latch/activity CRUD
+  await runTest("store v3: schema migration, one-time log_cursors reset, zero-PII enforcement, and CRUD", async () => {
+    await withSandbox(async ({ stateDir }) => {
+      const dbPath = path.join(stateDir, "quota.sqlite");
+      const v2Db = new DatabaseSync(dbPath);
+      v2Db.exec(`
+        CREATE TABLE quota_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO quota_meta (key, value) VALUES ('schema_version', '2');
+        CREATE TABLE session_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL, file_hash TEXT NOT NULL, line_offset INTEGER NOT NULL,
+          timestamp_ms INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+          pool_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1,
+          input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_usd REAL NOT NULL DEFAULT 0,
+          UNIQUE(file_hash, line_offset)
+        );
+        INSERT INTO session_telemetry (
+          source, file_hash, line_offset, timestamp_ms, provider, model, pool_id, input_tokens, output_tokens
+        ) VALUES ('pi', 'hash1', 0, 1764000000000, 'kimi', 'kimi-for-coding', 'kimi:default', 100, 50);
+        CREATE TABLE log_cursors (
+          file_path TEXT PRIMARY KEY, source TEXT NOT NULL, mtime_ms INTEGER NOT NULL,
+          file_size INTEGER NOT NULL DEFAULT 0, byte_offset INTEGER NOT NULL DEFAULT 0,
+          state_json TEXT, updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO log_cursors (
+          file_path, source, mtime_ms, file_size, byte_offset, state_json, updated_at_ms
+        ) VALUES ('/tmp/old.jsonl', 'pi', 1000, 500, 500, null, 1000);
+      `);
+      v2Db.close();
+
+      await withQuotaStore(stateDir, (db) => {
+        assert.equal(getQuotaMeta(db, "schema_version"), SCHEMA_VERSION);
+        assert.equal(SCHEMA_VERSION, "3");
+        // One-time cursor reset on v2 -> v3 upgrade while preserving session_telemetry
+        const cursorCnt = db.prepare("SELECT COUNT(*) AS cnt FROM log_cursors").get().cnt;
+        assert.equal(cursorCnt, 0);
+        assert.equal(countTelemetryRows(db), 1);
+
+        // Insert new v3 cursor and verify repeat opens do NOT reset log_cursors
+        db.prepare(
+          "INSERT INTO log_cursors (file_path, source, mtime_ms, file_size, byte_offset, state_json, updated_at_ms) VALUES ('/tmp/v3.jsonl', 'pi', 2000, 300, 300, null, 2000)"
+        ).run();
+      });
+
+      await withQuotaStore(stateDir, (db) => {
+        const cursorCnt = db.prepare("SELECT COUNT(*) AS cnt FROM log_cursors").get().cnt;
+        assert.equal(cursorCnt, 1, "Repeat opens of v3 DB must NOT reset log_cursors");
+
+        // Strict allowlist / zero-PII enforcement
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "kimi:default",
+              window_kind: "w99",
+              reason_code: "monthly_quota_exhausted",
+              source: "session_log",
+              latched_at_ms: 1765000000000,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "kimi:default",
+              window_kind: "w30",
+              reason_code: "raw stderr secret message",
+              source: "session_log",
+              latched_at_ms: 1765000000000,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "https://evil.example/secret",
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "session_log",
+              latched_at_ms: 1765000000000,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "kimi:default",
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "upstream_raw",
+              latched_at_ms: 1765000000000,
+            }),
+          (err) => err?.isUsageError === true
+        );
+
+        // Preserve first_latched_at_ms = MIN, latched_at_ms = MAX, non-clobbering reset_at_ms
+        const T1 = 1765000000000;
+        const T2 = T1 + 60_000;
+        const R1 = T1 + 86_400_000;
+        const l1 = upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T1,
+          reset_at_ms: R1,
+          updated_at_ms: T1,
+        });
+        assert.equal(l1.first_latched_at_ms, T1);
+        assert.equal(l1.reset_at_ms, R1);
+
+        const l2 = upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "usage_limited_run",
+          source: "task_run",
+          latched_at_ms: T2,
+          reset_at_ms: null,
+          updated_at_ms: T2,
+        });
+        assert.equal(l2.first_latched_at_ms, T1, "first_latched_at_ms must stay pinned to earliest hit");
+        assert.equal(l2.latched_at_ms, T2);
+        assert.equal(l2.reset_at_ms, R1, "null reset_at_ms must not clobber known reset_at_ms");
+        assert.equal(l2.source, "task_run");
+
+        // pool_activity monotonic MAX
+        upsertPoolSuccessActivity(db, {
+          pool_id: "kimi:default",
+          provider: "kimi",
+          last_success_at_ms: T2,
+          updated_at_ms: T2,
+        });
+        upsertPoolSuccessActivity(db, {
+          pool_id: "kimi:default",
+          provider: "kimi",
+          last_success_at_ms: T1,
+          updated_at_ms: T1,
+        });
+        assert.equal(getPoolActivityMap(db).get("kimi:default").last_success_at_ms, T2);
+
+        // Non-cooldown unavailable keeps consecutive_failures === 0; cooldown unavailable increments
+        const st1 = recordCollectorResult(db, {
+          provider: "copilot",
+          status: "unavailable",
+          error: "Copilot subscription inactive or ended",
+          nowMs: T1,
+          retryAtMs: 0,
+          retryReason: null,
+        });
+        assert.equal(st1.consecutive_failures, 0);
+        assert.equal(st1.retry_at_ms, 0);
+        const st2 = recordCollectorResult(db, {
+          provider: "copilot",
+          status: "unavailable",
+          error: "HTTP 403",
+          nowMs: T2,
+          retryAtMs: T2 + 60_000,
+          retryReason: "http_403",
+        });
+        assert.equal(st2.consecutive_failures, 1);
+
+        assert.equal(listActivePoolLatches(db).length, 1);
+        assert.equal(clearPoolLatch(db, "kimi:default", { windowKind: "30d" }), 1);
+        assert.equal(listActivePoolLatches(db).length, 0);
+      });
+    });
+  });
+
+  // 23. Passive session-log exhaustion error & recovery detection + zero-PII inspection
+  await runTest("session-logs: quota exhaustion classification, transient blip filter, multi-file chronological ordering, and zero-PII DB", async () => {
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      const T0 = Date.parse("2026-12-06T12:00:00Z");
+      const rawErrSentinel = "RAW_ERR_SECRET_URL_https://private.internal/wallet/wlt_999";
+      const promptCanary = "SECRET_USER_PROMPT_NEVER_STORE_999";
+
+      // Strictly honors explicit homeDir without leaking to ambient PI_CODING_AGENT_DIR
+      const ambientDir = path.join(homeDir, "ambient-other");
+      fs.mkdirSync(path.join(ambientDir, "sessions"), { recursive: true });
+      fs.writeFileSync(path.join(ambientDir, "sessions", "ignore.jsonl"), "{}\n");
+      const prevPiDir = process.env.PI_CODING_AGENT_DIR;
+      process.env.PI_CODING_AGENT_DIR = ambientDir;
+      try {
+        assert.equal(discoverSessionFiles(homeDir).length, 0);
+      } finally {
+        if (prevPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevPiDir;
+      }
+
+      // Classification unit assertions
+      assert.deepEqual(
+        classifyQuotaErrorText('429 {"type":"exceeded_current_quota_error","message":"You\'ve reached your monthly usage limit for this billing cycle"}'),
+        { window_kind: "w30", reason_code: "monthly_quota_exhausted" }
+      );
+      assert.deepEqual(
+        classifyQuotaErrorText("Your weekly usage limit has been reached"),
+        { window_kind: "w7", reason_code: "weekly_quota_exhausted" }
+      );
+      assert.deepEqual(
+        classifyQuotaErrorText('{"error":{"code":"usage_limit_reached","message":"5-hour window exceeded"}}'),
+        { window_kind: "w5", reason_code: "window_5h_exhausted" }
+      );
+      assert.deepEqual(
+        classifyQuotaErrorText("insufficient_balance on prepaid account"),
+        { window_kind: "w30", reason_code: "insufficient_quota" }
+      );
+      assert.equal(classifyQuotaErrorText("503 Service Unavailable upstream"), null);
+      assert.equal(classifyQuotaErrorText("Error: socket hang up ECONNRESET"), null);
+      assert.equal(classifyQuotaErrorText("Request timed out after 30000ms"), null);
+
+      // Non-error assistant prose mentioning quota error strings must NOT false-positive
+      const proseSig = extractLineSignals(
+        "pi",
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date(T0).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "kimi-coding",
+            model: "kimi-for-coding",
+            stopReason: "stop",
+            content: [{ type: "text", text: "We should handle exceeded_current_quota_error cleanly." }],
+            usage: { input: 200, output: 45 },
+          },
+        })
+      );
+      assert.equal(proseSig.latchEvent, null);
+      assert.ok(proseSig.successEvent);
+      assert.equal(proseSig.telemetry.output_tokens, 45);
+
+      const piSessDir = path.join(homeDir, ".pi", "agent", "sessions", "s1");
+      const claudeSessDir = path.join(homeDir, ".claude", "projects", "p1");
+      const codexSessDir = path.join(homeDir, ".codex", "sessions", "2026", "12", "06");
+      fs.mkdirSync(piSessDir, { recursive: true });
+      fs.mkdirSync(claudeSessDir, { recursive: true });
+      fs.mkdirSync(codexSessDir, { recursive: true });
+
+      // Out-of-order alphabetical multi-file scan:
+      // File "00-newer-success.jsonl" sorts BEFORE "01-older-error.jsonl", yet has a NEWER timestamp!
+      fs.writeFileSync(
+        path.join(claudeSessDir, "00-newer-success.jsonl"),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(T0 + 120_000).toISOString(),
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [{ type: "text", text: promptCanary }],
+            usage: { input_tokens: 100, output_tokens: 60 },
+          },
+        }) + "\n"
+      );
+      fs.writeFileSync(
+        path.join(claudeSessDir, "01-older-error.jsonl"),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(T0).toISOString(),
+          isApiErrorMessage: true,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            stop_reason: "error",
+            content: [{ type: "text", text: `5-hour limit reached ${rawErrSentinel}` }],
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        }) + "\n"
+      );
+
+      // Kimi: older success at T0, followed by TWO post-recovery 429 monthly errors + a transient 503 blip
+      const kimiFile = path.join(piSessDir, "kimi-errors.jsonl");
+      fs.writeFileSync(
+        kimiFile,
+        [
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 300, output: 90 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 30_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: `503 upstream gateway timeout ${rawErrSentinel}`,
+              usage: { input: 0, output: 0 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 60_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: `429 exceeded_current_quota_error ${rawErrSentinel}`,
+              usage: { input: 0, output: 0 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 90_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: `429 exceeded_current_quota_error retry ${rawErrSentinel}`,
+              usage: { input: 0, output: 0 },
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      // Codex weekly quota error with zero tokens
+      fs.writeFileSync(
+        path.join(codexSessDir, "codex-err.jsonl"),
+        [
+          JSON.stringify({
+            type: "turn_context",
+            timestamp: new Date(T0).toISOString(),
+            payload: { model: "gpt-5.3-codex" },
+          }),
+          JSON.stringify({
+            type: "event_msg",
+            timestamp: new Date(T0 + 45_000).toISOString(),
+            payload: {
+              type: "error",
+              message: `Weekly usage limit reached ${rawErrSentinel}`,
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      await withQuotaStore(stateDir, (db) => {
+        const res = syncSessionLogs({ db, homeDir, env, now: () => T0 + 200_000 });
+        // Only the 2 successful turns (claude + kimi) enter session_telemetry; zero-token error rows are excluded!
+        assert.equal(res.rows_added, 2);
+        const zeroTokRows = db
+          .prepare("SELECT COUNT(*) AS cnt FROM session_telemetry WHERE output_tokens = 0")
+          .get().cnt;
+        assert.equal(zeroTokRows, 0, "Zero-token error rows must never enter session_telemetry");
+
+        const latches = listActivePoolLatches(db);
+        assert.equal(latches.some((l) => l.pool_id === "claude:default"), false, "Older error before newer success must not latch");
+
+        const kimiLatch = latches.find((l) => l.pool_id === "kimi:default");
+        assert.ok(kimiLatch);
+        assert.equal(kimiLatch.window_kind, "w30");
+        assert.equal(kimiLatch.reason_code, "monthly_quota_exhausted");
+        assert.equal(kimiLatch.source, "session_log");
+        assert.equal(kimiLatch.first_latched_at_ms, T0 + 60_000);
+        assert.equal(kimiLatch.latched_at_ms, T0 + 90_000);
+
+        const codexLatch = latches.find((l) => l.pool_id === "codex:default");
+        assert.ok(codexLatch);
+        assert.equal(codexLatch.window_kind, "w7");
+        assert.equal(codexLatch.reason_code, "weekly_quota_exhausted");
+
+        // Append a new repeated 429 to kimiFile and verify first_latched_at_ms stays T0 + 60_000
+        fs.appendFileSync(
+          kimiFile,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 150_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: `429 exceeded_current_quota_error ${rawErrSentinel}`,
+              usage: { input: 0, output: 0 },
+            },
+          }) + "\n"
+        );
+        syncSessionLogs({ db, homeDir, env, now: () => T0 + 210_000 });
+        const kimiLatchAfter = listActivePoolLatches(db, { poolId: "kimi:default" })[0];
+        assert.equal(kimiLatchAfter.first_latched_at_ms, T0 + 60_000);
+        assert.equal(kimiLatchAfter.latched_at_ms, T0 + 150_000);
+
+        // Append a newer output_tokens > 0 turn -> auto-clears stale Kimi latch
+        fs.appendFileSync(
+          kimiFile,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 180_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 200, output: 30 },
+            },
+          }) + "\n"
+        );
+        syncSessionLogs({ db, homeDir, env, now: () => T0 + 220_000 });
+        assert.equal(listActivePoolLatches(db, { poolId: "kimi:default" }).length, 0);
+        assert.equal(getPoolActivityMap(db).get("kimi:default").last_success_at_ms, T0 + 180_000);
+      });
+
+      assertDbFreeOfStrings(stateDir, [rawErrSentinel, promptCanary, "private.internal", "wlt_999", ...DECOY_SECRETS]);
+    });
+  });
+
+  // 24. Sit-Down Effect E2E, auto syncSessionLogs throttle, clamping, auto-clear, Kimi/Copilot adapter fixes
+  await runTest("latch overlay: Kimi Sit-Down Effect E2E, auto syncLogs, clamping, auto-clear, and Copilot subscription_ended", async () => {
+    // 24a. Kimi untouched 5h -> win_5h_inactive=1, limit_month_code, boolean has_positive_booster PII-free
+    const untouchedKimi = mapKimiUsagePayload({
+      usage: { limit: 100, remaining: 100, used: 0, resetTime: "2026-12-13T00:00:00Z" },
+      limits: [
+        {
+          window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+          detail: { limit: 100, remaining: 100, resetTime: "2026-12-06T21:00:00Z" },
+        },
+      ],
+      usages: {
+        limit_5h: { used_ratio: 0, reset_time: "2026-12-06T21:00:00Z" },
+        limit_month_code: { used_ratio: 0.25, reset_time: "2027-01-01T00:00:00Z" },
+      },
+      booster_wallet: {
+        userId: "usr_secret_booster",
+        id: "wlt_secret_booster",
+        balance: { amountLeft: 12.5 },
+      },
+    });
+    assert.equal(untouchedKimi.w5.inactive, 1);
+    assert.equal(untouchedKimi.w5.reset_at_ms, null);
+    assert.equal(untouchedKimi.w30.rem_pct, 75);
+    assert.equal(untouchedKimi.hasPositiveBooster, true);
+    assert.equal(JSON.stringify(untouchedKimi).includes("usr_secret_booster"), false);
+
+    // 24b. Copilot subscription_ended -> status: unavailable, consecutive_failures === 0
+    const subEndedPayload = {
+      login: "octo-ended",
+      access_type_sku: "subscription_ended",
+      copilot_plan: "individual",
+    };
+    const parsedSubEnded = parseCopilotUserPayload(subEndedPayload);
+    assert.equal(parsedSubEnded.ok, false);
+    assert.equal(parsedSubEnded.status, "unavailable");
+    assert.equal(parsedSubEnded.noCooldown, true);
+    assert.equal(parsedSubEnded.error, "Copilot subscription inactive or ended");
+
+    await withSandbox(async ({ stateDir, homeDir, binDir, env }) => {
+      const T0 = Date.parse("2026-12-06T16:00:00Z");
+      let clock = T0;
+
+      // Test Copilot subscription_ended across repeated --fresh collectQuota polls
+      const copilotOnlyAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: (ctx) =>
+          collectCopilotGh({
+            env: ctx.env,
+            now: ctx.now,
+            previousFailures: ctx.previousFailures,
+            runCommand: async () => ({
+              code: 0,
+              stdout: `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(subEndedPayload)}`,
+              stderr: "",
+              timedOut: false,
+              stdoutOverflow: false,
+              spawnError: null,
+            }),
+          }),
+      };
+      for (let i = 0; i < 3; i++) {
+        clock += 5_000;
+        const copRes = await collectQuota({
+          stateDir,
+          fresh: true,
+          provider: "copilot",
+          env,
+          now: () => clock,
+          adapters: copilotOnlyAdapters,
+        });
+        assert.equal(copRes.collectors.copilot.last_status, "unavailable");
+        assert.equal(copRes.collectors.copilot.consecutive_failures, 0);
+        assert.equal(copRes.collectors.copilot.retry_at_ms, 0);
+        assert.equal(copRes.collectors.copilot.cooldown_active, false);
+      }
+
+      // 24c. Full Kimi Sit-Down Effect E2E using sandbox HOME Pi log + mock Kimi/Codex adapters
+      await withSandbox(async ({ stateDir: e2eStateDir, homeDir: e2eHome, env: e2eEnv }) => {
+        let e2eClock = T0;
+        const piDir = path.join(e2eHome, ".pi", "agent", "sessions", "kimi-sitdown");
+        fs.mkdirSync(piDir, { recursive: true });
+        const piLog = path.join(piDir, "session.jsonl");
+        const errTs = T0 - 60_000;
+        fs.writeFileSync(
+          piLog,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(errTs).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage:
+                '429 {"error":{"type":"exceeded_current_quota_error","message":"You\'ve reached your monthly usage limit for this billing cycle"}}',
+              usage: { input: 0, output: 0 },
+            },
+          }) + "\n"
+        );
+
+        let kimiPollCount = 0;
+        const e2eAdapters = {
+          antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          codex: async () => ({
+            provider: "codex",
+            status: "ok",
+            retryAtMs: 0,
+            snapshots: [
+              {
+                provider: "codex",
+                pool_id: "codex:default",
+                pool_label: "Codex",
+                source_tier: "tier1_native",
+                precision: "exact",
+                w5: { rem_pct: 82, reset_at_ms: e2eClock + 2 * 3600_000, window_mins: 300, inactive: 0 },
+                w7: { rem_pct: 90, reset_at_ms: e2eClock + 4 * 86_400_000, window_mins: 10080, inactive: 0 },
+                w30: null,
+                raw_status: "ok",
+              },
+            ],
+          }),
+          kimi: async () => {
+            kimiPollCount++;
+            return collectKimi({
+              env: { ...e2eEnv, KIMI_CODE_API_KEY: "sk-kimi-e2e-test-key" },
+              now: () => e2eClock,
+              fetchImpl: async () =>
+                new Response(
+                  JSON.stringify({
+                    usage: { limit: 100, remaining: 100, used: 0, resetTime: new Date(e2eClock + 6 * 86_400_000).toISOString() },
+                    limits: [
+                      {
+                        window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+                        detail: { limit: 100, remaining: 100, used: 0, resetTime: new Date(e2eClock + 5 * 3600_000).toISOString() },
+                      },
+                    ],
+                    // Even positive booster_wallet must NOT auto-clear monthly exhaustion without inference recovery
+                    booster_wallet: { userId: "usr_e2e_secret", balance: { amountLeft: 5.0 } },
+                  }),
+                  { status: 200 }
+                ),
+            });
+          },
+        };
+
+        // First collect with adapters injected and syncLogs NOT passed -> Hermetic Test Guard skips scanning $HOME!
+        const guardedRes = await collectQuota({
+          stateDir: e2eStateDir,
+          fresh: true,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+        });
+        assert.equal(
+          guardedRes.pools.find((p) => p.pool_id === "kimi:default").w5.rem_pct,
+          100,
+          "Injecting mock adapters without syncLogs:true must skip $HOME scanning"
+        );
+        assert.equal(guardedRes.pools.find((p) => p.pool_id === "kimi:default").win_5h_inactive, 1);
+
+        // Now collect with syncLogs: true, homeDir: e2eHome -> auto-syncs Pi error log & clamps Kimi to 0%!
+        const latchedRes = await collectQuota({
+          stateDir: e2eStateDir,
+          fresh: true,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+        });
+        const kimiLatched = latchedRes.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(kimiLatched.w5.rem_pct, 0);
+        assert.equal(kimiLatched.w7.rem_pct, 0);
+        assert.equal(kimiLatched.w30.rem_pct, 0);
+        assert.equal(kimiLatched.win_5h_inactive, 0);
+        assert.equal(kimiLatched.exhaustion_latch.active, true);
+        assert.equal(kimiLatched.exhaustion_latch.window_kind, "w30");
+        assert.equal(kimiLatched.exhaustion_latch.reason_code, "monthly_quota_exhausted");
+        assert.equal(kimiLatched.extra.has_positive_booster, true);
+
+        // Repeat fresh: true poll 2 hours later -> Kimi /usages still says 100%/100%/null, latch MUST persist!
+        e2eClock += 2 * 3600_000;
+        const persistRes = await collectQuota({
+          stateDir: e2eStateDir,
+          fresh: true,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+        });
+        assert.equal(kimiPollCount, 3);
+        const kimiPersisted = persistRes.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(kimiPersisted.w5.rem_pct, 0);
+        assert.equal(kimiPersisted.w7.rem_pct, 0);
+        assert.equal(kimiPersisted.w30.rem_pct, 0);
+        assert.equal(kimiPersisted.exhaustion_latch.active, true);
+
+        // Raw quota_snapshots row in SQLite stays uncorrupted (rem_5h_pct === 100, rem_30d_pct === null)
+        await withQuotaStore(e2eStateDir, (db) => {
+          const rawRow = db
+            .prepare("SELECT rem_5h_pct, rem_7d_pct, rem_30d_pct FROM quota_snapshots WHERE pool_id = 'kimi:default' ORDER BY id DESC LIMIT 1")
+            .get();
+          assert.equal(rawRow.rem_5h_pct, 100);
+          assert.equal(rawRow.rem_7d_pct, 100);
+          assert.equal(rawRow.rem_30d_pct, null);
+        });
+
+        // recommendQuota never picks latched kimi:default even with preferred_agent="kimi" & allow_degrade=true
+        const rec = await recommendQuota({
+          stateDir: e2eStateDir,
+          task_size: "M",
+          task_role: "coding",
+          preferred_agent: "kimi",
+          allow_degrade: true,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+        });
+        assert.equal(rec.action, "proceed");
+        assert.equal(rec.selected.pool_id, "codex:default");
+        const kimiRej = rec.rejected.find((r) => r.pool_id === "kimi:default");
+        assert.equal(kimiRej.gate1_status, "quota_latched");
+        assert.equal(kimiRej.exhaustion_latch.reason_code, "monthly_quota_exhausted");
+
+        // Sole-pool defer uses first_latched_at_ms + 31d
+        const soleDefer = evaluateRecommendation({
+          pools: [kimiPersisted],
+          task_size: "M",
+          task_role: "coding",
+          nowMs: e2eClock,
+        });
+        assert.equal(soleDefer.action, "defer");
+        assert.equal(soleDefer.next_safe_at_ms, errTs + 31 * 86_400_000);
+
+        // HTTP /api/state and SSR renderDashboardHtml() reflect 0% & exclude kimi:default from Burn Priority Focus & Peak Quota
+        const { port, close } = await runHttpServer({
+          stateDir: e2eStateDir,
+          port: 0,
+          host: "127.0.0.1",
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+          installSignalHandlers: false,
+        });
+        try {
+          const apiState = await fetch(`http://127.0.0.1:${port}/api/state`).then((r) => r.json());
+          const apiKimi = apiState.pools.find((p) => p.pool_id === "kimi:default");
+          assert.equal(apiKimi.w5.rem_pct, 0);
+          assert.equal(apiKimi.w30.rem_pct, 0);
+          assert.equal(apiKimi.exhaustion_latch.active, true);
+          const apiRej = apiState.recommendation.rejected.find((r) => r.pool_id === "kimi:default");
+          assert.equal(apiRej.gate1_status, "quota_latched");
+          assert.deepEqual(apiRej.reasons, ["monthly quota exhausted (latched)"]);
+          assert.equal(JSON.stringify(apiState).includes("usr_e2e_secret"), false);
+
+          const html = await fetch(`http://127.0.0.1:${port}/`, {
+            headers: { Accept: "text/html" },
+          }).then((r) => r.text());
+          assert.ok(html.includes("quota_latched"));
+          assert.ok(html.includes("isPoolLatched"));
+        } finally {
+          await close();
+        }
+
+        // Throttled auto syncSessionLogs (15s throttle, bypassed on fresh: true)
+        fs.appendFileSync(
+          piLog,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(e2eClock + 1_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 100, output: 25 },
+            },
+          }) + "\n"
+        );
+        e2eClock += 5_000; // < 15s throttle; fresh: false must NOT sync logs yet
+        const throttledRes = await collectQuota({
+          stateDir: e2eStateDir,
+          fresh: false,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+        });
+        assert.equal(throttledRes.pools.find((p) => p.pool_id === "kimi:default").exhaustion_latch.active, true);
+
+        e2eClock += 15_000; // >= 15s throttle; syncSessionLogs runs & clears latch via newer output_tokens > 0
+        const unlatchedRes = await collectQuota({
+          stateDir: e2eStateDir,
+          fresh: false,
+          env: e2eEnv,
+          now: () => e2eClock,
+          adapters: e2eAdapters,
+          syncLogs: true,
+          homeDir: e2eHome,
+        });
+        const kimiCleared = unlatchedRes.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(kimiCleared.exhaustion_latch, undefined);
+        assert.equal(kimiCleared.w5.rem_pct, 100);
+        assert.equal(kimiCleared.win_5h_inactive, 1);
+
+        // 24e. applyPoolLatches: nested clamping (w7, w5), window expiry, and Tier-1 recovery (w5/w7 only)
+        await withQuotaStore(e2eStateDir, (db) => {
+          const baseSnap = {
+            provider: "codex",
+            pool_id: "codex:default",
+            pool_label: "Codex",
+            source_tier: "tier1_native",
+            precision: "exact",
+            w5: { rem_pct: 90, reset_at_ms: e2eClock + 3 * 3600_000, window_mins: 300, inactive: 0 },
+            w7: { rem_pct: 80, reset_at_ms: e2eClock + 3 * 86_400_000, window_mins: 10080, inactive: 0 },
+            w30: { rem_pct: 70, reset_at_ms: e2eClock + 20 * 86_400_000, window_mins: 43200, inactive: 0 },
+            raw_status: "ok",
+            captured_at_ms: e2eClock,
+          };
+
+          // w7 latch clamps w7 & w5 while leaving w30 at 70%
+          upsertPoolLatch(db, {
+            pool_id: "codex:default",
+            window_kind: "w7",
+            provider: "codex",
+            reason_code: "weekly_quota_exhausted",
+            source: "manual",
+            latched_at_ms: e2eClock,
+            reset_at_ms: e2eClock + 2 * 86_400_000,
+            updated_at_ms: e2eClock,
+          });
+          const clamped7 = applyPoolLatches(db, [baseSnap], e2eClock + 1000)[0];
+          assert.equal(clamped7.w5.rem_pct, 0);
+          assert.equal(clamped7.w7.rem_pct, 0);
+          assert.equal(clamped7.w30.rem_pct, 70);
+
+          // Tier-1 recovery clears w7 when captured > +60s, rem_pct > 0, and reset_at_ms advanced
+          const recoveredSnap = {
+            ...baseSnap,
+            captured_at_ms: e2eClock + 120_000,
+            w7: { rem_pct: 100, reset_at_ms: e2eClock + 9 * 86_400_000, window_mins: 10080, inactive: 0 },
+          };
+          const recovered7 = applyPoolLatches(db, [recoveredSnap], e2eClock + 120_000)[0];
+          assert.equal(recovered7.exhaustion_latch, undefined);
+          assert.equal(recovered7.w7.rem_pct, 100);
+
+          // Window expiry auto-clear
+          upsertPoolLatch(db, {
+            pool_id: "codex:default",
+            window_kind: "w5",
+            provider: "codex",
+            reason_code: "window_5h_exhausted",
+            source: "manual",
+            latched_at_ms: e2eClock,
+            reset_at_ms: null,
+            updated_at_ms: e2eClock,
+          });
+          const expired = applyPoolLatches(db, [baseSnap], e2eClock + 5 * 3_600_000 + 1)[0];
+          assert.equal(expired.exhaustion_latch, undefined);
+        });
+      });
+    });
+  });
+
+  // 25. CLI `quota latch list|clear`, `quota record finish --window|--reset-at`, & MCP `quota_record_run`
+  await runTest("cli & mcp latches: quota latch list|clear, record finish --window/--reset-at, and MCP round-trip", async () => {
+    await withSandbox(async ({ stateDir, binDir, env }) => {
+      const T0 = Date.parse("2026-12-06T18:00:00Z");
+
+      // CLI parsing checks
+      assert.equal(parseQuotaArgs(["latch", "list", "--json"]).command, "latch");
+      assert.deepEqual(parseQuotaArgs(["latch", "clear", "kimi:default", "--window", "30d", "--json"]), {
+        command: "latch",
+        flags: { action: "clear", poolId: "kimi:default", windowKind: "w30", json: true },
+      });
+      assert.throws(() => parseQuotaArgs(["latch", "clear"]), (err) => err?.isUsageError === true);
+      assert.throws(() => parseQuotaArgs(["record", "finish", "--run-id", "r1", "--outcome", "usage_limited", "--window", "99d"]), (err) => err?.isUsageError === true);
+
+      // Mock pi + kimi /usages returning w5=100%, w7=100%, w30=null
+      writeExecutable(
+        path.join(binDir, "pi"),
+        `#!/usr/bin/env bash
+if [ "\${1:-}" = "auth" ] && [ "\${2:-}" = "check" ]; then
+  echo '{"status":"ready","authType":"oauth"}'
+  exit 0
+fi
+if [ "\${1:-}" = "auth" ] && [ "\${2:-}" = "print-bearer-token" ]; then
+  echo "mock-kimi-cli-latch-token"
+  exit 0
+fi
+exit 1
+`
+      );
+      const mockSrv = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            usage: { limit: 100, remaining: 100, resetTime: new Date(Date.now() + 5 * 86_400_000).toISOString() },
+            limits: [
+              {
+                window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+                detail: { limit: 100, remaining: 100, resetTime: new Date(Date.now() + 3 * 3600_000).toISOString() },
+              },
+            ],
+          })
+        );
+      });
+      await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+      const mockPort = mockSrv.address().port;
+      const cliEnv = { ...env, KIMI_CODE_BASE_URL: `http://127.0.0.1:${mockPort}` };
+
+      try {
+        // Start & finish run with --outcome usage_limited (omitting --window -> infers w30 because w5/w7 > 0%)
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "start",
+            "--run-id",
+            "run-ul-cli-1",
+            "--size",
+            "M",
+            "--role",
+            "coding",
+            "--pool",
+            "kimi:default",
+            "--model",
+            "kimi-for-coding",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        const { stdout: finOut } = await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "finish",
+            "--run-id",
+            "run-ul-cli-1",
+            "--outcome",
+            "usage_limited",
+            "--reset-at",
+            "2027-01-01T00:00:00Z",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        const finJson = JSON.parse(finOut);
+        assert.equal(finJson.latch.window_kind, "w30");
+        assert.equal(finJson.latch.reason_code, "usage_limited_run");
+        assert.equal(finJson.latch.source, "task_run");
+        assert.equal(finJson.latch.reset_at_ms, Date.parse("2027-01-01T00:00:00Z"));
+
+        const { stdout: listOut } = await execFileAsync(QUOTA_BIN, ["latch", "list", "--json"], {
+          env: cliEnv,
+          encoding: "utf8",
+        });
+        const listJson = JSON.parse(listOut);
+        assert.equal(listJson.latches.length, 1);
+        assert.equal(listJson.latches[0].pool_id, "kimi:default");
+
+        const { stdout: statusOut } = await execFileAsync(
+          QUOTA_BIN,
+          ["status", "--provider", "kimi", "--json"],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        const statusJson = JSON.parse(statusOut);
+        assert.equal(statusJson.pools[0].w5.rem_pct, 0);
+        assert.equal(statusJson.pools[0].w30.rem_pct, 0);
+        assert.equal(statusJson.pools[0].exhaustion_latch.active, true);
+
+        const { stdout: clearOut } = await execFileAsync(
+          QUOTA_BIN,
+          ["latch", "clear", "kimi:default", "--window", "30d", "--json"],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        assert.equal(JSON.parse(clearOut).cleared, 1);
+
+        // Zero-token success must NOT clear an active latch; positive-token success DOES clear it
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "start",
+            "--run-id",
+            "run-ul-cli-2",
+            "--size",
+            "S",
+            "--role",
+            "fast",
+            "--pool",
+            "kimi:default",
+            "--model",
+            "kimi-for-coding",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "finish",
+            "--run-id",
+            "run-ul-cli-2",
+            "--outcome",
+            "usage_limited",
+            "--window",
+            "7d",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "start",
+            "--run-id",
+            "run-ok-zero-tok",
+            "--size",
+            "S",
+            "--role",
+            "fast",
+            "--pool",
+            "kimi:default",
+            "--model",
+            "kimi-for-coding",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "finish",
+            "--run-id",
+            "run-ok-zero-tok",
+            "--outcome",
+            "success",
+            "--total-tokens",
+            "0",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        const afterZero = JSON.parse(
+          (await execFileAsync(QUOTA_BIN, ["latch", "list", "--json"], { env: cliEnv, encoding: "utf8" })).stdout
+        );
+        assert.equal(afterZero.latches.length, 1, "total_tokens=0 success must not clear latch");
+
+        await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "start",
+            "--run-id",
+            "run-ok-pos-tok",
+            "--size",
+            "S",
+            "--role",
+            "fast",
+            "--pool",
+            "kimi:default",
+            "--model",
+            "kimi-for-coding",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        const { stdout: posFinOut } = await execFileAsync(
+          QUOTA_BIN,
+          [
+            "record",
+            "finish",
+            "--run-id",
+            "run-ok-pos-tok",
+            "--outcome",
+            "success",
+            "--total-tokens",
+            "250",
+            "--json",
+          ],
+          { env: cliEnv, encoding: "utf8" }
+        );
+        assert.equal(JSON.parse(posFinOut).latches_cleared, 1);
+      } finally {
+        await new Promise((r) => mockSrv.close(r));
+      }
+    });
+
+    // Stdio & HTTP MCP quota_record_run round-trip in an isolated sandbox clock
+    await withSandbox(async ({ stateDir, env }) => {
+      const T0 = Date.parse("2026-12-06T18:00:00Z");
+      const mcpAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [
+            {
+              provider: "kimi",
+              pool_id: "kimi:default",
+              pool_label: "Kimi Code",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: 100, reset_at_ms: T0 + 3600_000, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: 100, reset_at_ms: T0 + 86_400_000, window_mins: 10080, inactive: 0 },
+              w30: null,
+              raw_status: "ok",
+            },
+          ],
+        }),
+      };
+      const mcpStart = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 901,
+          method: "tools/call",
+          params: {
+            name: "quota_record_run",
+            arguments: {
+              phase: "start",
+              run_id: "mcp-ul-1",
+              task_size: "M",
+              task_role: "coding",
+              pool_id: "kimi:default",
+              model_id: "kimi-for-coding",
+            },
+          },
+        },
+        { stateDir, env, now: () => T0, adapters: mcpAdapters }
+      );
+      assert.equal(JSON.parse(mcpStart.result.content[0].text).phase, "start");
+
+      const mcpFinish = await handleMcpMessage(
+        {
+          jsonrpc: "2.0",
+          id: 902,
+          method: "tools/call",
+          params: {
+            name: "quota_record_run",
+            arguments: {
+              phase: "finish",
+              run_id: "mcp-ul-1",
+              outcome: "usage_limited",
+              window_kind: "30d",
+              reset_at: "2027-01-15T00:00:00Z",
+            },
+          },
+        },
+        { stateDir, env, now: () => T0 + 5_000, adapters: mcpAdapters }
+      );
+      const mcpFinPayload = JSON.parse(mcpFinish.result.content[0].text);
+      assert.equal(mcpFinPayload.latch.window_kind, "w30");
+      assert.equal(mcpFinPayload.latch.reason_code, "usage_limited_run");
+
+      const { port: httpPort, close: closeHttp } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => T0 + 10_000,
+        adapters: mcpAdapters,
+        installSignalHandlers: false,
+      });
+      try {
+        const httpStart = await fetch(`http://127.0.0.1:${httpPort}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 903,
+            method: "tools/call",
+            params: {
+              name: "quota_record_run",
+              arguments: {
+                phase: "start",
+                run_id: "http-mcp-ok-1",
+                task_size: "S",
+                task_role: "fast",
+                pool_id: "kimi:default",
+                model_id: "kimi-for-coding",
+              },
+            },
+          }),
+        }).then((r) => r.json());
+        assert.equal(JSON.parse(httpStart.result.content[0].text).phase, "start");
+
+        const httpFin = await fetch(`http://127.0.0.1:${httpPort}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 904,
+            method: "tools/call",
+            params: {
+              name: "quota_record_run",
+              arguments: {
+                phase: "finish",
+                run_id: "http-mcp-ok-1",
+                outcome: "success",
+                total_tokens: 120,
+              },
+            },
+          }),
+        }).then((r) => r.json());
+        assert.equal(JSON.parse(httpFin.result.content[0].text).latches_cleared, 1);
+      } finally {
+        await closeHttp();
+      }
+    });
+  });
+
+  // 26. Round 1 Audit Regressions: raw calibration/inference, multi-latch next_safe_at, atomic cursors, symlink/env isolation, canonical persistence, UI Reset card is-blk
+  await runTest("audit-round1: raw run calibration/inference, multi-latch next_safe_at, atomic log cursors, fail-closed/symlink isolation, canonical allowlists, UI Reset is-blk", async () => {
+    const T0 = Date.parse("2026-12-06T20:00:00Z");
+    const H = 3_600_000;
+
+    // 1. Raw native observations in recordRunStart / recordRunFinish (calibration & usage_limited window inference)
+    await withSandbox(async ({ stateDir, env }) => {
+      const nativeState = { kimi5: 80, kimi7: 70, codex5: 0, codex7: 60 };
+      const rawAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [
+            {
+              provider: "kimi",
+              pool_id: "kimi:default",
+              pool_label: "Kimi Code",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: nativeState.kimi5, reset_at_ms: T0 + 2 * H, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: nativeState.kimi7, reset_at_ms: T0 + 48 * H, window_mins: 10080, inactive: 0 },
+              w30: null,
+              raw_status: "ok",
+            },
+          ],
+        }),
+        codex: async () => ({
+          provider: "codex",
+          status: "ok",
+          snapshots: [
+            {
+              provider: "codex",
+              pool_id: "codex:default",
+              pool_label: "Codex",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: { rem_pct: nativeState.codex5, reset_at_ms: T0 + H, window_mins: 300, inactive: 0 },
+              w7: { rem_pct: nativeState.codex7, reset_at_ms: T0 + 24 * H, window_mins: 10080, inactive: 0 },
+              w30: null,
+              raw_status: "ok",
+            },
+          ],
+        }),
+      };
+
+      // Pre-seed w30 latch before start while native stays at 80%
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 10_000,
+          reset_at_ms: T0 + 10 * H,
+          updated_at_ms: T0 - 10_000,
+        });
+      });
+
+      const s1 = await recordRunStart({
+        stateDir,
+        run_id: "raw-calib-1",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0,
+        adapters: rawAdapters,
+      });
+      assert.equal(s1.run.pre_rem_5h_pct, 80, "recordRunStart must use raw native w5=80%, not latched 0%");
+      assert.equal(s1.run.pre_rem_7d_pct, 70);
+
+      const f1 = await recordRunFinish({
+        stateDir,
+        run_id: "raw-calib-1",
+        outcome: "success",
+        total_tokens: 0,
+        env,
+        now: () => T0 + 2_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(f1.run.post_rem_5h_pct, 80, "recordRunFinish must use raw native w5=80%, not latched 0%");
+      assert.equal(f1.run.delta_5h_pct, 0);
+      assert.equal(f1.window_crossed, 0);
+
+      // Start unlatched at 80%, latch mid-run, finish success -> still delta=0 (no bogus 80-pt P75!)
+      await withQuotaStore(stateDir, (db) => clearPoolLatch(db, "kimi:default"));
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-calib-2",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0 + 3_000,
+        adapters: rawAdapters,
+      });
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 + 4_000,
+          reset_at_ms: T0 + 10 * H,
+          updated_at_ms: T0 + 4_000,
+        });
+      });
+      const f2 = await recordRunFinish({
+        stateDir,
+        run_id: "raw-calib-2",
+        outcome: "success",
+        total_tokens: 150,
+        env,
+        now: () => T0 + 5_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(f2.run.post_rem_5h_pct, 80);
+      assert.equal(f2.run.delta_5h_pct, 0);
+      await withQuotaStore(stateDir, (db) => {
+        const cal = calibratePoolTaskDelta(db, "kimi:default", "M", T0 + 6_000);
+        assert.equal(cal.p75.w5, 0, "P75 calibration must not be polluted by synthetic latch zeroes");
+      });
+
+      // usage_limited window inference uses raw observations even when an existing latch is active:
+      // (a) existing w7 latch on codex while native w5=0, w7=60 -> infers w5 (not w7)
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "codex:default",
+          window_kind: "w7",
+          provider: "codex",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0,
+          reset_at_ms: T0 + 24 * H,
+          updated_at_ms: T0,
+        });
+      });
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-infer-codex",
+        task_size: "S",
+        task_role: "coding",
+        pool_id: "codex:default",
+        model_id: "gpt-5.3-codex",
+        env,
+        now: () => T0 + 10_000,
+        adapters: rawAdapters,
+      });
+      const infCodex = await recordRunFinish({
+        stateDir,
+        run_id: "raw-infer-codex",
+        outcome: "usage_limited",
+        env,
+        now: () => T0 + 11_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(infCodex.latch.window_kind, "w5", "Must infer w5 from raw w5=0 even under existing w7 latch");
+
+      // (b) existing w7 latch on kimi while native w5=80, w7=90 -> infers w30 (not w7!)
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 + 12_000,
+          reset_at_ms: T0 + 24 * H,
+          updated_at_ms: T0 + 12_000,
+        });
+      });
+      await recordRunStart({
+        stateDir,
+        run_id: "raw-infer-kimi",
+        task_size: "M",
+        task_role: "coding",
+        pool_id: "kimi:default",
+        model_id: "kimi-for-coding",
+        env,
+        now: () => T0 + 13_000,
+        adapters: rawAdapters,
+      });
+      const infKimi = await recordRunFinish({
+        stateDir,
+        run_id: "raw-infer-kimi",
+        outcome: "usage_limited",
+        env,
+        now: () => T0 + 14_000,
+        adapters: rawAdapters,
+        syncLogs: false,
+      });
+      assert.equal(infKimi.latch.window_kind, "w30", "Must infer w30 when raw w5=80 and w7=90 despite active w7 latch");
+    });
+
+    // 2. next_safe_at across multiple surviving latches, independently failing native windows, and cooldowns + UI Reset is-blk
+    await withSandbox(async ({ stateDir, env }) => {
+      const baseKimi = {
+        provider: "kimi",
+        pool_id: "kimi:default",
+        pool_label: "Kimi Code",
+        source_tier: "tier1_native",
+        precision: "exact",
+        w5: { rem_pct: 90, reset_at_ms: T0 + 2 * H, window_mins: 300, inactive: 0 },
+        w7: { rem_pct: 85, reset_at_ms: T0 + 48 * H, window_mins: 10080, inactive: 0 },
+        w30: null,
+        raw_status: "ok",
+        captured_at_ms: T0,
+        fetched_at_ms: T0,
+      };
+      await withQuotaStore(stateDir, (db) => {
+        // w30 latch expires in 1h (primary for display), while surviving w7 latch expires in 8h
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 1_000,
+          reset_at_ms: T0 + H,
+          updated_at_ms: T0 - 1_000,
+        });
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 - 500,
+          reset_at_ms: T0 + 8 * H,
+          updated_at_ms: T0 - 500,
+        });
+
+        const overlaid = applyPoolLatches(db, [baseKimi], T0)[0];
+        assert.equal(overlaid.exhaustion_latch.window_kind, "w30");
+        assert.equal(overlaid.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+        assert.equal(overlaid.exhaustion_latch.active_latches.length, 2);
+
+        const recMultiLatch = evaluateRecommendation({
+          pools: [overlaid],
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(recMultiLatch.action, "defer");
+        assert.equal(
+          recMultiLatch.next_safe_at_ms,
+          T0 + 8 * H,
+          "next_safe_at must use MAX across all surviving latches (8h), not shorter w30 latch (1h)"
+        );
+
+        // Now remove w7 latch and test latch expiring in 1h + independently failing native w7 (1% < 2.5% req) resetting in 8h
+        clearPoolLatch(db, "kimi:default", { windowKind: "w7" });
+        const failingNativePool = {
+          ...baseKimi,
+          w7: { rem_pct: 1, reset_at_ms: T0 + 8 * H, window_mins: 10080, inactive: 0 },
+        };
+        const overlaidNativeFail = applyPoolLatches(db, [failingNativePool], T0)[0];
+        assert.equal(overlaidNativeFail.exhaustion_latch.native_windows.w7.rem_pct, 1);
+        const recNativeFail = evaluateRecommendation({
+          pools: [overlaidNativeFail],
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(
+          recNativeFail.next_safe_at_ms,
+          T0 + 8 * H,
+          "next_safe_at must include independently failing native window reset (8h)"
+        );
+
+        // Cooldown retry_at_ms at 4h alongside 1h latch -> 4h
+        const overlaidCooldown = applyPoolLatches(db, [baseKimi], T0)[0];
+        const recCooldown = evaluateRecommendation({
+          pools: [overlaidCooldown],
+          collectors: { kimi: { retry_at_ms: T0 + 4 * H } },
+          task_size: "M",
+          task_role: "coding",
+          nowMs: T0,
+        });
+        assert.equal(recCooldown.next_safe_at_ms, T0 + 4 * H);
+
+        // Re-add 8h w7 latch and verify HTTP /api/state + SSR HTML preserve max_effective_reset_at_ms, next_safe_at_ms, & Reset is-blk CSS/logic
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w7",
+          provider: "kimi",
+          reason_code: "weekly_quota_exhausted",
+          source: "manual",
+          latched_at_ms: T0 - 500,
+          reset_at_ms: T0 + 8 * H,
+          updated_at_ms: T0 - 500,
+        });
+      });
+
+      const httpAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "ok",
+          snapshots: [baseKimi],
+        }),
+      };
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        now: () => T0,
+        adapters: httpAdapters,
+        syncLogs: false,
+        installSignalHandlers: false,
+      });
+      try {
+        const apiState = await fetch(`http://127.0.0.1:${port}/api/state`).then((r) => r.json());
+        const apiKimi = apiState.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(apiKimi.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+        assert.equal(apiState.recommendation.next_safe_at_ms, T0 + 8 * H);
+
+        const html = await fetch(`http://127.0.0.1:${port}/`, {
+          headers: { Accept: "text/html" },
+        }).then((r) => r.text());
+        assert.ok(html.includes(".ev-cal-tile.is-blk"));
+        assert.ok(html.includes("max_effective_reset_at_ms"));
+      } finally {
+        await close();
+      }
+    });
+
+    // 3. Atomic cursor advancement + latch/activity reconciliation under simulated write failure
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      const piSess = path.join(homeDir, ".pi", "agent", "sessions", "atomic-s");
+      fs.mkdirSync(piSess, { recursive: true });
+      const logFile = path.join(piSess, "atomic.jsonl");
+      fs.writeFileSync(
+        logFile,
+        [
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 100, output: 20 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 10_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "error",
+              errorMessage: "429 exceeded_current_quota_error",
+              usage: { input: 0, output: 0 },
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      await withQuotaStore(stateDir, (db) => {
+        db.exec(`
+          CREATE TEMP TRIGGER abort_latch_write
+          BEFORE INSERT ON pool_latches
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated latch write failure');
+          END;
+        `);
+        assert.throws(
+          () => syncSessionLogs({ db, homeDir, env, now: () => T0 + 20_000 }),
+          /simulated latch write failure/
+        );
+        assert.equal(getLogCursor(db, logFile), null, "Cursor must NOT advance when latch write fails");
+        assert.equal(countTelemetryRows(db), 0, "Telemetry must roll back with cursor on failure");
+        assert.equal(getPoolActivityMap(db).size, 0, "Activity must roll back on failure");
+        assert.equal(listActivePoolLatches(db).length, 0);
+
+        // Retry cleanly after clearing simulated fault
+        db.exec("DROP TRIGGER temp.abort_latch_write;");
+        const recovered = syncSessionLogs({ db, homeDir, env, now: () => T0 + 25_000 });
+        assert.equal(recovered.rows_added, 1);
+        assert.equal(recovered.latches_upserted, 1);
+        assert.ok(getLogCursor(db, logFile));
+        const cursorBeforeAppend = getLogCursor(db, logFile).byte_offset;
+
+        // Mid-sync append fault on pool_activity update leaves previous cursor untouched
+        fs.appendFileSync(
+          logFile,
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 30_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: "kimi-coding",
+              model: "kimi-for-coding",
+              stopReason: "stop",
+              usage: { input: 50, output: 15 },
+            },
+          }) + "\n"
+        );
+        db.exec(`
+          CREATE TEMP TRIGGER abort_activity_update
+          BEFORE UPDATE ON pool_activity
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated mid-sync interruption');
+          END;
+        `);
+        assert.throws(
+          () => syncSessionLogs({ db, homeDir, env, now: () => T0 + 35_000 }),
+          /simulated mid-sync interruption/
+        );
+        assert.equal(getLogCursor(db, logFile).byte_offset, cursorBeforeAppend);
+        assert.equal(countTelemetryRows(db), 1);
+        assert.equal(listActivePoolLatches(db).length, 1);
+
+        db.exec("DROP TRIGGER temp.abort_activity_update;");
+        const retryAppend = syncSessionLogs({ db, homeDir, env, now: () => T0 + 40_000 });
+        assert.equal(retryAppend.rows_added, 1);
+        assert.equal(retryAppend.latches_cleared, 1);
+        assert.equal(countTelemetryRows(db), 2);
+        assert.equal(listActivePoolLatches(db).length, 0);
+      });
+    });
+
+    // 4a & 4b. Fail-closed explicit env: {} / homeDir isolation & intermediate symlink component rejection
+    await withSandbox(async ({ stateDir, homeDir, sandbox }) => {
+      const sandboxRoot = sandbox;
+      const realSess = path.join(homeDir, ".pi", "agent", "sessions", "iso");
+      fs.mkdirSync(realSess, { recursive: true });
+      fs.writeFileSync(
+        path.join(realSess, "decoy.jsonl"),
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date(T0).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "kimi-coding",
+            model: "kimi-for-coding",
+            usage: { input: 100, output: 10 },
+          },
+        }) + "\n"
+      );
+
+      // Fail-closed: env: {} without HOME, empty string homeDir, null homeDir
+      assert.deepEqual(discoverSessionFiles(undefined, { env: {} }), []);
+      assert.deepEqual(discoverSessionFiles(""), []);
+      assert.deepEqual(discoverSessionFiles(null), []);
+      assert.deepEqual(discoverSessionFiles(null, { env: { HOME: homeDir } }), []);
+
+      const prevEnvHome = process.env.HOME;
+      const prevEnvPi = process.env.PI_CODING_AGENT_DIR;
+      process.env.HOME = homeDir;
+      process.env.PI_CODING_AGENT_DIR = path.join(homeDir, ".pi", "agent");
+      try {
+        await withQuotaStore(stateDir, (db) => {
+          assert.equal(syncSessionLogs({ db, env: {} }).scanned_files, 0);
+          assert.equal(syncSessionLogs({ db, homeDir: "" }).scanned_files, 0);
+          assert.equal(syncSessionLogs({ db, homeDir: null }).scanned_files, 0);
+        });
+      } finally {
+        if (prevEnvHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevEnvHome;
+        if (prevEnvPi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = prevEnvPi;
+      }
+
+      // Symlinked ancestor component ($HOME/.pi and $HOME/.pi/agent) must be rejected
+      const outsideTarget = path.join(sandboxRoot, "outside-pi");
+      fs.mkdirSync(path.join(outsideTarget, "agent", "sessions", "leak"), { recursive: true });
+      fs.writeFileSync(
+        path.join(outsideTarget, "agent", "sessions", "leak", "evil.jsonl"),
+        JSON.stringify({
+          type: "message",
+          timestamp: new Date(T0).toISOString(),
+          message: {
+            role: "assistant",
+            provider: "kimi-coding",
+            model: "kimi-for-coding",
+            usage: { input: 200, output: 40 },
+          },
+        }) + "\n"
+      );
+
+      const symHome1 = path.join(sandboxRoot, "sym-home-1");
+      fs.mkdirSync(symHome1, { recursive: true });
+      fs.symlinkSync(outsideTarget, path.join(symHome1, ".pi"));
+      assert.deepEqual(discoverSessionFiles(symHome1), []);
+
+      const symHome2 = path.join(sandboxRoot, "sym-home-2");
+      fs.mkdirSync(path.join(symHome2, ".pi"), { recursive: true });
+      fs.symlinkSync(path.join(outsideTarget, "agent"), path.join(symHome2, ".pi", "agent"));
+      assert.deepEqual(discoverSessionFiles(symHome2), []);
+
+      // OS-level symlink ABOVE homeDir MUST continue working
+      const linkAbove = path.join(sandboxRoot, "os-tmp-alias");
+      fs.symlinkSync(path.dirname(homeDir), linkAbove);
+      const aliasedHome = path.join(linkAbove, path.basename(homeDir));
+      const discoveredViaAlias = discoverSessionFiles(aliasedHome);
+      assert.equal(discoveredViaAlias.length, 1);
+    });
+
+    // 5. Strict canonical persistence allowlist (session_telemetry, log_cursors.state_json, pool_latches, pool_activity)
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      assert.equal(canonicalizeTelemetryProvider("kimi-coding"), "kimi");
+      assert.equal(canonicalizeTelemetryProvider("https://evil.example/tok"), "unknown");
+      assert.equal(canonicalizeTelemetryModel("claude-sonnet-4-6"), "claude-sonnet-4-6");
+      assert.equal(canonicalizeTelemetryModel("claude-sonnet-secret-wallet-999"), "unknown");
+      assert.equal(canonicalizeTelemetryModel("user@secret.org/gpt-5"), "unknown");
+      assert.equal(canonicalizeTelemetryPoolId("evil:custom", "unknown"), "unknown:default");
+
+      const secretUrl = "https://priv.example/api?key=sk-secret-abc123";
+      const secretEmail = "alice@private-corp.example";
+      const secretModel = "custom-model-sk-tok-xyz";
+      const piSess = path.join(homeDir, ".pi", "agent", "sessions", "canon-s");
+      fs.mkdirSync(piSess, { recursive: true });
+      const logFile = path.join(piSess, "rogue.jsonl");
+      fs.writeFileSync(
+        logFile,
+        [
+          JSON.stringify({
+            type: "model_change",
+            timestamp: new Date(T0).toISOString(),
+            provider: secretUrl,
+            modelId: secretModel,
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 1_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: secretEmail,
+              model: secretModel,
+              stopReason: "stop",
+              usage: { input: 100, output: 25 },
+            },
+          }),
+          JSON.stringify({
+            type: "message",
+            timestamp: new Date(T0 + 2_000).toISOString(),
+            message: {
+              role: "assistant",
+              provider: secretUrl,
+              model: secretModel,
+              stopReason: "error",
+              errorMessage: "429 exceeded_current_quota_error",
+              usage: { input: 0, output: 0 },
+            },
+          }),
+        ].join("\n") + "\n"
+      );
+
+      await withQuotaStore(stateDir, (db) => {
+        const res = syncSessionLogs({ db, homeDir, env, now: () => T0 + 10_000 });
+        assert.equal(res.rows_added, 1);
+        assert.equal(res.latches_upserted, 0, "Unrecognized provider error must not create latches");
+
+        insertTelemetryRows(db, [
+          {
+            source: "untrusted-source",
+            file_hash: "direct-canon-hash",
+            line_offset: 0,
+            timestamp_ms: T0 + 5_000,
+            provider: secretEmail,
+            model: "claude-sonnet-secret-leak-1",
+            pool_id: "evil:pool",
+            turns: 1,
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_usd: 0,
+          },
+        ]);
+
+        const rows = db
+          .prepare("SELECT source, provider, model, pool_id FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(rows.length, 2);
+        for (const r of rows) {
+          assert.equal(r.provider, "unknown");
+          assert.equal(r.model, "unknown");
+          assert.equal(r.pool_id, "unknown:default");
+        }
+        assert.equal(rows[1].source, "unknown");
+
+        const cursor = getLogCursor(db, logFile);
+        assert.equal(cursor.state_json, null, "Unrecognized model/provider must never persist to state_json");
+
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "unknown:default",
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "manual",
+              latched_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolLatch(db, {
+              pool_id: "kimi:default",
+              provider: secretEmail,
+              window_kind: "w30",
+              reason_code: "monthly_quota_exhausted",
+              source: "manual",
+              latched_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+        assert.throws(
+          () =>
+            upsertPoolSuccessActivity(db, {
+              pool_id: "custom:evil",
+              provider: secretEmail,
+              last_success_at_ms: T0,
+              updated_at_ms: T0,
+            }),
+          (err) => err?.isUsageError === true
+        );
+      });
+
+      assertDbFreeOfStrings(stateDir, [
+        secretUrl,
+        secretEmail,
+        secretModel,
+        "priv.example",
+        "sk-secret-abc123",
+        "private-corp.example",
+        "secret-leak",
+        "untrusted-source",
+        "evil:pool",
+      ]);
+    });
+  });
+
+  // 27. Round 2 Audit Regressions: cooldown/no-snapshot latch next_safe_at & v2->v3 historical session_telemetry canonicalization
+  await runTest("audit-round2: cooldown/no-snapshot latch next_safe_at & v2->v3 historical session_telemetry canonicalization", async () => {
+    const T0 = Date.parse("2026-12-06T22:00:00Z");
+    const H = 3_600_000;
+
+    // 1(a). Sole eligible pool with NO last-good snapshot, 8h w30 latch, 1h probe cooldown, plus permanently unavailable Copilot -> next_safe_at = 8h
+    for (const emptyErrorSnaps of [false, true]) {
+      await withSandbox(async ({ stateDir, env }) => {
+        await withQuotaStore(stateDir, (db) => {
+          upsertPoolLatch(db, {
+            pool_id: "kimi:default",
+            window_kind: "w30",
+            provider: "kimi",
+            reason_code: "monthly_quota_exhausted",
+            source: "session_log",
+            latched_at_ms: T0 - 60_000,
+            reset_at_ms: T0 + 8 * H,
+            updated_at_ms: T0 - 60_000,
+          });
+        });
+
+        let kimiCalls = 0;
+        let clock = T0;
+        const cooldownAdapters = {
+          antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+          copilot: async () => ({
+            provider: "copilot",
+            status: "unavailable",
+            error: "Copilot subscription inactive or ended",
+            retryAtMs: 0,
+            retryReason: null,
+            noCooldown: true,
+            snapshots: [
+              {
+                provider: "copilot",
+                pool_id: "copilot:premium",
+                pool_label: "GitHub Copilot",
+                source_tier: "tier1_native",
+                precision: "exact",
+                w5: null,
+                w7: null,
+                w30: null,
+                raw_status: "unavailable",
+                error_message: "Copilot subscription inactive or ended",
+              },
+            ],
+          }),
+          kimi: async () => {
+            kimiCalls++;
+            return {
+              provider: "kimi",
+              status: "error",
+              error: "Kimi upstream 503",
+              retryAtMs: T0 + H,
+              retryReason: "http_503",
+              snapshots: emptyErrorSnaps
+                ? []
+                : [
+                    {
+                      provider: "kimi",
+                      pool_id: "kimi:default",
+                      pool_label: "Kimi Code",
+                      source_tier: "tier1_native",
+                      precision: "exact",
+                      w5: null,
+                      w7: null,
+                      w30: null,
+                      raw_status: "error",
+                      error_message: "Kimi upstream 503",
+                    },
+                  ],
+            };
+          },
+        };
+
+        const recInitial = await recommendQuota({
+          stateDir,
+          task_size: "M",
+          task_role: "coding",
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        assert.equal(kimiCalls, 1);
+        assert.equal(recInitial.action, "defer");
+        assert.equal(
+          recInitial.next_safe_at_ms,
+          T0 + 8 * H,
+          `Initial failed probe (emptySnaps=${emptyErrorSnaps}) must honor 8h latch over 1h cooldown`
+        );
+
+        // Repeat call during active cooldown (cached/synthesized snapshot, zero new upstream probe)
+        clock = T0 + 120_000;
+        const recCached = await recommendQuota({
+          stateDir,
+          task_size: "M",
+          task_role: "coding",
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        assert.equal(kimiCalls, 1, "Cooldown must prevent second upstream probe");
+        assert.equal(recCached.action, "defer");
+        assert.equal(
+          recCached.next_safe_at_ms,
+          T0 + 8 * H,
+          `Cached cooldown (emptySnaps=${emptyErrorSnaps}) must keep 8h latch over 1h cooldown`
+        );
+
+        const colCheck = await collectQuota({
+          stateDir,
+          env,
+          now: () => clock,
+          adapters: cooldownAdapters,
+          syncLogs: false,
+        });
+        const kimiSnap = colCheck.pools.find((p) => p.pool_id === "kimi:default");
+        assert.equal(kimiSnap.raw_status, "error");
+        assert.equal(kimiSnap.w5, null, "Must not fabricate fake 0% windows on error snapshot");
+        assert.equal(kimiSnap.exhaustion_latch.max_effective_reset_at_ms, T0 + 8 * H);
+      });
+    }
+
+    // 1(b). Symmetric case: 8h probe cooldown > 1h w30 latch -> next_safe_at = 8h; Copilot subscription_ended alone -> null
+    await withSandbox(async ({ stateDir, env }) => {
+      await withQuotaStore(stateDir, (db) => {
+        upsertPoolLatch(db, {
+          pool_id: "kimi:default",
+          window_kind: "w30",
+          provider: "kimi",
+          reason_code: "monthly_quota_exhausted",
+          source: "session_log",
+          latched_at_ms: T0 - 60_000,
+          reset_at_ms: T0 + H,
+          updated_at_ms: T0 - 60_000,
+        });
+      });
+
+      const symAdapters = {
+        antigravity: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        claude: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        codex: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        copilot: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        deepseek: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        openrouter: async () => ({ skipped: true, status: "skipped", snapshots: [] }),
+        kimi: async () => ({
+          provider: "kimi",
+          status: "error",
+          error: "Kimi upstream 503",
+          retryAtMs: T0 + 8 * H,
+          retryReason: "http_503",
+          snapshots: [
+            {
+              provider: "kimi",
+              pool_id: "kimi:default",
+              pool_label: "Kimi Code",
+              source_tier: "tier1_native",
+              precision: "exact",
+              w5: null,
+              w7: null,
+              w30: null,
+              raw_status: "error",
+              error_message: "Kimi upstream 503",
+            },
+          ],
+        }),
+      };
+
+      const symRec = await recommendQuota({
+        stateDir,
+        task_size: "M",
+        task_role: "coding",
+        env,
+        now: () => T0,
+        adapters: symAdapters,
+        syncLogs: false,
+      });
+      assert.equal(symRec.action, "defer");
+      assert.equal(
+        symRec.next_safe_at_ms,
+        T0 + 8 * H,
+        "Symmetric cooldown (8h) exceeding latch (1h) must return 8h"
+      );
+
+      // Copilot subscription_ended alone (no latch, no cooldown) -> next_safe_at_ms = null
+      const copOnly = evaluateRecommendation({
+        pools: [
+          {
+            provider: "copilot",
+            pool_id: "copilot:premium",
+            pool_label: "GitHub Copilot",
+            source_tier: "tier1_native",
+            precision: "exact",
+            w5: null,
+            w7: null,
+            w30: null,
+            raw_status: "unavailable",
+            error_message: "Copilot subscription inactive or ended",
+            cooldown_active: false,
+            retry_at_ms: 0,
+          },
+        ],
+        task_size: "M",
+        task_role: "coding",
+        nowMs: T0,
+      });
+      assert.equal(copOnly.action, "defer");
+      assert.equal(copOnly.next_safe_at_ms, null);
+    });
+
+    // 2. v2 -> v3 migration canonicalizes historical session_telemetry labels (including orphaned rows without JSONL files)
+    await withSandbox(async ({ stateDir, homeDir, env }) => {
+      const piSessDir = path.join(homeDir, ".pi", "agent", "sessions", "v2-mig");
+      fs.mkdirSync(piSessDir, { recursive: true });
+      const matchingLog = path.join(piSessDir, "matching.jsonl");
+      const line1Json = JSON.stringify({
+        type: "message",
+        timestamp: new Date(T0 - 30_000).toISOString(),
+        message: {
+          role: "assistant",
+          provider: "evil@corp.example",
+          model: "local-custom-model",
+          stopReason: "stop",
+          usage: { input: 300, output: 75 },
+        },
+      });
+      const line2Json = JSON.stringify({
+        type: "message",
+        timestamp: new Date(T0 - 10_000).toISOString(),
+        message: {
+          role: "assistant",
+          provider: "kimi-coding",
+          model: "kimi-for-coding",
+          stopReason: "stop",
+          usage: { input: 50, output: 15 },
+        },
+      });
+      fs.writeFileSync(matchingLog, `${line1Json}\n${line2Json}\n`, "utf8");
+      const matchingHash = crypto.createHash("sha256").update(matchingLog).digest("hex");
+
+      const dbPath = path.join(stateDir, "quota.sqlite");
+      const v2Db = new DatabaseSync(dbPath);
+      v2Db.exec(`
+        CREATE TABLE quota_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO quota_meta (key, value) VALUES ('schema_version', '2');
+        CREATE TABLE session_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source TEXT NOT NULL,
+          file_hash TEXT NOT NULL,
+          line_offset INTEGER NOT NULL,
+          timestamp_ms INTEGER NOT NULL,
+          provider TEXT NOT NULL,
+          model TEXT NOT NULL,
+          pool_id TEXT NOT NULL,
+          turns INTEGER NOT NULL DEFAULT 1,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+          estimated_usd REAL NOT NULL DEFAULT 0,
+          UNIQUE(file_hash, line_offset)
+        );
+        INSERT INTO session_telemetry (
+          source, file_hash, line_offset, timestamp_ms, provider, model, pool_id, input_tokens, output_tokens
+        ) VALUES
+          ('legacy-src', 'orphan-hash-1', 0, ${T0 - 120_000}, 'https://user@evil.example/api', 'local-custom-model', 'https://user@evil.example/api:default', 123, 45),
+          ('pi', 'orphan-hash-2', 42, ${T0 - 60_000}, 'kimi-coding', 'alice@corp.example/secret-model', 'kimi:default', 200, 60),
+          ('pi', '${matchingHash}', 0, ${T0 - 30_000}, 'evil@corp.example', 'local-custom-model', 'evil:pool', 300, 75);
+        CREATE TABLE log_cursors (
+          file_path TEXT PRIMARY KEY, source TEXT NOT NULL, mtime_ms INTEGER NOT NULL,
+          file_size INTEGER NOT NULL DEFAULT 0, byte_offset INTEGER NOT NULL DEFAULT 0,
+          state_json TEXT, updated_at_ms INTEGER NOT NULL
+        );
+        INSERT INTO log_cursors (
+          file_path, source, mtime_ms, file_size, byte_offset, state_json, updated_at_ms
+        ) VALUES ('${matchingLog.replace(/'/g, "''")}', 'pi', 1000, 50, 50, '{"model":"local-custom-model"}', 1000);
+      `);
+      v2Db.close();
+
+      await withQuotaStore(stateDir, (db) => {
+        assert.equal(getQuotaMeta(db, "schema_version"), "3");
+        assert.equal(
+          db.prepare("SELECT COUNT(*) AS cnt FROM log_cursors").get().cnt,
+          0,
+          "v2->v3 upgrade resets log_cursors once"
+        );
+
+        // Immediately after openQuotaStore (BEFORE syncSessionLogs), all 3 rows—including orphans—must be canonicalized
+        const preSyncRows = db
+          .prepare("SELECT id, source, file_hash, line_offset, timestamp_ms, provider, model, pool_id, input_tokens, output_tokens FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(preSyncRows.length, 3);
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[0].source,
+            provider: preSyncRows[0].provider,
+            model: preSyncRows[0].model,
+            pool_id: preSyncRows[0].pool_id,
+            file_hash: preSyncRows[0].file_hash,
+            line_offset: preSyncRows[0].line_offset,
+            input_tokens: preSyncRows[0].input_tokens,
+            output_tokens: preSyncRows[0].output_tokens,
+          },
+          {
+            source: "unknown",
+            provider: "unknown",
+            model: "unknown",
+            pool_id: "unknown:default",
+            file_hash: "orphan-hash-1",
+            line_offset: 0,
+            input_tokens: 123,
+            output_tokens: 45,
+          }
+        );
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[1].source,
+            provider: preSyncRows[1].provider,
+            model: preSyncRows[1].model,
+            pool_id: preSyncRows[1].pool_id,
+            file_hash: preSyncRows[1].file_hash,
+            line_offset: preSyncRows[1].line_offset,
+            input_tokens: preSyncRows[1].input_tokens,
+            output_tokens: preSyncRows[1].output_tokens,
+          },
+          {
+            source: "pi",
+            provider: "kimi",
+            model: "unknown",
+            pool_id: "kimi:default",
+            file_hash: "orphan-hash-2",
+            line_offset: 42,
+            input_tokens: 200,
+            output_tokens: 60,
+          }
+        );
+
+        assert.deepEqual(
+          {
+            source: preSyncRows[2].source,
+            provider: preSyncRows[2].provider,
+            model: preSyncRows[2].model,
+            pool_id: preSyncRows[2].pool_id,
+            file_hash: preSyncRows[2].file_hash,
+            line_offset: preSyncRows[2].line_offset,
+            input_tokens: preSyncRows[2].input_tokens,
+            output_tokens: preSyncRows[2].output_tokens,
+          },
+          {
+            source: "pi",
+            provider: "unknown",
+            model: "unknown",
+            pool_id: "unknown:default",
+            file_hash: matchingHash,
+            line_offset: 0,
+            input_tokens: 300,
+            output_tokens: 75,
+          }
+        );
+
+        // Re-scan matchingLog: line 1 (offset 0) deduplicates via UNIQUE(file_hash, line_offset), line 2 is added cleanly
+        const syncRes = syncSessionLogs({ db, homeDir, env, now: () => T0 });
+        assert.equal(syncRes.rows_added, 1);
+        assert.equal(syncRes.total_rows, 4);
+
+        const afterRows = db
+          .prepare("SELECT source, file_hash, line_offset, provider, model, pool_id, input_tokens, output_tokens FROM session_telemetry ORDER BY id ASC")
+          .all();
+        assert.equal(afterRows.length, 4);
+        assert.equal(afterRows[2].file_hash, matchingHash);
+        assert.equal(afterRows[2].line_offset, 0);
+        assert.equal(afterRows[2].input_tokens, 300);
+        assert.equal(afterRows[3].file_hash, matchingHash);
+        assert.equal(afterRows[3].provider, "kimi");
+        assert.equal(afterRows[3].model, "kimi-for-coding");
+        assert.equal(afterRows[3].pool_id, "kimi:default");
+        assert.equal(afterRows[3].input_tokens, 50);
+      });
+
+      assertDbFreeOfStrings(stateDir, [
+        "local-custom-model",
+        "evil.example",
+        "alice@corp.example",
+        "evil@corp.example",
+        "legacy-src",
+        "evil:pool",
+        "secret-model",
+      ]);
     });
   });
 

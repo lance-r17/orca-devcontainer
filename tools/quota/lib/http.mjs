@@ -20,7 +20,11 @@ import {
   validateTaskSize,
 } from "./router.mjs";
 import {
+  VALID_LATCH_REASON_CODES,
+  VALID_LATCH_SOURCES,
+  VALID_LATCH_WINDOWS,
   defaultQuotaStateDir,
+  formatLatchStaticReason,
   getLatestSnapshots,
   getMonthlySpendUsd,
   listTaskRunsSince,
@@ -57,6 +61,9 @@ const ALLOWED_HTTP_PROVIDERS = new Set([
 const ALLOWED_HTTP_SIZES = new Set(["S", "M", "L", "XL"]);
 const ALLOWED_HTTP_ROLES = new Set(["coding", "reasoning", "audit", "design", "fast"]);
 const ALLOWED_HTTP_OUTCOMES = new Set(["success", "usage_limited", "failed"]);
+const ALLOWED_LATCH_WINDOWS = new Set(VALID_LATCH_WINDOWS);
+const ALLOWED_LATCH_REASONS = new Set(VALID_LATCH_REASON_CODES);
+const ALLOWED_LATCH_SOURCES = new Set(VALID_LATCH_SOURCES);
 const ALLOWED_HTTP_EFFORTS = new Set(["low", "medium", "high", "max", "minimal", "none"]);
 const ALLOWED_HTTP_CALLERS = new Set([
   "antigravity",
@@ -488,12 +495,122 @@ function sanitizeExtraForHttp(extra) {
   if (extra.stale_or_expired === true) {
     out.stale_or_expired = true;
   }
+  if (typeof extra.has_positive_booster === "boolean") {
+    out.has_positive_booster = extra.has_positive_booster;
+  }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+function sanitizeExhaustionLatchForHttp(latch) {
+  if (!latch || typeof latch !== "object" || latch.active !== true) {
+    return null;
+  }
+  const windowKind = sanitizeEnumForHttp(
+    latch.window_kind,
+    ALLOWED_LATCH_WINDOWS,
+    null
+  );
+  const reasonCode = sanitizeEnumForHttp(
+    latch.reason_code,
+    ALLOWED_LATCH_REASONS,
+    null
+  );
+  const source = sanitizeEnumForHttp(
+    latch.source,
+    ALLOWED_LATCH_SOURCES,
+    null
+  );
+  if (!windowKind || !reasonCode || !source) {
+    return null;
+  }
+  const cleanPosInt = (v) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null;
+
+  const primaryEffReset = cleanPosInt(latch.effective_reset_at_ms);
+
+  let activeLatches = null;
+  if (Array.isArray(latch.active_latches)) {
+    activeLatches = [];
+    for (const item of latch.active_latches) {
+      if (!item || typeof item !== "object") continue;
+      const wk = sanitizeEnumForHttp(item.window_kind, ALLOWED_LATCH_WINDOWS, null);
+      const rc = sanitizeEnumForHttp(item.reason_code, ALLOWED_LATCH_REASONS, null);
+      const src = sanitizeEnumForHttp(item.source, ALLOWED_LATCH_SOURCES, null);
+      if (!wk || !rc || !src) continue;
+      activeLatches.push({
+        window_kind: wk,
+        reason_code: rc,
+        source: src,
+        first_latched_at_ms: cleanPosInt(item.first_latched_at_ms),
+        latched_at_ms: cleanPosInt(item.latched_at_ms),
+        reset_at_ms: cleanPosInt(item.reset_at_ms),
+        effective_reset_at_ms: cleanPosInt(item.effective_reset_at_ms),
+      });
+    }
+  }
+
+  let maxEffectiveReset = cleanPosInt(latch.max_effective_reset_at_ms);
+  if (maxEffectiveReset === null) {
+    const candidates = [];
+    if (primaryEffReset !== null) candidates.push(primaryEffReset);
+    if (activeLatches) {
+      for (const item of activeLatches) {
+        if (item.effective_reset_at_ms !== null) {
+          candidates.push(item.effective_reset_at_ms);
+        }
+      }
+    }
+    if (candidates.length > 0) {
+      maxEffectiveReset = Math.max(...candidates);
+    }
+  }
+
+  const sanitizeNativeWindow = (win) => {
+    if (!win || typeof win !== "object") return null;
+    if (typeof win.rem_pct !== "number" || !Number.isFinite(win.rem_pct)) {
+      return null;
+    }
+    return {
+      rem_pct: Math.max(0, Math.min(100, Math.round(win.rem_pct * 10000) / 10000)),
+      reset_at_ms: cleanPosInt(win.reset_at_ms),
+      inactive: win.inactive ? 1 : 0,
+    };
+  };
+
+  let nativeWindows = null;
+  if (
+    latch.native_windows &&
+    typeof latch.native_windows === "object" &&
+    !Array.isArray(latch.native_windows)
+  ) {
+    nativeWindows = {
+      w5: sanitizeNativeWindow(latch.native_windows.w5),
+      w7: sanitizeNativeWindow(latch.native_windows.w7),
+      w30: sanitizeNativeWindow(latch.native_windows.w30),
+    };
+  }
+
+  return {
+    active: true,
+    window_kind: windowKind,
+    reason_code: reasonCode,
+    source,
+    first_latched_at_ms: cleanPosInt(latch.first_latched_at_ms),
+    latched_at_ms: cleanPosInt(latch.latched_at_ms),
+    reset_at_ms: cleanPosInt(latch.reset_at_ms),
+    effective_reset_at_ms: primaryEffReset,
+    ...(maxEffectiveReset !== null
+      ? { max_effective_reset_at_ms: maxEffectiveReset }
+      : {}),
+    ...(activeLatches ? { active_latches: activeLatches } : {}),
+    ...(nativeWindows ? { native_windows: nativeWindows } : {}),
+  };
 }
 
 function sanitizePublicPool(pool) {
   const provider = sanitizeProviderForHttp(pool.provider);
   const poolId = sanitizePoolIdForHttp(pool.pool_id, provider);
+  const cleanLatch = sanitizeExhaustionLatchForHttp(pool.exhaustion_latch);
   return {
     provider,
     pool_id: poolId,
@@ -514,6 +631,7 @@ function sanitizePublicPool(pool) {
     cooldown_active: Boolean(pool.cooldown_active),
     retry_at_ms: Number(pool.retry_at_ms || 0),
     extra: sanitizeExtraForHttp(pool.extra),
+    ...(cleanLatch ? { exhaustion_latch: cleanLatch } : {}),
   };
 }
 
@@ -587,8 +705,21 @@ function sanitizeRejectedForHttp(r) {
   const poolId = sanitizePoolIdForHttp(r.pool_id, provider);
   const status = r.gate1_status || "unavailable";
   const failing = Array.isArray(r.failing_windows) ? [...r.failing_windows] : [];
+  const cleanLatch = sanitizeExhaustionLatchForHttp(r.exhaustion_latch);
   let safeReasons;
-  if (status === "opt_in_required") {
+  if (status === "quota_latched") {
+    if (cleanLatch) {
+      safeReasons = [formatLatchStaticReason(cleanLatch)];
+    } else if (failing[0] === "w7") {
+      safeReasons = ["weekly quota exhausted (latched)"];
+    } else if (failing[0] === "w5") {
+      safeReasons = ["5h quota exhausted (latched)"];
+    } else if (failing[0] === "w30") {
+      safeReasons = ["monthly quota exhausted (latched)"];
+    } else {
+      safeReasons = ["quota exhausted (latched)"];
+    }
+  } else if (status === "opt_in_required") {
     safeReasons = ["overflow_api opt-in off"];
   } else if (status === "budget_cap_exhausted") {
     safeReasons = ["monthly budget cap exhausted"];
@@ -617,6 +748,7 @@ function sanitizeRejectedForHttp(r) {
     failing_windows: failing,
     required_pct: r.required_pct ? { ...r.required_pct } : null,
     reasons: safeReasons,
+    ...(cleanLatch ? { exhaustion_latch: cleanLatch } : {}),
   };
 }
 
@@ -700,7 +832,10 @@ export function sanitizeHttpMcpToolPayload(toolName, payload) {
       };
     case "quota_recommend":
       return sanitizeRecommendationForHttp(payload) || {};
-    case "quota_record_run":
+    case "quota_record_run": {
+      const cleanLatch = payload.latch
+        ? sanitizeExhaustionLatchForHttp({ active: true, ...payload.latch })
+        : null;
       return {
         phase: payload.phase === "finish" ? "finish" : "start",
         snapshot_captured: Boolean(payload.snapshot_captured),
@@ -710,8 +845,13 @@ export function sanitizeHttpMcpToolPayload(toolName, payload) {
         ...(payload.window_crossed !== undefined
           ? { window_crossed: Number(payload.window_crossed || 0) }
           : {}),
+        ...(cleanLatch ? { latch: cleanLatch } : {}),
+        ...(payload.latches_cleared !== undefined
+          ? { latches_cleared: Number(payload.latches_cleared || 0) }
+          : {}),
         run: sanitizeTaskRunForHttp(payload.run),
       };
+    }
     case "quota_history": {
       const groupBy = ["model", "task_size", "day"].includes(payload.group_by)
         ? payload.group_by
@@ -1078,6 +1218,8 @@ export async function buildDashboardState({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = undefined,
 } = {}) {
   const validSize = validateTaskSize(size);
   const validRole = validateTaskRole(role);
@@ -1090,6 +1232,8 @@ export async function buildDashboardState({
     env,
     now,
     adapters,
+    syncLogs,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   });
 
   const evalNowMs = Math.trunc(now());
@@ -1194,6 +1338,8 @@ export function createHttpServer({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = undefined,
   bodyTimeoutMs = HTTP_BODY_TIMEOUT_MS,
   maxMcpBodyBytes = MAX_MCP_HTTP_BODY_BYTES,
   maxStatusLineBodyBytes = MAX_STATUSLINE_BODY_BYTES,
@@ -1369,6 +1515,8 @@ export function createHttpServer({
     env,
     now,
     adapters,
+    syncLogs,
+    ...(homeDir !== undefined ? { homeDir } : {}),
   };
 
   let server;
@@ -1477,6 +1625,8 @@ export function createHttpServer({
           env,
           now,
           adapters,
+          syncLogs,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return sendJson(res, 200, state);
       }
@@ -1546,6 +1696,8 @@ export function createHttpServer({
           env,
           now,
           adapters,
+          syncLogs,
+          ...(homeDir !== undefined ? { homeDir } : {}),
         });
         return sendHtml(
           res,
@@ -1957,6 +2109,8 @@ export async function runHttpServer({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = undefined,
   installSignalHandlers = true,
   maxAuthLoginBodyBytes = MAX_AUTH_LOGIN_BODY_BYTES,
   authRateLimitMaxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
@@ -1973,6 +2127,8 @@ export async function runHttpServer({
     env,
     now,
     adapters,
+    syncLogs,
+    ...(homeDir !== undefined ? { homeDir } : {}),
     maxAuthLoginBodyBytes,
     authRateLimitMaxFailures,
     authRateLimitWindowMs,
