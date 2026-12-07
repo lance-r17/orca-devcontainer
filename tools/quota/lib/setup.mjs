@@ -7,10 +7,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateAuthTokenConfig } from "./http.mjs";
+import {
+  ensureVerifiedStateDir,
+  loadHttpEnvFileWithMeta,
+  normalizeAllowedHosts,
+  persistHttpEnvFile,
+  serializeValidatedHttpEnv,
+  validateAllowedHostsConfig,
+} from "./http-env.mjs";
 import {
   assertSafeRegularPath,
   defaultQuotaStateDir,
+  getQuotaMeta,
   openQuotaStore,
+  setQuotaMeta,
 } from "./store.mjs";
 
 const QUOTA_TOOL_DIR = path.resolve(
@@ -18,6 +29,7 @@ const QUOTA_TOOL_DIR = path.resolve(
   ".."
 );
 const MAX_MCP_CONFIG_BYTES = 1024 * 1024;
+const HTTP_ENV_RELOAD_PENDING_META_KEY = "http_env_reload_pending";
 
 function assertNoSymlinkDirs(dirs) {
   for (const dir of dirs) {
@@ -545,7 +557,110 @@ function configureClaudeStatusLine(resolvedHome, resolvedPort, toolDir, childEnv
   };
 }
 
-function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
+function prepareHttpEnvUpdate(resolvedStateDir, env) {
+  ensureVerifiedStateDir(resolvedStateDir, { tightenMode: true });
+  const existing = loadHttpEnvFileWithMeta(resolvedStateDir);
+  const hasEnvToken =
+    typeof env?.QUOTA_HTTP_TOKEN === "string" && env.QUOTA_HTTP_TOKEN !== "";
+  const hasEnvHosts =
+    typeof env?.QUOTA_ALLOWED_HOSTS === "string" &&
+    env.QUOTA_ALLOWED_HOSTS !== "";
+
+  const prevToken =
+    typeof existing.values.QUOTA_HTTP_TOKEN === "string"
+      ? existing.values.QUOTA_HTTP_TOKEN
+      : "";
+  const prevHostsRaw =
+    typeof existing.values.QUOTA_ALLOWED_HOSTS === "string"
+      ? existing.values.QUOTA_ALLOWED_HOSTS
+      : "";
+
+  if (!hasEnvToken && !hasEnvHosts) {
+    return {
+      willWriteOrUpdate: false,
+      httpEnv: {
+        status: existing.exists ? "unchanged" : "absent",
+        path: existing.path,
+        authConfigured: Boolean(prevToken),
+        allowedHostsCount: normalizeAllowedHosts(prevHostsRaw).length,
+      },
+      nextValues: null,
+    };
+  }
+
+  const validatedEnvToken = hasEnvToken
+    ? validateAuthTokenConfig("127.0.0.1", env.QUOTA_HTTP_TOKEN)
+    : null;
+  const validatedEnvHosts = hasEnvHosts
+    ? validateAllowedHostsConfig(env.QUOTA_ALLOWED_HOSTS)
+    : null;
+
+  const nextToken = hasEnvToken ? validatedEnvToken : prevToken;
+  if (!hasEnvToken && nextToken !== "") {
+    validateAuthTokenConfig("127.0.0.1", nextToken);
+  }
+
+  const nextHosts = hasEnvHosts
+    ? validatedEnvHosts.canonical
+    : prevHostsRaw !== ""
+      ? validateAllowedHostsConfig(prevHostsRaw).canonical
+      : "";
+
+  let prevHostsNormalized = "";
+  if (prevHostsRaw !== "") {
+    try {
+      prevHostsNormalized = validateAllowedHostsConfig(prevHostsRaw).canonical;
+    } catch {
+      prevHostsNormalized = null;
+    }
+  }
+
+  const unchanged =
+    existing.exists &&
+    nextToken === prevToken &&
+    prevHostsNormalized !== null &&
+    nextHosts === prevHostsNormalized;
+
+  if (unchanged) {
+    return {
+      willWriteOrUpdate: false,
+      httpEnv: {
+        status: "unchanged",
+        path: existing.path,
+        authConfigured: Boolean(nextToken),
+        allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
+      },
+      nextValues: null,
+    };
+  }
+
+  const nextValues = {
+    QUOTA_HTTP_TOKEN: nextToken,
+    QUOTA_ALLOWED_HOSTS: nextHosts,
+  };
+  // Enforce <= 16 KiB cap BEFORE opening the ledger or modifying disk state.
+  serializeValidatedHttpEnv(nextValues);
+
+  return {
+    willWriteOrUpdate: true,
+    httpEnv: {
+      status: existing.exists ? "updated" : "written",
+      path: existing.path,
+      authConfigured: Boolean(nextToken),
+      allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
+    },
+    nextValues,
+  };
+}
+
+function configureProjWeb(
+  resolvedHome,
+  quotaCmd,
+  port,
+  toolDir,
+  childEnv,
+  { httpEnvNeedsReload = false } = {}
+) {
   const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
     ? repoProj
@@ -570,6 +685,8 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     PROJ_WEB_RUN: resolveStatePath(childEnv, "PROJ_WEB_RUN", "web-run", projState),
     PROJ_WEB_LOCK: resolveStatePath(childEnv, "PROJ_WEB_LOCK", "web.lock", projState),
   };
+  delete projEnv.QUOTA_HTTP_TOKEN;
+  delete projEnv.QUOTA_ALLOWED_HOSTS;
 
   const readAllRegistered = () => {
     const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
@@ -679,7 +796,7 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     );
   }
 
-  if (existing.status === "running") {
+  if (existing.status === "running" && !httpEnvNeedsReload) {
     verifyWebServiceReady(projBin, port, projEnv);
     return { status: "running", port };
   }
@@ -736,9 +853,34 @@ export function runSetup({
     throw usageError(`Invalid port '${rawPort}': expected integer 1..65535`);
   }
 
-  // Ensure Quota ledger is initialized and migrated cleanly.
+  // Phase 1: Validate state dir, existing/incoming http.env values, and <= 16 KiB size
+  // completely BEFORE opening/mutating the ledger or replacing http.env.
+  const httpEnvPlan = prepareHttpEnvUpdate(resolvedStateDir, env);
+
+  // Phase 2: Open Quota ledger and durably record reload intent BEFORE replacing http.env.
   const db = openQuotaStore(resolvedStateDir);
-  db.close();
+  let httpEnvReloadPending = false;
+  try {
+    if (httpEnvPlan.willWriteOrUpdate) {
+      setQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY, "1");
+      httpEnvReloadPending = true;
+    } else {
+      httpEnvReloadPending =
+        getQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY) === "1";
+    }
+  } finally {
+    db.close();
+  }
+
+  // Phase 3: Atomically replace http.env ONLY after durable reload intent is recorded.
+  let httpEnv = httpEnvPlan.httpEnv;
+  if (httpEnvPlan.willWriteOrUpdate) {
+    const writtenPath = persistHttpEnvFile(
+      resolvedStateDir,
+      httpEnvPlan.nextValues
+    );
+    httpEnv = { ...httpEnv, path: writtenPath };
+  }
 
   const childEnv = {
     ...env,
@@ -781,7 +923,22 @@ export function runSetup({
 
   const web = skipWeb
     ? { status: "skipped (--skip-web)", port: resolvedPort }
-    : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv);
+    : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv, {
+        httpEnvNeedsReload: httpEnvReloadPending,
+      });
+
+  if (
+    !skipWeb &&
+    httpEnvReloadPending &&
+    (web.status === "started" || web.status === "restarted")
+  ) {
+    const clearDb = openQuotaStore(resolvedStateDir);
+    try {
+      setQuotaMeta(clearDb, HTTP_ENV_RELOAD_PENDING_META_KEY, "0");
+    } finally {
+      clearDb.close();
+    }
+  }
 
   return {
     stateDir: resolvedStateDir,
@@ -795,6 +952,7 @@ export function runSetup({
       pi: pi.status,
     },
     claudeStatusLine,
+    httpEnv,
     web,
   };
 }

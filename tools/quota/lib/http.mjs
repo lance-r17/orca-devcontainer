@@ -5,6 +5,11 @@ import http from "node:http";
 import { ingestClaudeStatusLine } from "./adapters/claude.mjs";
 import { collectQuota } from "./cache.mjs";
 import {
+  loadHttpEnvFile,
+  normalizeAllowedHosts,
+  parseHostHeaderValue,
+} from "./http-env.mjs";
+import {
   MAX_MCP_BATCH_SIZE,
   MAX_MCP_LINE_BYTES,
   QUOTA_VERSION,
@@ -237,50 +242,6 @@ function isHttpsRequest(req) {
     .trim()
     .toLowerCase();
   return proto === "https";
-}
-
-function parseHostHeaderValue(rawHost) {
-  if (typeof rawHost !== "string") return null;
-  const trimmed = rawHost.trim();
-  if (!trimmed || /[\s/@?#\x00-\x1f\x7f]/.test(trimmed)) return null;
-
-  let hostname;
-  let portStr = null;
-  if (trimmed.startsWith("[")) {
-    const m = trimmed.match(/^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$/);
-    if (!m) return null;
-    hostname = m[1].toLowerCase();
-    portStr = m[2] || null;
-  } else {
-    const m = trimmed.match(/^([A-Za-z0-9.-]+)(?::(\d{1,5}))?$/);
-    if (!m) return null;
-    hostname = m[1].toLowerCase();
-    portStr = m[2] || null;
-  }
-
-  let port = null;
-  if (portStr !== null) {
-    port = Number(portStr);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  }
-  return { hostname, port, raw: trimmed.toLowerCase() };
-}
-
-function normalizeAllowedHosts(rawAllowed) {
-  const list = Array.isArray(rawAllowed)
-    ? rawAllowed
-    : typeof rawAllowed === "string"
-      ? rawAllowed
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-  const out = [];
-  for (const entry of list) {
-    const parsed = parseHostHeaderValue(entry);
-    if (parsed) out.push(parsed);
-  }
-  return out;
 }
 
 /**
@@ -1349,16 +1310,39 @@ export function createHttpServer({
   maxAuthRateLimitKeys = MAX_AUTH_RATE_LIMIT_KEYS,
 } = {}) {
   const effectiveHost = host || DEFAULT_QUOTA_HOST;
-  const resolvedAuthToken = validateAuthTokenConfig(
-    effectiveHost,
-    authToken !== undefined ? authToken : env?.QUOTA_HTTP_TOKEN
-  );
-  const authEnabled = Boolean(resolvedAuthToken);
-  const parsedAllowedHosts = normalizeAllowedHosts(
-    allowedHosts !== undefined ? allowedHosts : env?.QUOTA_ALLOWED_HOSTS
-  );
-  const effectiveAllowedHosts = authEnabled ? parsedAllowedHosts : [];
   const resolvedStateDir = stateDir || defaultQuotaStateDir(env);
+  const httpEnv = loadHttpEnvFile(resolvedStateDir);
+  const hasEnvToken =
+    typeof env?.QUOTA_HTTP_TOKEN === "string" && env.QUOTA_HTTP_TOKEN !== "";
+  const hasFileToken =
+    typeof httpEnv.QUOTA_HTTP_TOKEN === "string" &&
+    httpEnv.QUOTA_HTTP_TOKEN !== "";
+  const rawAuthToken =
+    authToken !== undefined
+      ? authToken
+      : hasEnvToken
+        ? env.QUOTA_HTTP_TOKEN
+        : hasFileToken
+          ? httpEnv.QUOTA_HTTP_TOKEN
+          : undefined;
+  const resolvedAuthToken = validateAuthTokenConfig(effectiveHost, rawAuthToken);
+  const authEnabled = Boolean(resolvedAuthToken);
+  const hasEnvHosts =
+    typeof env?.QUOTA_ALLOWED_HOSTS === "string" &&
+    env.QUOTA_ALLOWED_HOSTS !== "";
+  const hasFileHosts =
+    typeof httpEnv.QUOTA_ALLOWED_HOSTS === "string" &&
+    httpEnv.QUOTA_ALLOWED_HOSTS !== "";
+  const rawAllowedHosts =
+    allowedHosts !== undefined
+      ? allowedHosts
+      : hasEnvHosts
+        ? env.QUOTA_ALLOWED_HOSTS
+        : hasFileHosts
+          ? httpEnv.QUOTA_ALLOWED_HOSTS
+          : [];
+  const parsedAllowedHosts = normalizeAllowedHosts(rawAllowedHosts);
+  const effectiveAllowedHosts = authEnabled ? parsedAllowedHosts : [];
   const effectiveSessionTtlMs =
     typeof sessionTtlMs === "number" && Number.isFinite(sessionTtlMs) && sessionTtlMs > 0
       ? Math.trunc(sessionTtlMs)
