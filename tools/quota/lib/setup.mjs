@@ -13,6 +13,7 @@ import {
   loadHttpEnvFileWithMeta,
   normalizeAllowedHosts,
   persistHttpEnvFile,
+  serializeValidatedHttpEnv,
   validateAllowedHostsConfig,
 } from "./http-env.mjs";
 import {
@@ -556,7 +557,7 @@ function configureClaudeStatusLine(resolvedHome, resolvedPort, toolDir, childEnv
   };
 }
 
-function configureHttpEnv(resolvedStateDir, env) {
+function prepareHttpEnvUpdate(resolvedStateDir, env) {
   ensureVerifiedStateDir(resolvedStateDir, { tightenMode: true });
   const existing = loadHttpEnvFileWithMeta(resolvedStateDir);
   const hasEnvToken =
@@ -576,13 +577,14 @@ function configureHttpEnv(resolvedStateDir, env) {
 
   if (!hasEnvToken && !hasEnvHosts) {
     return {
+      willWriteOrUpdate: false,
       httpEnv: {
         status: existing.exists ? "unchanged" : "absent",
         path: existing.path,
         authConfigured: Boolean(prevToken),
         allowedHostsCount: normalizeAllowedHosts(prevHostsRaw).length,
       },
-      changed: false,
+      nextValues: null,
     };
   }
 
@@ -621,29 +623,33 @@ function configureHttpEnv(resolvedStateDir, env) {
 
   if (unchanged) {
     return {
+      willWriteOrUpdate: false,
       httpEnv: {
         status: "unchanged",
         path: existing.path,
         authConfigured: Boolean(nextToken),
         allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
       },
-      changed: false,
+      nextValues: null,
     };
   }
 
-  const writtenPath = persistHttpEnvFile(resolvedStateDir, {
+  const nextValues = {
     QUOTA_HTTP_TOKEN: nextToken,
     QUOTA_ALLOWED_HOSTS: nextHosts,
-  });
+  };
+  // Enforce <= 16 KiB cap BEFORE opening the ledger or modifying disk state.
+  serializeValidatedHttpEnv(nextValues);
 
   return {
+    willWriteOrUpdate: true,
     httpEnv: {
       status: existing.exists ? "updated" : "written",
-      path: writtenPath,
+      path: existing.path,
       authConfigured: Boolean(nextToken),
       allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
     },
-    changed: true,
+    nextValues,
   };
 }
 
@@ -847,18 +853,15 @@ export function runSetup({
     throw usageError(`Invalid port '${rawPort}': expected integer 1..65535`);
   }
 
-  // Validate and persist/preserve $QUOTA_STATE/http.env before ledger & web setup.
-  const { httpEnv, changed: httpEnvChanged } = configureHttpEnv(
-    resolvedStateDir,
-    env
-  );
+  // Phase 1: Validate state dir, existing/incoming http.env values, and <= 16 KiB size
+  // completely BEFORE opening/mutating the ledger or replacing http.env.
+  const httpEnvPlan = prepareHttpEnvUpdate(resolvedStateDir, env);
 
-  // Ensure Quota ledger is initialized and migrated cleanly, and preserve pending
-  // daemon reload across --skip-web or failed restarts until verified healthy.
+  // Phase 2: Open Quota ledger and durably record reload intent BEFORE replacing http.env.
   const db = openQuotaStore(resolvedStateDir);
   let httpEnvReloadPending = false;
   try {
-    if (httpEnvChanged) {
+    if (httpEnvPlan.willWriteOrUpdate) {
       setQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY, "1");
       httpEnvReloadPending = true;
     } else {
@@ -867,6 +870,16 @@ export function runSetup({
     }
   } finally {
     db.close();
+  }
+
+  // Phase 3: Atomically replace http.env ONLY after durable reload intent is recorded.
+  let httpEnv = httpEnvPlan.httpEnv;
+  if (httpEnvPlan.willWriteOrUpdate) {
+    const writtenPath = persistHttpEnvFile(
+      resolvedStateDir,
+      httpEnvPlan.nextValues
+    );
+    httpEnv = { ...httpEnv, path: writtenPath };
   }
 
   const childEnv = {

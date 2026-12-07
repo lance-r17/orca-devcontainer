@@ -11565,9 +11565,11 @@ exit 1
       const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
       const portA = await allocFreePort();
       const token1 = "pending_reload_secret_token_one_2026";
+      const tokenRotate = "write_ahead_rotated_token_2026_x";
       const token2 = "pending_reload_secret_token_two_2026";
       const token3 = "pending_reload_secret_token_three_2026";
       const httpEnvPath = path.join(stateDir, "http.env");
+      const dbPath = path.join(stateDir, "quota.sqlite");
 
       const getDaemonPid = () => {
         const st = JSON.parse(
@@ -11655,6 +11657,106 @@ exit 1
           200
         );
 
+        // Round 2 Blocking 1: Write-ahead ordering refuses to overwrite http.env when Quota ledger is unavailable
+        fs.chmodSync(dbPath, 0o000);
+        try {
+          assert.throws(
+            () =>
+              runSetup({
+                stateDir,
+                skipWeb: false,
+                port: portA,
+                homeDir,
+                sysBin,
+                env: {
+                  ...env,
+                  QUOTA_HTTP_TOKEN: tokenRotate,
+                  QUOTA_ALLOWED_HOSTS: secondHost,
+                },
+              }),
+            /unable to open database|SQLITE|EACCES|permission/i
+          );
+        } finally {
+          fs.chmodSync(dbPath, 0o600);
+        }
+        assert.deepEqual(
+          fs.readFileSync(httpEnvPath),
+          savedBytesBeforeOversize,
+          "http.env MUST remain untouched when ledger write-ahead intent fails"
+        );
+        assert.deepEqual(loadHttpEnvFile(stateDir), {
+          QUOTA_HTTP_TOKEN: token1,
+          QUOTA_ALLOWED_HOSTS: tailnetHost,
+        });
+        assert.equal(getDaemonPid(), pid1);
+        assert.equal(await readPendingFlag(), "0");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token1}` },
+          })).status,
+          200
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/health",
+            headers: { Host: `${secondHost}:${portA}` },
+          })).status,
+          403
+        );
+
+        // Once ledger recovers, re-running setup updates http.env, restarts daemon, and clears pending flag
+        const writeAheadRecovered = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env: {
+            ...env,
+            QUOTA_HTTP_TOKEN: tokenRotate,
+            QUOTA_ALLOWED_HOSTS: secondHost,
+          },
+        });
+        assert.equal(writeAheadRecovered.httpEnv.status, "updated");
+        assert.equal(writeAheadRecovered.web.status, "restarted");
+        const pidAfterWriteAhead = getDaemonPid();
+        assert.notEqual(pidAfterWriteAhead, pid1);
+        assert.equal(await readPendingFlag(), "0");
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token1}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${tokenRotate}` },
+          })).status,
+          200
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/health",
+            headers: { Host: `${tailnetHost}:${portA}` },
+          })).status,
+          403
+        );
+
+        const steadyAfterWriteAhead = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env,
+        });
+        assert.equal(steadyAfterWriteAhead.httpEnv.status, "unchanged");
+        assert.equal(steadyAfterWriteAhead.web.status, "running");
+        assert.equal(getDaemonPid(), pidAfterWriteAhead);
+
         // Blocking 3a: Update via --skip-web while quota-mcp is running -> next normal setup restarts even on stripped env
         const skippedUpdate = runSetup({
           stateDir,
@@ -11662,16 +11764,16 @@ exit 1
           port: portA,
           homeDir,
           sysBin,
-          env: { ...env, QUOTA_HTTP_TOKEN: token2, QUOTA_ALLOWED_HOSTS: secondHost },
+          env: { ...env, QUOTA_HTTP_TOKEN: token2, QUOTA_ALLOWED_HOSTS: tailnetHost },
         });
         assert.equal(skippedUpdate.httpEnv.status, "updated");
         assert.equal(skippedUpdate.web.status, "skipped (--skip-web)");
-        assert.equal(getDaemonPid(), pid1);
+        assert.equal(getDaemonPid(), pidAfterWriteAhead);
         assert.equal(await readPendingFlag(), "1");
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token1}` },
+            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${tokenRotate}` },
           })).status,
           200,
           "Old running daemon should still serve old config until restarted"
@@ -11688,19 +11790,19 @@ exit 1
         assert.equal(catchupRestart.httpEnv.status, "unchanged");
         assert.equal(catchupRestart.web.status, "restarted");
         const pid2 = getDaemonPid();
-        assert.notEqual(pid2, pid1);
+        assert.notEqual(pid2, pidAfterWriteAhead);
         assert.equal(await readPendingFlag(), "0");
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token1}` },
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${tokenRotate}` },
           })).status,
           401
         );
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token2}` },
           })).status,
           200
         );
@@ -11757,7 +11859,7 @@ exec ${JSON.stringify(repoProj)} "$@"
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token2}` },
           })).status,
           200
         );
@@ -11778,14 +11880,14 @@ exec ${JSON.stringify(repoProj)} "$@"
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token2}` },
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token2}` },
           })).status,
           401
         );
         assert.equal(
           (await sendRawHttp(portA, {
             path: "/api/state",
-            headers: { Host: `${secondHost}:${portA}`, Authorization: `Bearer ${token3}` },
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${token3}` },
           })).status,
           200
         );

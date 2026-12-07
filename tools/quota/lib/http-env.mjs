@@ -702,16 +702,25 @@ export function loadHttpEnvFile(stateDir) {
 }
 
 /**
- * Validate serialized size <= 16 KiB and atomically persist ${stateDir}/http.env
- * anchored to the verified state directory descriptor with strict 0600 permissions.
+ * Serialize allowlisted HTTP auth/host settings and enforce the 16 KiB size cap
+ * before touching disk or recording reload state.
  */
-export function persistHttpEnvFile(stateDir, values) {
+export function serializeValidatedHttpEnv(values) {
   const content = formatHttpEnvText(values);
   if (Buffer.byteLength(content, "utf8") > MAX_HTTP_ENV_BYTES) {
     throw usageError(
       `Refusing to persist http.env exceeding ${MAX_HTTP_ENV_BYTES} bytes`
     );
   }
+  return content;
+}
+
+/**
+ * Validate serialized size <= 16 KiB and atomically persist ${stateDir}/http.env
+ * anchored to the verified state directory descriptor with strict 0600 permissions.
+ */
+export function persistHttpEnvFile(stateDir, values) {
+  const content = serializeValidatedHttpEnv(values);
 
   const dirHandle = openVerifiedStateDir(stateDir, {
     createIfMissing: true,
