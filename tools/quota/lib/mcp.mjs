@@ -137,6 +137,22 @@ export const TOOL_DEFS = [
           type: "integer",
           description: "Optional total token count for phase='finish'.",
         },
+        window_kind: {
+          type: "string",
+          enum: ["5h", "7d", "30d", "w5", "w7", "w30"],
+          description:
+            "Optional exhausted window override for phase='finish' when outcome='usage_limited'.",
+        },
+        reset_at: {
+          type: "string",
+          description:
+            "Optional ISO-8601 or epoch-ms reset timestamp for phase='finish'.",
+        },
+        reset_at_ms: {
+          type: "integer",
+          description:
+            "Optional epoch-ms reset timestamp for phase='finish'.",
+        },
       },
       required: ["phase", "run_id"],
     },
@@ -195,6 +211,8 @@ async function executeTool(name, args, ctx) {
     env = process.env,
     now = Date.now,
     adapters = null,
+    syncLogs = null,
+    homeDir = null,
   } = ctx;
 
   try {
@@ -207,6 +225,8 @@ async function executeTool(name, args, ctx) {
           env,
           now,
           adapters,
+          syncLogs,
+          homeDir,
         });
         return toolOk(res);
       }
@@ -221,6 +241,8 @@ async function executeTool(name, args, ctx) {
           env,
           now,
           adapters,
+          syncLogs,
+          homeDir,
         });
         return toolOk(res);
       }
@@ -249,9 +271,13 @@ async function executeTool(name, args, ctx) {
             run_id: args?.run_id,
             outcome: args?.outcome,
             total_tokens: args?.total_tokens ?? null,
+            window_kind: args?.window_kind ?? args?.window ?? null,
+            reset_at: args?.reset_at_ms ?? args?.reset_at ?? null,
             env,
             now,
             adapters,
+            syncLogs,
+            homeDir,
           });
           return toolOk(res);
         }
@@ -374,6 +400,8 @@ export function runStdioServer({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = null,
   input = process.stdin,
   output = process.stdout,
   maxLineBytes = MAX_MCP_LINE_BYTES,
@@ -393,6 +421,8 @@ export function runStdioServer({
     env,
     now,
     adapters,
+    syncLogs,
+    homeDir,
   };
 
   const effectivePauseBytes =

@@ -1,4 +1,4 @@
-// SQLite WAL ledger, schema v2 migration, task run tracking, log cursors, and safe config helpers.
+// SQLite WAL ledger, schema v3 migration, exhaustion latches, task run tracking, log cursors, and safe config helpers.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -10,6 +10,30 @@ import {
   normalizeSnapshot,
   sanitizeErrorMessage,
 } from "./normalize.mjs";
+
+export const SCHEMA_VERSION = "3";
+
+export const VALID_LATCH_WINDOWS = Object.freeze(["w5", "w7", "w30"]);
+export const VALID_LATCH_REASON_CODES = Object.freeze([
+  "monthly_quota_exhausted",
+  "weekly_quota_exhausted",
+  "window_5h_exhausted",
+  "insufficient_quota",
+  "usage_limited_run",
+]);
+export const VALID_LATCH_SOURCES = Object.freeze([
+  "session_log",
+  "task_run",
+  "manual",
+]);
+export const LATCH_DEFAULT_TTL_MS = Object.freeze({
+  w5: 5 * 3_600_000,
+  w7: 7 * 86_400_000,
+  w30: 31 * 86_400_000,
+});
+
+const POOL_ID_RE = /^[a-z0-9_-]{1,32}:[a-z0-9._-]{1,48}$/i;
+const PROVIDER_RE = /^[a-z0-9_-]{1,32}$/;
 
 const DEFAULT_MONTHLY_BUDGET_USD = 30;
 const MAX_MONTHLY_BUDGET_USD = 100_000;
@@ -95,6 +119,145 @@ function usageError(message) {
   const err = new Error(message);
   err.isUsageError = true;
   return err;
+}
+
+/**
+ * Normalize a latch window identifier (`5h|7d|30d|w5|w7|w30`) to canonical `w5|w7|w30`.
+ */
+export function normalizeLatchWindowKind(raw) {
+  if (typeof raw !== "string") {
+    throw usageError(
+      `Invalid latch window '${raw}'. Expected one of: 5h, 7d, 30d, w5, w7, w30`
+    );
+  }
+  const norm = raw.trim().toLowerCase();
+  if (norm === "5h" || norm === "w5") return "w5";
+  if (norm === "7d" || norm === "w7") return "w7";
+  if (norm === "30d" || norm === "w30") return "w30";
+  throw usageError(
+    `Invalid latch window '${raw}'. Expected one of: 5h, 7d, 30d, w5, w7, w30`
+  );
+}
+
+/**
+ * Compute the effective expiry timestamp for an exhaustion latch.
+ * Uses explicit `reset_at_ms` when present, otherwise anchors fallback TTL to `first_latched_at_ms`.
+ */
+export function computeEffectiveLatchResetMs(latch) {
+  if (!latch || typeof latch !== "object") return null;
+  if (
+    typeof latch.reset_at_ms === "number" &&
+    Number.isFinite(latch.reset_at_ms) &&
+    latch.reset_at_ms > 0
+  ) {
+    return Math.trunc(latch.reset_at_ms);
+  }
+  const ttlMs = LATCH_DEFAULT_TTL_MS[latch.window_kind];
+  if (!ttlMs) return null;
+  const anchor =
+    typeof latch.first_latched_at_ms === "number" &&
+    Number.isFinite(latch.first_latched_at_ms) &&
+    latch.first_latched_at_ms > 0
+      ? Math.trunc(latch.first_latched_at_ms)
+      : typeof latch.latched_at_ms === "number" &&
+          Number.isFinite(latch.latched_at_ms) &&
+          latch.latched_at_ms > 0
+        ? Math.trunc(latch.latched_at_ms)
+        : 0;
+  return anchor > 0 ? anchor + ttlMs : null;
+}
+
+/**
+ * Return a strictly static human-readable reason string for an allowlisted exhaustion latch.
+ */
+export function formatLatchStaticReason(latch) {
+  const code = latch?.reason_code;
+  const wk = latch?.window_kind;
+  switch (code) {
+    case "monthly_quota_exhausted":
+      return "monthly quota exhausted (latched)";
+    case "weekly_quota_exhausted":
+      return "weekly quota exhausted (latched)";
+    case "window_5h_exhausted":
+      return "5h quota exhausted (latched)";
+    case "insufficient_quota":
+      return "insufficient quota (latched)";
+    case "usage_limited_run":
+      if (wk === "w7") return "weekly quota exhausted (latched)";
+      if (wk === "w5") return "5h quota exhausted (latched)";
+      return "monthly quota exhausted (latched)";
+    default:
+      if (wk === "w7") return "weekly quota exhausted (latched)";
+      if (wk === "w5") return "5h quota exhausted (latched)";
+      if (wk === "w30") return "monthly quota exhausted (latched)";
+      return "quota exhausted (latched)";
+  }
+}
+
+export function isValidLatchPoolId(poolId) {
+  return typeof poolId === "string" && POOL_ID_RE.test(poolId.trim());
+}
+
+function validateLatchPoolId(poolId) {
+  if (typeof poolId !== "string") {
+    throw usageError("pool_id must be a string in '<provider>:<pool>' format");
+  }
+  const clean = poolId.trim();
+  if (!POOL_ID_RE.test(clean)) {
+    throw usageError(
+      `Invalid pool_id '${clean.slice(0, 32)}': expected '<provider>:<pool>'`
+    );
+  }
+  return clean;
+}
+
+function validateLatchProvider(provider, poolId) {
+  const derived = poolId.split(":")[0].trim().toLowerCase();
+  const clean =
+    provider !== null && provider !== undefined && String(provider).trim() !== ""
+      ? String(provider).trim().toLowerCase()
+      : derived;
+  if (!PROVIDER_RE.test(clean)) {
+    throw usageError(`Invalid latch provider '${clean.slice(0, 32)}'`);
+  }
+  return clean;
+}
+
+function validateLatchReasonCode(reasonCode) {
+  if (typeof reasonCode !== "string") {
+    throw usageError(
+      `Invalid reason_code. Expected one of: ${VALID_LATCH_REASON_CODES.join(", ")}`
+    );
+  }
+  const clean = reasonCode.trim();
+  if (!VALID_LATCH_REASON_CODES.includes(clean)) {
+    throw usageError(
+      `Invalid reason_code '${clean.slice(0, 48)}'. Expected one of: ${VALID_LATCH_REASON_CODES.join(", ")}`
+    );
+  }
+  return clean;
+}
+
+function validateLatchSource(source) {
+  if (typeof source !== "string") {
+    throw usageError(
+      `Invalid latch source. Expected one of: ${VALID_LATCH_SOURCES.join(", ")}`
+    );
+  }
+  const clean = source.trim();
+  if (!VALID_LATCH_SOURCES.includes(clean)) {
+    throw usageError(
+      `Invalid latch source '${clean.slice(0, 32)}'. Expected one of: ${VALID_LATCH_SOURCES.join(", ")}`
+    );
+  }
+  return clean;
+}
+
+function validatePositiveEpochMs(value, label) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw usageError(`${label} must be a finite positive epoch millisecond value`);
+  }
+  return Math.trunc(value);
 }
 
 /**
@@ -284,6 +447,29 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
       state_json TEXT,
       updated_at_ms INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS pool_latches (
+      pool_id TEXT NOT NULL,
+      window_kind TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      reason_code TEXT NOT NULL,
+      source TEXT NOT NULL,
+      first_latched_at_ms INTEGER NOT NULL,
+      latched_at_ms INTEGER NOT NULL,
+      reset_at_ms INTEGER,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (pool_id, window_kind)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pool_latches_provider
+      ON pool_latches (provider, window_kind);
+
+    CREATE TABLE IF NOT EXISTS pool_activity (
+      pool_id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      last_success_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL
+    );
   `);
 
   // Backward-compatible schema migration for Phase 1 task_runs databases.
@@ -307,12 +493,26 @@ export function openQuotaStore(stateDir = defaultQuotaStateDir()) {
       ON task_runs (started_at_ms DESC);
   `);
 
-  db.prepare(
+  const prevVersionRow = db
+    .prepare("SELECT value FROM quota_meta WHERE key = 'schema_version'")
+    .get();
+  const prevNum = prevVersionRow ? Number(prevVersionRow.value) : null;
+  const isUpgradeToV3 =
+    prevVersionRow !== undefined && (!Number.isFinite(prevNum) || prevNum < 3);
+
+  runInTransaction(db, () => {
+    if (isUpgradeToV3) {
+      // One-time cursor reset when upgrading from schema < 3 so existing session
+      // transcripts are re-scanned for exhaustion latches and activity recovery.
+      db.exec("DELETE FROM log_cursors");
+    }
+    db.prepare(
+      `
+      INSERT INTO quota_meta (key, value) VALUES ('schema_version', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `
-    INSERT INTO quota_meta (key, value) VALUES ('schema_version', '2')
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `
-  ).run();
+    ).run(SCHEMA_VERSION);
+  });
 
   return db;
 }
@@ -569,15 +769,17 @@ export function recordCollectorResult(
   const cleanError = sanitizeErrorMessage(error);
   const cleanReason = sanitizeErrorMessage(retryReason, 80);
 
-  const isSuccess = status === "ok" || status === "skipped";
+  const normalizedRetryAtMs = Math.max(0, Math.trunc(Number(retryAtMs) || 0));
+  const isNonFailure =
+    status === "ok" ||
+    status === "skipped" ||
+    (status === "unavailable" && normalizedRetryAtMs === 0);
   const lastSuccessAtMs =
     status === "ok" ? ts : (existing?.last_success_at_ms ?? null);
-  const consecutiveFailures = isSuccess
+  const consecutiveFailures = isNonFailure
     ? 0
     : (existing?.consecutive_failures ?? 0) + 1;
-  const nextRetryAtMs = isSuccess
-    ? 0
-    : Math.max(0, Math.trunc(Number(retryAtMs) || 0));
+  const nextRetryAtMs = isNonFailure ? 0 : normalizedRetryAtMs;
 
   db.prepare(
     `
@@ -603,7 +805,7 @@ export function recordCollectorResult(
     cleanError,
     consecutiveFailures,
     nextRetryAtMs,
-    isSuccess ? null : cleanReason,
+    isNonFailure ? null : cleanReason,
     ts
   );
 
@@ -1402,4 +1604,229 @@ export function listTelemetrySince(db, sinceMs) {
     `
     )
     .all(Math.trunc(sinceMs));
+}
+
+/**
+ * Read a metadata value from `quota_meta`.
+ */
+export function getQuotaMeta(db, key) {
+  const row = db
+    .prepare("SELECT value FROM quota_meta WHERE key = ?")
+    .get(String(key));
+  return row ? row.value : null;
+}
+
+/**
+ * Upsert a metadata key/value pair into `quota_meta`.
+ */
+export function setQuotaMeta(db, key, value) {
+  db.prepare(
+    `
+    INSERT INTO quota_meta (key, value) VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `
+  ).run(String(key), String(value));
+}
+
+/**
+ * Upsert a strictly allowlisted zero-PII exhaustion latch, preserving `first_latched_at_ms`
+ * and never clobbering a known `reset_at_ms` with `null`.
+ */
+export function upsertPoolLatch(
+  db,
+  {
+    pool_id,
+    window_kind,
+    provider = null,
+    reason_code,
+    source,
+    latched_at_ms,
+    first_latched_at_ms = null,
+    reset_at_ms = null,
+    updated_at_ms = Date.now(),
+  }
+) {
+  const cleanPoolId = validateLatchPoolId(pool_id);
+  const cleanWindow = normalizeLatchWindowKind(window_kind);
+  const cleanProvider = validateLatchProvider(provider, cleanPoolId);
+  const cleanReason = validateLatchReasonCode(reason_code);
+  const cleanSource = validateLatchSource(source);
+  const latchedAt = validatePositiveEpochMs(latched_at_ms, "latched_at_ms");
+  const initialFirst =
+    first_latched_at_ms !== null && first_latched_at_ms !== undefined
+      ? validatePositiveEpochMs(first_latched_at_ms, "first_latched_at_ms")
+      : latchedAt;
+  const effectiveFirst = Math.min(initialFirst, latchedAt);
+  const cleanReset =
+    reset_at_ms !== null && reset_at_ms !== undefined
+      ? validatePositiveEpochMs(reset_at_ms, "reset_at_ms")
+      : null;
+  const updatedAt = validatePositiveEpochMs(updated_at_ms, "updated_at_ms");
+
+  db.prepare(
+    `
+    INSERT INTO pool_latches (
+      pool_id, window_kind, provider, reason_code, source,
+      first_latched_at_ms, latched_at_ms, reset_at_ms, updated_at_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pool_id, window_kind) DO UPDATE SET
+      provider = excluded.provider,
+      reason_code = CASE
+        WHEN excluded.latched_at_ms >= pool_latches.latched_at_ms THEN excluded.reason_code
+        ELSE pool_latches.reason_code
+      END,
+      source = CASE
+        WHEN excluded.latched_at_ms >= pool_latches.latched_at_ms THEN excluded.source
+        ELSE pool_latches.source
+      END,
+      first_latched_at_ms = MIN(pool_latches.first_latched_at_ms, excluded.first_latched_at_ms),
+      latched_at_ms = MAX(pool_latches.latched_at_ms, excluded.latched_at_ms),
+      reset_at_ms = CASE
+        WHEN excluded.latched_at_ms >= pool_latches.latched_at_ms
+          THEN COALESCE(excluded.reset_at_ms, pool_latches.reset_at_ms)
+        ELSE COALESCE(pool_latches.reset_at_ms, excluded.reset_at_ms)
+      END,
+      updated_at_ms = MAX(pool_latches.updated_at_ms, excluded.updated_at_ms)
+  `
+  ).run(
+    cleanPoolId,
+    cleanWindow,
+    cleanProvider,
+    cleanReason,
+    cleanSource,
+    effectiveFirst,
+    latchedAt,
+    cleanReset,
+    updatedAt
+  );
+
+  return db
+    .prepare(
+      "SELECT * FROM pool_latches WHERE pool_id = ? AND window_kind = ?"
+    )
+    .get(cleanPoolId, cleanWindow);
+}
+
+/**
+ * List persisted exhaustion latches ordered by pool and widest window (`w30 > w7 > w5`).
+ */
+export function listActivePoolLatches(
+  db,
+  { provider = null, poolId = null } = {}
+) {
+  const clauses = [];
+  const params = [];
+  if (poolId !== null && poolId !== undefined && String(poolId).trim() !== "") {
+    clauses.push("pool_id = ?");
+    params.push(validateLatchPoolId(poolId));
+  }
+  if (
+    provider !== null &&
+    provider !== undefined &&
+    String(provider).trim() !== ""
+  ) {
+    const cleanProv = String(provider).trim().toLowerCase();
+    if (!PROVIDER_RE.test(cleanProv)) {
+      throw usageError(`Invalid latch provider '${cleanProv.slice(0, 32)}'`);
+    }
+    clauses.push("provider = ?");
+    params.push(cleanProv);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  return db
+    .prepare(
+      `
+      SELECT *
+      FROM pool_latches
+      ${whereSql}
+      ORDER BY
+        pool_id ASC,
+        CASE window_kind WHEN 'w30' THEN 0 WHEN 'w7' THEN 1 ELSE 2 END ASC
+    `
+    )
+    .all(...params);
+}
+
+/**
+ * Clear persisted exhaustion latch(es) for a pool (optionally scoped to a single window).
+ */
+export function clearPoolLatch(db, poolId, { windowKind = null } = {}) {
+  const cleanPoolId = validateLatchPoolId(poolId);
+  if (windowKind !== null && windowKind !== undefined && String(windowKind).trim() !== "") {
+    const cleanWindow = normalizeLatchWindowKind(windowKind);
+    const res = db
+      .prepare("DELETE FROM pool_latches WHERE pool_id = ? AND window_kind = ?")
+      .run(cleanPoolId, cleanWindow);
+    return Number(res?.changes ?? 0);
+  }
+  const res = db
+    .prepare("DELETE FROM pool_latches WHERE pool_id = ?")
+    .run(cleanPoolId);
+  return Number(res?.changes ?? 0);
+}
+
+/**
+ * Clear latches on `poolId` whose `latched_at_ms` is strictly older than a newer success timestamp.
+ */
+export function clearStalePoolLatchesBefore(db, poolId, cutoffMs) {
+  const cleanPoolId = validateLatchPoolId(poolId);
+  const cleanCutoff = validatePositiveEpochMs(cutoffMs, "cutoffMs");
+  const res = db
+    .prepare("DELETE FROM pool_latches WHERE pool_id = ? AND latched_at_ms < ?")
+    .run(cleanPoolId, cleanCutoff);
+  return Number(res?.changes ?? 0);
+}
+
+/**
+ * Record the latest successful inference timestamp for `pool_id` (monotonic MAX).
+ */
+export function upsertPoolSuccessActivity(
+  db,
+  {
+    pool_id,
+    provider = null,
+    last_success_at_ms,
+    updated_at_ms = Date.now(),
+  }
+) {
+  const cleanPoolId = validateLatchPoolId(pool_id);
+  const cleanProvider = validateLatchProvider(provider, cleanPoolId);
+  const lastSuccess = validatePositiveEpochMs(
+    last_success_at_ms,
+    "last_success_at_ms"
+  );
+  const updatedAt = validatePositiveEpochMs(updated_at_ms, "updated_at_ms");
+
+  db.prepare(
+    `
+    INSERT INTO pool_activity (
+      pool_id, provider, last_success_at_ms, updated_at_ms
+    ) VALUES (?, ?, ?, ?)
+    ON CONFLICT(pool_id) DO UPDATE SET
+      provider = excluded.provider,
+      last_success_at_ms = MAX(pool_activity.last_success_at_ms, excluded.last_success_at_ms),
+      updated_at_ms = MAX(pool_activity.updated_at_ms, excluded.updated_at_ms)
+  `
+  ).run(cleanPoolId, cleanProvider, lastSuccess, updatedAt);
+
+  return db
+    .prepare("SELECT * FROM pool_activity WHERE pool_id = ?")
+    .get(cleanPoolId);
+}
+
+/**
+ * Load all `pool_activity` rows keyed by `pool_id`.
+ */
+export function getPoolActivityMap(db, { provider = null } = {}) {
+  const rows =
+    provider !== null && provider !== undefined && String(provider).trim() !== ""
+      ? db
+          .prepare("SELECT * FROM pool_activity WHERE provider = ?")
+          .all(String(provider).trim().toLowerCase())
+      : db.prepare("SELECT * FROM pool_activity").all();
+  const map = new Map();
+  for (const row of rows) {
+    map.set(row.pool_id, row);
+  }
+  return map;
 }

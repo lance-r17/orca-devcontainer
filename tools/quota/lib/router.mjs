@@ -3,20 +3,27 @@
 
 import { projectMonthlyCapWindow } from "./adapters/api-balance.mjs";
 import { ALL_PROVIDERS, collectQuota } from "./cache.mjs";
-import { WINDOW_MINUTES } from "./normalize.mjs";
+import { WINDOW_MINUTES, parseTimestampMs } from "./normalize.mjs";
 import {
+  clearPoolLatch,
+  computeEffectiveLatchResetMs,
   defaultQuotaConfig,
   defaultQuotaStateDir,
+  formatLatchStaticReason,
   getCalibrationSamples,
   getLatestSnapshots,
   getMonthlySpendUsd,
   getTaskRun,
   insertTaskRunStart,
+  isValidLatchPoolId,
   listTaskRunsSince,
   listTelemetrySince,
+  normalizeLatchWindowKind,
   readQuotaConfig,
   resolveEffectiveMonthlyCapUsd,
   updateTaskRunFinish,
+  upsertPoolLatch,
+  upsertPoolSuccessActivity,
   withQuotaStore,
 } from "./store.mjs";
 
@@ -466,6 +473,19 @@ export function evaluateGate1(
     };
   }
 
+  if (pool.exhaustion_latch?.active) {
+    const latchWin = pool.exhaustion_latch.window_kind || "w30";
+    return {
+      passed: false,
+      borderline_near_reset: false,
+      gate1_status: "quota_latched",
+      required,
+      failing_windows: [latchWin],
+      failure_reasons: [formatLatchStaticReason(pool.exhaustion_latch)],
+      exhaustion_latch: pool.exhaustion_latch,
+    };
+  }
+
   const w30Rem =
     typeof overrideW30RemPct === "number" && Number.isFinite(overrideW30RemPct)
       ? overrideW30RemPct
@@ -784,7 +804,9 @@ function projectOverflowEffectiveRemPct(pool, policy, nowMs) {
 
 function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
   if (!pool || pool.raw_status !== "ok") return null;
-  if (!pool.w5 && !pool.w7 && !pool.w30) return null;
+  if (!pool.w5 && !pool.w7 && !pool.w30 && !pool.exhaustion_latch?.active) {
+    return null;
+  }
 
   const gate1 = evaluateGate1(pool, estDelta, size, nowMs, {
     allowNearReset: false,
@@ -795,6 +817,13 @@ function computePoolSafeResetMs(pool, estDelta, size, nowMs) {
     if (gate1.required[w] !== null && gate1.required[w] > 100) {
       return null;
     }
+  }
+
+  if (gate1.gate1_status === "quota_latched") {
+    const latchResetMs = computeEffectiveLatchResetMs(pool.exhaustion_latch);
+    return typeof latchResetMs === "number" && latchResetMs > nowMs
+      ? latchResetMs
+      : null;
   }
 
   if (gate1.failing_windows.length === 0) {
@@ -859,7 +888,9 @@ function computeNextSafeAt({
     optedInOverflowPools.push(pool);
     if (pool.raw_status !== "ok") continue;
 
-    const resetMs = pool.w30?.reset_at_ms ?? null;
+    const resetMs = pool.exhaustion_latch?.active
+      ? computeEffectiveLatchResetMs(pool.exhaustion_latch)
+      : pool.w30?.reset_at_ms ?? null;
     if (typeof resetMs !== "number" || resetMs <= nowMs) continue;
 
     let postResetRemPct = 100;
@@ -983,6 +1014,9 @@ export function evaluateRecommendation({
         failing_windows: gate1.failing_windows,
         required_pct: gate1.required,
         reasons: gate1.failure_reasons,
+        ...(gate1.exhaustion_latch
+          ? { exhaustion_latch: gate1.exhaustion_latch }
+          : {}),
       });
     }
   }
@@ -1170,6 +1204,9 @@ export function evaluateRecommendation({
         failing_windows: gate1.failing_windows,
         required_pct: gate1.required,
         reasons: gate1.failure_reasons,
+        ...(gate1.exhaustion_latch
+          ? { exhaustion_latch: gate1.exhaustion_latch }
+          : {}),
       });
     }
   }
@@ -1250,6 +1287,8 @@ export async function recommendQuota({
   env = process.env,
   now = Date.now,
   adapters = null,
+  syncLogs = null,
+  homeDir = null,
 } = {}) {
   const size = validateTaskSize(task_size);
   const role = validateTaskRole(task_role);
@@ -1263,6 +1302,8 @@ export async function recommendQuota({
     env,
     now,
     adapters,
+    syncLogs,
+    homeDir,
   });
 
   const evalNowMs = now();
@@ -1396,20 +1437,50 @@ function computeWindowDelta(preRem, postRem, preReset, postReset) {
 
 /**
  * Capture a fresh post-run snapshot (respecting adapter/cache/cooldown architecture),
- * compute delta %, flag crossed windows so they never enter P75, and finalize task_runs.
+ * compute delta %, flag crossed windows so they never enter P75, update exhaustion
+ * latches/activity, and finalize task_runs.
  */
 export async function recordRunFinish({
   stateDir = null,
   run_id,
   outcome,
   total_tokens = null,
+  window_kind = null,
+  window = null,
+  reset_at = null,
+  reset_at_ms = null,
   env = process.env,
   now = Date.now,
   adapters = null,
   skipCollect = false,
+  syncLogs = null,
+  homeDir = null,
 } = {}) {
   const runId = cleanLabel(run_id, "run_id", { required: true, maxLen: 128 });
   const validOutcome = validateRunOutcome(outcome);
+
+  const rawWindow = window_kind ?? window;
+  const normalizedLatchWindow =
+    rawWindow !== null &&
+    rawWindow !== undefined &&
+    String(rawWindow).trim() !== ""
+      ? normalizeLatchWindowKind(String(rawWindow))
+      : null;
+
+  const rawResetAt = reset_at_ms ?? reset_at;
+  let explicitResetAtMs = null;
+  if (
+    rawResetAt !== null &&
+    rawResetAt !== undefined &&
+    String(rawResetAt).trim() !== ""
+  ) {
+    explicitResetAtMs = parseTimestampMs(rawResetAt);
+    if (explicitResetAtMs === null) {
+      throw usageError(
+        "Invalid reset_at timestamp: expected ISO-8601 string or positive epoch ms"
+      );
+    }
+  }
 
   let parsedTokens = null;
   if (total_tokens !== null && total_tokens !== undefined && total_tokens !== "") {
@@ -1449,6 +1520,8 @@ export async function recordRunFinish({
       env,
       now,
       adapters,
+      syncLogs,
+      homeDir,
     });
     const candidate = findMatchingOkPool(collected.pools, existing.pool_id);
     if (candidate) {
@@ -1515,12 +1588,57 @@ export async function recordRunFinish({
       estimated_usd: null,
     });
 
+    let latch = null;
+    let latchesCleared = 0;
+
+    if (validOutcome === "usage_limited" && isValidLatchPoolId(existing.pool_id)) {
+      let targetWindow = normalizedLatchWindow;
+      if (!targetWindow) {
+        if (postSnap?.w30?.rem_pct === 0) {
+          targetWindow = "w30";
+        } else if (postSnap?.w7?.rem_pct === 0) {
+          targetWindow = "w7";
+        } else if (postSnap?.w5?.rem_pct === 0) {
+          targetWindow = "w5";
+        } else {
+          // Catch unexposed monthly billing limits when native 5h/7d windows still show > 0%.
+          targetWindow = "w30";
+        }
+      }
+      const latchResetAtMs =
+        explicitResetAtMs ?? postSnap?.[targetWindow]?.reset_at_ms ?? null;
+      latch = upsertPoolLatch(db, {
+        pool_id: existing.pool_id,
+        window_kind: targetWindow,
+        provider: existing.provider,
+        reason_code: "usage_limited_run",
+        source: "task_run",
+        latched_at_ms: finishedAtMs,
+        reset_at_ms: latchResetAtMs,
+        updated_at_ms: finishedAtMs,
+      });
+    } else if (
+      validOutcome === "success" &&
+      (parsedTokens === null || parsedTokens > 0) &&
+      isValidLatchPoolId(existing.pool_id)
+    ) {
+      upsertPoolSuccessActivity(db, {
+        pool_id: existing.pool_id,
+        provider: existing.provider,
+        last_success_at_ms: finishedAtMs,
+        updated_at_ms: finishedAtMs,
+      });
+      latchesCleared = clearPoolLatch(db, existing.pool_id);
+    }
+
     return {
       phase: "finish",
       state_dir: resolvedStateDir,
       snapshot_captured: Boolean(postSnap),
       snapshot_status: snapshotStatus,
       window_crossed: windowCrossed,
+      ...(latch ? { latch } : {}),
+      ...(latchesCleared > 0 ? { latches_cleared: latchesCleared } : {}),
       run: updated,
     };
   });

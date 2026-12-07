@@ -29,7 +29,7 @@ Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio M
      `est_delta_w = (5 * prior_w + n * P75_w) / (5 + n)`.
    - Unfinished runs are excluded because they lack a finish timestamp (`finished_at_ms IS NULL`); separately, runs that cross a quota reset boundary (`after > before` or reset timestamp advance) are flagged `window_crossed = 1` and excluded from `P75`.
 3. **Two-Gate Pre-Flight Decision**:
-   - **Gate 1 — Hard Headroom Gate**: requires `rem_pct >= est_delta_w * multiplier` across every active window (`5h`: `1.25x` for `S/M`, `1.35x` for `L/XL`; `7d`: `1.25x`; `30d`: `1.15x`). A narrow `5h` miss — where the `5h` window fails `rem_5h_pct < required_5h` while active, `rem_5h_pct > 0`, `rem_5h_pct >= 0.5 * est_delta_5h`, `0 < reset_5h_at_ms - now <= 15m`, and all active `7d`/`30d` headroom passes — passes marked `borderline_near_reset`.
+   - **Gate 1 — Hard Headroom Gate**: requires `rem_pct >= est_delta_w * multiplier` across every active window (`5h`: `1.25x` for `S/M`, `1.35x` for `L/XL`; `7d`: `1.25x`; `30d`: `1.15x`). Pools carrying an active SQLite **Exhaustion latch** (`pool_latches`) fail immediately as `gate1_status: "quota_latched"` even when upstream `5h`/`7d` status endpoints decay back to `100%`. A narrow `5h` miss — where the `5h` window fails `rem_5h_pct < required_5h` while active, `rem_5h_pct > 0`, `rem_5h_pct >= 0.5 * est_delta_5h`, `0 < reset_5h_at_ms - now <= 15m`, and all active `7d`/`30d` headroom passes — passes marked `borderline_near_reset`.
    - **Gate 2 — Expiry-Aware Anti-Waste Scoring (`[0, 1]`)**:
      - `waste_urgency`: inactive `5h` windows (`win_5h_inactive == 1`) default to `0.15` to preserve unopened rolling clocks unless `7d` is urgent; active windows compute `clip(((rem_pct / 100) / max(0.05, time_to_reset / window_len)) - 0.8, 0, 2) / 2`. Dual-window pools combine `0.60 * pressure_5h + 0.40 * max(pressure_7d, pressure_30d)`; single-window pools (e.g., `30d`-only Copilot/API pools or `5h`-only pools) use that sole active window's pressure directly within `[0, 1]`.
      - `capability_fit`: per-`task_role` pool capability matrix protecting scarce `7d` frontier pools from trivial `S`/`fast` tasks (honoring `--preferred-agent` only when Gate 1 passes).
@@ -48,17 +48,22 @@ Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio M
 # Inspect normalized quota snapshots (60s TTL cache + flock(2) single-flight lock)
 quota status [--fresh] [--provider antigravity|claude|codex|copilot|deepseek|kimi|openrouter] [--json]
 
-# Sync incremental local JSONL session telemetry (numeric counters only; zero prompts)
+# Sync incremental local JSONL session telemetry & passive exhaustion latches (numeric counters + enums only; zero prompts/errors)
+# Also runs automatically inside `collectQuota()` under `collect.lock` (15s throttle, bypassed on `--fresh`).
 quota sync-logs [--json]
+
+# Inspect or manually clear active SQLite exhaustion latches
+quota latch list [--json]
+quota latch clear <pool_id> [--window 5h|7d|30d] [--json]
 
 # Pre-flight routing decision
 quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast \
   [--preferred-agent <id>] [--allow-degrade] [--caller <bot>] [--fresh] [--json]
 
-# Record execution start & finish for empirical P75 calibration
+# Record execution start & finish for empirical P75 calibration and active run latching
 quota record start --run-id <id> --size S|M|L|XL --role <role> \
   --pool <pool_id> --model <model_id> [--effort <lvl>] [--caller <bot>] [--json]
-quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--json]
+quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--window 5h|7d|30d] [--reset-at <iso|epoch_ms>] [--json]
 
 # Inspect historical runs & spend
 quota history [--days 30] [--group-by model|task_size|day] [--json]
@@ -95,8 +100,10 @@ quota setup [--skip-web] [--port 6771] [--json]
   - `GET /api/state?fresh=0|1`: Returns sanitized pool snapshots, active `P75` calibrations, precomputed canonical `recommendations_matrix`, active recommendation verdict, and ledger summary (honoring active `Retry-After` cooldowns).
   - `POST /mcp`: Streamable HTTP JSON-RPC 2.0 endpoint exposing `quota_status`, `quota_recommend`, `quota_record_run`, and `quota_history` behind an HTTP-specific allowlist sanitizer (stripping `account_label`, `state_dir`, local paths, raw emails, free-form error diagnostics, and unknown provider/model/run identifiers across `structuredContent`, `content[].text`, and static error envelopes) while keeping stdio `quota mcp` unchanged.
   - `POST /statusline/claude`: Zero-429 passive receiver for Claude Code `statusLine` telemetry (`5h`, `7d`, `fable_weekly`, `extra_usage`), strictly stripping unrelated conversation/transcript/session fields via allowlist before atomic `0o600` persistence in `${QUOTA_STATE:-$HOME/.config/quota}/claude-statusline.json` preserving `observed_at_ms` as `captured_at_ms` with `source_tier = "tier2_telemetry"`.
-- **Kimi Code (`kimi:default`) Collector**:
-  - Resolves credentials strictly via `KIMI_CODE_API_KEY` or bounded subprocess delegation (`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` for `oauth` — `--min-expiry 1m` is required because Kimi Code OAuth tokens have a 15m TTL vs `pi`'s 30m default — or `pi auth print-api-key --provider kimi-coding` for `api_key`) and queries `GET ${KIMI_CODE_BASE_URL || "https://api.kimi.com/coding/v1"}/usages` for `5h` (`limits[]` / `usages.limit_5h`), `7d` (`usage` / `usages.limit_7d`), and optional `30d` (`usages.limit_month_total`), strictly discarding `booster_wallet` (`userId`, `id`, `subscriptionId`) and all raw account identifiers.
+- **Kimi Code (`kimi:default`) Collector & Dual-Source Exhaustion Latch**:
+  - Resolves credentials strictly via `KIMI_CODE_API_KEY` or bounded subprocess delegation (`pi auth check --provider kimi-coding --json` + `pi auth print-bearer-token --provider kimi-coding --min-expiry 1m` for `oauth` — `--min-expiry 1m` is required because Kimi Code OAuth tokens have a 15m TTL vs `pi`'s 30m default — or `pi auth print-api-key --provider kimi-coding` for `api_key`) and queries `GET ${KIMI_CODE_BASE_URL || "https://api.kimi.com/coding/v1"}/usages` for `5h` (`limits[]` / `usages.limit_5h`), `7d` (`usage` / `usages.limit_7d`), and optional `30d` (`usages.limit_month_total` / `usages.limit_month_code`), marking untouched `5h` windows (`rem_pct === 100`, `used === 0`/absent, `used_ratio === 0`) as `win_5h_inactive = 1`, exposing strictly boolean `extra.has_positive_booster`, and discarding all `booster_wallet` (`userId`, `id`, `subscriptionId`) and raw account identifiers.
+  - **Dual-Source Exhaustion Latch & Nested Envelope Clamping (`5h ⊆ 7d ⊆ 30d`)**: `collectQuota()` automatically runs throttled `syncSessionLogs()` (`15_000ms` via `quota_meta.last_log_sync_ms`, bypassed on `--fresh`) to detect allowlisted quota-exhaustion errors (`exceeded_current_quota_error` / monthly, weekly, `usage_limit_reached`, `insufficient_quota`) in memory without persisting raw error text or zero-token error rows, while `quota record finish --outcome usage_limited` records `task_run` latches (defaulting to `w30` when native `5h`/`7d` still report `> 0%`). Active `pool_latches` overlay post-collection with nested clamping (`w30 -> w7 -> w5`) and auto-clear on newer `output_tokens > 0` inference (`pool_activity.last_success_at_ms`), window expiry anchored to `first_latched_at_ms` (`31d`/`7d`/`5h` fallback), explicit Tier-1 `w5`/`w7` recovery (never `w30` blind spots and never on `has_positive_booster` alone), or `quota latch clear`.
+  - **Copilot Subscription Inactive Handling**: `copilot-gh.mjs` maps `access_type_sku: "subscription_ended"` (or `login` + plan metadata without `quota_snapshots`) to `status: "unavailable"` with `consecutive_failures = 0` and zero retry cooldown escalation.
 - **Managed Service & Claude Hook (`quota setup`)**:
   - Unless `--skip-web` is passed, pre-checks port availability non-destructively before any service change and registers/starts `quota-mcp` on `127.0.0.1:6771` as a **Managed service** via `proj web start quota-mcp 6771 -- quota serve --port 6771 --host 127.0.0.1`, preserving any conflicting live service or listener (`port-conflict`). Note that `--skip-web` applies only to that invocation and is NOT a persistent opt-out across future container starts where `.devcontainer/post-start.sh` re-runs `quota setup`.
   - When `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` or `claude` is present, idempotently wires a flock-serialized, proxy-immune, pre-filtered `>= 15000ms` `statusLine` hook (`bin/claude-statusline-hook.sh --port 6771`) in `settings.json` while preserving unrelated settings and custom `statusLine` configs (matched strictly by exact canonical command).
@@ -113,7 +120,7 @@ quota setup [--skip-web] [--port 6771] [--json]
 
 1. `quota_status` — `{ fresh?: boolean, provider?: string }`
 2. `quota_recommend` — `{ task_size: "S"|"M"|"L"|"XL", task_role: "coding"|"reasoning"|"audit"|"design"|"fast", preferred_agent?: string, allow_degrade?: boolean, caller?: string }`
-3. `quota_record_run` — `{ phase: "start"|"finish", run_id: string, task_size?, task_role?, pool_id?, model_id?, effort?, caller?, outcome?, total_tokens? }`
+3. `quota_record_run` — `{ phase: "start"|"finish", run_id: string, task_size?, task_role?, pool_id?, model_id?, effort?, caller?, outcome?, total_tokens?, window_kind?, reset_at?, reset_at_ms? }`
 4. `quota_history` — `{ days?: integer, group_by?: "model"|"task_size"|"day" }`
 
 ---
@@ -121,5 +128,5 @@ quota setup [--skip-web] [--port 6771] [--json]
 ## Auth Boundary & Hermetic Testing Rules
 
 - **Owner-approved provider-CLI auth boundary**: Official provider CLIs (`agy`, `codex app-server`, `gh`, `pi auth`) manage and read their own local auth during live probes. `tools/quota` itself **never** opens, parses, copies, or logs credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, `~/.config/orca`), and `quota config set` refuses secret-named keys and token-like values.
-- **Zero prompt retention**: `session_telemetry` and `task_runs` in the **Quota ledger** store strictly numeric counters and categorical labels (`size_class`, `role`, `pool_id`, `model`, `outcome`) — never prompts, message text, or tool payloads.
+- **Zero prompt retention**: `session_telemetry`, `task_runs`, `pool_latches`, and `pool_activity` in the **Quota ledger** store strictly numeric counters, timestamps, and allowlisted categorical enum labels (`size_class`, `role`, `pool_id`, `model`, `outcome`, `window_kind`, `reason_code`, `source`) — never prompts, raw error strings, URLs, wallet IDs, message text, or tool payloads.
 - **Test isolation**: Always run tests and CLI sanity checks inside fresh `mktemp -d` directories overriding `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, `QUOTA_STATE`, `QUOTA_SYS_BIN`, `PROJ_ROOT`, `PROJ_STATE`, `PROJ_CACHE`, `KB_ROOT`, and `GIT_TERMINAL_PROMPT=0` so live container state is untouched.

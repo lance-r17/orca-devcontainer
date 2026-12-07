@@ -12,7 +12,7 @@ import {
   runHttpServer,
 } from "../lib/http.mjs";
 import { runStdioServer } from "../lib/mcp.mjs";
-import { sanitizeErrorMessage } from "../lib/normalize.mjs";
+import { parseTimestampMs, sanitizeErrorMessage } from "../lib/normalize.mjs";
 import {
   VALID_HISTORY_GROUPS,
   VALID_RUN_OUTCOMES,
@@ -29,8 +29,12 @@ import {
 } from "../lib/router.mjs";
 import { runSetup } from "../lib/setup.mjs";
 import {
+  clearPoolLatch,
+  computeEffectiveLatchResetMs,
   defaultQuotaStateDir,
   getQuotaConfigValue,
+  listActivePoolLatches,
+  normalizeLatchWindowKind,
   setQuotaConfigValue,
   withQuotaStore,
 } from "../lib/store.mjs";
@@ -40,9 +44,11 @@ export const USAGE = `quota — Unified LLM quota collector, P75 router, and SQL
 Usage:
   quota status [--fresh] [--provider <name>] [--json]
   quota sync-logs [--json]
+  quota latch list [--json]
+  quota latch clear <pool_id> [--window 5h|7d|30d] [--json]
   quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast [--preferred-agent <id>] [--allow-degrade] [--caller <bot>] [--fresh] [--json]
   quota record start --run-id <id> --size S|M|L|XL --role <role> --pool <pool_id> --model <model_id> [--effort <lvl>] [--caller <bot>] [--json]
-  quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--json]
+  quota record finish --run-id <id> --outcome success|usage_limited|failed [--total-tokens N] [--window 5h|7d|30d] [--reset-at <iso|epoch_ms>] [--json]
   quota history [--days 30] [--group-by model|task_size|day] [--json]
   quota config <get|set> [key] [val] [--json]
   quota mcp
@@ -168,6 +174,64 @@ export function parseQuotaArgs(argv) {
         throw new CliUsageError(`Unknown argument for sync-logs: '${arg}'`);
       }
     }
+    return { command, flags };
+  }
+
+  if (command === "latch") {
+    const sub = rest[0];
+    if (sub === "-h" || sub === "--help") {
+      return { command: "help", flags: {} };
+    }
+    if (sub !== "list" && sub !== "clear") {
+      throw new CliUsageError(
+        "Usage: quota latch <list|clear> [pool_id] [--window 5h|7d|30d] [--json]"
+      );
+    }
+    const subRest = rest.slice(1);
+    if (sub === "list") {
+      const flags = { action: "list", json: false };
+      for (let i = 0; i < subRest.length; i++) {
+        const arg = subRest[i];
+        if (arg === "--json") {
+          flags.json = true;
+        } else if (arg === "-h" || arg === "--help") {
+          return { command: "help", flags: {} };
+        } else {
+          throw new CliUsageError(`Unknown argument for latch list: '${arg}'`);
+        }
+      }
+      return { command, flags };
+    }
+
+    const flags = {
+      action: "clear",
+      poolId: null,
+      windowKind: null,
+      json: false,
+    };
+    const pos = [];
+    for (let i = 0; i < subRest.length; i++) {
+      const arg = subRest[i];
+      if (arg === "--json") {
+        flags.json = true;
+      } else if (arg === "-h" || arg === "--help") {
+        return { command: "help", flags: {} };
+      } else if (arg === "--window" || arg.startsWith("--window=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--window");
+        i = nextIdx;
+        flags.windowKind = normalizeLatchWindowKind(val);
+      } else if (arg.startsWith("-")) {
+        throw new CliUsageError(`Unknown argument for latch clear: '${arg}'`);
+      } else {
+        pos.push(arg);
+      }
+    }
+    if (pos.length !== 1) {
+      throw new CliUsageError(
+        "Usage: quota latch clear <pool_id> [--window 5h|7d|30d] [--json]"
+      );
+    }
+    flags.poolId = pos[0].trim();
     return { command, flags };
   }
 
@@ -308,6 +372,8 @@ export function parseQuotaArgs(argv) {
       runId: null,
       outcome: null,
       totalTokens: null,
+      windowKind: null,
+      resetAtMs: null,
       json: false,
     };
     for (let i = 0; i < subRest.length; i++) {
@@ -328,6 +394,20 @@ export function parseQuotaArgs(argv) {
         const { val, nextIdx } = readFlagValue(subRest, i, "--total-tokens");
         i = nextIdx;
         flags.totalTokens = parseStrictInt(val, "--total-tokens", { min: 0 });
+      } else if (arg === "--window" || arg.startsWith("--window=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--window");
+        i = nextIdx;
+        flags.windowKind = normalizeLatchWindowKind(val);
+      } else if (arg === "--reset-at" || arg.startsWith("--reset-at=")) {
+        const { val, nextIdx } = readFlagValue(subRest, i, "--reset-at");
+        i = nextIdx;
+        const parsedTs = parseTimestampMs(val);
+        if (parsedTs === null) {
+          throw new CliUsageError(
+            "Flag --reset-at requires an ISO-8601 timestamp or positive epoch ms"
+          );
+        }
+        flags.resetAtMs = parsedTs;
       } else {
         throw new CliUsageError(
           `Unknown argument for record finish: '${arg}'`
@@ -336,7 +416,7 @@ export function parseQuotaArgs(argv) {
     }
     if (!flags.runId || !flags.outcome) {
       throw new CliUsageError(
-        `Usage: quota record finish --run-id <id> --outcome ${VALID_RUN_OUTCOMES.join("|")} [--total-tokens N] [--json]`
+        `Usage: quota record finish --run-id <id> --outcome ${VALID_RUN_OUTCOMES.join("|")} [--total-tokens N] [--window 5h|7d|30d] [--reset-at <iso|epoch_ms>] [--json]`
       );
     }
     flags.outcome = validateRunOutcome(flags.outcome);
@@ -540,6 +620,15 @@ function formatWindow30d(pool) {
 }
 
 function formatResetOrStatus(pool, nowMs) {
+  if (pool.exhaustion_latch?.active) {
+    const effReset =
+      pool.exhaustion_latch.reset_at_ms ??
+      pool.exhaustion_latch.effective_reset_at_ms ??
+      null;
+    const cd = effReset ? ` (reset ${formatCountdown(effReset, nowMs)})` : "";
+    return `latched (${pool.exhaustion_latch.window_kind}: ${pool.exhaustion_latch.reason_code})${cd}`;
+  }
+
   if (pool.raw_status === "ok") {
     const parts = [];
     if (pool.win_5h_inactive === 1 || pool.w5?.inactive === 1) {
@@ -651,6 +740,28 @@ function formatSyncLogsHuman(summary) {
     `Synced session logs into ${summary.state_dir}:`,
     `  scanned=${summary.scanned_files} updated=${summary.updated_files} skipped=${summary.skipped_files} truncated=${summary.truncated_files} rows_added=${summary.rows_added} total_rows=${summary.total_rows}`,
   ].join("\n");
+}
+
+function formatLatchListHuman(res, nowMs = Date.now()) {
+  const latches = Array.isArray(res?.latches) ? res.latches : [];
+  if (latches.length === 0) {
+    return `No active exhaustion latches in ${res.state_dir}.`;
+  }
+  const headers = ["POOL", "WINDOW", "REASON", "SOURCE", "FIRST LATCHED", "EXPIRES"];
+  const rows = latches.map((l) => [
+    l.pool_id,
+    l.window_kind,
+    l.reason_code,
+    l.source,
+    new Date(l.first_latched_at_ms).toISOString(),
+    l.effective_reset_at_ms ? formatCountdown(l.effective_reset_at_ms, nowMs) : "-",
+  ]);
+  return [renderAsciiTable(headers, rows), `State: ${res.state_dir}`].join("\n");
+}
+
+function formatLatchClearHuman(res) {
+  const scope = res.window_kind ? ` (${res.window_kind})` : "";
+  return `Cleared ${res.cleared} exhaustion latch(es) for ${res.pool_id}${scope}.`;
 }
 
 function formatRecommendHuman(rec) {
@@ -800,6 +911,35 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     return 0;
   }
 
+  if (parsed.command === "latch") {
+    if (parsed.flags.action === "list") {
+      const latches = await withQuotaStore(stateDir, (db) =>
+        listActivePoolLatches(db).map((l) => ({
+          ...l,
+          effective_reset_at_ms: computeEffectiveLatchResetMs(l),
+        }))
+      );
+      printOut({ state_dir: stateDir, latches }, parsed.flags.json, formatLatchListHuman);
+      return 0;
+    }
+    const cleared = await withQuotaStore(stateDir, (db) =>
+      clearPoolLatch(db, parsed.flags.poolId, {
+        windowKind: parsed.flags.windowKind,
+      })
+    );
+    printOut(
+      {
+        state_dir: stateDir,
+        pool_id: parsed.flags.poolId,
+        window_kind: parsed.flags.windowKind,
+        cleared,
+      },
+      parsed.flags.json,
+      formatLatchClearHuman
+    );
+    return 0;
+  }
+
   if (parsed.command === "recommend") {
     const rec = await recommendQuota({
       stateDir,
@@ -834,6 +974,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
             run_id: parsed.flags.runId,
             outcome: parsed.flags.outcome,
             total_tokens: parsed.flags.totalTokens,
+            window_kind: parsed.flags.windowKind,
+            reset_at: parsed.flags.resetAtMs,
             env,
           });
     printOut(res, parsed.flags.json, formatRecordHuman);
