@@ -61,6 +61,15 @@ import {
   collectQuota,
 } from "./lib/cache.mjs";
 import {
+  MAX_HTTP_ENV_BYTES,
+  formatHttpEnvText,
+  loadHttpEnvFile,
+  loadHttpEnvFileWithMeta,
+  parseHttpEnvText,
+  persistHttpEnvFile,
+  validateAllowedHostsConfig,
+} from "./lib/http-env.mjs";
+import {
   AUTH_RATE_LIMIT_MAX_FAILURES,
   AUTH_RATE_LIMIT_WINDOW_MS,
   DEFAULT_QUOTA_HOST,
@@ -147,6 +156,7 @@ const FIXTURE_SYS_UTILITIES = Object.freeze([
   "ln",
   "chmod",
   "mkdir",
+  "mkfifo",
   "rm",
   "mv",
   "cp",
@@ -10606,6 +10616,775 @@ exit 1
         "evil:pool",
         "secret-model",
       ]);
+    });
+  });
+
+  // 24. Issue #43: $QUOTA_STATE/http.env (0600) zero-TOCTOU file safety, strict parser, precedence, setup lifecycle, & hook fallback
+  await runTest("http-env: zero-TOCTOU safety, strict dotenv parser, precedence matrix, setup/proj-web lifecycle, and hook fallback", async () => {
+    const tailnetHost = "example-node.tailnet.ts.net";
+    const secondHost = "backup-node.tailnet.ts.net";
+    const sendRawHttp = (portNum, { method = "GET", path: reqPath = "/", headers = {}, body = null } = {}) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: portNum,
+            path: reqPath,
+            method,
+            headers,
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              })
+            );
+          }
+        );
+        req.on("error", reject);
+        if (body !== null) req.write(body);
+        req.end();
+      });
+
+    const allocFreePort = async () => {
+      const s = net.createServer();
+      await new Promise((r) => s.listen(0, "127.0.0.1", r));
+      const p = s.address().port;
+      await new Promise((r) => s.close(r));
+      return p;
+    };
+
+    // 24a. Strict pure-JS parser & zero-TOCTOU file-safety contract
+    await withSandbox(async ({ sandbox, stateDir }) => {
+      const tokCanary = "file_canary_secret_token_2026_abc";
+      const parsedValid = parseHttpEnvText(
+        `\uFEFF# leading comment\r\n\r\nexport QUOTA_HTTP_TOKEN="${tokCanary}" # inline comment\r\nQUOTA_ALLOWED_HOSTS=' ${tailnetHost} , ${secondHost}:6771 '\t\n`
+      );
+      assert.deepEqual(parsedValid, {
+        QUOTA_HTTP_TOKEN: tokCanary,
+        QUOTA_ALLOWED_HOSTS: ` ${tailnetHost} , ${secondHost}:6771 `,
+      });
+
+      const hashAndEscapeTok = 'tok_with#hash_and_\\"quote\\$_2026';
+      const parsedUnquoted = parseHttpEnvText(
+        `QUOTA_HTTP_TOKEN=plain#keep_inline_hash\nQUOTA_ALLOWED_HOSTS= ${tailnetHost} # trailing comment\n`
+      );
+      assert.equal(parsedUnquoted.QUOTA_HTTP_TOKEN, "plain#keep_inline_hash");
+      assert.equal(parsedUnquoted.QUOTA_ALLOWED_HOSTS, tailnetHost);
+
+      const roundTripRaw = formatHttpEnvText({
+        QUOTA_HTTP_TOKEN: hashAndEscapeTok,
+        QUOTA_ALLOWED_HOSTS: tailnetHost,
+      });
+      assert.deepEqual(parseHttpEnvText(roundTripRaw), {
+        QUOTA_HTTP_TOKEN: hashAndEscapeTok,
+        QUOTA_ALLOWED_HOSTS: tailnetHost,
+      });
+
+      // Parser fails closed without echoing secrets or raw line contents
+      const secretLeakCanary = "ULTRA_SECRET_DO_NOT_ECHO_CANARY_991";
+      for (const badLine of [
+        `QUOTA_ALLOWED_HOST=${secretLeakCanary}`,
+        `QUOTA_HTTP_TOKEN="unclosed_${secretLeakCanary}`,
+        `QUOTA_HTTP_TOKEN='${secretLeakCanary}`,
+        `QUOTA_HTTP_TOKEN="${secretLeakCanary}" trailing`,
+        `QUOTA_HTTP_TOKEN="${secretLeakCanary}\\n"`,
+        `QUOTA_HTTP_TOKEN=${secretLeakCanary}\x07`,
+        `# comment\nQUOTA_HTTP_TOKEN=${secretLeakCanary}\rQUOTA_ALLOWED_HOSTS=a`,
+        `NO_EQUALS_${secretLeakCanary}`,
+      ]) {
+        assert.throws(
+          () => parseHttpEnvText(badLine),
+          (err) => err?.isUsageError === true && !err.message.includes(secretLeakCanary),
+          `Bad dotenv input must fail closed without leaking canary: ${badLine.replace(/[\x00-\x1f\x7f]/g, "?")}`
+        );
+      }
+
+      // validateAllowedHostsConfig rejections without echoing raw input
+      for (const badHosts of [" , ", "https://evil.example/path", `${tailnetHost}\nother`]) {
+        assert.throws(
+          () => validateAllowedHostsConfig(badHosts),
+          (err) => err?.isUsageError === true && !err.message.includes("evil.example")
+        );
+      }
+
+      // Absent stateDir / absent http.env returns {} cleanly and remains read-only on disk
+      const missingDir = path.join(sandbox, "missing-state-dir");
+      assert.deepEqual(loadHttpEnvFileWithMeta(missingDir), {
+        exists: false,
+        path: path.join(missingDir, "http.env"),
+        values: {},
+      });
+      assert.deepEqual(loadHttpEnvFile(missingDir), {});
+      assert.equal(fs.existsSync(missingDir), false);
+      assert.deepEqual(loadHttpEnvFile(stateDir), {});
+
+      // Mode 0400 and exact 16 KiB boundary succeed
+      const httpEnvPath = path.join(stateDir, "http.env");
+      const paddingLen =
+        MAX_HTTP_ENV_BYTES -
+        Buffer.byteLength(`QUOTA_HTTP_TOKEN="${tokCanary}"\n# `) -
+        1;
+      const exactMaxText = `QUOTA_HTTP_TOKEN="${tokCanary}"\n# ${"a".repeat(paddingLen)}\n`;
+      assert.equal(Buffer.byteLength(exactMaxText, "utf8"), MAX_HTTP_ENV_BYTES);
+      fs.writeFileSync(httpEnvPath, exactMaxText, { encoding: "utf8", mode: 0o400 });
+      assert.deepEqual(loadHttpEnvFileWithMeta(stateDir), {
+        exists: true,
+        path: httpEnvPath,
+        values: { QUOTA_HTTP_TOKEN: tokCanary },
+      });
+      fs.chmodSync(httpEnvPath, 0o600);
+      fs.unlinkSync(httpEnvPath);
+
+      // > 16 KiB rejected
+      fs.writeFileSync(httpEnvPath, `# ${"x".repeat(MAX_HTTP_ENV_BYTES)}\n`, { mode: 0o600 });
+      assert.throws(() => loadHttpEnvFile(stateDir), /16384 bytes/);
+      fs.unlinkSync(httpEnvPath);
+
+      // Permissive POSIX permissions (0644 / 0640 / 0604) rejected
+      for (const badMode of [0o644, 0o640, 0o604]) {
+        fs.writeFileSync(httpEnvPath, `QUOTA_HTTP_TOKEN="${tokCanary}"\n`, { mode: 0o600 });
+        fs.chmodSync(httpEnvPath, badMode);
+        assert.throws(() => loadHttpEnvFile(stateDir), /group\/world permissions/i);
+        fs.unlinkSync(httpEnvPath);
+      }
+
+      // Symlinked http.env (valid target and dangling) rejected
+      const outsideTarget = path.join(sandbox, "outside-http.env");
+      fs.writeFileSync(outsideTarget, `QUOTA_HTTP_TOKEN="${tokCanary}"\n`, { mode: 0o600 });
+      fs.symlinkSync(outsideTarget, httpEnvPath);
+      assert.throws(() => loadHttpEnvFile(stateDir), /symlinked/i);
+      fs.unlinkSync(httpEnvPath);
+      fs.symlinkSync(path.join(sandbox, "dangling-http.env"), httpEnvPath);
+      assert.throws(() => loadHttpEnvFile(stateDir), /symlinked/i);
+      fs.unlinkSync(httpEnvPath);
+
+      // Directory at http.env rejected
+      fs.mkdirSync(httpEnvPath, { mode: 0o700 });
+      assert.throws(() => loadHttpEnvFile(stateDir), /regular file/i);
+      fs.rmdirSync(httpEnvPath);
+
+      // FIFO at http.env rejected without blocking (O_NONBLOCK)
+      execFileSync("mkfifo", ["-m", "0600", httpEnvPath]);
+      assert.throws(() => loadHttpEnvFile(stateDir), /regular file/i);
+      fs.unlinkSync(httpEnvPath);
+
+      // Symlinked QUOTA_STATE dir (even with trailing slash) rejected
+      const symStateDir = path.join(sandbox, "sym-state-dir");
+      fs.symlinkSync(stateDir, symStateDir);
+      assert.throws(() => loadHttpEnvFile(`${symStateDir}/`), /symlinked/i);
+    });
+
+    // 24b. http.env fallback on runHttpServer / CLI `quota serve` & full precedence matrix
+    await withSandbox(async ({ stateDir, env }) => {
+      const fileToken = "http_env_file_secret_token_2026_1";
+      const envToken = "process_env_secret_token_2026_2";
+      const cliToken = "explicit_cli_secret_token_2026_3";
+      const httpEnvPath = persistHttpEnvFile(stateDir, {
+        QUOTA_HTTP_TOKEN: fileToken,
+        QUOTA_ALLOWED_HOSTS: tailnetHost,
+      });
+      assert.equal(fs.statSync(httpEnvPath).mode & 0o777, 0o600);
+
+      // 1) Stripped env -> runHttpServer loads 0600 http.env automatically
+      const { port, close } = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        installSignalHandlers: false,
+      });
+      try {
+        const healthRes = await sendRawHttp(port, {
+          path: "/health",
+          headers: { Host: `${tailnetHost}:${port}` },
+        });
+        assert.equal(healthRes.status, 200);
+
+        const loginGateRes = await sendRawHttp(port, {
+          path: "/",
+          headers: { Host: `${tailnetHost}:${port}`, Accept: "text/html" },
+        });
+        assert.equal(loginGateRes.status, 401);
+        assert.match(loginGateRes.body, /Token Sign-In/);
+
+        const authedStateRes = await sendRawHttp(port, {
+          path: "/api/state",
+          headers: {
+            Host: `${tailnetHost}:${port}`,
+            Authorization: `Bearer ${fileToken}`,
+          },
+        });
+        assert.equal(authedStateRes.status, 200);
+      } finally {
+        await close();
+      }
+
+      // 2) CLI `quota serve` passes undefined for omitted --auth-token/allowedHosts and loads http.env
+      const cliServePort = await allocFreePort();
+      const cliChild = spawn(
+        QUOTA_BIN,
+        ["serve", "--port", String(cliServePort), "--host", "127.0.0.1"],
+        { env, stdio: ["ignore", "ignore", "pipe"] }
+      );
+      try {
+        const deadline = Date.now() + 4000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await sendRawHttp(cliServePort, {
+              path: "/health",
+              headers: { Host: `${tailnetHost}:${cliServePort}` },
+            });
+            if (h.status === 200) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // Wait for bind
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(ready, true, "CLI `quota serve` must load Tailnet config from http.env");
+        const cliGate = await sendRawHttp(cliServePort, {
+          path: "/",
+          headers: { Host: `${tailnetHost}:${cliServePort}`, Accept: "text/html" },
+        });
+        assert.equal(cliGate.status, 401);
+      } finally {
+        cliChild.kill("SIGTERM");
+        await new Promise((r) => cliChild.once("exit", r));
+      }
+
+      // 3) CLI `quota serve --auth-token ""` explicitly disables auth on loopback overriding env + http.env,
+      //    while non-loopback `--host 0.0.0.0 --auth-token ""` still fails closed
+      await assert.rejects(
+        () =>
+          execFileAsync(
+            QUOTA_BIN,
+            ["serve", "--host", "0.0.0.0", "--port", "0", "--auth-token", ""],
+            { env: { ...env, QUOTA_HTTP_TOKEN: envToken } }
+          ),
+        (err) => err.code === 2
+      );
+
+      const cliNoAuthPort = await allocFreePort();
+      const cliNoAuthChild = spawn(
+        QUOTA_BIN,
+        ["serve", "--port", String(cliNoAuthPort), "--host", "127.0.0.1", "--auth-token", ""],
+        { env: { ...env, QUOTA_HTTP_TOKEN: envToken, QUOTA_ALLOWED_HOSTS: tailnetHost }, stdio: ["ignore", "ignore", "pipe"] }
+      );
+      try {
+        const deadline = Date.now() + 4000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await sendRawHttp(cliNoAuthPort, {
+              path: "/health",
+              headers: { Host: `127.0.0.1:${cliNoAuthPort}` },
+            });
+            if (h.status === 200) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // Wait for bind
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(ready, true);
+        assert.equal(
+          (await sendRawHttp(cliNoAuthPort, { path: "/", headers: { Host: `127.0.0.1:${cliNoAuthPort}`, Accept: "text/html" } })).status,
+          200
+        );
+        assert.equal(
+          (await sendRawHttp(cliNoAuthPort, { path: "/health", headers: { Host: `${tailnetHost}:${cliNoAuthPort}` } })).status,
+          403
+        );
+      } finally {
+        cliNoAuthChild.kill("SIGTERM");
+        await new Promise((r) => cliNoAuthChild.once("exit", r));
+      }
+
+      // 4) Precedence: explicit > non-empty env > http.env; malformed env fails closed instead of falling back
+      const envOverrideSrv = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env: { ...env, QUOTA_HTTP_TOKEN: envToken, QUOTA_ALLOWED_HOSTS: secondHost },
+        installSignalHandlers: false,
+      });
+      try {
+        assert.equal(
+          (await sendRawHttp(envOverrideSrv.port, { path: "/health", headers: { Host: `${secondHost}:${envOverrideSrv.port}` } })).status,
+          200
+        );
+        assert.equal(
+          (await sendRawHttp(envOverrideSrv.port, { path: "/health", headers: { Host: `${tailnetHost}:${envOverrideSrv.port}` } })).status,
+          403
+        );
+        assert.equal(
+          (await sendRawHttp(envOverrideSrv.port, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${envOverrideSrv.port}`, Authorization: `Bearer ${fileToken}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(envOverrideSrv.port, {
+            path: "/api/state",
+            headers: { Host: `${secondHost}:${envOverrideSrv.port}`, Authorization: `Bearer ${envToken}` },
+          })).status,
+          200
+        );
+      } finally {
+        await envOverrideSrv.close();
+      }
+
+      const cliOverrideSrv = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        authToken: cliToken,
+        allowedHosts: [tailnetHost],
+        env: { ...env, QUOTA_HTTP_TOKEN: envToken, QUOTA_ALLOWED_HOSTS: secondHost },
+        installSignalHandlers: false,
+      });
+      try {
+        assert.equal(
+          (await sendRawHttp(cliOverrideSrv.port, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${cliOverrideSrv.port}`, Authorization: `Bearer ${envToken}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(cliOverrideSrv.port, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${cliOverrideSrv.port}`, Authorization: `Bearer ${cliToken}` },
+          })).status,
+          200
+        );
+      } finally {
+        await cliOverrideSrv.close();
+      }
+
+      const badEnvShort = "short_env_can_9";
+      assert.throws(
+        () => createHttpServer({ stateDir, env: { ...env, QUOTA_HTTP_TOKEN: badEnvShort } }),
+        (err) => err?.isUsageError === true && !err.message.includes(badEnvShort)
+      );
+
+      // 5) Loopback QUOTA_ALLOWED_HOSTS in http.env without QUOTA_HTTP_TOKEN remains fail-closed (403)
+      const hostsOnlyDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "quota-hosts-only-")), "state");
+      try {
+        persistHttpEnvFile(hostsOnlyDir, { QUOTA_ALLOWED_HOSTS: tailnetHost });
+        const hostsOnlySrv = await runHttpServer({
+          stateDir: hostsOnlyDir,
+          port: 0,
+          host: "127.0.0.1",
+          env,
+          installSignalHandlers: false,
+        });
+        try {
+          assert.equal(
+            (await sendRawHttp(hostsOnlySrv.port, { path: "/health", headers: { Host: `${tailnetHost}:${hostsOnlySrv.port}` } })).status,
+            403
+          );
+          assert.equal(
+            (await sendRawHttp(hostsOnlySrv.port, { path: "/", headers: { Host: `127.0.0.1:${hostsOnlySrv.port}`, Accept: "text/html" } })).status,
+            200
+          );
+        } finally {
+          await hostsOnlySrv.close();
+        }
+      } finally {
+        fs.rmSync(path.dirname(hostsOnlyDir), { recursive: true, force: true });
+      }
+
+      // 6) Short token (<16 chars) inside http.env fails closed without leaking secret
+      const shortFileToken = "short_file_tok";
+      fs.writeFileSync(httpEnvPath, `QUOTA_HTTP_TOKEN="${shortFileToken}"\n`, { mode: 0o600 });
+      assert.throws(
+        () => createHttpServer({ stateDir, env }),
+        (err) => /at least 16 characters/i.test(err.message) && !err.message.includes(shortFileToken)
+      );
+      fs.unlinkSync(httpEnvPath);
+
+      // 7) createHttpServer / runHttpServer never writes http.env on disk
+      const roSrv = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env: { ...env, QUOTA_HTTP_TOKEN: envToken, QUOTA_ALLOWED_HOSTS: tailnetHost },
+        installSignalHandlers: false,
+      });
+      try {
+        assert.equal(fs.existsSync(httpEnvPath), false);
+      } finally {
+        await roSrv.close();
+      }
+    });
+
+    // 24c. End-to-end quota setup + proj web restart quota-mcp + claude-statusline-hook.sh lifecycle
+    await withSandbox(async ({ sandbox, homeDir, stateDir, projState, sysBin, env }) => {
+      const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
+      const hookScript = path.join(QUOTA_DIR, "bin", "claude-statusline-hook.sh");
+      const portA = await allocFreePort();
+      const firstSecret = "lifecycle_secret_token_alpha_2026";
+      const secondSecret = "lifecycle_secret_token_bravo_2026";
+      const httpEnvPath = path.join(stateDir, "http.env");
+
+      const getDaemonPid = () => {
+        const st = JSON.parse(
+          execFileSync(repoProj, ["web", "status", "quota-mcp", "--json"], {
+            env,
+            encoding: "utf8",
+          })
+        );
+        assert.equal(st.status, "running");
+        return Number(st.pid);
+      };
+
+      try {
+        // 1) Initial setup in stripped env -> httpEnv absent, daemon started, Tailnet host denied (403)
+        const s0 = runSetup({ stateDir, skipWeb: false, port: portA, homeDir, sysBin, env });
+        assert.deepEqual(s0.httpEnv, {
+          status: "absent",
+          path: httpEnvPath,
+          authConfigured: false,
+          allowedHostsCount: 0,
+        });
+        assert.equal(s0.web.status, "started");
+        assert.equal(fs.existsSync(httpEnvPath), false);
+        const pid0 = getDaemonPid();
+        assert.equal(
+          (await sendRawHttp(portA, { path: "/health", headers: { Host: `${tailnetHost}:${portA}` } })).status,
+          403
+        );
+
+        // 2) Setup with QUOTA_HTTP_TOKEN + QUOTA_ALLOWED_HOSTS -> persists 0600 http.env & restarts running quota-mcp
+        const s1 = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env: {
+            ...env,
+            QUOTA_HTTP_TOKEN: firstSecret,
+            QUOTA_ALLOWED_HOSTS: ` ${tailnetHost} `,
+          },
+        });
+        assert.deepEqual(s1.httpEnv, {
+          status: "written",
+          path: httpEnvPath,
+          authConfigured: true,
+          allowedHostsCount: 1,
+        });
+        assert.equal(JSON.stringify(s1).includes(firstSecret), false, "runSetup() must never emit QUOTA_HTTP_TOKEN");
+        assert.equal(s1.web.status, "restarted");
+        assert.equal(fs.statSync(httpEnvPath).mode & 0o777, 0o600);
+        const pid1 = getDaemonPid();
+        assert.notEqual(pid1, pid0);
+
+        // Zero secrets in web.tsv or SQLite ledger
+        const webTsvPath = path.join(projState, "web.tsv");
+        assert.equal(fs.readFileSync(webTsvPath, "utf8").includes(firstSecret), false);
+        assertDbFreeOfStrings(stateDir, [firstSecret]);
+
+        assert.equal(
+          (await sendRawHttp(portA, { path: "/health", headers: { Host: `${tailnetHost}:${portA}` } })).status,
+          200
+        );
+        const gate1 = await sendRawHttp(portA, {
+          path: "/",
+          headers: { Host: `${tailnetHost}:${portA}`, Accept: "text/html" },
+        });
+        assert.equal(gate1.status, 401);
+        assert.match(gate1.body, /Token Sign-In/);
+
+        // 3) Direct `proj web restart quota-mcp` in stripped env preserves Tailnet access
+        execFileSync(repoProj, ["web", "restart", "quota-mcp"], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const deadline = Date.now() + 4000;
+        let restartedReady = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await sendRawHttp(portA, {
+              path: "/health",
+              headers: { Host: `${tailnetHost}:${portA}` },
+            });
+            if (h.status === 200) {
+              restartedReady = true;
+              break;
+            }
+          } catch {
+            // Wait for restarted daemon bind
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(restartedReady, true);
+        const pid2 = getDaemonPid();
+        assert.notEqual(pid2, pid1);
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/",
+            headers: { Host: `${tailnetHost}:${portA}`, Accept: "text/html" },
+          })).status,
+          401
+        );
+
+        // 4) Subsequent setup in stripped env preserves http.env (status=unchanged, no needless restart)
+        const s2 = runSetup({ stateDir, skipWeb: false, port: portA, homeDir, sysBin, env });
+        assert.deepEqual(s2.httpEnv, {
+          status: "unchanged",
+          path: httpEnvPath,
+          authConfigured: true,
+          allowedHostsCount: 1,
+        });
+        assert.equal(s2.web.status, "running");
+        assert.equal(getDaemonPid(), pid2);
+
+        // 5) CLI `quota setup --json` with unchanged env prints metadata without secrets and skips restart
+        const cliSetupOut = execFileSync(
+          QUOTA_BIN,
+          ["setup", "--port", String(portA), "--json"],
+          {
+            env: {
+              ...env,
+              QUOTA_HTTP_TOKEN: firstSecret,
+              QUOTA_ALLOWED_HOSTS: tailnetHost,
+            },
+            encoding: "utf8",
+          }
+        );
+        assert.equal(cliSetupOut.includes(firstSecret), false, "quota setup --json must never leak QUOTA_HTTP_TOKEN");
+        const cliSetupJson = JSON.parse(cliSetupOut);
+        assert.equal(cliSetupJson.httpEnv.status, "unchanged");
+        assert.equal(cliSetupJson.web.status, "running");
+        assert.equal(getDaemonPid(), pid2);
+
+        // 6) Partial update (only QUOTA_HTTP_TOKEN changed, QUOTA_ALLOWED_HOSTS omitted) preserves hosts & restarts daemon
+        const s3 = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portA,
+          homeDir,
+          sysBin,
+          env: { ...env, QUOTA_HTTP_TOKEN: secondSecret },
+        });
+        assert.deepEqual(s3.httpEnv, {
+          status: "updated",
+          path: httpEnvPath,
+          authConfigured: true,
+          allowedHostsCount: 1,
+        });
+        assert.equal(s3.web.status, "restarted");
+        const pid3 = getDaemonPid();
+        assert.notEqual(pid3, pid2);
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${firstSecret}` },
+          })).status,
+          401
+        );
+        assert.equal(
+          (await sendRawHttp(portA, {
+            path: "/api/state",
+            headers: { Host: `${tailnetHost}:${portA}`, Authorization: `Bearer ${secondSecret}` },
+          })).status,
+          200
+        );
+        assertDbFreeOfStrings(stateDir, [firstSecret, secondSecret]);
+
+        // 7) claude-statusline-hook.sh fallback against live quota-mcp (stripped env -> http.env, env overrides, unsafe http.env ignored)
+        const hookPayload = JSON.stringify({
+          rate_limits: {
+            five_hour: { used_percentage: 22, resets_at: "2026-12-30T00:00:00Z" },
+          },
+        });
+        const runHookCapture = (cmdEnv) =>
+          new Promise((resolve, reject) => {
+            const ch = spawn(hookScript, ["--port", String(portA)], {
+              env: cmdEnv,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            ch.on("error", reject);
+            ch.on("close", (code) => resolve(code));
+            ch.stdin.end(hookPayload);
+          });
+
+        const stampFile = path.join(stateDir, "claude-statusline.last_post");
+        const slCacheFile = path.join(stateDir, CLAUDE_STATUSLINE_FILENAME);
+        if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+        // With http.env fallback, hook authenticates against mock/live server via Bearer
+        const hookAuthHeaders = [];
+        const mockHookPort = await allocFreePort();
+        const mockHookSrv = http.createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            hookAuthHeaders.push(req.headers.authorization || null);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true }));
+          });
+        });
+        await new Promise((r) => mockHookSrv.listen(mockHookPort, "127.0.0.1", r));
+        try {
+          const runHookMock = (cmdEnv) =>
+            new Promise((resolve, reject) => {
+              const ch = spawn(hookScript, ["--port", String(mockHookPort)], {
+                env: cmdEnv,
+                stdio: ["pipe", "pipe", "pipe"],
+              });
+              ch.on("error", reject);
+              ch.on("close", (code) => resolve(code));
+              ch.stdin.end(hookPayload);
+            });
+
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[0], `Bearer ${secondSecret}`);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          // Also exercise real live quota-mcp /statusline/claude (loopback) without leaking secret into cache file
+          assert.equal(await runHookCapture(env), 0);
+          assert.equal(fs.existsSync(slCacheFile), true);
+          assert.equal(fs.readFileSync(slCacheFile, "utf8").includes(secondSecret), false);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          // env overrides http.env
+          const hookEnvOverrideSecret = "hook_env_override_secret_2026";
+          assert.equal(
+            await runHookMock({ ...env, QUOTA_HTTP_TOKEN: hookEnvOverrideSecret }),
+            0
+          );
+          assert.equal(hookAuthHeaders[1], `Bearer ${hookEnvOverrideSecret}`);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          // Unsafe 0644 http.env -> fails closed (no Authorization header sent, exits 0)
+          fs.chmodSync(httpEnvPath, 0o644);
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[2], null);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+          fs.chmodSync(httpEnvPath, 0o600);
+
+          // Unknown key in http.env -> fails closed (no Authorization header sent)
+          const savedContent = fs.readFileSync(httpEnvPath, "utf8");
+          fs.writeFileSync(httpEnvPath, `QUOTA_HTTP_TOKEN="${secondSecret}"\nQUOTA_ALLOWED_HOST=${tailnetHost}\n`, { mode: 0o600 });
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[3], null);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          // Symlinked http.env -> fails closed (no Authorization header sent)
+          fs.unlinkSync(httpEnvPath);
+          const decEnv = path.join(sandbox, "decoy-http.env");
+          fs.writeFileSync(decEnv, savedContent, { mode: 0o600 });
+          fs.symlinkSync(decEnv, httpEnvPath);
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[4], null);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+          fs.unlinkSync(httpEnvPath);
+
+          // Unclosed quote & > 16 KiB http.env -> fail closed (no Authorization header sent)
+          fs.writeFileSync(httpEnvPath, `QUOTA_HTTP_TOKEN="${secondSecret}\n`, { mode: 0o600 });
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[5], null);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          fs.writeFileSync(
+            httpEnvPath,
+            `QUOTA_HTTP_TOKEN="${secondSecret}"\n# ${"z".repeat(MAX_HTTP_ENV_BYTES)}\n`,
+            { mode: 0o600 }
+          );
+          assert.equal(await runHookMock(env), 0);
+          assert.equal(hookAuthHeaders[6], null);
+          if (fs.existsSync(stampFile)) fs.unlinkSync(stampFile);
+
+          fs.writeFileSync(httpEnvPath, savedContent, { mode: 0o600 });
+        } finally {
+          await new Promise((r) => mockHookSrv.close(r));
+        }
+
+        // 8) Setup rejects invalid QUOTA_HTTP_TOKEN / QUOTA_ALLOWED_HOSTS without leaking canary
+        const badSetupCanary = "bad_setup_tok";
+        assert.throws(
+          () =>
+            runSetup({
+              stateDir,
+              skipWeb: true,
+              homeDir,
+              sysBin,
+              env: { ...env, QUOTA_HTTP_TOKEN: badSetupCanary },
+            }),
+          (err) => err?.isUsageError === true && !err.message.includes(badSetupCanary)
+        );
+        assert.throws(
+          () =>
+            runSetup({
+              stateDir,
+              skipWeb: true,
+              homeDir,
+              sysBin,
+              env: { ...env, QUOTA_ALLOWED_HOSTS: " , " },
+            }),
+          (err) => err?.isUsageError === true
+        );
+
+        // 9) Removal (`rm http.env && proj web restart quota-mcp`) restores loopback-only defaults
+        fs.unlinkSync(httpEnvPath);
+        execFileSync(repoProj, ["web", "restart", "quota-mcp"], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const rmDeadline = Date.now() + 4000;
+        let loopbackResetReady = false;
+        while (Date.now() < rmDeadline) {
+          try {
+            const h = await sendRawHttp(portA, {
+              path: "/health",
+              headers: { Host: `127.0.0.1:${portA}` },
+            });
+            if (h.status === 200) {
+              loopbackResetReady = true;
+              break;
+            }
+          } catch {
+            // Wait for bind
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(loopbackResetReady, true);
+        assert.equal(
+          (await sendRawHttp(portA, { path: "/health", headers: { Host: `${tailnetHost}:${portA}` } })).status,
+          403
+        );
+        assert.equal(
+          (await sendRawHttp(portA, { path: "/", headers: { Host: `127.0.0.1:${portA}`, Accept: "text/html" } })).status,
+          200
+        );
+
+        // 10) CLI --help documents http.env and removal command
+        const helpText = execFileSync(QUOTA_BIN, ["--help"], { env, encoding: "utf8" });
+        assert.match(helpText, /http\.env/);
+        assert.match(helpText, /proj web restart quota-mcp/);
+      } finally {
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+            env,
+            stdio: "ignore",
+          });
+        } catch {
+          // Best-effort cleanup of test daemon.
+        }
+      }
     });
   });
 

@@ -7,9 +7,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateAuthTokenConfig } from "./http.mjs";
+import {
+  loadHttpEnvFileWithMeta,
+  normalizeAllowedHosts,
+  persistHttpEnvFile,
+  validateAllowedHostsConfig,
+} from "./http-env.mjs";
 import {
   assertSafeRegularPath,
   defaultQuotaStateDir,
+  ensureSafeStateDir,
   openQuotaStore,
 } from "./store.mjs";
 
@@ -545,7 +553,105 @@ function configureClaudeStatusLine(resolvedHome, resolvedPort, toolDir, childEnv
   };
 }
 
-function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
+function configureHttpEnv(resolvedStateDir, env) {
+  ensureSafeStateDir(resolvedStateDir);
+  const existing = loadHttpEnvFileWithMeta(resolvedStateDir);
+  const hasEnvToken =
+    typeof env?.QUOTA_HTTP_TOKEN === "string" && env.QUOTA_HTTP_TOKEN !== "";
+  const hasEnvHosts =
+    typeof env?.QUOTA_ALLOWED_HOSTS === "string" &&
+    env.QUOTA_ALLOWED_HOSTS !== "";
+
+  const prevToken =
+    typeof existing.values.QUOTA_HTTP_TOKEN === "string"
+      ? existing.values.QUOTA_HTTP_TOKEN
+      : "";
+  const prevHostsRaw =
+    typeof existing.values.QUOTA_ALLOWED_HOSTS === "string"
+      ? existing.values.QUOTA_ALLOWED_HOSTS
+      : "";
+
+  if (!hasEnvToken && !hasEnvHosts) {
+    return {
+      httpEnv: {
+        status: existing.exists ? "unchanged" : "absent",
+        path: existing.path,
+        authConfigured: Boolean(prevToken),
+        allowedHostsCount: normalizeAllowedHosts(prevHostsRaw).length,
+      },
+      changed: false,
+    };
+  }
+
+  const validatedEnvToken = hasEnvToken
+    ? validateAuthTokenConfig("127.0.0.1", env.QUOTA_HTTP_TOKEN)
+    : null;
+  const validatedEnvHosts = hasEnvHosts
+    ? validateAllowedHostsConfig(env.QUOTA_ALLOWED_HOSTS)
+    : null;
+
+  const nextToken = hasEnvToken ? validatedEnvToken : prevToken;
+  if (!hasEnvToken && nextToken !== "") {
+    validateAuthTokenConfig("127.0.0.1", nextToken);
+  }
+
+  const nextHosts = hasEnvHosts
+    ? validatedEnvHosts.canonical
+    : prevHostsRaw !== ""
+      ? validateAllowedHostsConfig(prevHostsRaw).canonical
+      : "";
+
+  let prevHostsNormalized = "";
+  if (prevHostsRaw !== "") {
+    try {
+      prevHostsNormalized = validateAllowedHostsConfig(prevHostsRaw).canonical;
+    } catch {
+      prevHostsNormalized = null;
+    }
+  }
+
+  const unchanged =
+    existing.exists &&
+    nextToken === prevToken &&
+    prevHostsNormalized !== null &&
+    nextHosts === prevHostsNormalized;
+
+  if (unchanged) {
+    return {
+      httpEnv: {
+        status: "unchanged",
+        path: existing.path,
+        authConfigured: Boolean(nextToken),
+        allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
+      },
+      changed: false,
+    };
+  }
+
+  const writtenPath = persistHttpEnvFile(resolvedStateDir, {
+    QUOTA_HTTP_TOKEN: nextToken,
+    QUOTA_ALLOWED_HOSTS: nextHosts,
+  });
+
+  return {
+    httpEnv: {
+      status: existing.exists ? "updated" : "written",
+      path: writtenPath,
+      authConfigured: Boolean(nextToken),
+      allowedHostsCount: normalizeAllowedHosts(nextHosts).length,
+    },
+    changed: true,
+  };
+}
+
+function configureProjWeb(
+  resolvedHome,
+  quotaCmd,
+  port,
+  toolDir,
+  childEnv,
+  { httpEnvChanged = false } = {}
+) {
   const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
     ? repoProj
@@ -570,6 +676,8 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     PROJ_WEB_RUN: resolveStatePath(childEnv, "PROJ_WEB_RUN", "web-run", projState),
     PROJ_WEB_LOCK: resolveStatePath(childEnv, "PROJ_WEB_LOCK", "web.lock", projState),
   };
+  delete projEnv.QUOTA_HTTP_TOKEN;
+  delete projEnv.QUOTA_ALLOWED_HOSTS;
 
   const readAllRegistered = () => {
     const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
@@ -679,7 +787,7 @@ function configureProjWeb(resolvedHome, quotaCmd, port, toolDir, childEnv) {
     );
   }
 
-  if (existing.status === "running") {
+  if (existing.status === "running" && !httpEnvChanged) {
     verifyWebServiceReady(projBin, port, projEnv);
     return { status: "running", port };
   }
@@ -736,6 +844,12 @@ export function runSetup({
     throw usageError(`Invalid port '${rawPort}': expected integer 1..65535`);
   }
 
+  // Validate and persist/preserve $QUOTA_STATE/http.env before ledger & web setup.
+  const { httpEnv, changed: httpEnvChanged } = configureHttpEnv(
+    resolvedStateDir,
+    env
+  );
+
   // Ensure Quota ledger is initialized and migrated cleanly.
   const db = openQuotaStore(resolvedStateDir);
   db.close();
@@ -781,7 +895,9 @@ export function runSetup({
 
   const web = skipWeb
     ? { status: "skipped (--skip-web)", port: resolvedPort }
-    : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv);
+    : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv, {
+        httpEnvChanged,
+      });
 
   return {
     stateDir: resolvedStateDir,
@@ -795,6 +911,7 @@ export function runSetup({
       pi: pi.status,
     },
     claudeStatusLine,
+    httpEnv,
     web,
   };
 }

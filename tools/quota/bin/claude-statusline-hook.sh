@@ -295,10 +295,116 @@ const headers = {
   "Content-Type": "application/json",
   "Content-Length": bodyBuf.length,
 };
-const rawHttpToken =
+const MAX_HTTP_ENV_BYTES = 16 * 1024;
+const SQ = "\x27";
+const ALLOWED_HTTP_ENV_KEYS = new Set(["QUOTA_HTTP_TOKEN", "QUOTA_ALLOWED_HOSTS"]);
+
+const readHttpEnvToken = (dir) => {
+  try {
+    const resolvedDir = path.resolve(dir);
+    const dirSt = fs.lstatSync(resolvedDir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return "";
+    const envPath = path.join(resolvedDir, "http.env");
+    const openFlags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    const envFd = fs.openSync(envPath, openFlags);
+    let rawText = "";
+    try {
+      const st = fs.fstatSync(envFd);
+      if (!st.isFile() || st.size > MAX_HTTP_ENV_BYTES) return "";
+      if (process.platform !== "win32") {
+        if (typeof process.getuid === "function" && st.uid !== process.getuid()) return "";
+        if ((st.mode & 0o077) !== 0) return "";
+      }
+      const chunks = [];
+      let totalBytes = 0;
+      const readBuf = Buffer.allocUnsafe(4096);
+      while (true) {
+        const rem = MAX_HTTP_ENV_BYTES + 1 - totalBytes;
+        if (rem <= 0) return "";
+        const n = fs.readSync(envFd, readBuf, 0, Math.min(readBuf.length, rem), null);
+        if (n <= 0) break;
+        totalBytes += n;
+        if (totalBytes > MAX_HTTP_ENV_BYTES) return "";
+        chunks.push(Buffer.from(readBuf.subarray(0, n)));
+      }
+      rawText = Buffer.concat(chunks, totalBytes).toString("utf8");
+    } finally {
+      try { fs.closeSync(envFd); } catch {}
+    }
+
+    const text = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+    const lines = text.split(/\r?\n/);
+    const values = {};
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return "";
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const assignment = trimmed.replace(/^export[ \t]+/, "");
+      const eqIdx = assignment.indexOf("=");
+      if (eqIdx <= 0) return "";
+      const key = assignment.slice(0, eqIdx).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || !ALLOWED_HTTP_ENV_KEYS.has(key)) return "";
+      const rawRest = assignment.slice(eqIdx + 1);
+      const rhs = rawRest.trimStart();
+      let val = "";
+      if (rhs.startsWith(SQ)) {
+        const closeIdx = rhs.indexOf(SQ, 1);
+        if (closeIdx === -1) return "";
+        val = rhs.slice(1, closeIdx);
+        const trailing = rhs.slice(closeIdx + 1);
+        if (!/^(?:[ \t]+#.*|[ \t]*)$/.test(trailing)) return "";
+        if (/[\x00-\x1f\x7f]/.test(val)) return "";
+      } else if (rhs.startsWith("\"")) {
+        let acc = "";
+        let closed = false;
+        let closeIdx = -1;
+        for (let j = 1; j < rhs.length; j++) {
+          const ch = rhs[j];
+          if (ch === "\"") {
+            closed = true;
+            closeIdx = j;
+            break;
+          }
+          if (ch === "\\") {
+            if (j + 1 >= rhs.length) return "";
+            const next = rhs[j + 1];
+            if (next === "\\" || next === "\"" || next === "$") {
+              acc += next;
+              j++;
+              continue;
+            }
+            return "";
+          }
+          acc += ch;
+        }
+        if (!closed) return "";
+        const trailing = rhs.slice(closeIdx + 1);
+        if (!/^(?:[ \t]+#.*|[ \t]*)$/.test(trailing)) return "";
+        if (/[\x00-\x1f\x7f]/.test(acc)) return "";
+        val = acc;
+      } else {
+        val = rawRest.replace(/[ \t]+#.*$/, "").trim();
+        if (/[\x00-\x1f\x7f]/.test(val)) return "";
+      }
+      values[key] = val;
+    }
+    const tok = typeof values.QUOTA_HTTP_TOKEN === "string" ? values.QUOTA_HTTP_TOKEN : "";
+    if (tok.length < 16 || /[\s\x00-\x1f\x7f]/.test(tok)) return "";
+    return tok;
+  } catch {
+    return "";
+  }
+};
+
+const envHttpToken =
   typeof process.env.QUOTA_HTTP_TOKEN === "string"
     ? process.env.QUOTA_HTTP_TOKEN
     : "";
+const rawHttpToken = envHttpToken !== "" ? envHttpToken : readHttpEnvToken(stateDir);
 if (rawHttpToken && !/[\s\x00-\x1f\x7f]/.test(rawHttpToken)) {
   headers.Authorization = `Bearer ${rawHttpToken}`;
 }

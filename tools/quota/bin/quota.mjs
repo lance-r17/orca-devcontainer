@@ -59,7 +59,13 @@ Usage:
 Serve Environment:
   QUOTA_HTTP_TOKEN     Secret >=16 chars enabling Token Sign-In & Bearer auth
   QUOTA_ALLOWED_HOSTS  Comma-separated allowed Host entries (honored on
-                       loopback only when QUOTA_HTTP_TOKEN is set)
+                       loopback only when auth is active)
+  $QUOTA_STATE/http.env (0600)
+                       Auto-persisted by \`quota setup\` when QUOTA_HTTP_TOKEN /
+                       QUOTA_ALLOWED_HOSTS are set; auto-loaded by \`quota serve\`
+                       and claude-statusline-hook.sh. Precedence:
+                       --auth-token > non-empty env > http.env > off.
+                       Remove: rm -f "\${QUOTA_STATE:-\$HOME/.config/quota}/http.env" && proj web restart quota-mcp
 
 Providers:
   ${ALL_PROVIDERS.join(", ")}
@@ -517,7 +523,7 @@ export function parseQuotaArgs(argv) {
           allowEmpty: true,
         });
         i = nextIdx;
-        flags.authToken = val.trim();
+        flags.authToken = val;
       } else {
         throw new CliUsageError(`Unknown argument for serve: '${arg}'`);
       }
@@ -860,6 +866,9 @@ function formatConfigHuman(res) {
 }
 
 function formatSetupHuman(res) {
+  const httpEnvLine = res.httpEnv
+    ? `HTTP Env:  ${res.httpEnv.status} (auth=${res.httpEnv.authConfigured ? "on" : "off"}, hosts=${res.httpEnv.allowedHostsCount})`
+    : "HTTP Env:  absent";
   return [
     `State:     ${res.stateDir}`,
     `CLI:       ${res.quotaBin}`,
@@ -869,6 +878,7 @@ function formatSetupHuman(res) {
     `MCP codex: ${res.mcp.codex}`,
     `MCP pi:    ${res.mcp.pi}`,
     `Claude:    ${res.claudeStatusLine?.status || "skipped"}`,
+    httpEnvLine,
     `Web:       ${res.web.status} (port ${res.web.port})`,
   ].join("\n");
 }
@@ -1017,10 +1027,8 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       parsed.flags.host ??
       (env.QUOTA_HOST ? validateHost(env.QUOTA_HOST) : DEFAULT_QUOTA_HOST);
     const authToken =
-      parsed.flags.authToken !== null
-        ? parsed.flags.authToken
-        : env.QUOTA_HTTP_TOKEN || null;
-    const allowedHosts = env.QUOTA_ALLOWED_HOSTS || null;
+      parsed.flags.authToken !== null ? parsed.flags.authToken : undefined;
+    const allowedHosts = undefined;
     const { waitForClose } = await runHttpServer({
       stateDir,
       port,
