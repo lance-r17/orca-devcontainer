@@ -954,8 +954,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'quota latch list [--json]',
       description: {
-        en: 'List active SQLite exhaustion latches from pool_latches ordered by pool and widest window (w30 > w7 > w5) with effective_reset_at_ms countdowns.',
-        'zh-cn': '列出 pool_latches 中按配额池与最宽窗口（w30 > w7 > w5）排序的激活态耗尽锁存记录及 effective_reset_at_ms 倒计时。',
+        en: 'List persisted SQLite exhaustion latches from pool_latches ordered by pool and widest window (w30 > w7 > w5) with effective_reset_at_ms countdowns (direct SQL SELECT; expiry/auto-clear runs during collection).',
+        'zh-cn': '列出 pool_latches 中持久化的耗尽锁存记录，按配额池与最宽窗口（w30 > w7 > w5）排序并附 effective_reset_at_ms 倒计时（直接执行 SQL SELECT；过期与自动清除在采集阶段评估）。',
       },
     },
     {
@@ -968,15 +968,15 @@ export const CLI_CONTRACTS = {
     {
       command: 'quota recommend --size S|M|L|XL --role coding|reasoning|audit|design|fast [--preferred-agent AGENT_ID] [--allow-degrade] [--caller BOT_ID] [--fresh] [--json]',
       description: {
-        en: 'Run P75 empirical shrinkage calibration, Gate 1 Hard Headroom check (including quota_latched blocking), Gate 2 expiry-aware anti-waste scoring, and 3-level degradation.',
-        'zh-cn': '执行 P75 经验收缩校准、Gate 1 硬余量门控（含 quota_latched 锁存拦截）、Gate 2 过期感知防浪费评分及 3 级降级决策。',
+        en: 'Run P75 empirical shrinkage calibration, Gate 1 Hard Headroom check (raw_status !== "ok" rejects as unavailable before latch checks; raw_status: "ok" latched pools fail as quota_latched), Gate 2 expiry-aware anti-waste scoring, and 3-level degradation.',
+        'zh-cn': '执行 P75 经验收缩校准、Gate 1 硬余量门控（raw_status !== "ok" 先于锁存检查直接拦截为 unavailable；raw_status: "ok" 且持锁池拦截为 quota_latched）、Gate 2 过期感知防浪费评分及 3 级降级决策。',
       },
     },
     {
       command: 'quota record start --run-id RUN_ID --size S|M|L|XL --role ROLE --pool POOL_ID --model MODEL_ID [--effort EFFORT_LEVEL] [--caller BOT_ID] [--json]',
       description: {
-        en: 'Capture a fresh raw unlatched pre-run snapshot (applyLatches: false) and insert an open task_runs row into $QUOTA_STATE/quota.sqlite.',
-        'zh-cn': '采集未叠加锁存的原生任务前快照（applyLatches: false），并在 $QUOTA_STATE/quota.sqlite 的 task_runs 表写入开始记录。',
+        en: 'Capture a raw unlatched pre-run snapshot (fresh: false, applyLatches: false; reuses TTL-valid cached snapshots or falls back to latest stored snapshots) and insert an open task_runs row into $QUOTA_STATE/quota.sqlite.',
+        'zh-cn': '采集未叠加锁存的原生任务前快照（fresh: false、applyLatches: false；优先复用 TTL 内缓存或回退至最近已落盘快照），并在 $QUOTA_STATE/quota.sqlite 的 task_runs 表写入开始记录。',
       },
     },
     {
@@ -1387,8 +1387,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
       'zh-cn': '只读 JSON；校验顺序：Host（403；未配置 HTTP 鉴权时回环 QUOTA_ALLOWED_HOSTS fail-closed）-> 仅限 GET（405）-> Origin（403）-> 无论鉴权配置如何均以 401 拒绝 ?token=... -> 启用 HTTP 鉴权（QUOTA_HTTP_TOKEN 或 --auth-token）时需 Bearer 或有效 quota_session Cookie（否则返回 401 JSON）',
     },
     behavior: {
-      en: 'Returns sanitized pools[] (including allowlist-validated exhaustion_latch with window_kind, reason_code, source, timestamps, effective_reset_at_ms, max_effective_reset_at_ms, active_latches[], and preserved native_windows), provider-keyed collectors object, P75 calibrations, active recommendation / recommendations_matrix (with static quota_latched reasons and exhaustion_latch in rejected[]), and 30d ledger summary (?fresh=1&size=...&role=...).',
-      'zh-cn': '返回脱敏后的 pools[]（含经白名单校验的 exhaustion_latch：window_kind、reason_code、source、时间戳、effective_reset_at_ms、max_effective_reset_at_ms、active_latches[] 与保留的 native_windows）、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策与 recommendations_matrix（rejected[] 含静态 quota_latched 原因及 exhaustion_latch）与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
+      en: 'Returns sanitized pools[] (including allowlist-validated exhaustion_latch metadata attached even on non-ok snapshots, with window_kind, reason_code, source, timestamps, effective_reset_at_ms, max_effective_reset_at_ms, active_latches[], and preserved native_windows), provider-keyed collectors object, P75 calibrations, active recommendation / recommendations_matrix (rejected[] marks non-ok pools unavailable before latch checks and marks raw_status: "ok" latched pools gate1_status: "quota_latched" with static reasons and exhaustion_latch), and 30d ledger summary (?fresh=1&size=...&role=...).',
+      'zh-cn': '返回脱敏后的 pools[]（含经白名单校验的 exhaustion_latch 元数据，即使非 ok 快照也会附带：window_kind、reason_code、source、时间戳、effective_reset_at_ms、max_effective_reset_at_ms、active_latches[] 与保留的 native_windows）、按 provider 键索引的 collectors 对象、P75 校准值、推荐决策与 recommendations_matrix（rejected[] 中非 ok 池先于锁存检查标记为 unavailable，仅 raw_status: "ok" 且持锁池标记 gate1_status: "quota_latched" 并附静态原因及 exhaustion_latch）与 30 天账本汇总（支持 ?fresh=1&size=...&role=...）。',
     },
   },
   {
@@ -1428,16 +1428,16 @@ export const QUOTA_MCP_TOOLS: readonly QuotaMcpToolSpec[] = [
     name: 'quota_recommend',
     parameters: 'task_size: S|M|L|XL (req), task_role: coding|reasoning|audit|design|fast (req), preferred_agent?: string, allow_degrade?: boolean, caller?: string',
     returns: {
-      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[] (with gate1_status: "quota_latched", static reason, and sanitized exhaustion_latch when latched), and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (accounting for surviving latch expiries, independently failing native windows, and cooldown retry_at_ms, or null when unknown).',
-      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[]（锁存池标记 gate1_status: "quota_latched" 并附静态原因与脱敏 exhaustion_latch）以及延后时的最早安全恢复时间（综合存活锁存到期、独立未达标原生窗口与冷却 retry_at_ms，未知时为 null）。',
+      en: 'action (proceed|downgrade|overflow_api|defer), degrade_level (0-3), selected candidate (pool_id, model, effort, score, waste_urgency, capability_fit, headroom_margin, est_delta, required_pct, borderline_near_reset), ranked candidates[], rejected[] (raw_status !== "ok" rejects as gate1_status: "unavailable" before latch checks; only raw_status: "ok" latched pools fail with gate1_status: "quota_latched", static reason, and sanitized exhaustion_latch), and next_safe_at_ms/next_safe_at_iso/delay_minutes on defer (accounting for surviving latch expiries, independently failing native windows, and cooldown retry_at_ms, or null when unknown).',
+      'zh-cn': '返回 action（proceed|downgrade|overflow_api|defer）、degrade_level（0-3）、selected 推荐方案（含模型、推理强度、三维评分与 Gate 1 阈值；若启用 preferred_agent 且通过 Gate 1 可优先于最高分池）、candidates[]、rejected[]（raw_status !== "ok" 在检查锁存前即标记 gate1_status: "unavailable"；仅 raw_status: "ok" 的持锁池失败并标记 gate1_status: "quota_latched"、静态原因及脱敏 exhaustion_latch）以及延后时的最早安全恢复时间（综合存活锁存到期、独立未达标原生窗口与冷却 retry_at_ms，未知时为 null）。',
     },
   },
   {
     name: 'quota_record_run',
-    parameters: 'phase: start|finish (req), run_id: string (req); start: task_size, task_role, pool_id, model_id, effort?, caller?; finish: outcome (success|usage_limited|failed), total_tokens?, window_kind? (5h|7d|30d|w5|w7|w30), reset_at?, reset_at_ms?',
+    parameters: 'phase: start|finish (req), run_id: string (req); start: task_size, task_role, pool_id, model_id, effort?, caller?; finish: outcome (success|usage_limited|failed), total_tokens?, window_kind? (5h|7d|30d|w5|w7|w30), reset_at?: string, reset_at_ms?: integer',
     returns: {
-      en: 'phase, snapshot_captured (using raw unlatched applyLatches: false snapshots for calibration), snapshot_status/window_crossed (0|1 on finish), optional latch (on usage_limited) or latches_cleared (when > 0 on success), and persisted task_runs row (HTTP hashes task_id as run_HASH12).',
-      'zh-cn': '返回 phase、snapshot_captured（校准采集使用未叠加锁存的原生快照 applyLatches: false）、window_crossed（finish 阶段标记是否跨重置边界）、可选 latch（usage_limited 时）或 latches_cleared（success 清除数量 > 0 时）以及包含任务前后余量与消耗差值的 task_runs 记录（HTTP 传输将 task_id 哈希脱敏为 run_HASH12）。',
+      en: 'phase, snapshot_captured (using raw unlatched applyLatches: false snapshots for calibration), snapshot_status, window_crossed (0|1 on finish), optional latch (on usage_limited) or latches_cleared (when > 0 on success), and persisted task_runs row (HTTP hashes task_id as run_HASH12).',
+      'zh-cn': '返回 phase、snapshot_captured（校准采集使用未叠加锁存的原生快照 applyLatches: false）、snapshot_status、window_crossed（finish 阶段标记 0|1 是否跨重置边界）、可选 latch（usage_limited 时）或 latches_cleared（success 清除数量 > 0 时）以及包含任务前后余量与消耗差值的 task_runs 记录（HTTP 传输将 task_id 哈希脱敏为 run_HASH12）。',
     },
   },
   {
