@@ -2,11 +2,11 @@
 """Read-only runtime smoke probe for `proj web` Managed services."""
 
 import errno
-import http.client
 import json
 import os
 import re
 import signal
+import socket
 import stat
 import sys
 import time
@@ -21,9 +21,25 @@ FORBIDDEN_KB_WRITE_TOOLS = frozenset((
     "kb_ingest_youtube",
 ))
 MAX_HTTP_ENV_BYTES = 16 * 1024
+MAX_META_BYTES = 64 * 1024
+MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_ANCESTOR_SYMLINK_DEPTH = 8
-MAX_RESPONSE_BYTES = 1024 * 1024
-TOTAL_HTTP_BUDGET_SEC = 1.5
+MAX_HTTP_HEADER_BYTES = 32 * 1024
+MAX_HEALTH_STATUS_BYTES = 16 * 1024
+MAX_MCP_BODY_BYTES = 256 * 1024
+DOCTOR_BUDGET_SEC = 1.5
+PER_PROBE_MAX_SEC = 0.45
+
+
+class ProbeError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class DeadlineExceededError(ProbeError):
+    def __init__(self):
+        super().__init__("deadline_exceeded")
 
 
 def usage(exit_code=0):
@@ -44,52 +60,105 @@ def parse_args(argv):
     return json_out
 
 
-def remaining_timeout(deadline, minimum=0.1, maximum=0.4):
-    rem = deadline - time.monotonic()
+def next_socket_timeout(deadline, probe_deadline):
+    now = time.monotonic()
+    if now >= deadline:
+        raise DeadlineExceededError()
+    rem = min(deadline, probe_deadline) - now
     if rem <= 0:
-        return minimum
-    return max(minimum, min(maximum, rem))
+        raise ProbeError("http_timeout")
+    return rem
 
 
-def open_regular_ro(path, max_bytes=None):
-    """Safely open a regular file owned by current UID with O_NOFOLLOW."""
+def map_socket_exception(exc, deadline):
+    if isinstance(exc, ProbeError):
+        return exc
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        if time.monotonic() >= deadline:
+            return DeadlineExceededError()
+        return ProbeError("http_timeout")
+    if isinstance(exc, ConnectionRefusedError):
+        return ProbeError("connection_refused")
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+        return ProbeError("connection_reset")
+    return ProbeError("transport_error")
+
+
+def open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
+    """Strictly open a dirfd-anchored regular file with O_NOFOLLOW and fstat before reading."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = None
     try:
-        fd = os.open(path, flags)
+        try:
+            fd = os.open(filename, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None, None, "ENOENT"
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                return None, None, "symlink"
+            if exc.errno in (errno.ENXIO, errno.EISDIR):
+                return None, None, "not_regular"
+            return None, None, "unreadable"
+
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, st, "non-regular file"
-        if st.st_uid != os.getuid():
-            return None, st, "not owned by current user"
+            return None, st, "not_regular"
+        if st.st_uid != os.geteuid():
+            return None, st, "owner_mismatch"
+        if required_modes is not None and stat.S_IMODE(st.st_mode) not in required_modes:
+            return None, st, "unsafe_permissions"
         if max_bytes is not None and st.st_size > max_bytes:
-            return None, st, f"file exceeds {max_bytes} bytes"
+            return None, st, "too_large"
+
         chunks = []
         total = 0
-        limit = max_bytes if max_bytes is not None else MAX_RESPONSE_BYTES
+        limit = max_bytes if max_bytes is not None else MAX_REGISTRY_BYTES
         while True:
             chunk = os.read(fd, 8192)
             if not chunk:
                 break
             total += len(chunk)
             if total > limit:
-                return None, st, f"file exceeds {limit} bytes"
+                return None, st, "too_large"
             chunks.append(chunk)
         return b"".join(chunks), st, None
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            return None, None, "ENOENT"
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            return None, None, "symlink refused"
-        if exc.errno in (errno.ENXIO, errno.EISDIR):
-            return None, None, "non-regular file"
-        return None, None, exc.strerror or str(exc)
+    except OSError:
+        return None, None, "unreadable"
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def open_dir_nofollow(path):
+    """Open a directory with O_NOFOLLOW and verify ownership; returns (fd, None) or (None, code)."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            os.close(fd)
+            return None, "not_directory"
+        if st.st_uid != os.geteuid():
+            os.close(fd)
+            return None, "owner_mismatch"
+        return fd, None
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if exc.errno == errno.ENOENT:
+            return None, "ENOENT"
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            return None, "symlink"
+        if exc.errno == errno.ENOTDIR:
+            return None, "not_directory"
+        return None, "unreadable"
 
 
 def is_contained_path(root_dir, target_path, allow_self=False):
@@ -113,24 +182,24 @@ def is_contained_path(root_dir, target_path, allow_self=False):
 
 
 def verify_dir_not_symlink(path):
-    """Return ('missing'|'ok'|'error', detail) without creating anything."""
+    """Return ('missing'|'ok'|'error', categorical_code) without creating anything."""
     abs_p = os.path.abspath(path)
     try:
         st = os.lstat(abs_p)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return "missing", None
-        return "error", f"unreadable directory ({exc.strerror or exc})"
+        return "error", "unreadable_state_dir"
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return "error", "symlinked or non-directory state path"
-    if st.st_uid != os.getuid():
-        return "error", "state directory not owned by current user"
+        return "error", "unsafe_state_dir"
+    if st.st_uid != os.geteuid():
+        return "error", "state_dir_owner_mismatch"
     return "ok", None
 
 
 def preflight_pidfd():
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-        return False, "os.pidfd_open or signal.pidfd_send_signal unavailable"
+        return False, "pidfd_unsupported"
     self_pid = os.getpid()
     pfd = None
     try:
@@ -144,18 +213,16 @@ def preflight_pidfd():
                         fd_pid = int(val)
                     break
         if fd_pid != self_pid:
-            return False, f"/proc/self/fdinfo/{pfd} Pid mismatch"
+            return False, "fdinfo_mismatch"
         with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
             raw = fh.read().strip()
         rparen = raw.rfind(")")
         if rparen == -1 or len(raw[rparen + 2 :].split()) <= 19:
-            return False, "malformed /proc/self/stat"
-        with open("/proc/self/environ", "rb") as fh:
-            fh.read(1)
+            return False, "proc_stat_unreadable"
         signal.pidfd_send_signal(pfd, 0)
         return True, None
-    except OSError as exc:
-        return False, exc.strerror or str(exc)
+    except OSError:
+        return False, "pidfd_denied"
     finally:
         if pfd is not None:
             try:
@@ -173,8 +240,8 @@ def fdinfo_pid(pfd):
                     return -1
                 if val.isdigit():
                     return int(val)
-                raise RuntimeError("unexpected fdinfo Pid")
-    raise RuntimeError("missing Pid in fdinfo")
+                raise ProbeError("pidfd_invalid")
+    raise ProbeError("pidfd_invalid")
 
 
 def read_proc_stat(pid):
@@ -184,91 +251,120 @@ def read_proc_stat(pid):
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ESRCH):
             return None
-        raise RuntimeError(f"unable to read /proc/{pid}/stat")
+        raise ProbeError("proc_stat_unreadable")
     rparen = raw.rfind(")")
     if rparen == -1:
-        raise RuntimeError(f"malformed /proc/{pid}/stat")
+        raise ProbeError("proc_stat_malformed")
     fields = raw[rparen + 2 :].split()
     if len(fields) <= 19:
-        raise RuntimeError(f"truncated /proc/{pid}/stat")
+        raise ProbeError("proc_stat_malformed")
     state = fields[0]
     if state in ("Z", "X", "x"):
         return None
-    ppid = int(fields[1])
-    pgid = int(fields[2])
+    try:
+        ppid = int(fields[1])
+        pgid = int(fields[2])
+    except ValueError as exc:
+        raise ProbeError("proc_stat_malformed") from exc
     starttime = fields[19]
     return state, ppid, pgid, starttime
 
 
-def read_proc_env_dict(pid):
+def read_proc_cmdline(pid):
     try:
-        with open(f"/proc/{pid}/environ", "rb") as fh:
-            data = fh.read()
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ESRCH):
-            return None
-        raise RuntimeError(f"unable to read /proc/{pid}/environ")
-    env = {}
-    for entry in data.split(b"\0"):
-        if b"=" in entry:
-            k, v = entry.split(b"=", 1)
-            env[k.decode("utf-8", errors="surrogateescape")] = v.decode(
-                "utf-8", errors="surrogateescape"
-            )
-    return env
-
-
-def env_matches(pid, name, instance_id, canon_state):
-    env = read_proc_env_dict(pid)
-    if env is None:
-        return False
-    return (
-        bool(instance_id)
-        and env.get("PROJ_WEB_MANAGED") == "1"
-        and env.get("PROJ_WEB_NAME") == name
-        and env.get("PROJ_WEB_SERVICE") == name
-        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
-        and env.get("PROJ_WEB_STATE_DIR") == canon_state
-    )
-
-
-def open_verified_pidfd(pid, name, instance_id, canon_state, meta_pgid=None, meta_start="", require_primary_stat=False):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            data = fh.read(64 * 1024)
+    except OSError:
         return None
+    if not data:
+        return []
+    parts = data.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts = parts[:-1]
+    return [p.decode("utf-8", errors="replace") for p in parts]
+
+
+def supervisor_cmdline_matches(pid, name, port):
+    argv = read_proc_cmdline(pid)
+    if not argv or len(argv) < 2:
+        return False
+    if os.path.basename(argv[1]) != "web-supervisor.py":
+        return False
+    has_name = False
+    has_port = False
+    for idx in range(2, len(argv) - 1):
+        if argv[idx] == "--name" and argv[idx + 1] == name:
+            has_name = True
+        elif argv[idx] == "--port" and argv[idx + 1] == str(port):
+            has_port = True
+    return has_name and has_port
+
+
+def verify_recorded_supervisor(sup_pid, meta_pgid, meta_start, name, port, supervised_flag):
+    """Verify the recorded supervisor (or legacy) process strictly via pidfd + /proc/stat + cmdline."""
+    if not isinstance(sup_pid, int) or isinstance(sup_pid, bool) or sup_pid <= 1 or sup_pid == os.getpid():
+        return False
+    my_uid = os.geteuid()
+    pfd = None
     try:
-        pfd = os.pidfd_open(pid, 0)
-    except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return None
-        raise RuntimeError(f"pidfd_open({pid}) failed")
-    try:
-        if fdinfo_pid(pfd) != pid:
-            os.close(pfd)
-            return None
-        st = read_proc_stat(pid)
+        try:
+            if os.stat(f"/proc/{sup_pid}").st_uid != my_uid:
+                return False
+            pfd = os.pidfd_open(sup_pid, 0)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False
+            raise ProbeError("pidfd_denied") from exc
+
+        if fdinfo_pid(pfd) != sup_pid:
+            return False
+        st = read_proc_stat(sup_pid)
         if st is None:
-            os.close(pfd)
-            return None
+            return False
         _, _, live_pgid, live_start = st
-        if require_primary_stat:
-            if not meta_start or live_start != meta_start:
+        if not meta_start or live_start != meta_start:
+            return False
+        if meta_pgid is None or live_pgid != meta_pgid:
+            return False
+        if supervised_flag and not supervisor_cmdline_matches(sup_pid, name, port):
+            return False
+        if fdinfo_pid(pfd) != sup_pid:
+            return False
+        return True
+    finally:
+        if pfd is not None:
+            try:
                 os.close(pfd)
-                return None
-            if meta_pgid is None or live_pgid != meta_pgid:
-                os.close(pfd)
-                return None
-        if not env_matches(pid, name, instance_id, canon_state) or fdinfo_pid(pfd) != pid:
-            os.close(pfd)
-            return None
-        return pfd
-    except Exception:
-        os.close(pfd)
-        raise
+            except OSError:
+                pass
+
+
+def verify_recorded_child(sup_pid, child_pid, child_starttime):
+    """Verify child_pid is alive, owned by current UID, direct child of sup_pid, with exact starttime."""
+    if (
+        not isinstance(child_pid, int)
+        or isinstance(child_pid, bool)
+        or child_pid <= 1
+        or not isinstance(child_starttime, str)
+        or not child_starttime
+    ):
+        return False
+    my_uid = os.geteuid()
+    try:
+        if os.stat(f"/proc/{child_pid}").st_uid != my_uid:
+            return False
+        st = read_proc_stat(child_pid)
+    except (OSError, ProbeError):
+        return False
+    if st is None:
+        return False
+    _, live_ppid, _, live_start = st
+    return live_ppid == sup_pid and live_start == child_starttime
 
 
 def listening_inodes_for_port(port):
     """Return (my_uid_inodes, other_uid_present) from /proc/net/tcp and tcp6."""
-    my_uid = os.getuid()
+    my_uid = os.geteuid()
     port_hex = f"{int(port):04X}"
     my_inodes = set()
     other_uid_present = False
@@ -301,50 +397,45 @@ def listening_inodes_for_port(port):
     return my_inodes, other_uid_present
 
 
-def collect_owned_service_pids(sup_pid, name, instance_id, canon_state):
-    my_uid = os.getuid()
-    ppid_map = {}
-    same_uid_pids = []
+def collect_child_tree_pids(child_pid):
+    """Walk /proc/<pid>/stat PPids strictly scoped to child_pid's tree; tolerate unreadable unrelated PIDs."""
+    my_uid = os.geteuid()
+    children_by_ppid = {}
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return set()
+        return {child_pid}
+
     for entry in entries:
         if not entry.isdigit():
             continue
         p = int(entry)
-        if p <= 1 or p == sup_pid:
+        if p <= 1 or p == child_pid:
             continue
         try:
             if os.stat(f"/proc/{p}").st_uid != my_uid:
                 continue
             st = read_proc_stat(p)
-        except (OSError, RuntimeError):
+        except (OSError, ProbeError):
             continue
         if st is None:
             continue
-        ppid_map[p] = st[1]
-        same_uid_pids.append(p)
+        ppid = st[1]
+        children_by_ppid.setdefault(ppid, []).append(p)
 
-    matched = set()
-    for p in same_uid_pids:
-        cur = p
-        for _ in range(32):
-            parent = ppid_map.get(cur)
-            if parent == sup_pid:
-                matched.add(p)
-                break
-            if parent is None or parent <= 1 or parent not in ppid_map:
-                break
-            cur = parent
-    for p in same_uid_pids:
-        if p not in matched:
-            try:
-                if env_matches(p, name, instance_id, canon_state):
-                    matched.add(p)
-            except RuntimeError:
-                continue
-    return matched
+    tree = {child_pid}
+    frontier = [child_pid]
+    for _ in range(32):
+        next_frontier = []
+        for parent in frontier:
+            for kid in children_by_ppid.get(parent, ()):
+                if kid not in tree:
+                    tree.add(kid)
+                    next_frontier.append(kid)
+        if not next_frontier:
+            break
+        frontier = next_frontier
+    return tree
 
 
 def collect_pid_socket_inodes(pids):
@@ -364,44 +455,253 @@ def collect_pid_socket_inodes(pids):
     return inodes
 
 
-def probe_http_request(port, method, path, headers, body=None, timeout=0.4):
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+def connect_and_send_http(port, req_bytes, deadline, probe_deadline):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
-        for key, value in headers:
-            conn.putheader(key, value)
-        if body is not None:
-            conn.putheader("Content-Length", str(len(body)))
-        conn.endheaders()
-        if body is not None:
-            conn.send(body)
-        resp = conn.getresponse()
-        chunks = []
-        total = 0
+        sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+        sock.connect(("127.0.0.1", int(port)))
+        view = memoryview(req_bytes)
+        offset = 0
+        while offset < len(view):
+            sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+            sent = sock.send(view[offset:])
+            if sent <= 0:
+                raise ProbeError("connection_reset")
+            offset += sent
+        return sock
+    except Exception as exc:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise map_socket_exception(exc, deadline) from exc
+
+
+def build_raw_http_request(method, path, headers, body=None):
+    lines = [f"{method} {path} HTTP/1.1"]
+    for key, value in headers:
+        lines.append(f"{key}: {value}")
+    if body is not None:
+        lines.append(f"Content-Length: {len(body)}")
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+    if body is not None:
+        raw += body
+    return raw
+
+
+def probe_http_status_only(port, method, path, headers, deadline):
+    """Read ONLY the HTTP status line and close immediately without reading any response body."""
+    if time.monotonic() >= deadline:
+        raise DeadlineExceededError()
+    probe_deadline = min(deadline, time.monotonic() + PER_PROBE_MAX_SEC)
+    req_bytes = build_raw_http_request(method, path, headers)
+    sock = connect_and_send_http(port, req_bytes, deadline, probe_deadline)
+    try:
+        buf = bytearray()
         while True:
-            chunk = resp.read(8192)
-            if not chunk:
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1:
+                status_line = bytes(buf[:nl_idx]).rstrip(b"\r")
                 break
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise RuntimeError("HTTP response exceeded 1 MiB cap")
-            chunks.append(chunk)
-        raw_body = b"".join(chunks)
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return resp.status, resp_headers, raw_body
+            if len(buf) >= MAX_HEALTH_STATUS_BYTES:
+                raise ProbeError("response_too_large")
+            try:
+                sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                chunk = sock.recv(4096)
+            except Exception as exc:
+                raise map_socket_exception(exc, deadline) from exc
+            if not chunk:
+                if not buf:
+                    raise ProbeError("connection_reset")
+                status_line = bytes(buf).rstrip(b"\r")
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_HEALTH_STATUS_BYTES:
+                raise ProbeError("response_too_large")
+
+        m = re.match(rb"^HTTP/1\.[01] (\d{3})(?:[ \t][^\r\n]*)?$", status_line)
+        if not m:
+            raise ProbeError("invalid_http_response")
+        return int(m.group(1))
     finally:
         try:
-            conn.close()
-        except Exception:
+            sock.close()
+        except OSError:
             pass
 
 
-def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_err, http_deadline):
+def decode_chunked_body(initial_buf, sock, deadline, probe_deadline, max_body_bytes):
+    buf = bytearray(initial_buf)
+    out = bytearray()
+
+    def ensure_bytes(min_len):
+        while len(buf) < min_len:
+            try:
+                sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                chunk = sock.recv(8192)
+            except Exception as exc:
+                raise map_socket_exception(exc, deadline) from exc
+            if not chunk:
+                raise ProbeError("invalid_http_response")
+            buf.extend(chunk)
+            if len(buf) > max_body_bytes + MAX_HTTP_HEADER_BYTES:
+                raise ProbeError("response_too_large")
+
+    def read_line():
+        while True:
+            idx = buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(buf[:idx])
+                del buf[: idx + 2]
+                return line
+            idx_lf = buf.find(b"\n")
+            if idx_lf != -1:
+                line = bytes(buf[:idx_lf])
+                del buf[: idx_lf + 1]
+                return line
+            if len(buf) > 4096:
+                raise ProbeError("invalid_http_response")
+            try:
+                sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                chunk = sock.recv(4096)
+            except Exception as exc:
+                raise map_socket_exception(exc, deadline) from exc
+            if not chunk:
+                raise ProbeError("invalid_http_response")
+            buf.extend(chunk)
+
+    while True:
+        size_line = read_line().split(b";", 1)[0].strip()
+        if not size_line:
+            raise ProbeError("invalid_http_response")
+        try:
+            chunk_size = int(size_line, 16)
+        except ValueError as exc:
+            raise ProbeError("invalid_http_response") from exc
+        if chunk_size < 0 or len(out) + chunk_size > max_body_bytes:
+            raise ProbeError("response_too_large")
+        if chunk_size == 0:
+            break
+        ensure_bytes(chunk_size + 2)
+        out.extend(buf[:chunk_size])
+        if buf[chunk_size : chunk_size + 2] == b"\r\n":
+            del buf[: chunk_size + 2]
+        elif buf[chunk_size : chunk_size + 1] == b"\n":
+            del buf[: chunk_size + 1]
+        else:
+            raise ProbeError("invalid_http_response")
+    return bytes(out)
+
+
+def probe_http_full(port, method, path, headers, body, deadline):
+    """Bounded HTTP/1.1 request/response exchange enforcing single wall-clock deadline and byte caps."""
+    if time.monotonic() >= deadline:
+        raise DeadlineExceededError()
+    probe_deadline = min(deadline, time.monotonic() + PER_PROBE_MAX_SEC)
+    req_bytes = build_raw_http_request(method, path, headers, body=body)
+    sock = connect_and_send_http(port, req_bytes, deadline, probe_deadline)
+    try:
+        buf = bytearray()
+        sep_idx = -1
+        sep_len = 0
+        while True:
+            idx_crlf = buf.find(b"\r\n\r\n")
+            idx_lf = buf.find(b"\n\n")
+            if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
+                sep_idx = idx_crlf
+                sep_len = 4
+                break
+            if idx_lf != -1:
+                sep_idx = idx_lf
+                sep_len = 2
+                break
+            if len(buf) >= MAX_HTTP_HEADER_BYTES:
+                raise ProbeError("response_too_large")
+            try:
+                sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                chunk = sock.recv(4096)
+            except Exception as exc:
+                raise map_socket_exception(exc, deadline) from exc
+            if not chunk:
+                if not buf:
+                    raise ProbeError("connection_reset")
+                raise ProbeError("invalid_http_response")
+            buf.extend(chunk)
+            if len(buf) > MAX_HTTP_HEADER_BYTES + MAX_MCP_BODY_BYTES:
+                raise ProbeError("response_too_large")
+
+        header_raw = bytes(buf[:sep_idx])
+        body_rest = bytearray(buf[sep_idx + sep_len :])
+        header_lines = header_raw.replace(b"\r\n", b"\n").split(b"\n")
+        if not header_lines:
+            raise ProbeError("invalid_http_response")
+        m_status = re.match(rb"^HTTP/1\.[01] (\d{3})(?:[ \t][^\r\n]*)?$", header_lines[0])
+        if not m_status:
+            raise ProbeError("invalid_http_response")
+        status_code = int(m_status.group(1))
+
+        resp_headers = {}
+        for hline in header_lines[1:]:
+            if b":" not in hline:
+                continue
+            k, v = hline.split(b":", 1)
+            resp_headers[k.decode("latin-1").strip().lower()] = v.decode("latin-1").strip()
+
+        transfer_enc = resp_headers.get("transfer-encoding", "").lower()
+        if "chunked" in transfer_enc:
+            raw_body = decode_chunked_body(
+                body_rest, sock, deadline, probe_deadline, MAX_MCP_BODY_BYTES
+            )
+        elif "content-length" in resp_headers:
+            cl_raw = resp_headers["content-length"].strip()
+            if not cl_raw.isdigit():
+                raise ProbeError("invalid_http_response")
+            content_len = int(cl_raw)
+            if content_len > MAX_MCP_BODY_BYTES:
+                raise ProbeError("response_too_large")
+            if len(body_rest) > content_len:
+                body_rest = body_rest[:content_len]
+            while len(body_rest) < content_len:
+                try:
+                    sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                    chunk = sock.recv(min(8192, content_len - len(body_rest)))
+                except Exception as exc:
+                    raise map_socket_exception(exc, deadline) from exc
+                if not chunk:
+                    raise ProbeError("connection_reset")
+                body_rest.extend(chunk)
+            raw_body = bytes(body_rest)
+        else:
+            if len(body_rest) > MAX_MCP_BODY_BYTES:
+                raise ProbeError("response_too_large")
+            while True:
+                try:
+                    sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+                    chunk = sock.recv(8192)
+                except Exception as exc:
+                    raise map_socket_exception(exc, deadline) from exc
+                if not chunk:
+                    break
+                if len(body_rest) + len(chunk) > MAX_MCP_BODY_BYTES:
+                    raise ProbeError("response_too_large")
+                body_rest.extend(chunk)
+            raw_body = bytes(body_rest)
+
+        return status_code, resp_headers, raw_body
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline):
     item = {
         "name": name,
         "port": port,
         "status": "fail",
         "service_status": "unknown",
+        "error_code": None,
         "supervised": False,
         "supervisor_state": None,
         "stopped_intentionally": False,
@@ -412,109 +712,99 @@ def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_er
     }
 
     if not SERVICE_NAME_RE.match(name):
+        item["error_code"] = "invalid_service_name"
         item["detail"] = "invalid service name"
         return item
     if not isinstance(port, int) or port < 1 or port > 65535:
+        item["error_code"] = "invalid_port"
         item["detail"] = "invalid port"
         return item
 
-    stopped_path = os.path.join(run_dir, f"{name}.stopped")
-    meta_path = os.path.join(run_dir, f"{name}.meta")
-    sup_path = os.path.join(run_dir, f"{name}.supervisor.json")
+    stopped_intentionally = False
+    if run_fd is not None:
+        stopped_bytes, _, stopped_err = open_regular_at(
+            run_fd, f"{name}.stopped", max_bytes=MAX_META_BYTES
+        )
+        if stopped_err not in (None, "ENOENT"):
+            item["error_code"] = "unsafe_stopped_marker"
+            item["detail"] = f"unsafe .stopped marker ({stopped_err})"
+            return item
+        stopped_intentionally = stopped_bytes is not None
+        item["stopped_intentionally"] = stopped_intentionally
 
-    stopped_bytes, _, stopped_err = open_regular_ro(stopped_path, max_bytes=64 * 1024)
-    if stopped_err not in (None, "ENOENT"):
-        item["detail"] = f"unsafe .stopped marker ({stopped_err})"
+    if not stopped_intentionally and time.monotonic() >= deadline:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
         return item
-    stopped_intentionally = stopped_bytes is not None
-    item["stopped_intentionally"] = stopped_intentionally
 
     if not pidfd_ok:
         item["service_status"] = "unverifiable"
-        item["detail"] = f"process verification unavailable ({pidfd_err})"
-        return item
-
-    meta_bytes, _, meta_err = open_regular_ro(meta_path, max_bytes=64 * 1024)
-    if meta_err not in (None, "ENOENT"):
-        item["detail"] = f"unsafe .meta file ({meta_err})"
+        item["error_code"] = pidfd_err or "pidfd_unavailable"
+        item["detail"] = "process verification unavailable"
         return item
 
     meta = None
-    if meta_bytes is not None:
-        try:
-            parsed_meta = json.loads(meta_bytes.decode("utf-8"))
-            if isinstance(parsed_meta, dict) and parsed_meta.get("name") == name:
-                meta = parsed_meta
-        except Exception:
-            meta = None
-
-    handles = {}
-    recorded_pid = None
-    instance_id = ""
-    try:
-        if meta is not None:
-            raw_pid = meta.get("pid")
-            recorded_pid = (
-                raw_pid
-                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1
-                else None
-            )
-            raw_pgid = meta.get("pgid")
-            meta_pgid = (
-                raw_pgid
-                if isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)
-                else None
-            )
-            meta_start = str(meta.get("starttime") or "")
-            instance_id = str(meta.get("instance_id") or "")
-            if recorded_pid is not None:
-                pfd = open_verified_pidfd(
-                    recorded_pid,
-                    name,
-                    instance_id,
-                    canon_state,
-                    meta_pgid=meta_pgid,
-                    meta_start=meta_start,
-                    require_primary_stat=True,
-                )
-                if pfd is not None:
-                    handles[recorded_pid] = pfd
-            if instance_id:
-                my_uid = os.getuid()
-                for entry in os.listdir("/proc"):
-                    if not entry.isdigit():
-                        continue
-                    p = int(entry)
-                    if p <= 1 or p == os.getpid() or p in handles:
-                        continue
-                    try:
-                        if os.stat(f"/proc/{p}").st_uid != my_uid:
-                            continue
-                    except OSError:
-                        continue
-                    pfd = open_verified_pidfd(
-                        p,
-                        name,
-                        instance_id,
-                        canon_state,
-                        require_primary_stat=False,
-                    )
-                    if pfd is not None:
-                        handles[p] = pfd
-    except Exception as exc:
-        item["service_status"] = "unverifiable"
-        item["detail"] = f"process verification error ({exc})"
-        return item
-    finally:
-        for pfd in handles.values():
+    if run_fd is not None:
+        meta_bytes, _, meta_err = open_regular_at(
+            run_fd, f"{name}.meta", max_bytes=MAX_META_BYTES
+        )
+        if meta_err not in (None, "ENOENT"):
+            item["error_code"] = "unsafe_meta_file"
+            item["detail"] = f"unsafe .meta file ({meta_err})"
+            return item
+        if meta_bytes is not None:
             try:
-                os.close(pfd)
-            except OSError:
-                pass
+                parsed_meta = json.loads(meta_bytes.decode("utf-8"))
+                if (
+                    isinstance(parsed_meta, dict)
+                    and parsed_meta.get("name") == name
+                    and (
+                        parsed_meta.get("state_dir") is None
+                        or parsed_meta.get("state_dir") == canon_state
+                    )
+                ):
+                    meta = parsed_meta
+            except Exception:
+                meta = None
+
+    recorded_pid = None
+    meta_pgid = None
+    meta_start = ""
+    instance_id = ""
+    supervised_flag = False
+    supervisor_alive = False
+
+    if meta is not None:
+        raw_pid = meta.get("pid")
+        recorded_pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1
+            else None
+        )
+        raw_pgid = meta.get("pgid")
+        meta_pgid = (
+            raw_pgid
+            if isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)
+            else None
+        )
+        meta_start = str(meta.get("starttime") or "")
+        instance_id = str(meta.get("instance_id") or "")
+        supervised_flag = meta.get("supervised") is True
+        if recorded_pid is not None:
+            try:
+                supervisor_alive = verify_recorded_supervisor(
+                    recorded_pid, meta_pgid, meta_start, name, port, supervised_flag
+                )
+            except ProbeError as exc:
+                item["service_status"] = "unverifiable"
+                item["error_code"] = exc.code
+                item["detail"] = f"process verification failed ({exc.code})"
+                return item
 
     if stopped_intentionally:
-        if handles:
+        if supervisor_alive:
             item["service_status"] = "running"
+            item["error_code"] = "stopped_marker_process_alive"
             item["detail"] = "managed process still alive while .stopped marker is present"
             return item
         item["status"] = "stopped"
@@ -525,47 +815,57 @@ def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_er
     my_inodes, other_uid_present = listening_inodes_for_port(port)
     any_listener = bool(my_inodes) or other_uid_present
 
-    if not handles:
+    if not supervisor_alive:
         if any_listener:
             item["service_status"] = "port-conflict"
             item["port_conflict"] = True
+            item["error_code"] = "port_conflict"
             item["detail"] = f"port {port} held by unmanaged listener"
         else:
             item["service_status"] = "stopped"
+            item["error_code"] = "not_running"
             item["detail"] = "service is not running (no .stopped marker)"
         return item
 
-    if recorded_pid is None or recorded_pid not in handles:
-        item["service_status"] = "unsupervised"
-        item["detail"] = "unsupervised managed process running without verified supervisor"
-        return item
-
-    if meta.get("supervised") is not True:
+    if not supervised_flag:
         item["service_status"] = "legacy"
+        item["error_code"] = "legacy_service"
         item["detail"] = "legacy unsupervised service (run proj web ensure to upgrade)"
         return item
 
     item["supervised"] = True
 
-    sup_bytes, _, sup_err = open_regular_ro(sup_path, max_bytes=64 * 1024)
+    if run_fd is None:
+        item["error_code"] = "missing_supervisor_state"
+        item["detail"] = "missing supervisor state directory"
+        return item
+
+    sup_bytes, _, sup_err = open_regular_at(
+        run_fd, f"{name}.supervisor.json", max_bytes=MAX_META_BYTES
+    )
     if sup_err == "ENOENT":
+        item["error_code"] = "missing_supervisor_state"
         item["detail"] = "missing supervisor state file"
         return item
     if sup_err is not None:
+        item["error_code"] = "unsafe_supervisor_state"
         item["detail"] = f"unsafe supervisor state file ({sup_err})"
         return item
     try:
         sup = json.loads(sup_bytes.decode("utf-8"))
     except Exception:
+        item["error_code"] = "corrupt_supervisor_state"
         item["detail"] = "corrupt supervisor state JSON"
         return item
 
     if (
         not isinstance(sup, dict)
         or sup.get("name") != name
+        or not instance_id
         or str(sup.get("instance_id") or "") != instance_id
         or sup.get("supervisor_pid") != recorded_pid
     ):
+        item["error_code"] = "supervisor_identity_mismatch"
         item["detail"] = "supervisor state identity mismatch"
         return item
 
@@ -573,28 +873,39 @@ def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_er
     item["supervisor_state"] = sup_state if isinstance(sup_state, str) else None
     if sup_state == "backoff":
         item["service_status"] = "restarting"
+        item["error_code"] = "supervisor_restarting"
         item["detail"] = "supervisor is in restart backoff"
         return item
     if sup_state == "stopping":
         item["service_status"] = "stopping"
+        item["error_code"] = "supervisor_stopping"
         item["detail"] = "supervisor is stopping"
         return item
     if sup_state != "running":
         item["service_status"] = str(sup_state or "unknown")
-        item["detail"] = f"unexpected supervisor state '{sup_state}'"
+        item["error_code"] = "supervisor_not_running"
+        item["detail"] = f"unexpected supervisor state '{item['service_status']}'"
         return item
 
     child_pid = sup.get("child_pid")
+    child_starttime = sup.get("child_starttime")
     if not isinstance(child_pid, int) or isinstance(child_pid, bool) or child_pid <= 1:
+        item["error_code"] = "missing_child_pid"
         item["detail"] = "missing valid supervised child_pid"
         return item
 
+    if not verify_recorded_child(recorded_pid, child_pid, child_starttime):
+        item["error_code"] = "child_identity_mismatch"
+        item["detail"] = "child_starttime or ancestry mismatch"
+        return item
+
     item["service_status"] = "running"
-    owned_pids = collect_owned_service_pids(recorded_pid, name, instance_id, canon_state)
+    owned_pids = collect_child_tree_pids(child_pid)
     owned_socket_inodes = collect_pid_socket_inodes(owned_pids)
 
     if not any_listener:
         item["owns_listener"] = False
+        item["error_code"] = "not_listening"
         item["detail"] = f"supervisor running but nothing is listening on port {port}"
         return item
 
@@ -602,25 +913,37 @@ def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_er
         item["owns_listener"] = False
         item["port_conflict"] = True
         item["service_status"] = "port-conflict"
+        item["error_code"] = "port_conflict"
         item["detail"] = f"port-conflict: port {port} owned by unrelated listener"
         return item
 
     item["owns_listener"] = True
 
+    if time.monotonic() >= deadline:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
+
     try:
-        http_status, _, _ = probe_http_request(
+        http_status = probe_http_status_only(
             port,
             "GET",
             "/health",
             [("Host", f"127.0.0.1:{port}"), ("Connection", "close")],
-            timeout=remaining_timeout(http_deadline),
+            deadline,
         )
         item["http_status"] = http_status
-    except Exception:
-        item["detail"] = f"GET http://127.0.0.1:{port}/health failed"
+    except ProbeError as exc:
+        item["error_code"] = exc.code
+        item["detail"] = (
+            "deadline_exceeded"
+            if exc.code == "deadline_exceeded"
+            else f"GET /health failed ({exc.code})"
+        )
         return item
 
     if http_status != 200:
+        item["error_code"] = "http_status_error"
         item["detail"] = f"GET http://127.0.0.1:{port}/health returned HTTP {http_status}"
         return item
 
@@ -631,33 +954,33 @@ def inspect_managed_service(name, port, canon_state, run_dir, pidfd_ok, pidfd_er
 
 def verify_ancestor_dir_stat(st, my_uid):
     if not stat.S_ISDIR(st.st_mode):
-        raise ValueError("non-directory ancestor in QUOTA_STATE")
+        raise ProbeError("unsafe_quota_state_path")
     if st.st_uid not in (0, my_uid):
-        raise ValueError("untrusted ancestor directory owner in QUOTA_STATE")
+        raise ProbeError("unsafe_quota_state_path")
     if (st.st_mode & 0o022) != 0 and (st.st_mode & 0o1000) == 0:
-        raise ValueError("group/world-writable ancestor directory in QUOTA_STATE")
+        raise ProbeError("unsafe_quota_state_path")
 
 
 def verify_leaf_dir_stat(st, my_uid):
     if not stat.S_ISDIR(st.st_mode):
-        raise ValueError("unsafe QUOTA_STATE directory: not a directory")
+        raise ProbeError("unsafe_quota_state_dir")
     if st.st_uid != my_uid:
-        raise ValueError("QUOTA_STATE directory not owned by current user")
+        raise ProbeError("unsafe_quota_state_dir")
     if (st.st_mode & 0o022) != 0:
-        raise ValueError("QUOTA_STATE directory has group/world-writable permissions")
+        raise ProbeError("unsafe_quota_state_dir")
 
 
 def verify_ancestor_chain_ro(ancestor_dir, depth=0):
     if depth > MAX_ANCESTOR_SYMLINK_DEPTH:
-        raise ValueError("too many symbolic links in QUOTA_STATE path")
-    my_uid = os.getuid()
+        raise ProbeError("unsafe_quota_state_path")
+    my_uid = os.geteuid()
     root_dir = "/"
     try:
         parent_st = os.lstat(root_dir)
     except OSError as exc:
-        raise ValueError(f"unreadable root directory ({exc.errno})")
+        raise ProbeError("unsafe_quota_state_path") from exc
     if stat.S_ISLNK(parent_st.st_mode):
-        raise ValueError("symlinked root directory in QUOTA_STATE path")
+        raise ProbeError("unsafe_quota_state_path")
     verify_ancestor_dir_stat(parent_st, my_uid)
 
     rel = os.path.relpath(ancestor_dir, root_dir)
@@ -671,11 +994,11 @@ def verify_ancestor_chain_ro(ancestor_dir, depth=0):
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 return None
-            raise ValueError(f"unreadable QUOTA_STATE ancestor ({exc.errno})")
+            raise ProbeError("unsafe_quota_state_path") from exc
 
         if stat.S_ISLNK(st.st_mode):
             if not (st.st_uid == 0 and parent_st.st_uid == 0 and (parent_st.st_mode & 0o022) == 0):
-                raise ValueError("refusing untrusted symlink in QUOTA_STATE path")
+                raise ProbeError("unsafe_quota_state_path")
             link_target = os.readlink(cur)
             resolved_link = os.path.abspath(os.path.join(os.path.dirname(cur), link_target))
             sub = verify_ancestor_chain_ro(resolved_link, depth=depth + 1)
@@ -787,99 +1110,135 @@ def parse_host_entry(raw_host):
     return hostname, port, bracketed
 
 
-def check_quota_allowed_host(quota_item, quota_state_dir, http_deadline):
+def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
     if quota_item is None:
-        return {"status": "skip", "detail": "quota-mcp not registered"}
+        return {"status": "skip", "error_code": None, "detail": "quota-mcp not registered"}
     if quota_item["stopped_intentionally"]:
-        return {"status": "skip", "detail": "quota-mcp intentionally stopped"}
+        return {"status": "skip", "error_code": None, "detail": "quota-mcp intentionally stopped"}
+    if quota_item.get("error_code") == "deadline_exceeded" or time.monotonic() >= deadline:
+        return {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "http_status": None,
+            "detail": "deadline_exceeded",
+        }
 
     resolved_dir = os.path.abspath(quota_state_dir)
     if resolved_dir == "/":
-        return {"status": "fail", "detail": "refusing root directory as QUOTA_STATE"}
+        return {
+            "status": "fail",
+            "error_code": "unsafe_quota_state_path",
+            "detail": "refusing root directory as QUOTA_STATE",
+        }
 
     try:
         canon_anc = verify_ancestor_chain_ro(os.path.dirname(resolved_dir))
-    except ValueError as exc:
-        return {"status": "fail", "detail": str(exc)}
+    except ProbeError as exc:
+        return {"status": "fail", "error_code": exc.code, "detail": f"unsafe QUOTA_STATE path ({exc.code})"}
     if canon_anc is None:
-        return {"status": "skip", "detail": "http.env not present"}
+        return {"status": "skip", "error_code": None, "detail": "http.env not present"}
 
     leaf_path = os.path.join(canon_anc, os.path.basename(resolved_dir))
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    dir_fd = None
-    try:
-        try:
-            dir_fd = os.open(leaf_path, dir_flags)
-        except OSError as exc:
-            if exc.errno == errno.ENOENT:
-                return {"status": "skip", "detail": "http.env not present"}
-            if exc.errno in (errno.ELOOP, errno.EMLINK):
-                return {"status": "fail", "detail": "refusing symlinked QUOTA_STATE directory"}
-            return {"status": "fail", "detail": "refusing unsafe or unreadable QUOTA_STATE directory"}
+    dir_fd, dir_err = open_dir_nofollow(leaf_path)
+    if dir_err == "ENOENT":
+        return {"status": "skip", "error_code": None, "detail": "http.env not present"}
+    if dir_err is not None:
+        return {
+            "status": "fail",
+            "error_code": "unsafe_quota_state_dir",
+            "detail": f"refusing unsafe QUOTA_STATE directory ({dir_err})",
+        }
 
+    try:
         dir_st = os.fstat(dir_fd)
         try:
-            verify_leaf_dir_stat(dir_st, os.getuid())
-        except ValueError as exc:
-            return {"status": "fail", "detail": str(exc)}
-
-        anchor_dir = leaf_path
-        if os.path.exists("/proc/self/fd"):
-            proc_dir = f"/proc/self/fd/{dir_fd}"
-            try:
-                pst = os.stat(proc_dir)
-                if stat.S_ISDIR(pst.st_mode) and pst.st_dev == dir_st.st_dev and pst.st_ino == dir_st.st_ino:
-                    anchor_dir = proc_dir
-            except OSError:
-                return {"status": "fail", "detail": "QUOTA_STATE /proc/self/fd anchor check failed"}
-
-        anchored_env_path = f"{anchor_dir}/http.env"
-        raw_bytes, fst, read_err = open_regular_ro(anchored_env_path, max_bytes=MAX_HTTP_ENV_BYTES)
-        if read_err == "ENOENT":
-            return {"status": "skip", "detail": "http.env not present"}
-        if read_err == "symlink refused":
-            return {"status": "fail", "detail": "refusing symlinked http.env"}
-        if read_err is not None:
-            return {"status": "fail", "detail": f"refusing unsafe http.env ({read_err})"}
-        mode = stat.S_IMODE(fst.st_mode)
-        if mode not in (0o600, 0o400):
+            verify_leaf_dir_stat(dir_st, os.geteuid())
+        except ProbeError as exc:
             return {
                 "status": "fail",
+                "error_code": exc.code,
+                "detail": "refusing QUOTA_STATE directory with unsafe owner or permissions",
+            }
+
+        raw_bytes, _, read_err = open_regular_at(
+            dir_fd,
+            "http.env",
+            max_bytes=MAX_HTTP_ENV_BYTES,
+            required_modes=(0o600, 0o400),
+        )
+        if read_err == "ENOENT":
+            return {"status": "skip", "error_code": None, "detail": "http.env not present"}
+        if read_err == "symlink":
+            return {
+                "status": "fail",
+                "error_code": "http_env_symlink",
+                "detail": "refusing symlinked http.env",
+            }
+        if read_err == "unsafe_permissions":
+            return {
+                "status": "fail",
+                "error_code": "http_env_unsafe_permissions",
                 "detail": "refusing http.env with unsafe permissions (require 0600 or 0400)",
             }
+        if read_err == "too_large":
+            return {
+                "status": "fail",
+                "error_code": "http_env_too_large",
+                "detail": "refusing http.env exceeding 16 KiB",
+            }
+        if read_err is not None:
+            return {
+                "status": "fail",
+                "error_code": f"http_env_{read_err}",
+                "detail": f"refusing unsafe http.env ({read_err})",
+            }
     finally:
-        if dir_fd is not None:
-            try:
-                os.close(dir_fd)
-            except OSError:
-                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
     try:
         values = parse_http_env_text(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        return {"status": "fail", "detail": str(exc)}
+    except UnicodeDecodeError:
+        return {"status": "fail", "error_code": "http_env_invalid_utf8", "detail": "invalid UTF-8 in http.env"}
+    except ValueError as exc:
+        return {"status": "fail", "error_code": "http_env_parse_error", "detail": str(exc)}
 
     token = values.get("QUOTA_HTTP_TOKEN", "")
     raw_hosts = values.get("QUOTA_ALLOWED_HOSTS", "")
     if not token or not raw_hosts:
         return {
             "status": "skip",
+            "error_code": None,
             "detail": "http.env does not configure both QUOTA_ALLOWED_HOSTS and QUOTA_HTTP_TOKEN",
         }
 
     segments = [seg.strip() for seg in raw_hosts.split(",") if seg.strip()]
     if not segments:
-        return {"status": "skip", "detail": "QUOTA_ALLOWED_HOSTS has no host entries"}
+        return {"status": "skip", "error_code": None, "detail": "QUOTA_ALLOWED_HOSTS has no host entries"}
 
     parsed_entries = []
     for seg in segments:
         parsed = parse_host_entry(seg)
         if parsed is None:
-            return {"status": "fail", "detail": "invalid QUOTA_ALLOWED_HOSTS entry in http.env"}
+            return {
+                "status": "fail",
+                "error_code": "http_env_invalid_allowed_hosts",
+                "detail": "invalid QUOTA_ALLOWED_HOSTS entry in http.env",
+            }
         parsed_entries.append(parsed)
 
     if quota_item["status"] != "pass":
-        return {"status": "skip", "detail": "quota-mcp is not running (see services check)"}
+        return {"status": "skip", "error_code": None, "detail": "quota-mcp is not running (see services check)"}
+
+    if time.monotonic() >= deadline:
+        return {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "http_status": None,
+            "detail": "deadline_exceeded",
+        }
 
     hostname, entry_port, bracketed = parsed_entries[0]
     host_part = f"[{hostname}]" if bracketed or ":" in hostname else hostname
@@ -887,29 +1246,32 @@ def check_quota_allowed_host(quota_item, quota_state_dir, http_deadline):
     host_header = f"{host_part}:{probe_port}"
 
     try:
-        status_code, _, _ = probe_http_request(
+        status_code = probe_http_status_only(
             quota_item["port"],
             "GET",
             "/health",
             [("Host", host_header), ("Connection", "close")],
-            timeout=remaining_timeout(http_deadline),
+            deadline,
         )
-    except Exception:
+    except ProbeError as exc:
         return {
             "status": "fail",
+            "error_code": exc.code,
             "http_status": None,
-            "detail": "allowed-host /health probe failed",
+            "detail": "deadline_exceeded" if exc.code == "deadline_exceeded" else f"allowed-host /health probe failed ({exc.code})",
         }
 
     if status_code != 200:
         return {
             "status": "fail",
+            "error_code": "http_status_error",
             "http_status": status_code,
             "detail": f"allowed-host /health probe returned HTTP {status_code} (expected 200)",
         }
 
     return {
         "status": "pass",
+        "error_code": None,
         "http_status": 200,
         "detail": "allowed host header accepted on /health (HTTP 200)",
     }
@@ -943,17 +1305,19 @@ def extract_jsonrpc_from_response(headers, raw_bytes, expected_id=1):
             obj = json.loads(payload)
             if isinstance(obj, dict):
                 return obj
-        raise ValueError("SSE response contained no JSON-RPC payload")
+        raise ValueError("missing_jsonrpc_payload")
     return json.loads(text)
 
 
-def check_kb_mcp_write_fence(kb_item, http_deadline):
+def check_kb_mcp_write_fence(kb_item, deadline):
     if kb_item is None:
-        return {"status": "skip", "detail": "kb-mcp not registered"}
+        return {"status": "skip", "error_code": None, "detail": "kb-mcp not registered"}
     if kb_item["stopped_intentionally"]:
-        return {"status": "skip", "detail": "kb-mcp intentionally stopped"}
+        return {"status": "skip", "error_code": None, "detail": "kb-mcp intentionally stopped"}
+    if kb_item.get("error_code") == "deadline_exceeded" or time.monotonic() >= deadline:
+        return {"status": "fail", "error_code": "deadline_exceeded", "detail": "deadline_exceeded"}
     if kb_item["status"] != "pass":
-        return {"status": "skip", "detail": "kb-mcp is not running (see services check)"}
+        return {"status": "skip", "error_code": None, "detail": "kb-mcp is not running (see services check)"}
 
     port = kb_item["port"]
     base_headers = [
@@ -968,11 +1332,15 @@ def check_kb_mcp_write_fence(kb_item, http_deadline):
     ).encode("utf-8")
 
     try:
-        status_code, resp_headers, raw_body = probe_http_request(
-            port, "POST", "/mcp", base_headers, body=list_req, timeout=remaining_timeout(http_deadline)
+        status_code, resp_headers, raw_body = probe_http_full(
+            port, "POST", "/mcp", base_headers, list_req, deadline
         )
-    except Exception as exc:
-        return {"status": "fail", "detail": f"POST /mcp tools/list failed ({exc})"}
+    except ProbeError as exc:
+        return {
+            "status": "fail",
+            "error_code": exc.code,
+            "detail": "deadline_exceeded" if exc.code == "deadline_exceeded" else f"POST /mcp tools/list failed ({exc.code})",
+        }
 
     needs_init = status_code == 400
     parsed = None
@@ -984,9 +1352,11 @@ def check_kb_mcp_write_fence(kb_item, http_deadline):
                 if "session" in msg or "initializ" in msg:
                     needs_init = True
         except Exception:
-            pass
+            parsed = None
 
     if needs_init:
+        if time.monotonic() >= deadline:
+            return {"status": "fail", "error_code": "deadline_exceeded", "detail": "deadline_exceeded"}
         init_req = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -1001,59 +1371,80 @@ def check_kb_mcp_write_fence(kb_item, http_deadline):
             separators=(",", ":"),
         ).encode("utf-8")
         try:
-            init_status, init_headers, _ = probe_http_request(
-                port,
-                "POST",
-                "/mcp",
-                base_headers,
-                body=init_req,
-                timeout=remaining_timeout(http_deadline),
+            init_status, init_headers, _ = probe_http_full(
+                port, "POST", "/mcp", base_headers, init_req, deadline
             )
             if init_status != 200:
-                return {"status": "fail", "detail": f"POST /mcp initialize returned HTTP {init_status}"}
+                return {
+                    "status": "fail",
+                    "error_code": "http_status_error",
+                    "http_status": init_status,
+                    "detail": f"POST /mcp initialize returned HTTP {init_status}",
+                }
             retry_headers = list(base_headers)
             session_id = init_headers.get("mcp-session-id")
             if session_id:
                 retry_headers.append(("Mcp-Session-Id", session_id))
-            status_code, resp_headers, raw_body = probe_http_request(
-                port,
-                "POST",
-                "/mcp",
-                retry_headers,
-                body=list_req,
-                timeout=remaining_timeout(http_deadline),
+            status_code, resp_headers, raw_body = probe_http_full(
+                port, "POST", "/mcp", retry_headers, list_req, deadline
             )
             parsed = None
-        except Exception as exc:
-            return {"status": "fail", "detail": f"POST /mcp initialized tools/list failed ({exc})"}
+        except ProbeError as exc:
+            return {
+                "status": "fail",
+                "error_code": exc.code,
+                "detail": "deadline_exceeded" if exc.code == "deadline_exceeded" else f"POST /mcp initialized tools/list failed ({exc.code})",
+            }
 
     if status_code != 200:
-        return {"status": "fail", "http_status": status_code, "detail": f"POST /mcp returned HTTP {status_code}"}
+        return {
+            "status": "fail",
+            "error_code": "http_status_error",
+            "http_status": status_code,
+            "detail": f"POST /mcp returned HTTP {status_code}",
+        }
 
     try:
         if parsed is None:
             parsed = extract_jsonrpc_from_response(resp_headers, raw_body, expected_id=1)
-    except Exception as exc:
-        return {"status": "fail", "detail": f"invalid /mcp JSON-RPC response ({exc})"}
+    except Exception:
+        return {
+            "status": "fail",
+            "error_code": "mcp_invalid_jsonrpc",
+            "detail": "invalid /mcp JSON-RPC response",
+        }
 
     if not isinstance(parsed, dict) or parsed.get("jsonrpc") != "2.0" or "error" in parsed:
-        return {"status": "fail", "detail": "POST /mcp returned JSON-RPC error or malformed envelope"}
+        return {
+            "status": "fail",
+            "error_code": "mcp_invalid_jsonrpc",
+            "detail": "POST /mcp returned JSON-RPC error or malformed envelope",
+        }
 
     result = parsed.get("result")
     tools = result.get("tools") if isinstance(result, dict) else None
     if not isinstance(tools, list) or len(tools) == 0:
-        return {"status": "fail", "detail": "POST /mcp tools/list returned empty or non-list tools"}
+        return {
+            "status": "fail",
+            "error_code": "mcp_empty_tools",
+            "detail": "POST /mcp tools/list returned empty or non-list tools",
+        }
 
     tool_names = []
     for entry in tools:
         if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
-            return {"status": "fail", "detail": "POST /mcp tools/list contained invalid tool descriptor"}
+            return {
+                "status": "fail",
+                "error_code": "mcp_invalid_tool_descriptor",
+                "detail": "POST /mcp tools/list contained invalid tool descriptor",
+            }
         tool_names.append(entry["name"])
 
     exposed_write = sorted(n for n in tool_names if n in FORBIDDEN_KB_WRITE_TOOLS)
     if exposed_write:
         return {
             "status": "fail",
+            "error_code": "mcp_write_tools_exposed",
             "tool_count": len(tool_names),
             "exposed_write_tools": exposed_write,
             "detail": f"unauthenticated /mcp exposed write tools: {', '.join(exposed_write)}",
@@ -1061,6 +1452,7 @@ def check_kb_mcp_write_fence(kb_item, http_deadline):
 
     return {
         "status": "pass",
+        "error_code": None,
         "tool_count": len(tool_names),
         "exposed_write_tools": [],
         "detail": f"unauthenticated /mcp tools/list read-only ({len(tool_names)} tools, 0 write tools)",
@@ -1069,7 +1461,7 @@ def check_kb_mcp_write_fence(kb_item, http_deadline):
 
 def run_doctor():
     started = time.monotonic()
-    http_deadline = started + TOTAL_HTTP_BUDGET_SEC
+    deadline = started + DOCTOR_BUDGET_SEC
 
     home_dir = os.environ.get("HOME") or os.path.expanduser("~")
     state_dir = os.environ.get("PROJ_STATE") or os.path.join(home_dir, ".config", "proj")
@@ -1090,8 +1482,8 @@ def run_doctor():
                 "items": [],
                 "detail": "no registered Managed services",
             },
-            "quota_allowed_host": {"status": "skip", "detail": "quota-mcp not registered"},
-            "kb_mcp_write_fence": {"status": "skip", "detail": "kb-mcp not registered"},
+            "quota_allowed_host": {"status": "skip", "error_code": None, "detail": "quota-mcp not registered"},
+            "kb_mcp_write_fence": {"status": "skip", "error_code": None, "detail": "kb-mcp not registered"},
         },
     }
 
@@ -1130,16 +1522,39 @@ def run_doctor():
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
 
-    run_status, run_err = verify_dir_not_symlink(run_dir)
-    if run_status == "error":
+    state_fd, state_fd_err = open_dir_nofollow(os.path.abspath(state_dir))
+    if state_fd_err is not None:
         report["ok"] = False
         report["checks"]["services"]["status"] = "fail"
         report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = f"unsafe PROJ_WEB_RUN ({run_err})"
+        report["checks"]["services"]["detail"] = f"unsafe PROJ_STATE ({state_fd_err})"
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
 
-    reg_bytes, _, reg_err = open_regular_ro(registry_path, max_bytes=1024 * 1024)
+    try:
+        reg_rel = os.path.relpath(os.path.abspath(registry_path), os.path.abspath(state_dir))
+        if reg_rel == os.path.basename(registry_path):
+            reg_bytes, _, reg_err = open_regular_at(
+                state_fd, reg_rel, max_bytes=MAX_REGISTRY_BYTES
+            )
+        else:
+            reg_parent_fd, reg_parent_err = open_dir_nofollow(os.path.dirname(os.path.abspath(registry_path)))
+            if reg_parent_err == "ENOENT":
+                reg_bytes, reg_err = None, "ENOENT"
+            elif reg_parent_err is not None:
+                reg_bytes, reg_err = None, reg_parent_err
+            else:
+                try:
+                    reg_bytes, _, reg_err = open_regular_at(
+                        reg_parent_fd,
+                        os.path.basename(registry_path),
+                        max_bytes=MAX_REGISTRY_BYTES,
+                    )
+                finally:
+                    os.close(reg_parent_fd)
+    finally:
+        os.close(state_fd)
+
     if reg_err == "ENOENT":
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
@@ -1161,61 +1576,90 @@ def run_doctor():
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
 
-    entries = []
-    parse_errors = []
-    for line in reg_text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 3:
-            parse_errors.append(
-                {
-                    "name": parts[0] if parts else "unknown",
-                    "port": None,
-                    "status": "fail",
-                    "service_status": "invalid",
-                    "supervised": False,
-                    "supervisor_state": None,
-                    "stopped_intentionally": False,
-                    "owns_listener": False,
-                    "port_conflict": False,
-                    "http_status": None,
-                    "detail": "malformed web.tsv row",
-                }
-            )
-            continue
-        svc_name = parts[0]
-        port_raw = parts[1]
-        if not port_raw.isdigit():
-            parse_errors.append(
-                {
-                    "name": svc_name,
-                    "port": None,
-                    "status": "fail",
-                    "service_status": "invalid",
-                    "supervised": False,
-                    "supervisor_state": None,
-                    "stopped_intentionally": False,
-                    "owns_listener": False,
-                    "port_conflict": False,
-                    "http_status": None,
-                    "detail": f"invalid port '{port_raw}'",
-                }
-            )
-            continue
-        entries.append((svc_name, int(port_raw)))
+    run_status, run_err = verify_dir_not_symlink(run_dir)
+    if run_status == "error":
+        report["ok"] = False
+        report["checks"]["services"]["status"] = "fail"
+        report["checks"]["services"]["failed"] = 1
+        report["checks"]["services"]["detail"] = f"unsafe PROJ_WEB_RUN ({run_err})"
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
 
-    canon_state = os.path.realpath(os.path.abspath(state_dir))
-    pidfd_ok, pidfd_err = preflight_pidfd()
+    run_fd = None
+    if run_status == "ok":
+        run_fd, run_fd_err = open_dir_nofollow(os.path.abspath(run_dir))
+        if run_fd_err not in (None, "ENOENT"):
+            report["ok"] = False
+            report["checks"]["services"]["status"] = "fail"
+            report["checks"]["services"]["failed"] = 1
+            report["checks"]["services"]["detail"] = f"unsafe PROJ_WEB_RUN ({run_fd_err})"
+            report["duration_ms"] = int((time.monotonic() - started) * 1000)
+            return report
 
-    items = list(parse_errors)
-    by_name = {}
-    for svc_name, port in entries:
-        item = inspect_managed_service(
-            svc_name, port, canon_state, run_dir, pidfd_ok, pidfd_err, http_deadline
-        )
-        items.append(item)
-        by_name[svc_name] = item
+    try:
+        entries = []
+        parse_errors = []
+        for line in reg_text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                parse_errors.append(
+                    {
+                        "name": parts[0] if parts else "unknown",
+                        "port": None,
+                        "status": "fail",
+                        "service_status": "invalid",
+                        "error_code": "malformed_registry_row",
+                        "supervised": False,
+                        "supervisor_state": None,
+                        "stopped_intentionally": False,
+                        "owns_listener": False,
+                        "port_conflict": False,
+                        "http_status": None,
+                        "detail": "malformed web.tsv row",
+                    }
+                )
+                continue
+            svc_name = parts[0]
+            port_raw = parts[1]
+            if not port_raw.isdigit():
+                parse_errors.append(
+                    {
+                        "name": svc_name,
+                        "port": None,
+                        "status": "fail",
+                        "service_status": "invalid",
+                        "error_code": "invalid_port",
+                        "supervised": False,
+                        "supervisor_state": None,
+                        "stopped_intentionally": False,
+                        "owns_listener": False,
+                        "port_conflict": False,
+                        "http_status": None,
+                        "detail": f"invalid port '{port_raw}'",
+                    }
+                )
+                continue
+            entries.append((svc_name, int(port_raw)))
+
+        canon_state = os.path.realpath(os.path.abspath(state_dir))
+        pidfd_ok, pidfd_err = preflight_pidfd()
+
+        items = list(parse_errors)
+        by_name = {}
+        for svc_name, port in entries:
+            item = inspect_managed_service(
+                svc_name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline
+            )
+            items.append(item)
+            by_name[svc_name] = item
+    finally:
+        if run_fd is not None:
+            try:
+                os.close(run_fd)
+            except OSError:
+                pass
 
     total = len(items)
     stopped_count = sum(1 for i in items if i["status"] == "stopped")
@@ -1246,10 +1690,10 @@ def run_doctor():
     }
 
     report["checks"]["quota_allowed_host"] = check_quota_allowed_host(
-        by_name.get("quota-mcp"), quota_state_dir, http_deadline
+        by_name.get("quota-mcp"), quota_state_dir, deadline
     )
     report["checks"]["kb_mcp_write_fence"] = check_kb_mcp_write_fence(
-        by_name.get("kb-mcp"), http_deadline
+        by_name.get("kb-mcp"), deadline
     )
 
     report["ok"] = all(c["status"] != "fail" for c in report["checks"].values())

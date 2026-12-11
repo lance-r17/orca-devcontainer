@@ -67,6 +67,21 @@ PLACEHOLDER_TOKENS = frozenset((
     "quota_http_token",
 ))
 
+SAFE_OS_USERS = frozenset((
+    "user",
+    "username",
+    "yourname",
+    "your-name",
+    "your_name",
+    "example",
+    "placeholder",
+    "name",
+    "me",
+    "runner",
+    "default",
+    "public",
+))
+
 MAX_PR_BODY_BYTES = 256 * 1024
 
 RE_PRIVATE_KNOWLEDGE = re.compile(
@@ -100,6 +115,8 @@ RE_BEARER_HEADER = re.compile(
 RE_SECRET_ASSIGNMENT = re.compile(
     r"\b(?:QUOTA_HTTP_TOKEN|KB_MCP_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|YOUTUBE_API_KEY|DEEPSEEK_API_KEY|OPENROUTER_API_KEY|CLAUDE_OAUTH_ACCESS_TOKEN|KIMI_CODE_API_KEY)\s*=\s*[\"']?([A-Za-z0-9._~+/=-]{16,})[\"']?"
 )
+RE_MAC_USER_PATH = re.compile(r"(?<![A-Za-z0-9_.-])/Users/([A-Za-z0-9._-]+)/")
+RE_WIN_USER_PATH = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z]:\\Users\\([A-Za-z0-9._-]+)\\", re.IGNORECASE)
 RE_ROLLBACK_HEADING = re.compile(
     r"^##\s+Blast Radius\s*&\s*Rollback Plan\s*$", re.IGNORECASE
 )
@@ -165,6 +182,100 @@ def run_git(repo_dir, args):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def run_git_bytes(repo_dir, args):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, *args],
+        env=env,
+        capture_output=True,
+        text=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def unquote_git_path(raw_path):
+    """Unquote Git C-style quoted pathnames (including octal UTF-8 escapes and trailing header tab)."""
+    s = raw_path.rstrip("\r").rstrip("\t")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out = bytearray()
+        i = 0
+        escape_map = {
+            "a": 0x07,
+            "b": 0x08,
+            "f": 0x0C,
+            "n": 0x0A,
+            "r": 0x0D,
+            "t": 0x09,
+            "v": 0x0B,
+            "\\": ord("\\"),
+            '"': ord('"'),
+        }
+        while i < len(inner):
+            ch = inner[i]
+            if ch != "\\":
+                out.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            i += 1
+            if i >= len(inner):
+                out.append(ord("\\"))
+                break
+            nxt = inner[i]
+            if nxt in escape_map:
+                out.append(escape_map[nxt])
+                i += 1
+            elif "0" <= nxt <= "7":
+                oct_digits = nxt
+                j = 1
+                while j < 3 and i + j < len(inner) and "0" <= inner[i + j] <= "7":
+                    oct_digits += inner[i + j]
+                    j += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+                i += j
+            else:
+                out.extend(nxt.encode("utf-8"))
+                i += 1
+        return out.decode("utf-8", errors="replace")
+    return s
+
+
+def read_git_blob_at_commit(repo_root, commit_oid, rel_path, max_bytes=512 * 1024):
+    """Read a regular blob file strictly from commit_oid (never from working tree)."""
+    rc_ls, ls_out, ls_err = run_git_bytes(
+        repo_root, ["ls-tree", "-z", commit_oid, "--", rel_path]
+    )
+    if rc_ls != 0:
+        raise ValueError(
+            f"git ls-tree failed for {rel_path}: {ls_err.decode('utf-8', errors='replace').strip()}"
+        )
+    if not ls_out:
+        return None
+    entry = ls_out.split(b"\0", 1)[0]
+    if b"\t" not in entry:
+        raise ValueError(f"unexpected ls-tree output for {rel_path}")
+    meta_bytes, _ = entry.split(b"\t", 1)
+    meta_parts = meta_bytes.decode("utf-8", errors="replace").split()
+    if len(meta_parts) < 3:
+        raise ValueError(f"malformed ls-tree metadata for {rel_path}")
+    mode, obj_type, obj_oid = meta_parts[0], meta_parts[1], meta_parts[2]
+    if obj_type != "blob" or mode == "120000":
+        raise ValueError(f"refusing non-blob git entry at {commit_oid[:12]}:{rel_path}")
+
+    rc_cat, blob_bytes, cat_err = run_git_bytes(repo_root, ["cat-file", "blob", obj_oid])
+    if rc_cat != 0:
+        raise ValueError(
+            f"git cat-file failed for {rel_path}: {cat_err.decode('utf-8', errors='replace').strip()}"
+        )
+    if len(blob_bytes) > max_bytes:
+        raise ValueError(f"git blob exceeds {max_bytes} bytes: {rel_path}")
+    try:
+        return blob_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid UTF-8 in git blob {rel_path}") from exc
+
+
 def read_regular_text(path, max_bytes=MAX_PR_BODY_BYTES):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = None
@@ -220,7 +331,11 @@ def is_docs_or_tests_only(path):
 
 def classify_risk(file_stats, changed_lines, any_binary):
     reasons = []
-    paths = [item["path"] for item in file_stats]
+    paths = []
+    for item in file_stats:
+        paths.append(item["path"])
+        if item.get("old_path"):
+            paths.append(item["old_path"])
 
     for p in paths:
         base = os.path.basename(p)
@@ -447,29 +562,76 @@ def scan_line_for_leaks(line_text, file_label, line_num):
                 })
                 break
 
+    for pat in (RE_MAC_USER_PATH, RE_WIN_USER_PATH):
+        for m in pat.finditer(line_text):
+            uname = m.group(1)
+            if uname.lower() in SAFE_OS_USERS or is_placeholder_secret(uname):
+                continue
+            findings.append({
+                "rule": "personal_absolute_path",
+                "file": file_label,
+                "line": line_num,
+                "detail": "non-placeholder personal home directory path",
+            })
+            break
+
     return findings
 
 
 def scan_added_diff_and_body(diff_text, pr_body_text):
     findings = []
     cur_file = None
-    cur_line = 0
+    in_hunk = False
+    old_remaining = 0
+    new_remaining = 0
+    cur_new_line = 0
+    is_binary = False
+
     for raw_line in diff_text.splitlines():
-        if raw_line.startswith("+++ b/"):
-            cur_file = raw_line[6:]
-            cur_line = 0
+        if in_hunk:
+            if raw_line == "\\ No newline at end of file":
+                continue
+            if raw_line.startswith("+"):
+                added_text = raw_line[1:]
+                if cur_file is not None and not is_binary:
+                    findings.extend(scan_line_for_leaks(added_text, cur_file, cur_new_line))
+                cur_new_line += 1
+                new_remaining -= 1
+            elif raw_line.startswith("-"):
+                old_remaining -= 1
+            elif raw_line.startswith(" "):
+                cur_new_line += 1
+                old_remaining -= 1
+                new_remaining -= 1
+            if old_remaining <= 0 and new_remaining <= 0:
+                in_hunk = False
             continue
-        if raw_line.startswith("+++ /dev/null"):
+
+        if raw_line.startswith("diff --git "):
             cur_file = None
+            is_binary = False
+            old_remaining = 0
+            new_remaining = 0
             continue
-        if raw_line.startswith("@@ "):
-            m = re.search(r"\+(\d+)(?:,\d+)?", raw_line)
-            cur_line = int(m.group(1)) if m else 1
+        if raw_line.startswith("Binary files ") or raw_line == "GIT binary patch":
+            is_binary = True
             continue
-        if cur_file is not None and raw_line.startswith("+") and not raw_line.startswith("+++"):
-            added_text = raw_line[1:]
-            findings.extend(scan_line_for_leaks(added_text, cur_file, cur_line))
-            cur_line += 1
+        if raw_line.startswith("+++ "):
+            target = raw_line[4:]
+            if target == "/dev/null":
+                cur_file = None
+            else:
+                unquoted = unquote_git_path(target)
+                cur_file = unquoted[2:] if unquoted.startswith("b/") else unquoted
+            continue
+        if raw_line.startswith("@@ ") and cur_file is not None and not is_binary:
+            m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw_line)
+            if m:
+                old_remaining = int(m.group(2)) if m.group(2) is not None else 1
+                cur_new_line = int(m.group(3))
+                new_remaining = int(m.group(4)) if m.group(4) is not None else 1
+                in_hunk = old_remaining > 0 or new_remaining > 0
+            continue
 
     if pr_body_text is not None:
         for idx, body_line in enumerate(pr_body_text.splitlines(), start=1):
@@ -686,16 +848,14 @@ def compare_cli_maps(label, expected_map, doc_map, skip_cmds=()):
     return issues
 
 
-def check_skill_parity(repo_root):
+def check_skill_parity(repo_root, head_oid):
     issues = []
     checked_pairs = []
 
-    proj_bin = os.path.join(repo_root, "tools", "proj", "proj")
-    proj_skill = os.path.join(repo_root, "tools", "proj", "proj-cli", "SKILL.md")
-    if os.path.isfile(proj_bin) and os.path.isfile(proj_skill):
+    proj_text = read_git_blob_at_commit(repo_root, head_oid, "tools/proj/proj")
+    skill_text = read_git_blob_at_commit(repo_root, head_oid, "tools/proj/proj-cli/SKILL.md")
+    if proj_text is not None and skill_text is not None:
         checked_pairs.append("proj")
-        proj_text = read_regular_text(proj_bin, max_bytes=512 * 1024)
-        skill_text = read_regular_text(proj_skill, max_bytes=512 * 1024)
         usage_map = extract_proj_usage(proj_text)
         impl_map = extract_proj_implemented(proj_text)
         doc_map = {}
@@ -709,12 +869,10 @@ def check_skill_parity(repo_root):
             issues.extend(compare_cli_maps("proj(impl->usage)", impl_map, usage_map, skip_cmds=("quota status", "quota sync-logs")))
             issues.extend(compare_cli_maps("proj(usage->SKILL.md)", usage_map, doc_map))
 
-    quota_bin = os.path.join(repo_root, "tools", "quota", "bin", "quota.mjs")
-    quota_skill = os.path.join(repo_root, "tools", "quota", "skills", "quota-broker", "SKILL.md")
-    if os.path.isfile(quota_bin) and os.path.isfile(quota_skill):
+    q_text = read_git_blob_at_commit(repo_root, head_oid, "tools/quota/bin/quota.mjs")
+    q_skill = read_git_blob_at_commit(repo_root, head_oid, "tools/quota/skills/quota-broker/SKILL.md")
+    if q_text is not None and q_skill is not None:
         checked_pairs.append("quota")
-        q_text = read_regular_text(quota_bin, max_bytes=512 * 1024)
-        q_skill = read_regular_text(quota_skill, max_bytes=512 * 1024)
         q_usage = extract_quota_usage(q_text)
         q_doc = {}
         for line in extract_fenced_bash_lines(q_skill):
@@ -724,12 +882,10 @@ def check_skill_parity(repo_root):
         else:
             issues.extend(compare_cli_maps("quota(USAGE->SKILL.md)", q_usage, q_doc))
 
-    kb_bin = os.path.join(repo_root, "tools", "kb", "bin", "kb.mjs")
-    kb_skill = os.path.join(repo_root, "tools", "kb", "skills", "researcher", "SKILL.md")
-    if os.path.isfile(kb_bin) and os.path.isfile(kb_skill):
+    kb_text = read_git_blob_at_commit(repo_root, head_oid, "tools/kb/bin/kb.mjs")
+    kb_skill_text = read_git_blob_at_commit(repo_root, head_oid, "tools/kb/skills/researcher/SKILL.md")
+    if kb_text is not None and kb_skill_text is not None:
         checked_pairs.append("kb-ingest-youtube")
-        kb_text = read_regular_text(kb_bin, max_bytes=512 * 1024)
-        kb_skill_text = read_regular_text(kb_skill, max_bytes=512 * 1024)
         m_kb = re.search(r"^\s*(kb ingest-youtube .+)$", kb_text, re.MULTILINE)
         m_skill = re.search(r"`(kb ingest-youtube [^`]+)`", kb_skill_text)
         if not m_kb or not m_skill:
@@ -749,7 +905,7 @@ def check_skill_parity(repo_root):
             "status": "skip",
             "checked": [],
             "issues": [],
-            "detail": "no CLI/SKILL.md pairs present in repository",
+            "detail": "no CLI/SKILL.md pairs present in commit",
         }
 
     if issues:
@@ -768,6 +924,44 @@ def check_skill_parity(repo_root):
     }
 
 
+def parse_numstat_z(ns_bytes):
+    """Parse `git -c core.quotePath=false diff -z --numstat` raw bytes including rename records."""
+    tokens = ns_bytes.split(b"\0")
+    file_stats = []
+    changed_lines = 0
+    any_binary = False
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if not tok:
+            continue
+        parts = tok.split(b"\t", 2)
+        if len(parts) < 3:
+            continue
+        add_b, del_b, path_b = parts
+        old_path = None
+        if path_b == b"" and idx + 1 < len(tokens):
+            old_path = tokens[idx].decode("utf-8", errors="replace")
+            path = tokens[idx + 1].decode("utf-8", errors="replace")
+            idx += 2
+        else:
+            path = path_b.decode("utf-8", errors="replace")
+
+        if add_b == b"-" or del_b == b"-":
+            any_binary = True
+            entry = {"path": path, "added": 0, "deleted": 0, "binary": True}
+        else:
+            added = int(add_b.decode("ascii"))
+            deleted = int(del_b.decode("ascii"))
+            changed_lines += added + deleted
+            entry = {"path": path, "added": added, "deleted": deleted, "binary": False}
+        if old_path is not None:
+            entry["old_path"] = old_path
+        file_stats.append(entry)
+    return file_stats, changed_lines, any_binary
+
+
 def run_audit(opts):
     rc, top_out, top_err = run_git(opts["repo"], ["rev-parse", "--show-toplevel"])
     if rc != 0:
@@ -776,26 +970,30 @@ def run_audit(opts):
     repo_root = top_out.strip()
 
     base_ref = opts["base"]
+    base_oid = None
     if base_ref is None:
         for cand in ("origin/main", "main"):
-            rc_c, _, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", cand])
-            if rc_c == 0:
+            rc_c, out_c, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"])
+            if rc_c == 0 and out_c.strip():
                 base_ref = cand
+                base_oid = out_c.strip()
                 break
         if base_ref is None:
             sys.stderr.write("pr-audit error: unable to find default base ref (origin/main or main); pass --base\n")
             sys.exit(2)
     else:
-        rc_b, _, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", base_ref])
-        if rc_b != 0:
-            sys.stderr.write(f"pr-audit error: base ref not found: {base_ref}\n")
+        rc_b, out_b, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"])
+        if rc_b != 0 or not out_b.strip():
+            sys.stderr.write(f"pr-audit error: base commit not found: {base_ref}\n")
             sys.exit(2)
+        base_oid = out_b.strip()
 
     head_ref = opts["head"]
-    rc_h, _, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", head_ref])
-    if rc_h != 0:
-        sys.stderr.write(f"pr-audit error: head ref not found: {head_ref}\n")
+    rc_h, out_h, _ = run_git(repo_root, ["rev-parse", "--verify", "--quiet", f"{head_ref}^{{commit}}"])
+    if rc_h != 0 or not out_h.strip():
+        sys.stderr.write(f"pr-audit error: head commit not found: {head_ref}\n")
         sys.exit(2)
+    head_oid = out_h.strip()
 
     pr_body_text = None
     if opts["pr_body"] is not None:
@@ -805,43 +1003,30 @@ def run_audit(opts):
             sys.stderr.write(f"pr-audit error: {exc}\n")
             sys.exit(2)
 
-    rc_mb, mb_out, _ = run_git(repo_root, ["merge-base", base_ref, head_ref])
-    diff_left = mb_out.strip() if rc_mb == 0 and mb_out.strip() else base_ref
+    rc_mb, mb_out, _ = run_git(repo_root, ["merge-base", base_oid, head_oid])
+    diff_left = mb_out.strip() if rc_mb == 0 and mb_out.strip() else base_oid
 
-    rc_ns, ns_out, ns_err = run_git(
-        repo_root, ["diff", "--numstat", "--no-renames", diff_left, head_ref]
+    rc_ns, ns_bytes, ns_err = run_git_bytes(
+        repo_root, ["-c", "core.quotePath=false", "diff", "-z", "--numstat", diff_left, head_oid]
     )
     if rc_ns != 0:
-        sys.stderr.write(f"pr-audit error: git diff --numstat failed: {ns_err.strip()}\n")
+        sys.stderr.write(
+            f"pr-audit error: git diff --numstat failed: {ns_err.decode('utf-8', errors='replace').strip()}\n"
+        )
         sys.exit(2)
 
-    file_stats = []
-    changed_lines = 0
-    any_binary = False
-    for line in ns_out.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t", 2)
-        if len(parts) < 3:
-            continue
-        add_s, del_s, path = parts
-        if add_s == "-" or del_s == "-":
-            any_binary = True
-            file_stats.append({"path": path, "added": 0, "deleted": 0, "binary": True})
-        else:
-            added = int(add_s)
-            deleted = int(del_s)
-            changed_lines += added + deleted
-            file_stats.append({"path": path, "added": added, "deleted": deleted, "binary": False})
-
+    file_stats, changed_lines, any_binary = parse_numstat_z(ns_bytes)
     risk_tier, risk_reasons = classify_risk(file_stats, changed_lines, any_binary)
 
-    rc_df, df_out, df_err = run_git(
-        repo_root, ["diff", "-U0", "--no-color", "--no-renames", diff_left, head_ref]
+    rc_df, df_bytes, df_err = run_git_bytes(
+        repo_root, ["diff", "-U0", "--no-color", diff_left, head_oid]
     )
     if rc_df != 0:
-        sys.stderr.write(f"pr-audit error: git diff failed: {df_err.strip()}\n")
+        sys.stderr.write(
+            f"pr-audit error: git diff failed: {df_err.decode('utf-8', errors='replace').strip()}\n"
+        )
         sys.exit(2)
+    df_out = df_bytes.decode("utf-8", errors="replace")
 
     rollback_check = evaluate_rollback_plan(risk_tier, pr_body_text, opts["require_pr_body"])
     leak_findings = scan_added_diff_and_body(df_out, pr_body_text)
@@ -852,12 +1037,12 @@ def run_audit(opts):
         "detail": (
             f"{len(leak_findings)} open-source public-safety leak pattern(s) detected"
             if leak_findings
-            else "no private repo URLs, tailnet hostnames, pairing links, or secret tokens in added lines"
+            else "no private repo URLs, tailnet hostnames, pairing links, personal home paths, or secret tokens in added lines"
         ),
     }
 
     try:
-        skill_parity_check = check_skill_parity(repo_root)
+        skill_parity_check = check_skill_parity(repo_root, head_oid)
     except ValueError as exc:
         skill_parity_check = {
             "status": "fail",
@@ -877,6 +1062,7 @@ def run_audit(opts):
         "ok": ok,
         "base": base_ref,
         "head": head_ref,
+        "head_oid": head_oid,
         "risk_tier": risk_tier,
         "risk_reasons": risk_reasons,
         "changed_files": len(file_stats),

@@ -4043,6 +4043,11 @@ test_proj_web_doctor_probes_and_hygiene() {
 	sb=$(make_sandbox)
 	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
 
+	# 0. Verify web-doctor.py never reads /proc/*/environ
+	if grep -q '/environ' "$PROJ_DIR/web-doctor.py"; then
+		fail "web-doctor.py must not read /proc/*/environ"
+	fi
+
 	# 1. Strictly read-only on uninitialized $PROJ_STATE -> exits 0, skips cleanly, creates nothing
 	out=$(run_proj "$sb" web doctor --json)
 	printf '%s' "$out" | jq -e '
@@ -4144,8 +4149,23 @@ HTTP_ENV
 	rc=0
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail on 0644 http.env"
-	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail"' >/dev/null || fail "expected 0644 http.env failure: $out"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.error_code == "http_env_unsafe_permissions"' >/dev/null || fail "expected 0644 http.env failure: $out"
 	assert_contains "$out" "permissions" "unsafe http.env error mentions permissions"
+
+	# Check B failure: oversized http.env (> 16 KiB) rejected before reading
+	"$REAL_PYTHON3" -c '
+import sys
+p, tok, h = sys.argv[1:4]
+pad = " " * (17 * 1024)
+open(p, "w").write(f"QUOTA_HTTP_TOKEN=\"{tok}\"\nQUOTA_ALLOWED_HOSTS=\"{h}\" #{pad}\n")
+' "$sb/quota-state/http.env" "$token_canary" "$host_canary"
+	chmod 0600 "$sb/quota-state/http.env"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on oversized http.env"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.error_code == "http_env_too_large"' >/dev/null || fail "expected oversized http.env failure: $out"
+	assert_not_contains "$out" "$host_canary" "web doctor must redact host on oversized http.env"
+	assert_not_contains "$out" "$token_canary" "web doctor must redact token on oversized http.env"
 
 	# Check B failure: symlinked http.env
 	printf 'QUOTA_HTTP_TOKEN="%s"\nQUOTA_ALLOWED_HOSTS="%s"\n' "$token_canary" "$host_canary" > "$sb/real-http.env"
@@ -4155,7 +4175,7 @@ HTTP_ENV
 	rc=0
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail on symlinked http.env"
-	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail"' >/dev/null || fail "expected symlink http.env failure: $out"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.error_code == "http_env_symlink"' >/dev/null || fail "expected symlink http.env failure: $out"
 	assert_contains "$out" "symlink" "symlinked http.env failure mentions symlink"
 
 	# Check B skip: absent http.env
@@ -4197,6 +4217,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'internal error')
             return
+        if mode == "reset":
+            self.connection.close()
+            return
+        if mode == "badjson":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{not-valid-json')
+            return
         tools = [{"name": "kb_search"}, {"name": "kb_get"}]
         if mode == "leak":
             tools.append({"name": "kb_promote"})
@@ -4232,7 +4261,24 @@ MOCK_KB
 	rc=0
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail when /mcp returns HTTP 500"
-	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail"' >/dev/null || fail "expected /mcp HTTP 500 failure: $out"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail" and .checks.kb_mcp_write_fence.error_code == "http_status_error"' >/dev/null || fail "expected /mcp HTTP 500 failure: $out"
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --reload --json -- \
+		"$REAL_PYTHON3" "$sb/mock-kb.py" "$p_kb" reset >/dev/null
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail with categorical code on /mcp reset"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail" and (.checks.kb_mcp_write_fence.error_code | IN("connection_reset", "invalid_http_response"))' >/dev/null || fail "expected categorical /mcp transport failure: $out"
+	assert_not_contains "$out" "Traceback" "categorical diagnostics never expose tracebacks"
+	assert_not_contains "$out" "Errno" "categorical diagnostics never expose raw errno text"
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --reload --json -- \
+		"$REAL_PYTHON3" "$sb/mock-kb.py" "$p_kb" badjson >/dev/null
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail cleanly on malformed /mcp JSON"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail" and .checks.kb_mcp_write_fence.error_code == "mcp_invalid_jsonrpc"' >/dev/null || fail "expected mcp_invalid_jsonrpc failure: $out"
+	assert_not_contains "$out" "Expecting property name" "categorical JSON error never leaks parser internals"
 
 	run_proj "$sb" web rm kb-mcp --yes >/dev/null
 	run_proj "$sb" web rm quota-mcp --yes >/dev/null
@@ -4284,8 +4330,138 @@ BAD_HEALTH
 	rc=0
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail on non-200 /health"
-	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "bad-svc" and .status == "fail" and .http_status == 500)) | length == 1)' >/dev/null || fail "expected HTTP 500 /health failure: $out"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "bad-svc" and .status == "fail" and .http_status == 500 and .error_code == "http_status_error")) | length == 1)' >/dev/null || fail "expected HTTP 500 /health failure: $out"
 	run_proj "$sb" web rm bad-svc --yes >/dev/null
+
+	# 6. Round 1 Blocking #2: mismatched child_starttime fails; unrelated listener outside child_pid tree fails as port-conflict
+	local p_child p_unrelated
+	p_child=$(alloc_free_port)
+	p_unrelated=$(alloc_free_port)
+
+	cat > "$sb/ok-health.py" <<'OK_HEALTH'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+OK_HEALTH
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure child-chk "$p_child" --json -- \
+		"$REAL_PYTHON3" "$sb/ok-health.py" "$p_child" >/dev/null
+	"$REAL_PYTHON3" -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["child_starttime"] = "999999999"
+open(p, "w").write(json.dumps(d))
+' "$sb/state/web-run/child-chk.supervisor.json"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on mismatched child_starttime"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "child-chk" and .status == "fail" and .error_code == "child_identity_mismatch")) | length == 1)' >/dev/null || fail "expected child_identity_mismatch: $out"
+	run_proj "$sb" web rm child-chk --yes >/dev/null
+
+	# Port held by unrelated process while supervised sleep 60 runs without listening
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start sleep-svc "$p_unrelated" -- sleep 60 >/dev/null
+	PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" "$REAL_PYTHON3" "$sb/ok-health.py" "$p_unrelated" &
+	local outside_pid=$!
+	"$REAL_PYTHON3" -c '
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(40):
+    s = socket.socket()
+    try:
+        s.connect(("127.0.0.1", port))
+        s.close()
+        sys.exit(0)
+    except OSError:
+        s.close()
+        time.sleep(0.05)
+sys.exit(1)
+' "$p_unrelated"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	kill "$outside_pid" 2>/dev/null || true
+	wait "$outside_pid" 2>/dev/null || true
+	assert_eq "$rc" "1" "web doctor must flag listener outside child_pid tree as port-conflict"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "sleep-svc" and .status == "fail" and .service_status == "port-conflict" and .port_conflict == true and .error_code == "port_conflict")) | length == 1)' >/dev/null || fail "expected port-conflict for outside listener: $out"
+	run_proj "$sb" web rm sleep-svc --yes >/dev/null
+
+	# 7. Round 1 Blocking #1: status-only read passes stalled-body /health, and 4 stalled services finish strictly < 2s with deadline_exceeded
+	cat > "$sb/stall-health.py" <<'STALL_HEALTH'
+import socket, sys, threading, time
+port = int(sys.argv[1])
+mode = sys.argv[2]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+def handle(conn):
+    try:
+        conn.recv(1024)
+        if mode == "stalled_body":
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+        time.sleep(5.0)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+STALL_HEALTH
+
+	local p_sbody
+	p_sbody=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure stall-body "$p_sbody" --json -- \
+		"$REAL_PYTHON3" "$sb/stall-health.py" "$p_sbody" stalled_body >/dev/null
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .duration_ms < 1000 and (.checks.services.items | map(select(.name == "stall-body" and .status == "pass" and .http_status == 200)) | length == 1)' >/dev/null || fail "stalled-body /health must succeed fast without reading body: $out"
+	run_proj "$sb" web rm stall-body --yes >/dev/null
+
+	local idx p_stalled stalled_ports=()
+	for idx in 1 2 3 4; do
+		p_stalled=$(alloc_free_port)
+		stalled_ports+=("$p_stalled")
+		PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure "stall-$idx" "$p_stalled" --json -- \
+			"$REAL_PYTHON3" "$sb/stall-health.py" "$p_stalled" stalled_head >/dev/null
+	done
+
+	local wall_res wall_ms
+	wall_res=$("$REAL_PYTHON3" -c '
+import json, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+ms = int((time.monotonic() - t0) * 1000)
+print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout}))
+' env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST -u QUOTA_HTTP_TOKEN -u QUOTA_ALLOWED_HOSTS \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb/state/web.tsv" PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb/orca-bots" KB_ROOT="$sb/kb" \
+		"$PROJ_BIN" web doctor --json)
+	wall_ms=$(printf '%s' "$wall_res" | jq -r '.wall_ms')
+	[ "$wall_ms" -lt 2000 ] || fail "4 stalled services exceeded 2s wall clock (${wall_ms}ms): $wall_res"
+	printf '%s' "$wall_res" | jq -e '
+		.rc == 1 and
+		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			([.checks.services.items[] | select(.error_code == "http_timeout" or .error_code == "deadline_exceeded")] | length == 4) and
+			([.checks.services.items[] | select(.error_code == "deadline_exceeded")] | length >= 1)
+		)
+	' >/dev/null || fail "4 stalled services deadline assertions failed: $wall_res"
+
+	for idx in 1 2 3 4; do
+		run_proj "$sb" web rm "stall-$idx" --yes >/dev/null
+	done
 }
 
 # ----------------------------------------------------------------------------
@@ -4293,6 +4469,11 @@ test_proj_pr_audit_risk_and_preflight() {
 	local sb repo_root out rc=0
 	sb=$(make_sandbox)
 	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+
+	# 0. Verify web-doctor.py never reads /proc/*/environ
+	if grep -q '/environ' "$PROJ_DIR/web-doctor.py"; then
+		fail "web-doctor.py must not read /proc/*/environ"
+	fi
 
 	make_test_repo() {
 		local rdir="$1"
@@ -4466,8 +4647,61 @@ for p in (proj_p, skill_p):
     open(p, "w").write(t)
 ' "$r_parity/tools/proj/proj" "$r_parity/tools/proj/proj-cli/SKILL.md"
 	git -C "$r_parity" add -A && git -C "$r_parity" commit -m "sync docs" >/dev/null 2>&1
-	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head HEAD --json)
+	git -C "$r_parity" branch feat-synced HEAD >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head feat-synced --json)
 	printf '%s' "$out" | jq -e '.ok == true and .checks.skill_parity.status == "pass"' >/dev/null || fail "synced SKILL.md parity should pass: $out"
+
+	# 6. Round 1 Blocking #4: parity reads --head commit blobs directly (ignores dirty working tree)
+	# 6a. --head has broken parity while working tree is fixed -> must FAIL
+	git -C "$r_parity" checkout -b feat-bad HEAD~1 >/dev/null 2>&1
+	"$REAL_PYTHON3" -c '
+import sys
+for p in sys.argv[1:3]:
+    t = open(p).read()
+    t = t.replace("proj web doctor [--json]", "proj web doctor [--json] [--extra-check]")
+    open(p, "w").write(t)
+' "$r_parity/tools/proj/proj" "$r_parity/tools/proj/proj-cli/SKILL.md"
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head feat-bad --json) || rc=$?
+	assert_eq "$rc" "1" "pr-audit must check --head commit parity even when working tree is fixed"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.skill_parity.status == "fail"' >/dev/null || fail "expected --head commit parity fail despite clean checkout: $out"
+
+	# 6b. --head has synced parity while working tree is broken -> must PASS
+	git -C "$r_parity" checkout -- . >/dev/null 2>&1
+	printf '# corrupted dirty checkout\n' > "$r_parity/tools/proj/proj-cli/SKILL.md"
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head feat-synced --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.skill_parity.status == "pass"' >/dev/null || fail "pr-audit must read --head commit parity even when working tree is broken: $out"
+
+	# 7. Round 1 Blocking #4 + Non-Blocking #2: C-quoted non-ASCII/space/quote paths, hunk boundaries, and personal paths
+	local r_quote="$sb/repo-quote"
+	make_test_repo "$r_quote"
+	mkdir -p "$r_quote/docs"
+	local qpath='.devcontainer/café "note".sh'
+	local leak_mac leak_win
+	leak_mac=$(printf '/%s/%s/vault' 'Users' 'alex_private99')
+	leak_win=$(printf 'C:\\%s\\%s\\secrets' 'Users' 'alex_private99')
+	printf 'echo "%s"\n' "$leak_mac" > "$r_quote/$qpath"
+	printf '+++ b/fake.md\n%s\n' "$leak_win" > "$r_quote/docs/hunk-test.md"
+	git -C "$r_quote" add -A && git -C "$r_quote" commit -m "quoted path and hunk test" >/dev/null 2>&1
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_quote" --base main --head HEAD --json) || rc=$?
+	assert_eq "$rc" "1" "pr-audit must catch personal paths across quoted paths and hunk boundaries"
+	printf '%s' "$out" | jq -e --arg qp "$qpath" '
+		.risk_tier == "HIGH" and
+		(.files | map(.path) | index($qp) != null) and
+		(.checks.public_safety.findings | map(select(.rule == "personal_absolute_path" and .file == $qp)) | length == 1) and
+		(.checks.public_safety.findings | map(select(.rule == "personal_absolute_path" and .file == "docs/hunk-test.md")) | length == 1) and
+		(.checks.public_safety.findings | map(select(.file == "fake.md")) | length == 0)
+	' >/dev/null || fail "quoted path or hunk boundary attribution failed: $out"
+	assert_not_contains "$out" "alex_private99" "pr-audit must redact personal home username"
+
+	# Safe placeholder user paths must not false-positive
+	local r_safe_paths="$sb/repo-safe-paths"
+	make_test_repo "$r_safe_paths"
+	printf '/Users/example/work\nC:\\Users\\username\\work\n' >> "$r_safe_paths/README.md"
+	git -C "$r_safe_paths" add -A && git -C "$r_safe_paths" commit -m "safe user paths" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_safe_paths" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.public_safety.status == "pass" and .checks.public_safety.finding_count == 0' >/dev/null || fail "safe placeholder user paths false-positived: $out"
 }
 
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
