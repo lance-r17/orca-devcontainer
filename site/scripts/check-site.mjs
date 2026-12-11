@@ -277,6 +277,30 @@ function checkDist() {
       }
     }
 
+    if (route === '/kb-vault/' || route === '/zh-cn/kb-vault/') {
+      for (const requiredToken of [
+        'kb ingest-youtube',
+        'kb_ingest_youtube',
+        '0.5fps',
+        '1.0fps',
+        'MEDIA_RESOLUTION_LOW',
+        'MEDIA_RESOLUTION_HIGH',
+        'gemini-flash-latest',
+        'GEMINI_API_KEY',
+        'YOUTUBE_API_KEY',
+        'KB_YOUTUBE_GEMINI_MODEL',
+        'KB_PUBLIC_FOCUS_DIR',
+        'pi auth login google --api-key',
+        '-32001',
+        'partial_quota_limited',
+        'x-goog-api-key',
+      ]) {
+        if (!html.includes(requiredToken)) {
+          errors.push(`Rendered HTML on ${route} missing required KB YouTube token "${requiredToken}"`);
+        }
+      }
+    }
+
     const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
     const proseScope = mainMatch ? mainMatch[0] : html;
     const proseOnly = proseScope
@@ -930,6 +954,10 @@ const BASE_PUBLIC_SAFETY_RULES = [
     label: 'API / GitHub / Tailscale auth token',
     re: new RegExp(`\\b(${'ghp_'}[A-Za-z0-9]{10,}|${'github_pat_'}[A-Za-z0-9_]{10,}|${'tskey-'}[A-Za-z0-9-]+|${'sk-'}[A-Za-z0-9]{20,})\\b`),
   },
+  {
+    label: 'Google API key',
+    re: new RegExp(`\\b${'AIza'}[0-9A-Za-z_-]{20,}\\b`),
+  },
 ];
 
 const GENERATED_OUTPUT_PRIVACY_RULES = [
@@ -1078,7 +1106,7 @@ function validateGfmTables(markdownNoFences, relLabel, errors) {
 function checkMarkdownAndLlms() {
   const NON_DOC_ROUTES = new Set(['/', '/zh-cn/', '/404.html', '/zh-cn/404/']);
   const EXPECTED_SUBROUTE_SNIPPETS = {
-    '/quickstart/': ['GH_TOKEN', 'ORCA_PAIRING_ADDRESS', '> [!CAUTION]', '> [!NOTE]', '```bash', '```dotenv'],
+    '/quickstart/': ['GH_TOKEN', 'ORCA_PAIRING_ADDRESS', 'GEMINI_API_KEY', 'YOUTUBE_API_KEY', '> [!CAUTION]', '> [!NOTE]', '```bash', '```dotenv'],
     '/architecture/': [
       'orca-node-home',
       'orca-pi-home',
@@ -1097,7 +1125,29 @@ function checkMarkdownAndLlms() {
       '> [!NOTE]',
       '> [!TIP]',
     ],
-    '/kb-vault/': ['notes/DOMAIN/SLUG.md', 'POST /mcp', 'kb promote', '> [!CAUTION]'],
+    '/kb-vault/': [
+      'notes/DOMAIN/SLUG.md',
+      'POST /mcp',
+      'kb promote',
+      'kb ingest-youtube',
+      'kb_ingest_youtube',
+      '--focus-file',
+      '--max-zooms',
+      '0.5fps',
+      '1.0fps',
+      'MEDIA_RESOLUTION_LOW',
+      'MEDIA_RESOLUTION_HIGH',
+      'gemini-flash-latest',
+      'GEMINI_API_KEY',
+      'YOUTUBE_API_KEY',
+      'KB_YOUTUBE_GEMINI_MODEL',
+      'KB_PUBLIC_FOCUS_DIR',
+      'pi auth login google --api-key',
+      '-32001',
+      'partial_quota_limited',
+      'x-goog-api-key',
+      '> [!CAUTION]',
+    ],
     '/quota-broker/': [
       'quota.sqlite',
       ':6771',
@@ -1426,6 +1476,11 @@ function checkPrivacyRedaction() {
       name: 'auth token',
       value: ['ghp', '_SyntheticTestToken123456'].join(''),
       marker: 'SyntheticTestToken123456',
+    },
+    {
+      name: 'Google API key',
+      value: ['AIza', 'SyntheticTestKey1234567890'].join(''),
+      marker: 'SyntheticTestKey1234567890',
     },
     {
       name: 'private key header',

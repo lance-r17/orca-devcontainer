@@ -224,8 +224,8 @@ export const PORTS: readonly PortSpec[] = [
     logPath: '~/.config/proj/web-logs/kb-mcp.log',
     protocol: 'Streamable HTTP POST /mcp + Web Reader GET /',
     summary: {
-      en: 'Read-only HTTP MCP & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks MCP write tools.',
-      'zh-cn': '默认提供只读 HTTP MCP 与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后可启用远程写入工具。',
+      en: 'Read-only HTTP MCP (4 read tools) & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks all 8 tools including write & YouTube ingestion tools.',
+      'zh-cn': '默认提供只读 HTTP MCP（4 个只读工具）与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后解锁全部 8 个工具（含写入与 YouTube 视频摄取）。',
     },
   },
   {
@@ -449,10 +449,30 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     name: 'KB_MCP_TOKEN',
     defaultValue: '(unset — HTTP MCP is read-only)',
     requiredInEnvFile: false,
-    sourceFile: 'tools/kb/lib/http.mjs',
+    sourceFile: 'tools/kb/lib/http.mjs & mcp.mjs',
     description: {
-      en: 'Optional Bearer token enabling write MCP tools (kb_save_draft, kb_promote, kb_delete_draft) on POST /mcp.',
-      'zh-cn': '可选 Bearer Token，用于授权 POST /mcp 执行知识库写入类工具。',
+      en: 'Optional Bearer token enabling the 4 canWrite-gated MCP tools (kb_save_draft, kb_promote, kb_delete_draft, kb_ingest_youtube) on POST /mcp (hidden from tools/list and rejected with -32001 when unset or mismatched).',
+      'zh-cn': '可选 Bearer Token，用于在 POST /mcp 启用 4 个 canWrite 受控 MCP 工具（kb_save_draft、kb_promote、kb_delete_draft、kb_ingest_youtube）；未设置或校验失败时从 tools/list 隐藏并以 JSON-RPC -32001 拒绝。',
+    },
+  },
+  {
+    name: 'GEMINI_API_KEY / GOOGLE_API_KEY',
+    defaultValue: '(optional, unset — falls back to pi auth)',
+    requiredInEnvFile: false,
+    sourceFile: '.devcontainer/.env.example & tools/kb/lib/youtube.mjs',
+    description: {
+      en: 'Optional Gemini API key for zero-scrape kb ingest-youtube and kb_ingest_youtube Two-Pass Zoom-In (resolution order: GEMINI_API_KEY -> GOOGLE_API_KEY -> pi auth print-api-key --provider google via pi auth login google --api-key; set KB_DISABLE_PI_AUTH=1 to disable pi fallback). Sent via x-goog-api-key header with redirect: error; transmits only canonical public YouTube URLs, generic schema prompts, and optional <=500-char public focus.',
+      'zh-cn': '可选 Gemini API 密钥，用于零抓取 kb ingest-youtube 与 kb_ingest_youtube 双阶段变焦摄取（解析顺序：GEMINI_API_KEY -> GOOGLE_API_KEY -> 通过 pi auth login google --api-key 配置的 pi auth print-api-key --provider google；设置 KB_DISABLE_PI_AUTH=1 可禁用 pi 回退）。通过 x-goog-api-key 请求头传输且 redirect: error；仅上传规范公开 YouTube URL、通用提取 Schema 提示词与可选 <=500 字符公开 focus。',
+    },
+  },
+  {
+    name: 'YOUTUBE_API_KEY / KB_YOUTUBE_GEMINI_MODEL / KB_PUBLIC_FOCUS_DIR',
+    defaultValue: '(unset -> Gemini key / oEmbed) / gemini-flash-latest / $TMPDIR/kb-public-focus',
+    requiredInEnvFile: false,
+    sourceFile: '.devcontainer/.env.example & tools/kb/lib/youtube.mjs',
+    description: {
+      en: 'Optional YouTube Data API v3 key (falls back to resolved Gemini key, then zero-auth oEmbed without durationSec, chapters, or outboundLinks), Gemini model override (default gemini-flash-latest, regex [A-Za-z0-9._-]{1,128}), and dedicated non-workspace/non-vault/non-Git directory for --focus-file (.txt/.md <=2048 bytes, default ${TMPDIR:-/tmp}/kb-public-focus).',
+      'zh-cn': '可选 YouTube Data API v3 密钥（未设时回退至已解析 Gemini 密钥，不可用时自动降级为零鉴权 oEmbed 且缺失 durationSec、chapters 与 outboundLinks）、Gemini 模型覆盖（默认 gemini-flash-latest，正则 [A-Za-z0-9._-]{1,128}），以及 --focus-file 专用非工作区/非知识库/非 Git 目录（仅限 <=2048 字节的 .txt/.md，默认 ${TMPDIR:-/tmp}/kb-public-focus）。',
     },
   },
   {
@@ -901,6 +921,13 @@ export const CLI_CONTRACTS = {
       },
     },
     {
+      command: 'kb ingest-youtube YOUTUBE_URL [--focus "PUBLIC_FOCUS"] [--focus-file FOCUS_FILE_PATH] [--clip START_END] [--max-zooms N] [--model MODEL_NAME] [--json]',
+      description: {
+        en: 'Zero-scrape Two-Pass Zoom-In for public YouTube videos (Pass 0 Data API v3 / oEmbed + local vault dedupe, Pass 1 0.5fps low-res index auto-chunked >120m, Pass 2 sequential 1.0fps high-res OCR up to maxZooms default 4, max 12). Returns structured output without writing to the vault and rejects --api-key/--gemini-api-key/--youtube-api-key flags.',
+        'zh-cn': '面向公开 YouTube 视频的零抓取双阶段变焦摄取（Pass 0 Data API v3 / oEmbed 与本地知识库去重、Pass 1 0.5fps 低清全局索引且 >120m 自动分片、Pass 2 串行 1.0fps 高清 OCR 最多 maxZooms 个窗口，默认 4、上限 12）。仅返回结构化结果而不写入知识库，并强制拒绝 --api-key/--gemini-api-key/--youtube-api-key 参数。',
+      },
+    },
+    {
       command: 'kb reindex [--json]',
       description: {
         en: 'Rebuild INDEX.md and .kb/index.sqlite from canonical Markdown files.',
@@ -924,8 +951,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'kb mcp',
       description: {
-        en: 'Run the stdio JSON-RPC 2.0 MCP server (full read + write tools).',
-        'zh-cn': '启动 stdio JSON-RPC 2.0 MCP 服务（完整读写工具）。',
+        en: 'Run the stdio JSON-RPC 2.0 MCP server (all 8 tools: 4 read + 4 canWrite-gated, serialized through a sequential async promise queue).',
+        'zh-cn': '启动 stdio JSON-RPC 2.0 MCP 服务（全部 8 个工具：4 只读 + 4 个 canWrite 受控工具，经串行异步 Promise 队列保序执行）。',
       },
     },
     {
@@ -1123,12 +1150,12 @@ export const KB_HTTP_ENDPOINTS: readonly KbEndpointSpec[] = [
   {
     endpoint: 'POST /mcp',
     access: {
-      en: 'Unauthenticated = read-only; Authorization: Bearer KB_MCP_TOKEN = read + write',
-      'zh-cn': '无鉴权 = 仅只读；携带 Authorization: Bearer KB_MCP_TOKEN = 允许读写',
+      en: 'Unauthenticated = 4 read tools only; Authorization: Bearer KB_MCP_TOKEN = all 8 tools (4 read + 4 canWrite-gated)',
+      'zh-cn': '无鉴权 = 仅 4 个只读工具；携带 Authorization: Bearer KB_MCP_TOKEN = 全部 8 个工具（4 只读 + 4 个 canWrite 受控工具）',
     },
     behavior: {
-      en: 'Streamable HTTP JSON-RPC 2.0 MCP (initialize, ping, tools/list, tools/call, resources/list, resources/read, prompts/list).',
-      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（支持 initialize、ping、tools/list、tools/call、resources/list、resources/read、prompts/list）。',
+      en: 'Streamable HTTP JSON-RPC 2.0 MCP (initialize, ping, tools/list, tools/call, resources/list, resources/read, prompts/list); hides kb_save_draft, kb_promote, kb_delete_draft, and kb_ingest_youtube and rejects calls with -32001 when unauthenticated.',
+      'zh-cn': 'Streamable HTTP JSON-RPC 2.0 MCP（支持 initialize、ping、tools/list、tools/call、resources/list、resources/read、prompts/list）；未鉴权时隐藏 kb_save_draft、kb_promote、kb_delete_draft 与 kb_ingest_youtube，直接调用返回 -32001。',
     },
   },
   {
@@ -1544,8 +1571,8 @@ export const MONOLITH_PILLARS: readonly MonolithPillar[] = [
     },
     command: CLI_CONTRACTS.kb[1].command.replace(' [--json]', ' --json'),
     summary: {
-      en: `Git-backed Markdown vault with SQLite FTS5 indexing, dual stdio + HTTP /mcp transport on :${kbPort.port}, and Web Reader.`,
-      'zh-cn': `基于 Git 与 SQLite FTS5 的 Markdown 知识库，同时提供 stdio 与 :${kbPort.port} HTTP /mcp 及 Web 阅读器。`,
+      en: `Git-backed Markdown vault with SQLite FTS5 indexing, 8 MCP tools over stdio + :${kbPort.port} HTTP /mcp, zero-scrape YouTube Zoom-In, and Web Reader.`,
+      'zh-cn': `基于 Git 与 SQLite FTS5 的 Markdown 知识库，提供 stdio 与 :${kbPort.port} HTTP /mcp 共 8 个 MCP 工具、零抓取 YouTube 变焦摄取与 Web 阅读器。`,
     },
     telemetry: [
       { label: { en: 'HTTP / MCP PORT', 'zh-cn': 'HTTP / MCP 端口' }, value: `:${kbPort.port} (POST /mcp · GET /)` },
@@ -1695,8 +1722,8 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
       'zh-cn': 'kb 知识库、双传输 MCP 服务与调研闭环',
     },
     summary: {
-      en: `Markdown canonical notes, gitignored drafts/, porter unicode61 FTS5 search, Bearer-gated HTTP writes, and :${kbPort.port} Web Reader.`,
-      'zh-cn': `规范笔记与草稿隔离工作流、FTS5 全文检索引擎、Bearer 鉴权远程写入与 :${kbPort.port} 只读 Web 阅读器详解。`,
+      en: `Markdown canonical notes, gitignored drafts/, porter unicode61 FTS5 search, 8 MCP tools (4 Bearer-gated), zero-scrape YouTube Zoom-In, and :${kbPort.port} Web Reader.`,
+      'zh-cn': `规范笔记与草稿隔离工作流、FTS5 全文检索、8 个 MCP 工具（4 个 Bearer 鉴权）、零抓取 YouTube 双阶段变焦摄取与 :${kbPort.port} 只读 Web 阅读器详解。`,
     },
   },
   {
