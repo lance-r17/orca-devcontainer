@@ -1408,10 +1408,11 @@ else:
 _web_stop_verified_service() {
 	local name="${1:-}"
 	local meta_path="$PROJ_WEB_RUN/$name.meta"
+	local sup_state_path="$PROJ_WEB_RUN/$name.supervisor.json"
 	python3 -c '
 import errno, json, os, select, signal, stat, sys, time
 
-state_dir, meta_path, name = sys.argv[1:4]
+state_dir, meta_path, sup_state_path, name = sys.argv[1:5]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
 my_uid = os.getuid()
 
@@ -1458,38 +1459,63 @@ except UnverifiableError as exc:
     sys.stderr.write(f"error: unable to verify service \x27{name}\x27 via kernel pidfd//proc ({exc}); refusing to signal any process and preserving metadata\n")
     sys.exit(3)
 
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-fd = None
-try:
-    fd = os.open(meta_path, flags)
-except OSError as exc:
-    if exc.errno == errno.ENOENT:
-        sys.exit(10)
-    sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
-    sys.exit(2)
-
-try:
-    mst = os.fstat(fd)
-    if not stat.S_ISREG(mst.st_mode):
-        sys.stderr.write(f"refusing unsafe web metadata file: {meta_path}\n")
+def load_json_regular_file(path, label):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False, None
+        sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
         sys.exit(2)
-    with os.fdopen(fd, "r", encoding="utf-8") as fh:
-        fd = None
-        meta = json.load(fh)
-except Exception:
-    if fd is not None:
-        os.close(fd)
-    sys.exit(10)
+    try:
+        mst = os.fstat(fd)
+        if not stat.S_ISREG(mst.st_mode) or mst.st_uid != my_uid:
+            sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
+            sys.exit(2)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            data = json.load(fh)
+        return True, data
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return True, None
 
-if not isinstance(meta, dict) or meta.get("name") != name:
-    sys.exit(10)
-
-raw_pid = meta.get("pid")
-recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
-raw_pgid = meta.get("pgid")
-meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
-meta_start = str(meta.get("starttime") or "")
-instance_id = str(meta.get("instance_id") or "")
+meta_exists, meta = load_json_regular_file(meta_path, "metadata")
+sup_exists = False
+sup = None
+if meta_exists:
+    if not isinstance(meta, dict) or meta.get("name") != name:
+        sys.stderr.write(f"error: unreadable or mismatched metadata for service \x27{name}\x27; preserving metadata\n")
+        sys.exit(3)
+    raw_pid = meta.get("pid")
+    recorded_pid = raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 1) else None
+    raw_pgid = meta.get("pgid")
+    meta_pgid = raw_pgid if (isinstance(raw_pgid, int) and not isinstance(raw_pgid, bool)) else None
+    meta_start = str(meta.get("starttime") or "")
+    instance_id = str(meta.get("instance_id") or "")
+    is_supervised = meta.get("supervised") is True
+    sup_signal_pid = recorded_pid if is_supervised else None
+else:
+    sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state")
+    if not sup_exists:
+        sys.exit(10)
+    if not isinstance(sup, dict) or sup.get("name") != name or not str(sup.get("instance_id") or ""):
+        sys.stderr.write(f"error: unreadable or mismatched supervisor state for service \x27{name}\x27; preserving metadata\n")
+        sys.exit(3)
+    meta = {}
+    recorded_pid = None
+    meta_pgid = None
+    meta_start = ""
+    instance_id = str(sup.get("instance_id") or "")
+    is_supervised = True
+    raw_sup_pid = sup.get("supervisor_pid")
+    sup_signal_pid = raw_sup_pid if (isinstance(raw_sup_pid, int) and not isinstance(raw_sup_pid, bool) and raw_sup_pid > 1) else None
 
 def fdinfo_pid(pfd):
     try:
@@ -1669,9 +1695,9 @@ try:
     if not handles:
         sys.exit(10)
 
-    if meta.get("supervised") is True and recorded_pid is not None and recorded_pid in handles:
-        if not send_sig_fd(handles[recorded_pid], signal.SIGTERM):
-            os.close(handles.pop(recorded_pid))
+    if is_supervised and sup_signal_pid is not None and sup_signal_pid in handles:
+        if not send_sig_fd(handles[sup_signal_pid], signal.SIGTERM):
+            os.close(handles.pop(sup_signal_pid))
         wait_handles(handles, 4.5)
         if handles:
             for pid, pfd in list(handles.items()):
@@ -1712,7 +1738,7 @@ finally:
             os.close(pfd)
         except OSError:
             pass
-' "$PROJ_STATE" "$meta_path" "$name"
+' "$PROJ_STATE" "$meta_path" "$sup_state_path" "$name"
 }
 
 _web_wait_for_bind_or_exit() {
@@ -2160,11 +2186,21 @@ web_start() {
 }
 
 _web_stop_locked() {
-	local name="${1:-}" row port stop_rc=0 busy_pid
+	local name="${1:-}" row="" port="" stop_rc=0 busy_pid has_orphan_meta=0
 	_web_validate_service_paths "$name" || return 1
-	row=$(_web_registry_row "$name") || { echo "not registered: $name" >&2; return 1; }
-	port=$(printf '%s' "$row" | cut -f2)
-	_web_validate_port "$port" || return 1
+	_web_registry_touch || return 1
+	row=$(awk -F'\t' -v n="$name" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
+	if [ -e "$PROJ_WEB_RUN/$name.meta" ] || [ -L "$PROJ_WEB_RUN/$name.meta" ] || [ -e "$PROJ_WEB_RUN/$name.supervisor.json" ] || [ -L "$PROJ_WEB_RUN/$name.supervisor.json" ]; then
+		has_orphan_meta=1
+	fi
+	if [ -z "$row" ] && [ "$has_orphan_meta" -eq 0 ]; then
+		echo "not registered: $name" >&2
+		return 1
+	fi
+	if [ -n "$row" ]; then
+		port=$(printf '%s' "$row" | cut -f2)
+		_web_validate_port "$port" || return 1
+	fi
 	_web_stop_verified_service "$name" || stop_rc=$?
 	case "$stop_rc" in
 		0)
@@ -2173,7 +2209,7 @@ _web_stop_locked() {
 			_web_write_stopped_marker "$name" || return 1
 			return 0 ;;
 		10)
-			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+			if [ -n "$port" ] && busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
 				_web_remove_meta_safe "$name" || return 1
 				_web_remove_supervisor_state_safe "$name" || return 1
 				echo "refusing to signal unmanaged process (pid ${busy_pid:-unknown}) listening on port $port for service '$name'" >&2
@@ -2183,7 +2219,11 @@ _web_stop_locked() {
 			_web_remove_supervisor_state_safe "$name" || return 1
 			_web_write_stopped_marker "$name" || return 1
 			return 0 ;;
+		3)
+			echo "error: refusing to stop '$name': stop verification refused (unverifiable stop, rc=3); preserving metadata" >&2
+			return 1 ;;
 		*)
+			echo "error: refusing to stop '$name': stop not confirmed (rc=$stop_rc); preserving metadata" >&2
 			return 1 ;;
 	esac
 }
@@ -2222,20 +2262,38 @@ web_restart() {
 }
 
 _web_rm_locked() {
-	local name="${1:-}" stop_rc=0
+	local name="${1:-}" stop_rc=0 has_reg_row=0 has_meta=0 has_sup=0 preserved_target="metadata"
 	_web_validate_service_paths "$name" || return 1
 	_web_registry_touch || return 1
 	if awk -F'\t' -v n="$name" '$1==n{f=1} END{exit !f}' "$PROJ_WEB_REGISTRY"; then
-		_web_stop_locked "$name" || stop_rc=$?
-		if [ "$stop_rc" -ne 0 ] && [ "$stop_rc" -ne 2 ]; then
-			return "$stop_rc"
-		fi
+		has_reg_row=1
+		preserved_target="metadata and registration"
+	fi
+	if [ -e "$PROJ_WEB_RUN/$name.meta" ] || [ -L "$PROJ_WEB_RUN/$name.meta" ]; then
+		has_meta=1
+	fi
+	if [ -e "$PROJ_WEB_RUN/$name.supervisor.json" ] || [ -L "$PROJ_WEB_RUN/$name.supervisor.json" ]; then
+		has_sup=1
+	fi
+	if [ "$has_reg_row" -eq 1 ] || [ "$has_meta" -eq 1 ] || [ "$has_sup" -eq 1 ]; then
+		_web_stop_verified_service "$name" >/dev/null || stop_rc=$?
+		case "$stop_rc" in
+			0|10) ;;
+			3)
+				echo "error: refusing to remove '$name': stop verification refused (unverifiable stop, rc=3); preserving ${preserved_target}" >&2
+				return 1 ;;
+			*)
+				echo "error: refusing to remove '$name': stop not confirmed (rc=$stop_rc); preserving ${preserved_target}" >&2
+				return 1 ;;
+		esac
 	fi
 	_web_remove_meta_safe "$name" || return 1
 	_web_remove_supervisor_state_safe "$name" || return 1
 	_web_remove_stopped_marker "$name" || return 1
-	awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
-		| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
+	if [ "$has_reg_row" -eq 1 ]; then
+		awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
+			| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
+	fi
 }
 
 # web_rm <name> — stop if running and drop the registration

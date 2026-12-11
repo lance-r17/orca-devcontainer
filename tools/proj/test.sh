@@ -3203,7 +3203,7 @@ assert not os.path.exists(abort_log) or os.stat(abort_log).st_mode & 0o777 == 0o
 
 	# 10. Revision Round 2: Fail-closed readiness & registry-write rollback preservation
 	local shim_eperm_stop="$sb/shim-eperm-stop" shim_fail_webtsv="$sb/shim-fail-webtsv" real_mktemp
-	local port_rb svc_name rb_meta rb_sup rb_pid
+	local port_rb svc_name rb_meta rb_sup rb_pid rb_child_pid=""
 	real_mktemp=$(command -v mktemp)
 	mkdir -p "$shim_eperm_stop" "$shim_fail_webtsv"
 
@@ -3264,8 +3264,23 @@ SHIM_FAIL_WEBTSV
 		rb_pid=$(jq -r '.pid' "$rb_meta")
 		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name preserved supervisor $rb_pid should remain inspectable"
 		run_proj "$sb" web status "$svc_name" --json | jq -e '.supervised == true' >/dev/null || fail "$svc_name status should reflect preserved ownership"
+
+		# Case C: registered service with stop returning rc=3 fails web rm and preserves metadata + registration
+		rc=0
+		out=$(PATH="$shim_eperm_stop:$PATH" run_proj "$sb" web rm "$svc_name" --yes 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web rm must fail closed when stop verification returns rc=3 for $svc_name"
+		assert_contains "$out" "refusing to remove" "$svc_name web rm refusal diagnostic"
+		assert_contains "$out" "unverifiable stop, rc=3" "$svc_name web rm must report unverifiable stop rc=3"
+		assert_contains "$out" "preserving metadata and registration" "$svc_name web rm must report preserving metadata and registration"
+		[ -f "$rb_meta" ] || fail "$svc_name web rm rc=3 must preserve .meta"
+		[ -f "$rb_sup" ] || fail "$svc_name web rm rc=3 must preserve .supervisor.json"
+		grep -q "^${svc_name}	" "$sb/state/web.tsv" || fail "$svc_name web rm rc=3 must preserve web.tsv row"
+		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name web rm rc=3 must keep supervisor $rb_pid alive"
+
 		run_proj "$sb" web rm "$svc_name" --yes
 		! kill -0 "$rb_pid" 2>/dev/null || fail "web rm should clean up $svc_name once verification is restored"
+		[ ! -e "$rb_meta" ] && [ ! -e "$rb_sup" ] && [ ! -e "$sb/state/web-run/$svc_name.stopped" ] || fail "web rm must clean runtime files for $svc_name"
+		! grep -q "^${svc_name}	" "$sb/state/web.tsv" || fail "web rm must drop registration for $svc_name"
 	done
 
 	# 10b. Readiness failure + confirmed stop (rc=0): delete .meta, .supervisor.json, and web.tsv row.
@@ -3319,28 +3334,71 @@ for e in os.listdir("/proc"):
 
 		rb_meta="$sb/state/web-run/$svc_name.meta"
 		rb_sup="$sb/state/web-run/$svc_name.supervisor.json"
+		rb_child_pid=""
 		[ -f "$rb_meta" ] || fail "$svc_name must preserve .meta when registry-write rollback stop is unverifiable"
-		for _ in $(seq 1 20); do
-			[ -f "$rb_sup" ] && break
+		for _ in $(seq 1 40); do
+			[ -f "$rb_sup" ] && rb_child_pid=$(jq -r '.child_pid // empty' "$rb_sup" 2>/dev/null || true) && [ -n "${rb_child_pid:-}" ] && break
 			sleep 0.05
 		done
-		[ -f "$rb_sup" ] || fail "$svc_name must preserve .supervisor.json when registry-write rollback stop is unverifiable"
+		[ -f "$rb_sup" ] && [ -n "${rb_child_pid:-}" ] || fail "$svc_name must preserve .supervisor.json with child_pid when registry-write rollback stop is unverifiable"
+		! grep -q "^${svc_name}	" "$sb/state/web.tsv" || fail "$svc_name must remain unregistered after web.tsv write failure"
 		rb_pid=$(jq -r '.pid' "$rb_meta")
 		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name preserved supervisor $rb_pid must still be alive"
-		# Stop via verified pidfd helper and clear metadata once verification is available
-		(
-			export HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
-				PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
-				PROJ_WEB_REGISTRY="$sb/state/web.tsv" PROJ_WEB_LOGS="$sb/state/web-logs" \
-				PROJ_WEB_RUN="$sb/state/web-run" PROJ_WEB_LOCK="$sb/state/web.lock"
-			# shellcheck source=/dev/null
-			source "$PROJ_DIR/lib.sh"
-			_web_stop_verified_service "$svc_name"
-			_web_remove_meta_safe "$svc_name"
-			_web_remove_supervisor_state_safe "$svc_name"
-		)
-		! kill -0 "$rb_pid" 2>/dev/null || fail "verified cleanup should stop preserved $svc_name supervisor"
+		kill -0 "$rb_child_pid" 2>/dev/null || fail "$svc_name preserved child $rb_child_pid must still be alive"
+
+		# Case A: Unregistered orphan + rc=3 stop refuses both web stop and web rm, preserving metadata
+		rc=0
+		out=$(PATH="$shim_eperm_stop:$PATH" run_proj "$sb" web stop "$svc_name" 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web stop must fail closed on rc=3 for unregistered $svc_name"
+		assert_contains "$out" "refusing to stop" "$svc_name web stop refusal diagnostic"
+		assert_contains "$out" "unverifiable stop, rc=3" "$svc_name web stop rc=3 diagnostic"
+		[ -f "$rb_meta" ] && [ -f "$rb_sup" ] || fail "$svc_name web stop rc=3 must preserve orphan metadata"
+
+		rc=0
+		out=$(PATH="$shim_eperm_stop:$PATH" run_proj "$sb" web rm "$svc_name" --yes 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web rm must fail closed on rc=3 for unregistered $svc_name"
+		assert_contains "$out" "refusing to remove" "$svc_name web rm refusal diagnostic"
+		assert_contains "$out" "unverifiable stop, rc=3" "$svc_name web rm rc=3 diagnostic"
+		assert_contains "$out" "preserving metadata" "$svc_name web rm must report preserving metadata"
+		[ -f "$rb_meta" ] || fail "$svc_name web rm rc=3 must preserve .meta"
+		[ -f "$rb_sup" ] || fail "$svc_name web rm rc=3 must preserve .supervisor.json"
+		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name web rm rc=3 must preserve supervisor $rb_pid"
+
+		# Case B: Same unregistered fixture recovers cleanly strictly via public CLI `proj web rm <name> --yes`
+		run_proj "$sb" web rm "$svc_name" --yes
+		! kill -0 "$rb_pid" 2>/dev/null || fail "public web rm must stop unregistered supervisor $rb_pid for $svc_name"
+		! kill -0 "$rb_child_pid" 2>/dev/null || fail "public web rm must stop unregistered child $rb_child_pid for $svc_name"
+		[ ! -e "$rb_meta" ] && [ ! -e "$rb_sup" ] && [ ! -e "$sb/state/web-run/$svc_name.stopped" ] || fail "public web rm must clean runtime files for unregistered $svc_name"
+		"$REAL_PYTHON3" -c '
+import os, sys
+svc = ("PROJ_WEB_NAME=" + sys.argv[1]).encode("utf-8")
+for e in os.listdir("/proc"):
+    if not e.isdigit():
+        continue
+    try:
+        if svc in open(f"/proc/{e}/environ", "rb").read().split(b"\0"):
+            sys.exit(1)
+    except OSError:
+        continue
+' "$svc_name" || fail "$svc_name left orphaned process after public web rm recovery"
 	done
+
+	# Orphan with only .supervisor.json remaining (no .meta and no web.tsv row) also recovers via public `web rm`
+	port_rb=$(alloc_free_port)
+	rc=0
+	out=$(PATH="$shim_fail_webtsv:$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+		run_proj "$sb" web start "sup-only-orphan" "$port_rb" -- sleep 60 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "sup-only-orphan launch should fail on simulated web.tsv write failure"
+	for _ in $(seq 1 40); do
+		[ -f "$sb/state/web-run/sup-only-orphan.supervisor.json" ] && rb_child_pid=$(jq -r '.child_pid // empty' "$sb/state/web-run/sup-only-orphan.supervisor.json" 2>/dev/null || true) && [ -n "${rb_child_pid:-}" ] && break
+		sleep 0.05
+	done
+	rb_pid=$(jq -r '.pid' "$sb/state/web-run/sup-only-orphan.meta")
+	rm -f "$sb/state/web-run/sup-only-orphan.meta"
+	run_proj "$sb" web rm "sup-only-orphan" --yes
+	! kill -0 "$rb_pid" 2>/dev/null || fail "web rm must stop .supervisor.json-only orphan supervisor $rb_pid"
+	! kill -0 "$rb_child_pid" 2>/dev/null || fail "web rm must stop .supervisor.json-only orphan child $rb_child_pid"
+	[ ! -e "$sb/state/web-run/sup-only-orphan.supervisor.json" ] || fail "web rm must remove orphaned .supervisor.json"
 
 	for svc_name in reg-ok-start reg-ok-ens; do
 		port_rb=$(alloc_free_port)
