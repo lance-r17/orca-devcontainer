@@ -22,6 +22,8 @@ import {
   formatTimestamp,
   ingestYouTube,
   MAX_FOCUS_LENGTH,
+  readPublicFocusFile,
+  validatePublicFocusText,
 } from "../lib/youtube.mjs";
 
 const USAGE = `kb — environment Knowledge Base & research manager
@@ -42,6 +44,15 @@ Usage:
   kb setup [--skip-web] [--port 6770] [--json]
   kb mcp                                   Run stdio MCP server (read+write)
   kb serve [--port 6770] [--host 0.0.0.0]  Run Streamable HTTP MCP (/mcp) + Web Reader (/)
+
+YouTube Ingestion Privacy & Limits:
+  Uploads to Gemini ONLY: https://www.youtube.com/watch?v=<videoId>, generic schema prompt,
+  and optional bounded public focus (<= ${MAX_FOCUS_LENGTH} chars).
+  --focus-file <path> uploads that public .txt/.md file (<= 2048 bytes) verbatim as the focus
+  prompt; symlinks, vault paths, dotfiles, credential/system dirs, code files, and secret-like
+  markers are rejected fail-closed before opening.
+  If YouTube Data API v3 falls back to oEmbed, duration is unknown and Pass 1 runs unchunked
+  (enable YouTube Data API v3 on your Google Cloud project or pass --clip for > 120m talks).
 `;
 
 const FORBIDDEN_SECRET_FLAGS = new Set([
@@ -158,9 +169,11 @@ function formatIngestYouTubeHuman(d) {
     }
   }
 
+  const logicalRequests = d.usageMetadata.requests?.total ?? 0;
+  const httpAttempts = d.usageMetadata.httpAttempts?.total ?? logicalRequests;
   lines.push(
     "",
-    `Token Usage: prompt=${d.usageMetadata.promptTokenCount}, candidates=${d.usageMetadata.candidatesTokenCount}, total=${d.usageMetadata.totalTokenCount} (requests: ${d.usageMetadata.requests.total})`
+    `Token Usage: prompt=${d.usageMetadata.promptTokenCount}, candidates=${d.usageMetadata.candidatesTokenCount}, total=${d.usageMetadata.totalTokenCount} (logical requests: ${logicalRequests}, HTTP attempts: ${httpAttempts})`
   );
 
   if (d.warnings.length > 0) {
@@ -342,31 +355,22 @@ async function main() {
       if (flags.focus !== undefined && flags["focus-file"] !== undefined) {
         throw new Error("Specify either --focus or --focus-file, not both");
       }
+      const envSecrets = [
+        process.env.GEMINI_API_KEY,
+        process.env.GOOGLE_API_KEY,
+        process.env.YOUTUBE_API_KEY,
+        process.env.KB_MCP_TOKEN,
+      ].filter((s) => typeof s === "string" && s.trim().length >= 4);
+
       let focus = flags.focus;
       if (flags["focus-file"] !== undefined) {
-        const focusPath = String(flags["focus-file"]);
-        const st = fs.statSync(focusPath);
-        if (!st.isFile()) {
-          throw new Error(`--focus-file is not a regular file: ${focusPath}`);
-        }
-        if (st.size > 4096) {
-          throw new Error(
-            `--focus-file exceeds 4096 byte limit (${st.size} bytes)`
-          );
-        }
-        focus = fs.readFileSync(focusPath, "utf8").trim();
-        if (focus.length > MAX_FOCUS_LENGTH) {
-          throw new Error(
-            `--focus-file exceeds ${MAX_FOCUS_LENGTH} character limit (${focus.length} chars)`
-          );
-        }
-      } else if (
-        focus !== undefined &&
-        String(focus).trim().length > MAX_FOCUS_LENGTH
-      ) {
-        throw new Error(
-          `--focus exceeds ${MAX_FOCUS_LENGTH} character limit`
-        );
+        focus = readPublicFocusFile(String(flags["focus-file"]), {
+          kbRoot,
+          env: process.env,
+          secrets: envSecrets,
+        });
+      } else if (focus !== undefined) {
+        focus = validatePublicFocusText(String(focus), envSecrets);
       }
 
       let maxZooms;

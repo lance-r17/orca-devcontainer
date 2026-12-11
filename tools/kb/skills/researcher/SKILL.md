@@ -116,18 +116,28 @@ external video scrapers:
    `GEMINI_API_KEY` is missing or restricted) to extract duration, chapters, and
    non-YouTube `outboundLinks` (`github.com/*`, `arxiv.org/*`, docs/RFCs), then
    checks the local **Knowledge vault** (canonical **Topic notes** + **Drafts**)
-   for `relatedKbMatches`.
-2. **Pass 1 (`0.5fps` Global Index)**: Sends ONLY the canonical public YouTube
-   `fileUri` and optional bounded `focus` (`<= 500` chars) at `MEDIA_RESOLUTION_LOW`
-   (auto-chunking talks `> 120m` into sequential `60m` windows). Never sends
-   local vault notes, workspace files, or `.env` values.
+   for `relatedKbMatches`. Note: when Pass 0 falls back to `oembed`, `durationSec`
+   is unavailable, so automatic `> 120m` chunking cannot be pre-planned and
+   Pass 1 runs as a single unchunked request (enable YouTube Data API v3 on the
+   same Google Cloud project or pass `--clip` for long talks).
+2. **Pass 1 (`0.5fps` Global Index)**: Uploads to Gemini ONLY the canonical
+   public YouTube URL (`https://www.youtube.com/watch?v=<videoId>`), generic
+   JSON extraction schema prompt, and optional bounded public `focus`
+   (`<= 500` chars) at `MEDIA_RESOLUTION_LOW` (auto-chunking talks `> 120m` into
+   sequential `60m` windows when duration is known). Never uploads local
+   **Knowledge vault** notes, workspace files, or `.env` values. When
+   `--focus-file <path>` is passed, its `.txt`/`.md` text is uploaded verbatim
+   as the public `focus` prompt; symlinks, files `> 2048` bytes, vault paths,
+   dotfiles, credential/system directories, non-`.txt`/`.md` files, binary
+   bytes, and secret-like markers are rejected fail-closed before opening.
 3. **Pass 2 (`1.0fps` Sequential Zoom-In)**: Merges dense slide/code segments
-   (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors, clamps windows to
-   `10s–120s`, caps to `maxZooms` (default `4`, max `12`, `0` skips Pass 2), and
-   runs sequentially at `MEDIA_RESOLUTION_HIGH` with bounded `Retry-After <= 15s`
-   backoff. If `429` / `RESOURCE_EXHAUSTED` persists, `kb` returns
-   `zoomStatus: "partial_quota_limited"` with Pass 0, Pass 1, and completed Pass 2
-   slices preserved.
+   (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors (keeping explicit
+   focal windows uncropped if a merged span would exceed `120s`), clamps windows
+   to `10s–120s`, caps to `maxZooms` (default `4`, max `12`, `0` skips Pass 2),
+   and runs sequentially at `MEDIA_RESOLUTION_HIGH` with bounded
+   `Retry-After <= 15s` backoff. If `429` / `RESOURCE_EXHAUSTED` persists, `kb`
+   returns `zoomStatus: "partial_quota_limited"` with Pass 0, Pass 1, and
+   completed Pass 2 slices preserved.
 
 ### Credentials & Epistemic Hygiene
 - **Credentials**: Resolved via `GEMINI_API_KEY` / `GOOGLE_API_KEY` env or
