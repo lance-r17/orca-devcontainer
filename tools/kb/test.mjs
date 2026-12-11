@@ -167,6 +167,12 @@ async function withIsolatedSetupEnv(fn) {
   const keys = [
     "PATH",
     "HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "GH_CONFIG_DIR",
+    "QUOTA_STATE",
+    "KB_ROOT",
     "PROJ_ROOT",
     "PROJ_STATE",
     "PROJ_CACHE",
@@ -176,12 +182,20 @@ async function withIsolatedSetupEnv(fn) {
     "PROJ_WEB_LOGS",
     "PROJ_WEB_RUN",
     "PROJ_WEB_LOCK",
+    "PROJ_WEB_START_WAIT_MS",
+    "GIT_TERMINAL_PROMPT",
     "KB_REMOTE",
   ];
   const prevEnv = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
 
   process.env.PATH = binDir;
   process.env.HOME = tmpHome;
+  process.env.CODEX_HOME = path.join(tmpHome, ".codex");
+  process.env.CLAUDE_CONFIG_DIR = path.join(tmpHome, ".claude");
+  process.env.PI_CODING_AGENT_DIR = path.join(tmpHome, ".pi", "agent");
+  process.env.GH_CONFIG_DIR = path.join(tmpHome, ".config", "gh");
+  process.env.QUOTA_STATE = path.join(sandbox, "quota-state");
+  process.env.KB_ROOT = path.join(sandbox, "default-vault");
   process.env.PROJ_ROOT = tmpProjRoot;
   process.env.PROJ_STATE = tmpProjState;
   process.env.PROJ_CACHE = tmpProjCache;
@@ -191,6 +205,8 @@ async function withIsolatedSetupEnv(fn) {
   process.env.PROJ_WEB_LOGS = path.join(tmpProjState, "web-logs");
   process.env.PROJ_WEB_RUN = path.join(tmpProjState, "web-run");
   process.env.PROJ_WEB_LOCK = path.join(tmpProjState, "web.lock");
+  process.env.GIT_TERMINAL_PROMPT = "0";
+  delete process.env.PROJ_WEB_START_WAIT_MS;
   delete process.env.KB_REMOTE;
 
   try {
@@ -1040,15 +1056,21 @@ async function run() {
       });
     });
 
-    await test("runSetup configureProjWeb verifies healthy kb-mcp readiness and idempotent re-run", async () => {
-      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome, tmpSysBin }) => {
+    await test("runSetup configureProjWeb uses proj web ensure, handles reload/spec changes, respects .stopped, and enforces port conflicts", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome, tmpSysBin, tmpProjState }) => {
         const projBin = path.resolve(KB_DIR, "..", "proj", "proj");
         fs.symlinkSync(process.execPath, path.join(binDir, "node"));
         process.env.PATH = `${binDir}:/usr/bin:/bin`;
 
         const port = await allocFreePort();
+        const port2 = await allocFreePort();
+        const port3 = await allocFreePort();
+        const conflictPort = await allocFreePort();
         const targetDir = path.join(sandbox, "web-vault");
+        const occupier = net.createServer();
+
         try {
+          // 1) Fresh ensure starts supervised kb-mcp and verifies /health
           const res1 = runSetup({
             kbRoot: targetDir,
             skipWeb: false,
@@ -1058,17 +1080,22 @@ async function run() {
           });
           assert.equal(res1.web.status, "started");
           assert.equal(res1.web.port, port);
+          assert.equal(res1.web.ready, true);
 
           const healthRes = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
           assert.equal(healthRes.ok, true);
 
-          const st = JSON.parse(
+          const st1 = JSON.parse(
             execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
           );
-          assert.equal(st.status, "running");
-          const managedPid = Number(st.pid);
-          assert.ok(managedPid > 1);
+          assert.equal(st1.status, "running");
+          assert.equal(st1.supervised, true);
+          assert.equal(st1.supervisor_state, "running");
+          assert.equal(st1.stopped_intentionally, false);
+          assert.ok(Number(st1.pid) > 1);
+          assert.ok(Number(st1.child_pid) > 1);
 
+          // 2) Idempotent re-run keeps the exact same supervisor & child instance
           const res2 = runSetup({
             kbRoot: targetDir,
             skipWeb: false,
@@ -1078,7 +1105,119 @@ async function run() {
           });
           assert.equal(res2.web.status, "running");
           assert.equal(res2.web.port, port);
+          assert.equal(res2.web.ready, true);
+
+          const st2 = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.equal(st2.pid, st1.pid);
+          assert.equal(st2.child_pid, st1.child_pid);
+
+          // 3) Explicit reload replaces the running supervised instance
+          const resReload = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            reload: true,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.equal(resReload.web.status, "restarted");
+          assert.equal(resReload.web.port, port);
+          assert.equal(resReload.web.ready, true);
+
+          const stReload = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.equal(stReload.status, "running");
+          assert.equal(stReload.supervised, true);
+          assert.notEqual(stReload.pid, st1.pid);
+          assert.notEqual(stReload.child_pid, st1.child_pid);
+
+          // 4) Spec/port change cleanly reloads onto port2
+          const resMoved = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            port: port2,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.equal(resMoved.web.status, "restarted");
+          assert.equal(resMoved.web.port, port2);
+          assert.equal(resMoved.web.ready, true);
+
+          const healthMoved = await fetch(`http://127.0.0.1:${port2}/health`).then((r) => r.json());
+          assert.equal(healthMoved.ok, true);
+          const stMoved = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.equal(stMoved.status, "running");
+          assert.equal(Number(stMoved.port), port2);
+          assert.notEqual(stMoved.pid, stReload.pid);
+
+          // 5) Explicit stop creates .stopped marker; re-runs (even with reload or port change) preserve .stopped
+          execFileSync(projBin, ["web", "stop", "kb-mcp"], { stdio: "ignore" });
+          const stoppedMarker = path.join(tmpProjState, "web-run", "kb-mcp.stopped");
+          assert.equal(fs.existsSync(stoppedMarker), true);
+
+          const resStoppedSame = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            port: port2,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.deepEqual(resStoppedSame.web, {
+            status: "stopped",
+            port: port2,
+            ready: false,
+          });
+          assert.equal(fs.existsSync(stoppedMarker), true);
+          await assert.rejects(() => fetch(`http://127.0.0.1:${port2}/health`));
+
+          const resStoppedReload = runSetup({
+            kbRoot: targetDir,
+            skipWeb: false,
+            reload: true,
+            port: port3,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+          });
+          assert.deepEqual(resStoppedReload.web, {
+            status: "stopped",
+            port: port3,
+            ready: false,
+          });
+          assert.equal(fs.existsSync(stoppedMarker), true);
+          await assert.rejects(() => fetch(`http://127.0.0.1:${port3}/health`));
+
+          const stStoppedMoved = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.equal(stStoppedMoved.status, "stopped");
+          assert.equal(stStoppedMoved.stopped_intentionally, true);
+          assert.equal(Number(stStoppedMoved.port), port3);
+
+          // 6) Port conflict against an unmanaged listener fails closed without touching the listener
+          execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
+          await new Promise((resolve) => occupier.listen(conflictPort, "127.0.0.1", resolve));
+          assert.equal(occupier.listening, true);
+          assert.throws(
+            () =>
+              runSetup({
+                kbRoot: targetDir,
+                skipWeb: false,
+                port: conflictPort,
+                homeDir: tmpHome,
+                sysBin: tmpSysBin,
+              }),
+            /port-conflict/
+          );
+          assert.equal(occupier.listening, true);
         } finally {
+          try {
+            occupier.close();
+          } catch {}
           try {
             execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
           } catch {}
@@ -1092,6 +1231,7 @@ async function run() {
         fs.symlinkSync(process.execPath, path.join(binDir, "node"));
         fs.symlinkSync(repoProjBin, path.join(binDir, "proj"));
         process.env.PATH = `${binDir}:/usr/bin:/bin`;
+        process.env.PROJ_WEB_START_WAIT_MS = "1500";
 
         const badToolDir = path.join(sandbox, "bad-kb-tool");
         fs.mkdirSync(path.join(badToolDir, "skills", "researcher"), { recursive: true });

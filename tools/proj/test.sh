@@ -200,6 +200,8 @@ run_proj() {
 		-u DEEPSEEK_API_KEY \
 		-u OPENROUTER_API_KEY \
 		-u GH_HOST \
+		-u QUOTA_HTTP_TOKEN \
+		-u QUOTA_ALLOWED_HOSTS \
 		HOME="$sb/home" \
 		CODEX_HOME="$sb/home/.codex" \
 		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
@@ -1057,6 +1059,8 @@ from source")
 	assert_contains "$out" "--trust-web-commands" "help lists --trust-web-commands"
 	assert_contains "$out" "proj bot-sync" "help lists bot-sync"
 	assert_contains "$out" "--adopt" "help lists --adopt"
+	assert_contains "$out" "proj web doctor" "help lists web doctor"
+	assert_contains "$out" "proj pr-audit" "help lists pr-audit"
 	assert_contains "$out" "mutating the backup source on apply --adopt and live source on export --adopt" "usage documents --adopt mutating both sources"
 
 	out=$(run_proj "$sb2" bot-sync --help)
@@ -1985,7 +1989,7 @@ test_devcontainer_post_start_isolation() {
 	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
 	fake_repo="$sb/fake-repo"
 	trace="$sb/post-start.trace"
-	mkdir -p "$fake_repo/.devcontainer" "$fake_repo/tools/proj" "$fake_repo/tools/kb"
+	mkdir -p "$fake_repo/.devcontainer" "$fake_repo/tools/proj" "$fake_repo/tools/kb" "$fake_repo/tools/quota"
 	cp "$repo_root/.devcontainer/post-start.sh" "$fake_repo/.devcontainer/post-start.sh"
 
 	local s
@@ -2005,6 +2009,10 @@ if [ "\$1" = "self" ] && [ "\$2" = "install-skill" ]; then
 	echo "proj-self-install-skill" >> $(printf '%q' "$trace")
 	exit 0
 fi
+if [ "\$1" = "web" ] && [ "\$2" = "doctor" ]; then
+	echo "proj-web-doctor" >> $(printf '%q' "$trace")
+	exit "\${STUB_DOCTOR_RC:-0}"
+fi
 exit 2
 STUB_PROJ
 	chmod +x "$fake_repo/tools/proj/proj"
@@ -2019,33 +2027,61 @@ exit 2
 STUB_KB
 	chmod +x "$fake_repo/tools/kb/kb"
 
+	cat > "$fake_repo/tools/quota/quota" <<STUB_QUOTA
+#!/usr/bin/env bash
+if [ "\$1" = "setup" ]; then
+	echo "quota-setup" >> $(printf '%q' "$trace")
+	exit "\${STUB_QUOTA_RC:-0}"
+fi
+exit 2
+STUB_QUOTA
+	chmod +x "$fake_repo/tools/quota/quota"
+
 	# 1. proj web autostart exit 2 (port-conflict) warns without failing startup and still runs remaining steps
-	out=$(STUB_AUTOSTART_RC=2 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	out=$(env HOME="$sb/home" PROJ_STATE="$sb/state" QUOTA_STATE="$sb/quota" KB_ROOT="$sb/kb" \
+		STUB_AUTOSTART_RC=2 STUB_KB_RC=0 STUB_QUOTA_RC=0 STUB_DOCTOR_RC=0 \
+		bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
 	assert_eq "$rc" "0" "post-start.sh must exit 0 when web autostart exits 2 (port-conflict only)"
 	assert_contains "$out" "post-start warning: proj web autostart exited 2" "post-start.sh should warn on autostart exit 2"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
-		"all 7 post-start steps must execute sequentially on exit 2"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 9 post-start steps must execute sequentially on exit 2"
 
 	# 2. Hard failure in proj web autostart (exit 1) logs error, still runs remaining steps, and exits non-zero
 	: > "$trace"
 	rc=0
-	out=$(STUB_AUTOSTART_RC=1 STUB_KB_RC=0 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	out=$(env HOME="$sb/home" PROJ_STATE="$sb/state" QUOTA_STATE="$sb/quota" KB_ROOT="$sb/kb" \
+		STUB_AUTOSTART_RC=1 STUB_KB_RC=0 STUB_QUOTA_RC=0 STUB_DOCTOR_RC=0 \
+		bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when web autostart exits 1 (hard failure)"
 	assert_contains "$out" "post-start error: proj web autostart exited 1" "post-start.sh should report error on autostart hard failure"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
-		"all 7 post-start steps must still execute sequentially when autostart fails hard"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 9 post-start steps must still execute sequentially when autostart fails hard"
 
-	# 3. Failure in kb setup propagates non-zero exit while still running all steps
+	# 3. Failure in kb setup propagates non-zero exit while still running all steps including proj web doctor
 	: > "$trace"
 	rc=0
-	out=$(STUB_AUTOSTART_RC=0 STUB_KB_RC=1 bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	out=$(env HOME="$sb/home" PROJ_STATE="$sb/state" QUOTA_STATE="$sb/quota" KB_ROOT="$sb/kb" \
+		STUB_AUTOSTART_RC=0 STUB_KB_RC=1 STUB_QUOTA_RC=0 STUB_DOCTOR_RC=0 \
+		bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when kb setup fails"
 	assert_contains "$out" "post-start error: kb setup exited 1" "post-start.sh should report fatal step error"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup" \
-		"all 7 post-start steps must execute sequentially even when kb setup fails"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 9 post-start steps must execute sequentially even when kb setup fails"
+
+	# 4. Failure in proj web doctor at the end propagates non-zero exit without aborting earlier steps
+	: > "$trace"
+	rc=0
+	out=$(env HOME="$sb/home" PROJ_STATE="$sb/state" QUOTA_STATE="$sb/quota" KB_ROOT="$sb/kb" \
+		STUB_AUTOSTART_RC=0 STUB_KB_RC=0 STUB_QUOTA_RC=0 STUB_DOCTOR_RC=1 \
+		bash "$fake_repo/.devcontainer/post-start.sh" 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when proj web doctor fails"
+	assert_contains "$out" "post-start error: proj web doctor exited 1" "post-start.sh should report proj web doctor failure"
+	assert_eq "$(paste -sd ',' "$trace")" \
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"proj web doctor must execute after autostart, self install-skill, kb setup, and quota setup"
 }
 
 # ----------------------------------------------------------------------------
@@ -4001,6 +4037,439 @@ EOF
 	fi
 }
 
+# ----------------------------------------------------------------------------
+test_proj_web_doctor_probes_and_hygiene() {
+	local sb repo_root out rc=0
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+
+	# 1. Strictly read-only on uninitialized $PROJ_STATE -> exits 0, skips cleanly, creates nothing
+	out=$(run_proj "$sb" web doctor --json)
+	printf '%s' "$out" | jq -e '
+		.ok == true and
+		.checks.services.status == "skip" and
+		.checks.quota_allowed_host.status == "skip" and
+		.checks.kb_mcp_write_fence.status == "skip"
+	' >/dev/null || fail "web doctor empty state check failed: $out"
+	[ ! -e "$sb/state" ] || fail "proj web doctor must not create PROJ_STATE when absent"
+
+	# Invalid CLI flag exits 2
+	if run_proj "$sb" web doctor --bogus >/dev/null 2>&1; then
+		fail "proj web doctor --bogus should exit 2"
+	else
+		rc=$?
+		assert_eq "$rc" "2" "proj web doctor unknown flag exits 2"
+	fi
+
+	# 2. Full live hermetic stack: real kb-mcp + real quota-mcp + intentionally stopped service
+	local p_kb p_quota p_stopped p_conflict p_badhealth
+	p_kb=$(alloc_free_port)
+	p_quota=$(alloc_free_port)
+	p_stopped=$(alloc_free_port)
+	p_conflict=$(alloc_free_port)
+	p_badhealth=$(alloc_free_port)
+
+	local host_canary="quota-canary.example.test"
+	local token_canary="canary_secret_token_${PROJ_TEST_RUN_ID}_99"
+
+	env HOME="$sb/home" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
+		"$repo_root/tools/kb/kb" init >/dev/null
+
+	mkdir -p "$sb/quota-state"
+	chmod 0700 "$sb/quota-state"
+	cat > "$sb/quota-state/http.env" <<HTTP_ENV
+QUOTA_HTTP_TOKEN="$token_canary"
+QUOTA_ALLOWED_HOSTS="$host_canary,[fd00::1]"
+HTTP_ENV
+	chmod 0600 "$sb/quota-state/http.env"
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --respect-stopped --json -- \
+		"$repo_root/tools/kb/kb" serve --port "$p_kb" >/dev/null
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure quota-mcp "$p_quota" --respect-stopped --json -- \
+		"$repo_root/tools/quota/quota" serve --port "$p_quota" --host 127.0.0.1 >/dev/null
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start demo-stopped "$p_stopped" -- sleep 60 >/dev/null
+	run_proj "$sb" web stop demo-stopped >/dev/null
+
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '
+		.ok == true and
+		.duration_ms < 2000 and
+		.checks.services.status == "pass" and
+		.checks.services.total == 3 and
+		.checks.services.active == 2 and
+		.checks.services.stopped == 1 and
+		.checks.services.failed == 0 and
+		(.checks.services.items | map(select(.name == "kb-mcp" and .status == "pass" and .supervised == true and .supervisor_state == "running" and .owns_listener == true and .http_status == 200)) | length == 1) and
+		(.checks.services.items | map(select(.name == "quota-mcp" and .status == "pass" and .supervised == true and .supervisor_state == "running" and .owns_listener == true and .http_status == 200)) | length == 1) and
+		(.checks.services.items | map(select(.name == "demo-stopped" and .status == "stopped" and .stopped_intentionally == true)) | length == 1) and
+		.checks.quota_allowed_host.status == "pass" and
+		.checks.quota_allowed_host.http_status == 200 and
+		.checks.kb_mcp_write_fence.status == "pass" and
+		.checks.kb_mcp_write_fence.tool_count == 4 and
+		(.checks.kb_mcp_write_fence.exposed_write_tools | length == 0)
+	' >/dev/null || fail "web doctor full healthy stack assertion failed: $out"
+	assert_not_contains "$out" "$host_canary" "web doctor JSON must redact allowed hostname"
+	assert_not_contains "$out" "$token_canary" "web doctor JSON must redact QUOTA_HTTP_TOKEN"
+
+	local human_out
+	human_out=$(run_proj "$sb" web doctor 2>&1)
+	assert_contains "$human_out" "proj web doctor: OK" "human output prints OK summary"
+	assert_not_contains "$human_out" "$host_canary" "web doctor human output must redact allowed hostname"
+	assert_not_contains "$human_out" "$token_canary" "web doctor human output must redact QUOTA_HTTP_TOKEN"
+
+	# 3. Check B variants: already-ported host & bracketed IPv6 entry
+	printf 'QUOTA_HTTP_TOKEN="%s"\nQUOTA_ALLOWED_HOSTS="%s:%s"\n' "$token_canary" "$host_canary" "$p_quota" > "$sb/quota-state/http.env"
+	chmod 0600 "$sb/quota-state/http.env"
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.quota_allowed_host.status == "pass"' >/dev/null || fail "already-ported allowed host failed: $out"
+
+	printf 'QUOTA_HTTP_TOKEN="%s"\nQUOTA_ALLOWED_HOSTS="[fd00::1]"\n' "$token_canary" > "$sb/quota-state/http.env"
+	chmod 0600 "$sb/quota-state/http.env"
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.quota_allowed_host.status == "pass"' >/dev/null || fail "bracketed IPv6 allowed host failed: $out"
+
+	# Check B failure: 403 Forbidden host regression (http.env lists host not active in running quota-mcp)
+	local wrong_host="wrong-canary.example.test"
+	printf 'QUOTA_HTTP_TOKEN="%s"\nQUOTA_ALLOWED_HOSTS="%s"\n' "$token_canary" "$wrong_host" > "$sb/quota-state/http.env"
+	chmod 0600 "$sb/quota-state/http.env"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 403 Forbidden host"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.http_status == 403' >/dev/null || fail "expected 403 host regression failure: $out"
+	assert_not_contains "$out" "$wrong_host" "web doctor must redact rejected host on failure"
+	assert_not_contains "$out" "$token_canary" "web doctor must redact token on 403 failure"
+
+	# Check B failure: unsafe 0644 http.env permissions
+	chmod 0644 "$sb/quota-state/http.env"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 0644 http.env"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail"' >/dev/null || fail "expected 0644 http.env failure: $out"
+	assert_contains "$out" "permissions" "unsafe http.env error mentions permissions"
+
+	# Check B failure: symlinked http.env
+	printf 'QUOTA_HTTP_TOKEN="%s"\nQUOTA_ALLOWED_HOSTS="%s"\n' "$token_canary" "$host_canary" > "$sb/real-http.env"
+	chmod 0600 "$sb/real-http.env"
+	rm -f "$sb/quota-state/http.env"
+	ln -s "$sb/real-http.env" "$sb/quota-state/http.env"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on symlinked http.env"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.quota_allowed_host.status == "fail"' >/dev/null || fail "expected symlink http.env failure: $out"
+	assert_contains "$out" "symlink" "symlinked http.env failure mentions symlink"
+
+	# Check B skip: absent http.env
+	rm -f "$sb/quota-state/http.env"
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.quota_allowed_host.status == "skip"' >/dev/null || fail "expected absent http.env skip: $out"
+
+	# 4. Check C variants: stopped kb-mcp skips cleanly; SSE passes; leaked write tool fails; HTTP 500 fails
+	run_proj "$sb" web stop kb-mcp >/dev/null
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.kb_mcp_write_fence.status == "skip"' >/dev/null || fail "stopped kb-mcp must skip write-fence check: $out"
+	run_proj "$sb" web rm kb-mcp --yes >/dev/null
+
+	cat > "$sb/mock-kb.py" <<'MOCK_KB'
+import http.server, json, os, sys
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        return
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        self.send_response(404)
+        self.end_headers()
+    def do_POST(self):
+        if self.path != "/mcp":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if mode == "http500":
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b'internal error')
+            return
+        tools = [{"name": "kb_search"}, {"name": "kb_get"}]
+        if mode == "leak":
+            tools.append({"name": "kb_promote"})
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}).encode("utf-8")
+        if mode == "sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"event: message\ndata: " + payload + b"\n\n")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
+
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+MOCK_KB
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --json -- \
+		"$REAL_PYTHON3" "$sb/mock-kb.py" "$p_kb" sse >/dev/null
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.kb_mcp_write_fence.status == "pass" and .checks.kb_mcp_write_fence.tool_count == 2' >/dev/null || fail "SSE /mcp tools/list check failed: $out"
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --reload --json -- \
+		"$REAL_PYTHON3" "$sb/mock-kb.py" "$p_kb" leak >/dev/null
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail when unauthenticated /mcp exposes kb_promote"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail" and .checks.kb_mcp_write_fence.exposed_write_tools == ["kb_promote"]' >/dev/null || fail "expected leaked write tool detection: $out"
+
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure kb-mcp "$p_kb" --reload --json -- \
+		"$REAL_PYTHON3" "$sb/mock-kb.py" "$p_kb" http500 >/dev/null
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail when /mcp returns HTTP 500"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.kb_mcp_write_fence.status == "fail"' >/dev/null || fail "expected /mcp HTTP 500 failure: $out"
+
+	run_proj "$sb" web rm kb-mcp --yes >/dev/null
+	run_proj "$sb" web rm quota-mcp --yes >/dev/null
+
+	# 5. Check A failure modes: port-conflict, symlinked .stopped marker, non-200 /health
+	PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" "$REAL_PYTHON3" -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+' "$p_conflict" &
+	local rogue_pid=$!
+	sleep 0.2
+	printf 'conflict-svc\t%s\techo rogue\n' "$p_conflict" >> "$sb/state/web.tsv"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	kill "$rogue_pid" 2>/dev/null || true
+	wait "$rogue_pid" 2>/dev/null || true
+	assert_eq "$rc" "1" "web doctor must fail on port-conflict"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "conflict-svc" and .status == "fail" and .service_status == "port-conflict" and .port_conflict == true)) | length == 1)' >/dev/null || fail "expected port-conflict item: $out"
+	awk -F'\t' '$1 != "conflict-svc"' "$sb/state/web.tsv" > "$sb/state/web.tsv.tmp" && mv "$sb/state/web.tsv.tmp" "$sb/state/web.tsv"
+
+	# Symlinked .stopped marker must fail closed
+	printf 'symlinked\n' > "$sb/stopped-target"
+	rm -f "$sb/state/web-run/demo-stopped.stopped"
+	ln -s "$sb/stopped-target" "$sb/state/web-run/demo-stopped.stopped"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on symlinked .stopped marker"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "demo-stopped" and .status == "fail")) | length == 1)' >/dev/null || fail "expected symlinked .stopped failure: $out"
+	rm -f "$sb/state/web-run/demo-stopped.stopped"
+	run_proj "$sb" web rm demo-stopped --yes >/dev/null
+
+	# Service returning HTTP 500 on /health fails Check A
+	cat > "$sb/bad-health.py" <<'BAD_HEALTH'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        self.send_response(500)
+        self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+BAD_HEALTH
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure bad-svc "$p_badhealth" --json -- \
+		"$REAL_PYTHON3" "$sb/bad-health.py" "$p_badhealth" >/dev/null
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on non-200 /health"
+	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "bad-svc" and .status == "fail" and .http_status == 500)) | length == 1)' >/dev/null || fail "expected HTTP 500 /health failure: $out"
+	run_proj "$sb" web rm bad-svc --yes >/dev/null
+}
+
+# ----------------------------------------------------------------------------
+test_proj_pr_audit_risk_and_preflight() {
+	local sb repo_root out rc=0
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+
+	make_test_repo() {
+		local rdir="$1"
+		mkdir -p "$rdir"
+		git -C "$rdir" init -b main >/dev/null 2>&1
+		printf '# Repo\n' > "$rdir/README.md"
+		mkdir -p "$rdir/tools/proj" "$rdir/tools/quota/lib/adapters" "$rdir/.devcontainer" "$rdir/.github/workflows"
+		printf '#!/usr/bin/env bash\necho ok\n' > "$rdir/tools/proj/lib.sh"
+		printf '# supervisor\n' > "$rdir/tools/proj/web-supervisor.py"
+		printf '// http env\n' > "$rdir/tools/quota/lib/http-env.mjs"
+		printf '// codex\n' > "$rdir/tools/quota/lib/adapters/codex.mjs"
+		printf '#!/usr/bin/env bash\necho post-start\n' > "$rdir/.devcontainer/post-start.sh"
+		printf 'name: ci\n' > "$rdir/.github/workflows/ci.yml"
+		printf '#!/usr/bin/env bash\necho test\n' > "$rdir/tools/proj/test.sh"
+		git -C "$rdir" add -A
+		git -C "$rdir" commit -m "init" >/dev/null 2>&1
+		git -C "$rdir" checkout -b feat >/dev/null 2>&1
+	}
+
+	# 1. LOW risk: docs + tests <= 150 lines, zero $PROJ_STATE mutation
+	local r_low="$sb/repo-low"
+	make_test_repo "$r_low"
+	printf 'Docs line\n' >> "$r_low/README.md"
+	printf '# test line\n' >> "$r_low/tools/proj/test.sh"
+	git -C "$r_low" add -A && git -C "$r_low" commit -m "docs and test" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_low" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .risk_tier == "LOW" and .changed_lines == 2' >/dev/null || fail "LOW tier check failed: $out"
+	[ ! -e "$sb/state" ] || fail "proj pr-audit must not touch PROJ_STATE"
+
+	# 2. MEDIUM risk: scoped tools/proj/lib.sh <= 400 lines AND docs > 150 lines
+	local r_med="$sb/repo-med"
+	make_test_repo "$r_med"
+	printf 'helper() { echo hi; }\n' >> "$r_med/tools/proj/lib.sh"
+	git -C "$r_med" add -A && git -C "$r_med" commit -m "scoped lib" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_med" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .risk_tier == "MEDIUM"' >/dev/null || fail "MEDIUM scoped code tier failed: $out"
+
+	local r_med_docs="$sb/repo-med-docs"
+	make_test_repo "$r_med_docs"
+	"$REAL_PYTHON3" -c 'print("\n".join(f"doc line {i}" for i in range(180)))' >> "$r_med_docs/README.md"
+	git -C "$r_med_docs" add -A && git -C "$r_med_docs" commit -m "big docs" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_med_docs" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .risk_tier == "MEDIUM"' >/dev/null || fail "MEDIUM >150 docs tier failed: $out"
+
+	# 3. HIGH risk triggers & ## Blast Radius & Rollback Plan gating
+	local high_file
+	for high_file in \
+		".devcontainer/post-start.sh" \
+		"tools/proj/web-supervisor.py" \
+		"tools/quota/lib/http-env.mjs" \
+		"tools/quota/lib/adapters/codex.mjs" \
+		".github/workflows/ci.yml"; do
+		local r_hi="$sb/repo-hi-$(printf '%s' "$high_file" | tr '/.' '__')"
+		make_test_repo "$r_hi"
+		printf '# touched\n' >> "$r_hi/$high_file"
+		git -C "$r_hi" add -A && git -C "$r_hi" commit -m "touch $high_file" >/dev/null 2>&1
+		out=$(run_proj "$sb" pr-audit --repo "$r_hi" --base main --head HEAD --json)
+		printf '%s' "$out" | jq -e '.risk_tier == "HIGH"' >/dev/null || fail "expected HIGH risk for $high_file: $out"
+	done
+
+	local r_big="$sb/repo-big"
+	make_test_repo "$r_big"
+	"$REAL_PYTHON3" -c 'print("\n".join(f"line {i}" for i in range(420)))' >> "$r_big/README.md"
+	git -C "$r_big" add -A && git -C "$r_big" commit -m "420 lines" >/dev/null 2>&1
+
+	# --require-pr-body fails without --pr-body on HIGH
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_big" --base main --head HEAD --require-pr-body --json) || rc=$?
+	assert_eq "$rc" "1" "HIGH risk with --require-pr-body must fail without --pr-body"
+	printf '%s' "$out" | jq -e '.ok == false and .risk_tier == "HIGH" and .checks.rollback_plan.status == "fail"' >/dev/null || fail "expected rollback_plan fail without --pr-body: $out"
+
+	# Missing heading fails
+	printf '## Summary\nSome summary.\n' > "$sb/pr-missing.md"
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_big" --base main --head HEAD --pr-body "$sb/pr-missing.md" --json) || rc=$?
+	assert_eq "$rc" "1" "HIGH risk must fail when Blast Radius & Rollback Plan missing"
+
+	# Empty heading fails
+	printf '## Blast Radius & Rollback Plan\n\n## Next\nOther text.\n' > "$sb/pr-empty.md"
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_big" --base main --head HEAD --pr-body "$sb/pr-empty.md" --json) || rc=$?
+	assert_eq "$rc" "1" "HIGH risk must fail when Blast Radius & Rollback Plan is empty"
+
+	# Populated heading passes
+	printf '## Summary\nCloses #52\n\n## Blast Radius & Rollback Plan\nRevert commit.\n' > "$sb/pr-valid.md"
+	out=$(run_proj "$sb" pr-audit --repo "$r_big" --base main --head HEAD --pr-body "$sb/pr-valid.md" --require-pr-body --json)
+	printf '%s' "$out" | jq -e '.ok == true and .risk_tier == "HIGH" and .checks.rollback_plan.status == "pass"' >/dev/null || fail "valid HIGH PR body failed: $out"
+
+	# 4. Open-source public-safety regex scan (all negative test payloads built via printf concatenation)
+	local leak_repo leak_ts leak_pair leak_ghp leak_bearer
+	leak_repo=$(printf 'https://%s/%s/%s.git' 'github.com' 'privateowner99' 'my-knowledge')
+	leak_ts=$(printf '%s.%s.%s.%s' 'secretbox' 'tail9f8e7d' 'ts' 'net')
+	leak_pair=$(printf '%s://%s?%s=%s' 'orca' 'pair' 'code' 'supersecret987654')
+	leak_ghp=$(printf '%s_%s' 'ghp' 'AbCdEfGhIjKlMnOpQrStUvWxYz123456')
+	leak_bearer=$(printf '%s: %s %s' 'Authorization' 'Bearer' 'my_real_secret_bearer_token_98765')
+
+	local r_leak="$sb/repo-leak"
+	make_test_repo "$r_leak"
+	printf '%s\n%s\n%s\n%s\n%s\n' "$leak_repo" "$leak_ts" "$leak_pair" "$leak_ghp" "$leak_bearer" >> "$r_leak/README.md"
+	git -C "$r_leak" add -A && git -C "$r_leak" commit -m "add leaks" >/dev/null 2>&1
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_leak" --base main --head HEAD --json) || rc=$?
+	assert_eq "$rc" "1" "public safety scan must fail on leaks"
+	printf '%s' "$out" | jq -e '
+		.ok == false and
+		.checks.public_safety.status == "fail" and
+		(.checks.public_safety.findings | map(.rule) | index("private_knowledge_repo") != null) and
+		(.checks.public_safety.findings | map(.rule) | index("tailscale_hostname") != null) and
+		(.checks.public_safety.findings | map(.rule) | index("orca_pairing_link") != null) and
+		(.checks.public_safety.findings | map(.rule) | index("api_or_auth_token") != null)
+	' >/dev/null || fail "public safety failed to catch expected leak rules: $out"
+	assert_not_contains "$out" "$leak_ts" "pr-audit must never echo leaked tailnet host"
+	assert_not_contains "$out" "$leak_ghp" "pr-audit must never echo leaked token"
+	assert_not_contains "$out" "$leak_pair" "pr-audit must never echo leaked pairing link"
+
+	# Safe placeholders must pass cleanly
+	local r_safe="$sb/repo-safe"
+	make_test_repo "$r_safe"
+	printf '%s\n%s\n%s\n' \
+		'https://github.com/example-org/knowledge.git' \
+		'example-node.tailnet.ts.net' \
+		'orca://pair?...' >> "$r_safe/README.md"
+	git -C "$r_safe" add -A && git -C "$r_safe" commit -m "safe placeholders" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_safe" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.public_safety.status == "pass" and .checks.public_safety.finding_count == 0' >/dev/null || fail "safe placeholders false-positived: $out"
+
+	# Leak inside --pr-body must also be caught
+	printf '## Blast Radius & Rollback Plan\nRevert cleanly. Host was %s\n' "$leak_ts" > "$sb/pr-leak.md"
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_safe" --base main --head HEAD --pr-body "$sb/pr-leak.md" --json) || rc=$?
+	assert_eq "$rc" "1" "leak inside --pr-body must fail"
+	assert_not_contains "$out" "$leak_ts" "pr-audit must not echo leak from pr-body"
+
+	# 5. SKILL.md CLI flag parity check (isolated repo copy of tools/proj)
+	local r_parity="$sb/repo-parity"
+	mkdir -p "$r_parity/tools/proj/proj-cli"
+	cp "$repo_root/tools/proj/proj" "$r_parity/tools/proj/proj"
+	cp "$repo_root/tools/proj/proj-cli/SKILL.md" "$r_parity/tools/proj/proj-cli/SKILL.md"
+	git -C "$r_parity" init -b main >/dev/null 2>&1
+	git -C "$r_parity" add -A && git -C "$r_parity" commit -m "seed parity" >/dev/null 2>&1
+	git -C "$r_parity" checkout -b feat >/dev/null 2>&1
+
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.skill_parity.status == "pass"' >/dev/null || fail "baseline SKILL.md parity failed: $out"
+
+	# Add undocumented --extra-check flag to cli_web_doctor -> must fail parity
+	"$REAL_PYTHON3" -c '
+import sys
+p = sys.argv[1]
+txt = open(p).read()
+needle = "--json) json=1; shift ;;\n\t\t\t-h|--help)\n\t\t\t\techo \"usage: proj web doctor"
+repl = "--json) json=1; shift ;;\n\t\t\t--extra-check) shift ;;\n\t\t\t-h|--help)\n\t\t\t\techo \"usage: proj web doctor"
+assert needle in txt
+txt = txt.replace(needle, repl, 1)
+open(p, "w").write(txt)
+' "$r_parity/tools/proj/proj"
+	git -C "$r_parity" add -A && git -C "$r_parity" commit -m "undocumented flag" >/dev/null 2>&1
+	rc=0
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head HEAD --json) || rc=$?
+	assert_eq "$rc" "1" "undocumented CLI flag must fail skill_parity"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.skill_parity.status == "fail"' >/dev/null || fail "expected skill_parity fail: $out"
+	assert_contains "$out" "--extra-check" "skill_parity reports missing --extra-check flag"
+
+	# Sync cli_usage() and SKILL.md -> parity passes again
+	"$REAL_PYTHON3" -c '
+import sys
+proj_p, skill_p = sys.argv[1:3]
+for p in (proj_p, skill_p):
+    t = open(p).read()
+    t = t.replace("proj web doctor [--json]", "proj web doctor [--json] [--extra-check]")
+    open(p, "w").write(t)
+' "$r_parity/tools/proj/proj" "$r_parity/tools/proj/proj-cli/SKILL.md"
+	git -C "$r_parity" add -A && git -C "$r_parity" commit -m "sync docs" >/dev/null 2>&1
+	out=$(run_proj "$sb" pr-audit --repo "$r_parity" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.skill_parity.status == "pass"' >/dev/null || fail "synced SKILL.md parity should pass: $out"
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -4041,5 +4510,7 @@ run_test "proj web supervises daemons across session teardown, crashes with boun
 run_test "TUI launch banner 5-layer stack, colors, animation, layouts, and fallbacks across real PTYs" test_tui_banner_pty_matrix
 run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI zero-delay" test_tui_banner_signal_cursor_restore_and_headless_cli
 run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough
+run_test "proj web doctor probes supervisor, listener ownership, allowed hosts, /mcp write fence, and redaction" test_proj_web_doctor_probes_and_hygiene
+run_test "proj pr-audit classifies LOW/MEDIUM/HIGH risk, enforces rollback plan, scans leaks, and checks SKILL.md parity" test_proj_pr_audit_risk_and_preflight
 
 printf 'All tools/proj tests passed.\n'

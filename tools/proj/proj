@@ -64,10 +64,14 @@ Web services (registered daemons; issue #5):
   proj web logs <name>
   proj web rm <name> --yes
   proj web autostart                        replay registered services (postStart)
+  proj web doctor [--json]                  read-only runtime smoke probes (<2s)
 
 Quota:
   proj quota status [--fresh] [--provider <p>] [--json]
   proj quota sync-logs [--json]
+
+PR audit:
+  proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]
 
 Misc:
   proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
@@ -192,6 +196,51 @@ cli_quota() {
 	"$quota_bin" "$@"
 }
 
+cli_web_doctor() {
+	local json=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--json) json=1; shift ;;
+			-h|--help)
+				echo "usage: proj web doctor [--json]"
+				return 0 ;;
+			*)
+				echo "unknown flag for web doctor: $1" >&2
+				return 2 ;;
+		esac
+	done
+	if [ "$json" -eq 1 ]; then
+		web_doctor --json
+	else
+		web_doctor
+	fi
+}
+
+cli_pr_audit() {
+	local args=()
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--repo|--base|--head|--pr-body)
+				[ $# -ge 2 ] || { echo "$1 needs a value" >&2; return 2; }
+				[ -n "$2" ] || { echo "$1 requires a non-empty value" >&2; return 2; }
+				args+=("$1" "$2"); shift 2 ;;
+			--repo=*|--base=*|--head=*|--pr-body=*)
+				local v="${1#*=}"
+				[ -n "$v" ] || { echo "${1%%=*} requires a non-empty value" >&2; return 2; }
+				args+=("$1"); shift ;;
+			--require-pr-body|--json)
+				args+=("$1"); shift ;;
+			-h|--help)
+				echo "usage: proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]"
+				return 0 ;;
+			*)
+				echo "unknown flag for pr-audit: $1" >&2
+				return 2 ;;
+		esac
+	done
+	pr_audit ${args[@]+"${args[@]}"}
+}
+
 cli_main() {
 	case "${1:-}" in
 		-h|--help|help)
@@ -209,6 +258,16 @@ cli_main() {
 			shift
 			cli_quota "$@"
 			return $? ;;
+		pr-audit)
+			shift
+			cli_pr_audit "$@"
+			return $? ;;
+		web)
+			if [ "${2:-}" = "doctor" ]; then
+				shift 2
+				cli_web_doctor "$@"
+				return $?
+			fi ;;
 	esac
 	local area="${1:-}" verb="${2:-}"
 	[ $# -ge 2 ] && shift 2 || { cli_usage; return 2; }

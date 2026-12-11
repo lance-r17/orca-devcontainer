@@ -4130,8 +4130,8 @@ console.log(JSON.stringify({
     });
   });
 
-  // 14. Isolated 8-step .devcontainer/post-start.sh test (Coordinator Option A)
-  await runTest("devcontainer: post-start.sh runs all 8 steps including quota setup and degrades safely if absent", async () => {
+  // 14. Isolated 9-step .devcontainer/post-start.sh test (Coordinator Option A + web doctor hook)
+  await runTest("devcontainer: post-start.sh runs all 9 steps including quota setup and proj web doctor and degrades safely if quota absent", async () => {
     await withSandbox(async ({ sandbox, env }) => {
       const repoRoot = path.resolve(QUOTA_DIR, "..", "..");
       const fakeRepo = path.join(sandbox, "fake-repo");
@@ -4169,6 +4169,10 @@ if [ "\${1:-}" = "self" ] && [ "\${2:-}" = "install-skill" ]; then
   echo "proj-self-install-skill" >> ${JSON.stringify(trace)}
   exit 0
 fi
+if [ "\${1:-}" = "web" ] && [ "\${2:-}" = "doctor" ]; then
+  echo "proj-web-doctor" >> ${JSON.stringify(trace)}
+  exit "\${STUB_DOCTOR_RC:-0}"
+fi
 exit 2
 `
       );
@@ -4194,19 +4198,19 @@ exit 2
 `
       );
 
-      // 14a. All 8 steps execute sequentially when autostart exits 2 (port conflict) and quota setup exits 0
+      // 14a. All 9 steps execute sequentially when autostart exits 2 (port conflict), quota setup exits 0, and web doctor exits 0
       const res1 = await execFileAsync(
         "bash",
         [path.join(fakeRepo, ".devcontainer", "post-start.sh")],
         {
-          env: { ...env, STUB_AUTOSTART_RC: "2", STUB_QUOTA_RC: "0" },
+          env: { ...env, STUB_AUTOSTART_RC: "2", STUB_QUOTA_RC: "0", STUB_DOCTOR_RC: "0" },
           encoding: "utf8",
         }
       );
       assert.equal(res1.stdout, "");
       assert.match(res1.stderr, /post-start warning: proj web autostart exited 2/);
-      const steps8 = fs.readFileSync(trace, "utf8").trim().split("\n");
-      assert.deepEqual(steps8, [
+      const steps9 = fs.readFileSync(trace, "utf8").trim().split("\n");
+      assert.deepEqual(steps9, [
         "start-orca-server.sh",
         "start-agy-remote-control.sh",
         "start-tailscaled.sh",
@@ -4215,15 +4219,16 @@ exit 2
         "proj-self-install-skill",
         "kb-setup",
         "quota-setup",
+        "proj-web-doctor",
       ]);
 
-      // 14b. Non-zero exit in quota setup propagates exit 1 after running all 8 steps
+      // 14b. Non-zero exit in quota setup propagates exit 1 after running all 9 steps
       fs.writeFileSync(trace, "", "utf8");
       let failStderr = "";
       await assert.rejects(
         () =>
           execFileAsync("bash", [path.join(fakeRepo, ".devcontainer", "post-start.sh")], {
-            env: { ...env, STUB_AUTOSTART_RC: "0", STUB_QUOTA_RC: "1" },
+            env: { ...env, STUB_AUTOSTART_RC: "0", STUB_QUOTA_RC: "1", STUB_DOCTOR_RC: "0" },
           }).catch((err) => {
             failStderr = err.stderr || "";
             throw err;
@@ -4231,16 +4236,16 @@ exit 2
         (err) => err.code !== 0
       );
       assert.match(failStderr, /post-start error: quota setup exited 1/);
-      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 8);
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 9);
 
-      // 14c. When tools/quota/quota is absent, post-start.sh degrades safely with 7 steps and exit 0
+      // 14c. When tools/quota/quota is absent, post-start.sh degrades safely with 8 steps and exit 0
       fs.rmSync(fakeQuota);
       fs.writeFileSync(trace, "", "utf8");
       execFileSync("bash", [path.join(fakeRepo, ".devcontainer", "post-start.sh")], {
-        env: { ...env, STUB_AUTOSTART_RC: "0" },
+        env: { ...env, STUB_AUTOSTART_RC: "0", STUB_DOCTOR_RC: "0" },
         encoding: "utf8",
       });
-      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 7);
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 8);
     });
   });
 

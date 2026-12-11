@@ -197,7 +197,162 @@ function checkKbHealthSync(port) {
   }
 }
 
-function verifyWebServiceReady(projBin, port, projEnv, { timeoutMs = 3000 } = {}) {
+function readProcStatBasic(pid) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8").trim();
+    const rparen = raw.lastIndexOf(")");
+    if (rparen === -1) return null;
+    const fields = raw.slice(rparen + 2).trim().split(/\s+/);
+    if (fields.length <= 1) return null;
+    const state = fields[0];
+    if (state === "Z" || state === "X" || state === "x") return null;
+    const ppid = Number(fields[1]);
+    if (!Number.isInteger(ppid) || ppid < 0) return null;
+    return { state, ppid };
+  } catch {
+    return null;
+  }
+}
+
+export function verifyProcessOwnsListener(supPid, childPid, port) {
+  if (
+    !Number.isInteger(supPid) ||
+    supPid <= 1 ||
+    !Number.isInteger(childPid) ||
+    childPid <= 1 ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    return false;
+  }
+  if (typeof process.getuid !== "function") {
+    return false;
+  }
+  const myUid = process.getuid();
+
+  const portHex = port.toString(16).toUpperCase().padStart(4, "0");
+  const listeningInodes = new Set();
+  for (const procNet of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    try {
+      const lines = fs.readFileSync(procNet, "utf8").split("\n").slice(1);
+      for (const line of lines) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 10) continue;
+        if (cols[3] !== "0A") continue;
+        if (!cols[1] || !cols[1].includes(":")) continue;
+        const lport = cols[1].slice(cols[1].lastIndexOf(":") + 1).toUpperCase();
+        if (lport !== portHex) continue;
+        if (Number(cols[7]) !== myUid) continue;
+        if (/^\d+$/.test(cols[9]) && Number(cols[9]) > 0) {
+          listeningInodes.add(cols[9]);
+        }
+      }
+    } catch {
+      // Ignore absent tcp6 or unreadable proc file; require non-empty inodes below.
+    }
+  }
+  if (listeningInodes.size === 0) {
+    return false;
+  }
+
+  try {
+    if (fs.statSync(`/proc/${supPid}`).uid !== myUid) return false;
+    if (fs.statSync(`/proc/${childPid}`).uid !== myUid) return false;
+  } catch {
+    return false;
+  }
+  const supStat = readProcStatBasic(supPid);
+  const childStat = readProcStatBasic(childPid);
+  if (!supStat || !childStat || childStat.ppid !== supPid) {
+    return false;
+  }
+
+  const ownedPids = new Set([childPid]);
+  try {
+    const ppidMap = new Map();
+    const candidates = [];
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const p = Number(entry);
+      if (p <= 1 || p === supPid || p === childPid) continue;
+      try {
+        if (fs.statSync(`/proc/${p}`).uid !== myUid) continue;
+      } catch {
+        continue;
+      }
+      const st = readProcStatBasic(p);
+      if (!st) continue;
+      ppidMap.set(p, st.ppid);
+      candidates.push(p);
+    }
+    for (const p of candidates) {
+      let cur = p;
+      for (let depth = 0; depth < 32; depth += 1) {
+        const parent = ppidMap.get(cur);
+        if (parent === childPid) {
+          ownedPids.add(p);
+          break;
+        }
+        if (parent === undefined || parent <= 1 || !ppidMap.has(parent)) {
+          break;
+        }
+        cur = parent;
+      }
+    }
+  } catch {
+    // Fallback to checking childPid directly below if /proc enumeration fails mid-scan.
+  }
+
+  for (const p of ownedPids) {
+    try {
+      const fds = fs.readdirSync(`/proc/${p}/fd`);
+      for (const fdName of fds) {
+        try {
+          const target = fs.readlinkSync(`/proc/${p}/fd/${fdName}`);
+          if (target.startsWith("socket:[") && target.endsWith("]")) {
+            const inode = target.slice(8, -1);
+            if (listeningInodes.has(inode)) {
+              return true;
+            }
+          }
+        } catch {
+          // Ignore closed fd races during scan.
+        }
+      }
+    } catch {
+      // Ignore short-lived descendant exits.
+    }
+  }
+  return false;
+}
+
+function isFreshSupervisedInstance(st, prevStatus) {
+  if (!prevStatus) return true;
+  const supChanged =
+    String(st.pid || "") !== String(prevStatus.pid || "") ||
+    (Boolean(st.starttime) && st.starttime !== prevStatus.starttime);
+  if (!supChanged) return false;
+  if (prevStatus.child_pid) {
+    const childChanged =
+      String(st.child_pid || "") !== String(prevStatus.child_pid || "") ||
+      (Boolean(st.child_starttime) && st.child_starttime !== prevStatus.child_starttime);
+    if (!childChanged) return false;
+  }
+  return true;
+}
+
+function verifyWebServiceReady(
+  projBin,
+  port,
+  projEnv,
+  {
+    timeoutMs = 5000,
+    expectedSupPid = null,
+    prevStatus = null,
+    requireFreshInstance = false,
+  } = {}
+) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const raw = execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], {
@@ -206,22 +361,55 @@ function verifyWebServiceReady(projBin, port, projEnv, { timeoutMs = 3000 } = {}
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
     const st = raw ? JSON.parse(raw) : null;
-    if (!st || st.status !== "running") {
+    if (
+      !st ||
+      st.status === "stopped" ||
+      st.status === "port-conflict" ||
+      st.status === "unverifiable" ||
+      st.status === "legacy" ||
+      st.status === "unsupervised"
+    ) {
       throw new Error(
         `kb-mcp failed to stay running on port ${port} (status: ${st?.status || "unknown"})`
       );
     }
-    if (checkKbHealthSync(port)) {
-      return { pid: st.pid, ready: true };
+    const supPid = Number(st.pid);
+    const childPid = Number(st.child_pid);
+    const matchesExpectedSup =
+      !expectedSupPid || String(st.pid || "") === String(expectedSupPid);
+    const readyState =
+      st.status === "running" &&
+      st.supervised === true &&
+      st.supervisor_state === "running" &&
+      Number.isInteger(supPid) &&
+      supPid > 1 &&
+      Number.isInteger(childPid) &&
+      childPid > 1 &&
+      matchesExpectedSup &&
+      (!requireFreshInstance || isFreshSupervisedInstance(st, prevStatus));
+
+    if (readyState && verifyProcessOwnsListener(supPid, childPid, Number(port))) {
+      if (checkKbHealthSync(port)) {
+        return { pid: st.pid, child_pid: st.child_pid, ready: true };
+      }
     }
     if (Date.now() >= deadline) {
-      throw new Error(`kb-mcp did not become ready on port ${port} within ${timeoutMs}ms`);
+      throw new Error(
+        `kb-mcp did not become ready on port ${port} within ${timeoutMs}ms (status: ${st.status}, supervisor_state: ${st.supervisor_state || "unknown"})`
+      );
     }
     sleepMs(100);
   }
 }
 
-function configureProjWeb(homeDir, kbCmd, port, toolDir = KB_TOOL_DIR, kbRoot = defaultKbRoot()) {
+function configureProjWeb(
+  homeDir,
+  kbCmd,
+  port,
+  toolDir = KB_TOOL_DIR,
+  kbRoot = defaultKbRoot(),
+  { reload = false } = {}
+) {
   const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
     ? repoProj
@@ -244,54 +432,90 @@ function configureProjWeb(homeDir, kbCmd, port, toolDir = KB_TOOL_DIR, kbRoot = 
     PROJ_WEB_LOGS: resolveStatePath("PROJ_WEB_LOGS", "web-logs", projState),
     PROJ_WEB_RUN: resolveStatePath("PROJ_WEB_RUN", "web-run", projState),
     PROJ_WEB_LOCK: resolveStatePath("PROJ_WEB_LOCK", "web.lock", projState),
+    PROJ_WEB_START_WAIT_MS: process.env.PROJ_WEB_START_WAIT_MS || "5000",
   };
 
-  const readRegistered = () => {
-    const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
+  let prevStatus = null;
+  try {
+    const prevRaw = execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], {
       env: projEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    const entries = regRaw ? JSON.parse(regRaw) : [];
-    return entries.find((e) => e.name === "kb-mcp");
-  };
+    prevStatus = prevRaw ? JSON.parse(prevRaw) : null;
+  } catch {
+    prevStatus = null;
+  }
 
-  let existing = readRegistered();
   const desiredCmd = `${kbCmd} serve --port ${port}`;
+  const specChanged = Boolean(
+    prevStatus &&
+      (String(prevStatus.port) !== String(port) || prevStatus.command !== desiredCmd)
+  );
 
-  if (existing && (existing.command !== desiredCmd || String(existing.port) !== String(port))) {
-    execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], {
+  const ensureArgs = [
+    "web",
+    "ensure",
+    "kb-mcp",
+    String(port),
+    "--respect-stopped",
+    "--json",
+    ...(reload ? ["--reload"] : []),
+    "--",
+    kbCmd,
+    "serve",
+    "--port",
+    String(port),
+  ];
+
+  let outRaw;
+  try {
+    outRaw = execFileSync(projBin, ensureArgs, {
       env: projEnv,
+      encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-    });
-    existing = null;
+    }).trim();
+  } catch (err) {
+    const stderrText = String(err?.stderr || "");
+    if (err?.status === 2 || /already in use|port-conflict/i.test(stderrText)) {
+      throw new Error(
+        `Cannot start kb-mcp on port ${port}: port-conflict with unmanaged listener`
+      );
+    }
+    if (/did not become ready|failed to stay running/i.test(stderrText)) {
+      throw new Error(
+        `kb-mcp did not become ready on port ${port}: ${stderrText.trim()}`
+      );
+    }
+    throw err;
   }
 
-  if (!existing) {
-    execFileSync(
-      projBin,
-      ["web", "start", "kb-mcp", String(port), "--", kbCmd, "serve", "--port", String(port)],
-      { env: projEnv, stdio: ["ignore", "pipe", "pipe"] }
+  const ensured = outRaw ? JSON.parse(outRaw) : null;
+  const action = ensured?.action || ensured?.status || "unknown";
+  if (action === "stopped" || ensured?.status === "stopped") {
+    return { status: "stopped", port, ready: false };
+  }
+  if (!ensured || ensured.status !== "running") {
+    throw new Error(
+      `kb-mcp failed to become ready on port ${port} (status: ${ensured?.status || "unknown"})`
     );
-    verifyWebServiceReady(projBin, port, projEnv);
-    return { status: "started", port };
   }
 
-  if (existing.status === "port-conflict") {
-    throw new Error(`Cannot start kb-mcp on port ${port}: port-conflict with unmanaged listener`);
-  }
+  const requireFreshInstance =
+    (reload || specChanged) &&
+    Boolean(
+      prevStatus &&
+        prevStatus.status !== "stopped" &&
+        prevStatus.status !== "port-conflict" &&
+        Number(prevStatus.pid) > 1
+    );
 
-  if (existing.status === "running") {
-    verifyWebServiceReady(projBin, port, projEnv);
-    return { status: "running", port };
-  }
-
-  execFileSync(projBin, ["web", "restart", "kb-mcp"], {
-    env: projEnv,
-    stdio: ["ignore", "pipe", "pipe"],
+  verifyWebServiceReady(projBin, port, projEnv, {
+    expectedSupPid: ensured.pid || null,
+    prevStatus,
+    requireFreshInstance,
   });
-  verifyWebServiceReady(projBin, port, projEnv);
-  return { status: "restarted", port };
+  return { status: action, port, ready: true };
 }
 
 function isGitHubShorthand(remote) {
@@ -389,6 +613,7 @@ function cloneVaultIfNeeded(kbRoot, kbRemote) {
 export function runSetup({
   kbRoot = defaultKbRoot(),
   skipWeb = false,
+  reload = false,
   port = Number(process.env.KB_PORT || 6770),
   kbRemote = process.env.KB_REMOTE || "",
   homeDir = os.homedir(),
@@ -419,7 +644,7 @@ export function runSetup({
   const pi = configurePiMcp(kbCmd);
   const web = skipWeb
     ? { status: "skipped (--skip-web)" }
-    : configureProjWeb(homeDir, kbCmd, port, toolDir, vault.root);
+    : configureProjWeb(homeDir, kbCmd, port, toolDir, vault.root, { reload });
 
   return {
     vault,

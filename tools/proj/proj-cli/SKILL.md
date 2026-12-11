@@ -31,8 +31,14 @@ proj web stop|restart <name>        # lifecycle; verifies PID/identity before si
 proj web logs <name>                # print the service log
 proj web rm <name> --yes            # stop + drop the registration
 proj web autostart                  # replay web.tsv (0=ok, 2=port-conflict only, 1=hard error)
+proj web doctor [--json]            # read-only runtime smoke probes (<2s, zero state mutations)
 proj project delete <category/name> --yes        # DESTRUCTIVE, see rules below
 ```
+
+`proj web doctor [--json]` performs fast (`< 2s`), strictly read-only runtime smoke verification with zero upstream LLM requests and zero `$PROJ_STATE` mutations (exiting `0` when `ok: true`, `1` on any failure, `2` on invalid flags):
+- **Check A — Managed Service Supervisor & `/health` Liveness**: Inspects every registered **Managed service** in `$PROJ_WEB_REGISTRY`. Services carrying a regular non-symlink `.stopped` marker (checked with `O_NOFOLLOW`) are reported as `stopped` (`stopped_intentionally: true`) without failing `ok`; active services must have `supervised: true`, `supervisor_state: "running"`, `/proc` socket-inode listener ownership (`port-conflict` fails), and loopback `GET http://127.0.0.1:<port>/health` returning `HTTP 200`.
+- **Check B — Allowed-Host Header Regression Probe (`quota-mcp`)**: When `quota-mcp` is active and `${QUOTA_STATE:-$HOME/.config/quota}/http.env` (verified via dirfd-anchored `O_NOFOLLOW`, regular file, UID match, and `0600`/`0400` permissions) sets both `QUOTA_ALLOWED_HOSTS` and `QUOTA_HTTP_TOKEN`, probes loopback `GET /health` with `Host: <first-allowed-host>:<port>` and asserts `HTTP 200` (catching `403 Forbidden host` regressions) while strictly redacting hostnames and tokens from stdout, stderr, and JSON. Reports `skip` cleanly when `quota-mcp` is absent/stopped or `http.env` is absent/incomplete.
+- **Check C — Unauthenticated `/mcp` Write-Fence Probe (`kb-mcp`)**: When `kb-mcp` is active, sends an unauthenticated JSON-RPC `POST http://127.0.0.1:<port>/mcp` `tools/list` request (`Accept: application/json, text/event-stream`) and asserts `HTTP 200` with a non-empty `result.tools` list where all mutating tools (`kb_save_draft`, `kb_promote`, `kb_delete_draft`, `kb_ingest_youtube`) remain excluded without `Bearer KB_MCP_TOKEN`. Reports `skip` cleanly when `kb-mcp` is absent or `.stopped`.
 
 Managed `proj web` **Managed services** run behind a zero-dependency Python 3 per-service supervisor (`tools/proj/web-supervisor.py`) that performs double-fork detachment (`setsid`, non-leader `setpgid(0, 0)`, `/dev/null` stdin, UID-verified regular `0600` log stdout/stderr via `O_NOFOLLOW` + `fchmod`, closes inherited FDs including lock FDs, ignores `SIGHUP`, and strips transient launch-session/IPC variables matching prefixes `ANTIGRAVITY_*`, `TMUX*`, `VSCODE_*`, `ORCA_AGENT_*`, `ORCA_TERMINAL_*`, `ORCA_CHAT_*`, `ORCA_STRUCTURED_*`, `ORCA_SESSION_*`, `ORCA_WORKTREE_*`, `ORCA_DISPATCH_*` and exact names `ORCA_PAIRING_CODE`, `TERM_SESSION_ID`, `STY`, `WINDOW`, `WT_SESSION`, `ITERM_SESSION_ID`, `SSH_TTY`, `GPG_TTY`, `_PROJ_WEB_LOCK_BASHPID`), logs timestamped supervisor/child lifecycle events (start, PID, unexpected exit code or signal name/number, bounded `1s..30s` exponential backoff resetting after `60s` healthy uptime, and explicit stop), persists distinct supervisor identity (`pid`, `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, canonical `$PROJ_STATE`, and `supervised: true`) under `$PROJ_STATE/web-run/<name>.meta` alongside child identity (`child_pid`, `child_starttime`, restarts, and supervisor state) in `$PROJ_WEB_RUN/<name>.supervisor.json`, and serializes registry updates and `start`/`ensure`/`stop`/`restart`/`rm`/`autostart` operations under an exclusive lock (`$PROJ_STATE/web.lock`). `proj web start`, `restart`, and `ensure` verify socket-inode listener ownership under the supervised tree (`PROJ_WEB_START_WAIT_MS` default `2000`, `0` skips for non-listening test commands) and fail closed without reporting `running` if bind-wait fails; on readiness timeout or registry-write failure rollback, runtime `.meta`/`.supervisor.json` files and newly added registrations are deleted only when `pidfd` stop positively confirms termination (`rc == 0`), preserving metadata and registration with a distinct cleanup-refusal diagnostic whenever stop verification is denied or unconfirmed. `proj web ensure` honors `$PROJ_WEB_RUN/<name>.stopped` under `--respect-stopped` regardless of port changes or old-port occupation, rejects or waits on `restarting`/`stopping` states rather than spoofing `running`, and cleanly transitions pre-upgrade `legacy` or surviving `unsupervised` managed processes to a verified supervised instance. `proj web stop <name>` and `proj web rm <name> --yes` also inspect and verify orphaned `$PROJ_WEB_RUN/<name>.meta`/`.supervisor.json` metadata even when no `web.tsv` row exists, deleting runtime files and registration only after `pidfd` stop confirms termination (`0`) or zero live managed processes (`10`) and failing closed preserving metadata and any registration row whenever stop verification is refused or unconfirmed. `proj web stop <name>` terminates both the supervisor and its child/descendant processes via kernel-bound `pidfd`s and records `$PROJ_WEB_RUN/<name>.stopped` honored by the supervisor, `proj web autostart`, and `proj web ensure --respect-stopped` until `proj web restart <name>` or `proj web rm <name> --yes`. `proj web status <name> --json` preserves string fields (`name`, `port`, `status`, `pid`, `command`, reporting `running`, `restarting`, `stopping`, `legacy`, `unsupervised`, `stopped`, `port-conflict`, or `unverifiable`) plus additive supervision fields (`supervised`, `stopped_intentionally`, `starttime`, `child_pid`, `child_starttime`, `restarts`, `supervisor_state`, `last_exit_code`, `last_exit_signal`). Lifecycle commands and `web-supervisor.py` preflight `pidfd_open` + `pidfd_send_signal` + `/proc/self`, pin direct children via `pidfd_open` before `waitpid` reaping so PGIDs remain pinned and un-reusable during stop/descendant cleanup, and deliver signals strictly via kernel-bound `pidfd` handles (`pidfd_open` + `/proc` verification + `pidfd_send_signal`, zero bare-PID `kill` or post-reap `killpg`). Whenever verification is unavailable or denied (e.g. `EPERM`/`EACCES`/`ENOSYS`), `status`/`registered` report `unverifiable` while preserving `web-run/<name>.meta`, and lifecycle mutations fail closed without signaling or removing metadata or affecting unrelated **Discovered listeners** on **Port conflict** (`port-conflict`). `proj web autostart` returns `0` when all services are running/started/transitioned, `2` when only **Port conflict** (`port-conflict`) occurred (allowing container `post-start.sh` to warn without failing startup), and `1` on hard registry, lock, verification (`unverifiable`), or launch failures. `$PROJ_STATE` and `$PROJ_CACHE` must reside on trusted user-owned storage.
 
@@ -129,9 +135,34 @@ Running `proj` with no arguments launches the interactive TUI (humans only; requ
 - `PROJ_NO_ANIM=1`: Skip the ~0.6s ignition intro animation and render the settled final translucent stack frame immediately.
 - `PROJ_LOGO=orca`: Select the legacy static `34×11` Cargo Carrier whale banner instead of the 5-layer stack.
 
+## PR Risk & Pre-Audit
+
+Classify branch blast radius and run pre-handoff open-source safety + CLI documentation parity checks (`tools/proj/pr-audit.py`):
+
+```bash
+proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]
+```
+
+- **Deterministic risk tiers (`LOW | MEDIUM | HIGH`)**:
+  - **`LOW`**: Docs/tests-only diffs `<= 150` changed lines with zero touches to scripts, `.devcontainer/`, auth/host config, or supervisor code.
+  - **`MEDIUM`**: Scoped `tools/proj/`, `tools/kb/`, or `tools/quota/` changes `<= 400` changed lines without high-risk triggers.
+  - **`HIGH`**: Touches `.devcontainer/*`, `tools/proj/web-supervisor.py`, HTTP auth/host-allowlist/credential modules (`http.mjs`, `http-env.mjs`, `youtube.mjs`, `tools/quota/lib/adapters/*`, `claude-statusline-hook.sh`, `Dockerfile`), `.github/workflows/`, OR `> 400` changed lines.
+- **Pre-audit checks**:
+  - `rollback_plan`: `HIGH` risk requires a non-empty `## Blast Radius & Rollback Plan` section in `--pr-body <file>` (pass `--require-pr-body` to fail when `--pr-body` is omitted).
+  - `public_safety`: Scans added diff lines (and `--pr-body` if provided) for private knowledge repo URLs, embedded URL credentials, non-placeholder `*.ts.net` hostnames, concrete `orca://pair?...` links, private keys, and API/Bearer tokens without printing raw leaked values.
+  - `skill_parity`: Verifies CLI subcommands and `--flag` options in `tools/proj/proj`, `tools/quota/bin/quota.mjs`, and `tools/kb/bin/kb.mjs` stay synced with their `SKILL.md` docs.
+- Exits `0` when `ok: true`, `1` on failed check, and `2` on invalid flags, Git errors, or unsafe `--pr-body` paths.
+
+## Maintenance
+
+```bash
+proj self install-skill   # install/refresh proj-cli skill into ~/.agents/skills
+proj self update          # pull devcontainer repo (--ff-only) and refresh skill
+```
+
 ## Rules for agents
 
-- Parse output with `--json` on read commands, `manifest`, `bot-sync`, `quota`, and `skill doctor`.
+- Parse output with `--json` on read commands, `manifest`, `bot-sync`, `quota`, `web doctor`, `pr-audit`, and `skill doctor`.
 - Preview `manifest apply` and `bot-sync` with `--dry-run --json` before applying changes; inspect `web.tsv` before passing `--include-web --trust-web-commands`, remember `bot-sync --adopt` (without `--dry-run`) stamps `.env-bot-managed` on both the live and backup bot directories (including the backup source during `apply --adopt` and the live source during `export --adopt`), and only pass `--force` or `--adopt` when explicitly intended.
 - Never bypass `bot-sync` **Repo-managed bot** exclusions or sync unverified bots without explicit adoption.
 - Never run `project delete`, `skill remove`, or `server restart` unless the user

@@ -35,5 +35,6 @@ run_step "kb setup" 0 bash "$REPO_ROOT/tools/kb/kb" setup
 if [ -f "$REPO_ROOT/tools/quota/quota" ]; then
 	run_step "quota setup" 0 bash "$REPO_ROOT/tools/quota/quota" setup
 fi
+run_step "proj web doctor" 0 bash "$REPO_ROOT/tools/proj/proj" web doctor
 
 exit "$exit_rc"

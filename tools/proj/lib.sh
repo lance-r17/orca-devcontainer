@@ -2650,6 +2650,16 @@ web_ensure() {
 	_web_with_lock _web_ensure_locked "$@"
 }
 
+# web_doctor [--json] — strictly read-only runtime smoke verification (<2s, zero mutations)
+web_doctor() {
+	python3 "$PROJ_LIB_DIR/web-doctor.py" "$@"
+}
+
+# pr_audit [flags...] — deterministic diff risk classifier & pre-audit self-flight check
+pr_audit() {
+	python3 "$PROJ_LIB_DIR/pr-audit.py" "$@"
+}
+
 _web_registry_row() { # <name> → registry row, or fail
 	_web_validate_service_name "${1:-}" || return 1
 	_web_registry_touch || return 1
