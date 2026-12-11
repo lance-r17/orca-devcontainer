@@ -2646,6 +2646,308 @@ test_proj_web_concurrency_and_symlink_fences() {
 }
 
 # ----------------------------------------------------------------------------
+test_proj_web_supervision_teardown_and_recovery() {
+	local sb port_pty port_crash port_flap port_stop port_ens out status_json sup_pid child_pid child_pid_2 new_sup_pid
+	sb=$(make_sandbox)
+	mkdir -p "$sb/www" "$sb/outside"
+	printf 'supervised-ok\n' > "$sb/www/index.html"
+	printf 'OUTSIDE_SUP_CANARY\n' > "$sb/outside/canary.txt"
+
+	# 1. PTY / launch-session teardown immunity, FD/lock cleanup, and session env stripping
+	port_pty=$(alloc_free_port)
+	local pty_info
+	pty_info=$("$REAL_PYTHON3" -c '
+import fcntl, json, os, pty, signal, subprocess, sys, termios, time, urllib.request
+
+proj_bin, sb, port_str, run_id = sys.argv[1:5]
+master_fd, slave_fd = pty.openpty()
+extra_r, extra_w = os.pipe()
+
+launch_env = os.environ.copy()
+for k in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GH_HOST"):
+    launch_env.pop(k, None)
+launch_env.update({
+    "HOME": f"{sb}/home",
+    "CODEX_HOME": f"{sb}/home/.codex",
+    "CLAUDE_CONFIG_DIR": f"{sb}/home/.claude",
+    "PI_CODING_AGENT_DIR": f"{sb}/home/.pi/agent",
+    "GH_CONFIG_DIR": f"{sb}/home/.config/gh",
+    "QUOTA_STATE": f"{sb}/quota-state",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+    "PROJ_TEST_RUN_ID": run_id,
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "PROJ_WEB_START_WAIT_MS": "2000",
+    "ORCA_AGENT_SESSION_SPAWN_TOKEN": "spawn-canary-999",
+    "ORCA_AGENT_SESSION_ID": "sess-canary-999",
+    "ORCA_TERMINAL_HANDLE": "term-canary-999",
+    "ORCA_PAIRING_CODE": "pair-canary-999",
+    "ANTIGRAVITY_CSRF_TOKEN": "csrf-canary-999",
+    "TMUX_PANE": "%99",
+    "VSCODE_IPC_HOOK_CLI": "/tmp/fake-ipc.sock",
+})
+
+def preexec_pty():
+    os.setsid()
+    fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+launch_cmd = (
+    f"{proj_bin} web start pty-svc {port_str} -- "
+    f"python3 -m http.server {port_str} --bind 127.0.0.1 --directory {sb}/www && sleep 60"
+)
+launcher = subprocess.Popen(
+    ["bash", "-c", launch_cmd],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    env=launch_env,
+    preexec_fn=preexec_pty,
+    pass_fds=(slave_fd, extra_r),
+    close_fds=True,
+)
+os.close(slave_fd)
+os.close(extra_r)
+launch_sid = os.getsid(launcher.pid)
+
+status_env = {k: v for k, v in launch_env.items() if not k.startswith(("ORCA_AGENT_", "ORCA_TERMINAL_", "ORCA_PAIRING_", "ANTIGRAVITY_", "TMUX", "VSCODE_"))}
+sup_pid = None
+child_pid = None
+for _ in range(60):
+    try:
+        raw = subprocess.check_output([proj_bin, "web", "status", "pty-svc", "--json"], env=status_env, text=True)
+        st = json.loads(raw)
+        if st.get("status") == "running" and st.get("child_pid"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port_str}/", timeout=1) as resp:
+                if resp.status == 200:
+                    sup_pid = int(st["pid"])
+                    child_pid = int(st["child_pid"])
+                    break
+    except Exception:
+        pass
+    time.sleep(0.05)
+
+if not sup_pid or not child_pid:
+    sys.stderr.write("pty-svc failed to become ready\n")
+    sys.exit(1)
+
+# Verify web.lock is not inherited/held by supervisor or child
+subprocess.check_call(["flock", "-n", f"{sb}/state/web.lock", "true"])
+
+# Verify double-fork session detachment, non-leader status, tty=0, stdin=/dev/null, and stripped env
+for p in (sup_pid, child_pid):
+    stat_raw = open(f"/proc/{p}/stat", "r", encoding="utf-8").read().strip()
+    f = stat_raw[stat_raw.rfind(")") + 2:].split()
+    pgrp, sid, tty_nr = int(f[2]), int(f[3]), int(f[4])
+    assert sid != launch_sid, f"pid {p} kept launch sid {launch_sid}"
+    assert p != sid, f"pid {p} must not be session leader"
+    assert tty_nr == 0, f"pid {p} still has controlling tty {tty_nr}"
+    stdin_target = os.readlink(f"/proc/{p}/fd/0")
+    assert stdin_target == "/dev/null", f"pid {p} stdin={stdin_target}"
+    env_bytes = open(f"/proc/{p}/environ", "rb").read()
+    for forbidden in (b"ORCA_AGENT_SESSION_SPAWN_TOKEN=", b"ORCA_AGENT_SESSION_ID=", b"ORCA_TERMINAL_HANDLE=", b"ORCA_PAIRING_CODE=", b"ANTIGRAVITY_CSRF_TOKEN=", b"TMUX_PANE=", b"VSCODE_IPC_HOOK_CLI="):
+        assert forbidden not in env_bytes, f"pid {p} leaked {forbidden!r}"
+
+# Simulate launch session teardown: close PTY master, send SIGHUP/SIGTERM/SIGKILL to launch pgrp, and reap spawn-token holders
+os.close(master_fd)
+os.close(extra_w)
+for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
+    try:
+        os.killpg(launch_sid, sig)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.05)
+
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    p = int(entry)
+    if p <= 1 or p == os.getpid():
+        continue
+    try:
+        eb = open(f"/proc/{p}/environ", "rb").read()
+        if b"ORCA_AGENT_SESSION_SPAWN_TOKEN=spawn-canary-999" in eb:
+            os.kill(p, signal.SIGKILL)
+    except OSError:
+        pass
+
+launcher.wait(timeout=5)
+time.sleep(0.3)
+
+# Also send SIGHUP directly to child and supervisor: both must ignore SIGHUP
+os.kill(child_pid, signal.SIGHUP)
+os.kill(sup_pid, signal.SIGHUP)
+time.sleep(0.2)
+
+raw_after = subprocess.check_output([proj_bin, "web", "status", "pty-svc", "--json"], env=status_env, text=True)
+st_after = json.loads(raw_after)
+assert st_after["status"] == "running"
+assert int(st_after["pid"]) == sup_pid
+assert int(st_after["child_pid"]) == child_pid
+assert st_after["restarts"] == 0
+with urllib.request.urlopen(f"http://127.0.0.1:{port_str}/", timeout=2) as resp:
+    assert resp.status == 200 and b"supervised-ok" in resp.read()
+
+print(json.dumps({"sup_pid": sup_pid, "child_pid": child_pid}))
+' "$PROJ_BIN" "$sb" "$port_pty" "$PROJ_TEST_RUN_ID")
+	assert_contains "$pty_info" "sup_pid" "pty teardown test should return supervisor info"
+	run_proj "$sb" web rm pty-svc --yes
+
+	# 2. Unexpected SIGKILL recovery, exit/signal logging, and sustained-uptime backoff reset
+	port_crash=$(alloc_free_port)
+	PROJ_WEB_BACKOFF_INITIAL_MS=150 PROJ_WEB_BACKOFF_MAX_MS=450 PROJ_WEB_STABLE_UPTIME_MS=500 PROJ_WEB_START_WAIT_MS=2000 \
+		run_proj "$sb" web start crash-svc "$port_crash" -- \
+		python3 -m http.server "$port_crash" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
+	status_json=$(run_proj "$sb" web status crash-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "running" and .supervised == true and .restarts == 0 and (.child_pid | tonumber) > 1' >/dev/null
+	sup_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	child_pid=$(printf '%s' "$status_json" | jq -r '.child_pid')
+
+	kill -KILL "$child_pid"
+	child_pid_2=""
+	for _ in $(seq 1 60); do
+		status_json=$(run_proj "$sb" web status crash-svc --json)
+		if printf '%s' "$status_json" | jq -e --arg op "$child_pid" '.restarts >= 1 and .child_pid != null and .child_pid != $op and .supervisor_state == "running"' >/dev/null 2>&1; then
+			if "$REAL_PYTHON3" -c "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:${port_crash}/', timeout=1); assert r.status == 200" 2>/dev/null; then
+				child_pid_2=$(printf '%s' "$status_json" | jq -r '.child_pid')
+				break
+			fi
+		fi
+		sleep 0.05
+	done
+	[ -n "$child_pid_2" ] || fail "crash-svc failed to recover HTTP after SIGKILL"
+	assert_eq "$(printf '%s' "$status_json" | jq -r '.pid')" "$sup_pid" "supervisor PID must remain stable across child recovery"
+	printf '%s' "$status_json" | jq -e '.last_exit_signal == "SIGKILL" and .last_exit_code == null' >/dev/null || fail "missing SIGKILL exit metadata: $status_json"
+
+	out=$(run_proj "$sb" web logs crash-svc)
+	assert_contains "$out" "child exited unexpectedly" "crash log records unexpected exit"
+	assert_contains "$out" "signal=SIGKILL/9" "crash log records exact signal"
+	assert_contains "$out" "scheduling restart #1" "crash log records scheduled restart"
+
+	# Wait past PROJ_WEB_STABLE_UPTIME_MS=500ms, then crash again -> backoff resets
+	sleep 0.65
+	kill -KILL "$child_pid_2"
+	for _ in $(seq 1 60); do
+		status_json=$(run_proj "$sb" web status crash-svc --json)
+		if printf '%s' "$status_json" | jq -e --arg op "$child_pid_2" '.restarts >= 2 and .child_pid != null and .child_pid != $op and .supervisor_state == "running"' >/dev/null 2>&1; then
+			break
+		fi
+		sleep 0.05
+	done
+	out=$(run_proj "$sb" web logs crash-svc)
+	assert_contains "$out" "resetting restart backoff" "sustained uptime should reset restart backoff"
+	run_proj "$sb" web rm crash-svc --yes
+
+	# 3. Flapping non-zero exit bounded backoff cap & explicit stop during backoff
+	port_flap=$(alloc_free_port)
+	PROJ_WEB_BACKOFF_INITIAL_MS=100 PROJ_WEB_BACKOFF_MAX_MS=250 PROJ_WEB_STABLE_UPTIME_MS=5000 PROJ_WEB_START_WAIT_MS=0 \
+		run_proj "$sb" web start flap-svc "$port_flap" -- 'echo FLAP_ATTEMPT; exit 42' >/dev/null
+	sleep 0.9
+	status_json=$(run_proj "$sb" web status flap-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "running" and .supervised == true and .last_exit_code == 42 and .restarts >= 3 and .restarts <= 12' >/dev/null || fail "flap-svc backoff out of bounds: $status_json"
+	out=$(run_proj "$sb" web logs flap-svc)
+	assert_contains "$out" "exit_code=42" "flap log records exit_code=42"
+	assert_contains "$out" "backoff_capped" "flap log records backoff cap"
+
+	local flap_sup_pid flap_attempts_before flap_attempts_after
+	flap_sup_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	run_proj "$sb" web stop flap-svc
+	! kill -0 "$flap_sup_pid" 2>/dev/null || fail "explicit stop during backoff must terminate supervisor"
+	[ ! -e "$sb/state/web-run/flap-svc.meta" ] || fail "flap-svc.meta removed on stop"
+	[ ! -e "$sb/state/web-run/flap-svc.supervisor.json" ] || fail "flap-svc.supervisor.json removed on stop"
+	[ -f "$sb/state/web-run/flap-svc.stopped" ] || fail "flap-svc.stopped created on stop"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/flap-svc.stopped")" "600" "flap-svc.stopped should be 0600"
+	flap_attempts_before=$(grep -c '^FLAP_ATTEMPT$' "$sb/state/web-logs/flap-svc.log")
+	sleep 0.5
+	flap_attempts_after=$(grep -c '^FLAP_ATTEMPT$' "$sb/state/web-logs/flap-svc.log")
+	assert_eq "$flap_attempts_after" "$flap_attempts_before" "stopped service must never auto-restart past backoff window"
+	out=$(run_proj "$sb" web logs flap-svc)
+	assert_contains "$out" "explicit stop requested" "log should record explicit stop"
+	assert_contains "$out" "supervisor stopped cleanly" "log should record clean supervisor stop"
+	run_proj "$sb" web rm flap-svc --yes
+	[ ! -e "$sb/state/web-run/flap-svc.stopped" ] || fail "web rm must remove .stopped marker"
+
+	# 4. Explicit stop remains stopped across autostart & ensure --respect-stopped; cleared on restart
+	port_stop=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web start stop-svc "$port_stop" -- \
+		python3 -m http.server "$port_stop" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
+	run_proj "$sb" web stop stop-svc
+	status_json=$(run_proj "$sb" web status stop-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .stopped_intentionally == true' >/dev/null || fail "stop-svc status mismatch: $status_json"
+
+	out=$(run_proj "$sb" web autostart)
+	assert_contains "$out" "skipped; explicitly stopped" "autostart should skip intentionally stopped service"
+	status_json=$(run_proj "$sb" web status stop-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "stopped" and .stopped_intentionally == true' >/dev/null
+
+	out=$(run_proj "$sb" web ensure stop-svc "$port_stop" --respect-stopped --json -- \
+		python3 -m http.server "$port_stop" --bind 127.0.0.1 --directory "$sb/www")
+	printf '%s' "$out" | jq -e '.action == "stopped" and .status == "stopped"' >/dev/null || fail "ensure --respect-stopped should keep stopped service stopped: $out"
+
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web restart stop-svc
+	status_json=$(run_proj "$sb" web status stop-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "running" and .stopped_intentionally == false and (.pid | tonumber) > 1' >/dev/null
+	[ ! -e "$sb/state/web-run/stop-svc.stopped" ] || fail "web restart must clear .stopped marker"
+
+	# Symlinked .stopped and .supervisor.json fail closed
+	ln -s "$sb/outside/canary.txt" "$sb/state/web-run/stop-svc.stopped"
+	if run_proj "$sb" web status stop-svc --json >/dev/null 2>&1; then
+		fail "web status must fail closed on symlinked .stopped"
+	fi
+	rm -f "$sb/state/web-run/stop-svc.stopped"
+	mv "$sb/state/web-run/stop-svc.supervisor.json" "$sb/state/web-run/stop-svc.supervisor.json.bak"
+	ln -s "$sb/outside/canary.txt" "$sb/state/web-run/stop-svc.supervisor.json"
+	if run_proj "$sb" web status stop-svc --json >/dev/null 2>&1; then
+		fail "web status must fail closed on symlinked .supervisor.json"
+	fi
+	rm -f "$sb/state/web-run/stop-svc.supervisor.json"
+	mv "$sb/state/web-run/stop-svc.supervisor.json.bak" "$sb/state/web-run/stop-svc.supervisor.json"
+	run_proj "$sb" web rm stop-svc --yes
+	assert_eq "$(cat "$sb/outside/canary.txt")" "OUTSIDE_SUP_CANARY" "outside canary untouched after symlink checks"
+
+	# 5. Concurrent proj web ensure idempotency & reload
+	port_ens=$(alloc_free_port)
+	local pids=() i ens_out started_cnt running_cnt
+	for i in 1 2 3 4; do
+		PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web ensure par-ens "$port_ens" --respect-stopped --json -- \
+			python3 -m http.server "$port_ens" --bind 127.0.0.1 --directory "$sb/www" > "$sb/ens-$i.json" &
+		pids+=("$!")
+	done
+	for i in "${pids[@]}"; do
+		wait "$i" || fail "parallel web ensure failed"
+	done
+	started_cnt=0
+	running_cnt=0
+	sup_pid=$(run_proj "$sb" web status par-ens --json | jq -r '.pid')
+	for i in 1 2 3 4; do
+		local act p_got
+		act=$(jq -r '.action' "$sb/ens-$i.json")
+		p_got=$(jq -r '.pid' "$sb/ens-$i.json")
+		assert_eq "$p_got" "$sup_pid" "all parallel ensure calls must report identical supervisor PID"
+		if [ "$act" = "started" ]; then started_cnt=$((started_cnt + 1)); fi
+		if [ "$act" = "running" ]; then running_cnt=$((running_cnt + 1)); fi
+	done
+	assert_eq "$started_cnt" "1" "exactly 1 parallel ensure should report started"
+	assert_eq "$running_cnt" "3" "remaining 3 parallel ensure calls should report running"
+	assert_eq "$(grep -c '^par-ens	' "$sb/state/web.tsv")" "1" "web.tsv should have exactly 1 row for par-ens"
+
+	# Reload replaces supervisor cleanly
+	ens_out=$(PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web ensure par-ens "$port_ens" --reload --json -- \
+		python3 -m http.server "$port_ens" --bind 127.0.0.1 --directory "$sb/www")
+	new_sup_pid=$(printf '%s' "$ens_out" | jq -r '.pid')
+	printf '%s' "$ens_out" | jq -e '.action == "restarted" and .status == "running"' >/dev/null
+	[ "$new_sup_pid" != "$sup_pid" ] || fail "ensure --reload should launch fresh supervisor PID"
+	run_proj "$sb" web rm par-ens --yes
+}
+
+# ----------------------------------------------------------------------------
 _make_tui_sandbox() {
 	local sb
 	sb=$(make_sandbox)
@@ -3194,13 +3496,16 @@ EOF
 	[ -f "$sb/quota-state/quota.sqlite" ] || fail "proj quota status did not create isolated quota.sqlite"
 	[ ! -e "$sb/state" ] || fail "proj quota status must not initialize or mutate PROJ_STATE"
 
+	printf '%s\n' '{"type":"message","timestamp":"2026-12-05T10:05:00Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet","content":"SECOND_SECRET_CANARY","usage":{"input":50,"output":25,"cacheRead":10,"cacheWrite":0,"cost":{"total":0.006}}}}' \
+		>> "$sb/home/.pi/agent/sessions/proj-a/session.jsonl"
+
 	sync_out=$(env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST PATH="$sb/bin:$PATH" \
 		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
 		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
 		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
 		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" KB_ROOT="$sb/kb" GIT_TERMINAL_PROMPT=0 \
 		"$PROJ_BIN" quota sync-logs --json)
-	printf '%s' "$sync_out" | jq -e '.scanned_files == 1 and .rows_added == 1 and .total_rows == 1' >/dev/null || fail "proj quota sync-logs --json mismatch: $sync_out"
+	printf '%s' "$sync_out" | jq -e '.scanned_files == 1 and .rows_added == 1 and .total_rows == 2' >/dev/null || fail "proj quota sync-logs --json mismatch: $sync_out"
 
 	if run_proj "$sb" quota unknown-subcommand >/dev/null 2>&1; then
 		fail "proj quota unknown-subcommand should exit non-zero"
@@ -3246,6 +3551,7 @@ run_test "devcontainer post-start.sh isolates autostart conflicts without skippi
 run_test "skill source-remove enforces strict identifier, registry membership, and PROJ_CACHE containment" test_skill_source_remove_containment
 run_test "proj web persists/verifies process ownership and blocks signaling unrelated PIDs or port listeners" test_proj_web_lifecycle_ownership_and_port_conflict
 run_test "proj web serializes concurrent operations and fails closed on invalid names and symlinks" test_proj_web_concurrency_and_symlink_fences
+run_test "proj web supervises daemons across session teardown, crashes with bounded backoff, honors explicit stop, and serializes ensure" test_proj_web_supervision_teardown_and_recovery
 run_test "TUI launch banner 5-layer stack, colors, animation, layouts, and fallbacks across real PTYs" test_tui_banner_pty_matrix
 run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI zero-delay" test_tui_banner_signal_cursor_restore_and_headless_cli
 run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough

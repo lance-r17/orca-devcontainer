@@ -11,6 +11,7 @@
 #     (sha = last commit touching the skill's own directory; empty for legacy rows)
 
 # Exported so subshells spawned by `gum spin -- bash -c ...` inherit them.
+PROJ_LIB_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 export PROJ_ROOT="${PROJ_ROOT:-/workspaces/projects}"
 export PROJ_CACHE="${PROJ_CACHE:-$HOME/.cache/proj}"
 export PROJ_STATE="${PROJ_STATE:-$HOME/.config/proj}"
@@ -451,6 +452,8 @@ def check_path(dir_path, filename):
 
 check_path(logs_dir, f"{name}.log")
 check_path(run_dir, f"{name}.meta")
+check_path(run_dir, f"{name}.supervisor.json")
+check_path(run_dir, f"{name}.stopped")
 ' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$name" || {
 		echo "unsafe or symlinked web runtime/log path for service '$name'" >&2
 		return 1
@@ -615,6 +618,66 @@ _web_remove_meta_safe() {
 	fi
 }
 
+_web_remove_supervisor_state_safe() {
+	local name="${1:-}" sup_path
+	_web_validate_service_paths "$name" || return 1
+	sup_path="$PROJ_WEB_RUN/$name.supervisor.json"
+	if [ -f "$sup_path" ] && [ ! -L "$sup_path" ]; then
+		rm -f -- "$sup_path"
+	fi
+}
+
+_web_write_stopped_marker() {
+	local name="${1:-}" stopped_path
+	_web_validate_service_paths "$name" || return 1
+	mkdir -p "$PROJ_WEB_RUN" || return 1
+	stopped_path="$PROJ_WEB_RUN/$name.stopped"
+	python3 -c '
+import json, os, stat, sys, tempfile, time
+
+run_dir, stopped_path, name = sys.argv[1:4]
+abs_run = os.path.abspath(run_dir)
+rst = os.lstat(abs_run)
+if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+    sys.stderr.write(f"refusing unsafe web runtime directory: {abs_run}\n")
+    sys.exit(1)
+if os.path.lexists(stopped_path):
+    st = os.lstat(stopped_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        sys.stderr.write(f"refusing unsafe web stopped marker: {stopped_path}\n")
+        sys.exit(1)
+fd, tmp = tempfile.mkstemp(prefix=f".{name}.stopped.tmp.", dir=abs_run)
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"name": name, "stopped_at": int(time.time()), "reason": "explicit_stop"}, fh, separators=(",", ":"))
+        fh.write("\n")
+    os.replace(tmp, stopped_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$PROJ_WEB_RUN" "$stopped_path" "$name"
+}
+
+_web_remove_stopped_marker() {
+	local name="${1:-}" stopped_path
+	_web_validate_service_paths "$name" || return 1
+	stopped_path="$PROJ_WEB_RUN/$name.stopped"
+	if [ -f "$stopped_path" ] && [ ! -L "$stopped_path" ]; then
+		rm -f -- "$stopped_path"
+	fi
+}
+
+_web_is_intentionally_stopped() {
+	local name="${1:-}" stopped_path
+	_web_validate_service_paths "$name" || return 1
+	stopped_path="$PROJ_WEB_RUN/$name.stopped"
+	[ -f "$stopped_path" ] && [ ! -L "$stopped_path" ]
+}
+
 _web_preflight_pidfd() {
 	python3 -c '
 import os, signal, sys
@@ -666,9 +729,10 @@ _web_launch_daemon() {
 	_web_validate_command "$cmd" || return 1
 	mkdir -p "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" || return 1
 	python3 -c '
-import errno, json, os, secrets, signal, stat, subprocess, sys, tempfile, time
+import errno, json, os, secrets, select, stat, subprocess, sys, tempfile, time
 
 def preflight_pidfd():
+    import signal
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         sys.stderr.write("error: kernel pidfd and /proc ownership verification unavailable (missing pidfd APIs); refusing to launch daemon\n")
         sys.exit(3)
@@ -706,12 +770,19 @@ def preflight_pidfd():
 
 preflight_pidfd()
 
-state_dir, logs_dir, run_dir, name, port_str, cmd = sys.argv[1:7]
+state_dir, logs_dir, run_dir, proj_lib_dir, name, port_str, cmd = sys.argv[1:8]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
 abs_logs = os.path.abspath(logs_dir)
 abs_run = os.path.abspath(run_dir)
 log_path = os.path.join(abs_logs, f"{name}.log")
 meta_path = os.path.join(abs_run, f"{name}.meta")
+sup_state_path = os.path.join(abs_run, f"{name}.supervisor.json")
+stopped_path = os.path.join(abs_run, f"{name}.stopped")
+supervisor_script = os.path.join(os.path.abspath(proj_lib_dir), "web-supervisor.py")
+
+if not os.path.isfile(supervisor_script) or os.path.islink(supervisor_script):
+    sys.stderr.write(f"missing or unsafe web supervisor script: {supervisor_script}\n")
+    sys.exit(1)
 
 for d in (abs_logs, abs_run):
     st = os.lstat(d)
@@ -722,11 +793,16 @@ for d in (abs_logs, abs_run):
         sys.stderr.write(f"web runtime directory outside PROJ_STATE: {d}\n")
         sys.exit(1)
 
-if os.path.lexists(meta_path):
-    mst = os.lstat(meta_path)
-    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
-        sys.stderr.write(f"refusing unsafe web metadata path: {meta_path}\n")
-        sys.exit(1)
+for p in (meta_path, sup_state_path, stopped_path):
+    if os.path.lexists(p):
+        pst = os.lstat(p)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+            sys.stderr.write(f"refusing unsafe web runtime file: {p}\n")
+            sys.exit(1)
+
+for p in (sup_state_path, stopped_path):
+    if os.path.lexists(p):
+        os.unlink(p)
 
 flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
 try:
@@ -738,83 +814,203 @@ except OSError as exc:
         sys.stderr.write(f"failed to open web log {log_path}: {exc.strerror or exc}\n")
     sys.exit(1)
 
+def clamp_int_env(env_key, default_val, min_val, max_val):
+    raw = os.environ.get(env_key, "").strip()
+    if raw and raw.isdigit():
+        return max(min_val, min(max_val, int(raw)))
+    return default_val
+
+backoff_initial_ms = clamp_int_env("PROJ_WEB_BACKOFF_INITIAL_MS", 1000, 50, 60000)
+backoff_max_ms = clamp_int_env("PROJ_WEB_BACKOFF_MAX_MS", 30000, backoff_initial_ms, 300000)
+stable_uptime_ms = clamp_int_env("PROJ_WEB_STABLE_UPTIME_MS", 60000, 100, 600000)
+stop_grace_ms = clamp_int_env("PROJ_WEB_STOP_GRACE_MS", 4000, 200, 30000)
+
+STRIPPED_SESSION_ENV_VARS = (
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_AGENT_SESSION_SPAWN_TOKEN",
+    "ORCA_TERMINAL_HANDLE",
+    "ORCA_STRUCTURED_SESSION",
+    "ORCA_CHAT_SCRATCH_DIR",
+    "ORCA_PAIRING_CODE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_LS_VERSION",
+    "ANTIGRAVITY_SOURCE_METADATA",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_AGENTAPI_EXE",
+    "ANTIGRAVITY_PROJECT_ID",
+    "TERM_SESSION_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "WINDOW",
+    "VSCODE_IPC_HOOK_CLI",
+    "VSCODE_GIT_IPC_HANDLE",
+    "VSCODE_GIT_ASKPASS_EXTRA_ARGS",
+    "VSCODE_GIT_ASKPASS_MAIN",
+    "VSCODE_GIT_ASKPASS_NODE",
+    "WT_SESSION",
+    "ITERM_SESSION_ID",
+    "SSH_TTY",
+    "GPG_TTY",
+    "_PROJ_WEB_LOCK_BASHPID",
+)
+
+instance_id = secrets.token_hex(16)
+child_env = os.environ.copy()
+for k in STRIPPED_SESSION_ENV_VARS:
+    child_env.pop(k, None)
+child_env.update({
+    "PROJ_WEB_MANAGED": "1",
+    "PROJ_WEB_NAME": name,
+    "PROJ_WEB_SERVICE": name,
+    "PROJ_WEB_PORT": port_str,
+    "PROJ_WEB_INSTANCE_ID": instance_id,
+    "PROJ_WEB_STATE_DIR": canon_state,
+})
+
+launch_spec = json.dumps({
+    "name": name,
+    "port": int(port_str),
+    "command": cmd,
+    "cwd": os.getcwd(),
+    "state_dir": canon_state,
+    "logs_dir": abs_logs,
+    "run_dir": abs_run,
+    "instance_id": instance_id,
+    "backoff_initial_ms": backoff_initial_ms,
+    "backoff_max_ms": backoff_max_ms,
+    "stable_uptime_ms": stable_uptime_ms,
+    "stop_grace_ms": stop_grace_ms,
+}, separators=(",", ":")).encode("utf-8")
+
+cfg_r, cfg_w = os.pipe()
+ready_r, ready_w = os.pipe()
+go_r, go_w = os.pipe()
+proc = None
+sup_pid = None
+
+def close_fd_quiet(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
 try:
     lst = os.fstat(log_fd)
     if not stat.S_ISREG(lst.st_mode):
         sys.stderr.write(f"refusing non-regular web log file: {log_path}\n")
         sys.exit(1)
-    instance_id = secrets.token_hex(16)
-    child_env = os.environ.copy()
-    child_env.update({
-        "PROJ_WEB_MANAGED": "1",
-        "PROJ_WEB_NAME": name,
-        "PROJ_WEB_SERVICE": name,
-        "PROJ_WEB_PORT": port_str,
-        "PROJ_WEB_INSTANCE_ID": instance_id,
-        "PROJ_WEB_STATE_DIR": canon_state,
-    })
+
     proc = subprocess.Popen(
-        ["bash", "-c", cmd],
+        [
+            sys.executable,
+            supervisor_script,
+            "--config-fd", str(cfg_r),
+            "--ready-fd", str(ready_w),
+            "--go-fd", str(go_r),
+            "--name", name,
+            "--port", port_str,
+        ],
         stdin=subprocess.DEVNULL,
         stdout=log_fd,
         stderr=log_fd,
         env=child_env,
-        start_new_session=True,
+        pass_fds=(cfg_r, ready_w, go_r),
         close_fds=True,
     )
-finally:
-    os.close(log_fd)
+    close_fd_quiet(cfg_r); cfg_r = None
+    close_fd_quiet(ready_w); ready_w = None
+    close_fd_quiet(go_r); go_r = None
+    close_fd_quiet(log_fd); log_fd = None
 
-pid = proc.pid
-try:
-    pgid = os.getpgid(pid)
-except OSError:
-    pgid = pid
+    view = memoryview(launch_spec)
+    offset = 0
+    while offset < len(view):
+        written = os.write(cfg_w, view[offset:])
+        if written <= 0:
+            raise OSError("short write on supervisor config pipe")
+        offset += written
+    close_fd_quiet(cfg_w); cfg_w = None
 
-starttime = ""
-stat_path = f"/proc/{pid}/stat"
-try:
-    with open(stat_path, "r", encoding="utf-8", errors="ignore") as fh:
-        raw = fh.read().strip()
-    rparen = raw.rfind(")")
-    if rparen != -1:
-        fields = raw[rparen + 2:].split()
-        if len(fields) > 19:
-            starttime = fields[19]
-            if fields[2].lstrip("-").isdigit():
-                pgid = int(fields[2])
-except OSError:
-    pass
+    rc = proc.wait(timeout=10)
+    if rc != 0:
+        raise RuntimeError(f"supervisor bootstrap exited with code {rc}")
 
-meta = {
-    "version": 1,
-    "name": name,
-    "port": int(port_str),
-    "command": cmd,
-    "cwd": os.getcwd(),
-    "pid": pid,
-    "pgid": pgid,
-    "starttime": starttime,
-    "instance_id": instance_id,
-    "state_dir": canon_state,
-    "started_at": int(time.time()),
-}
-fd, tmp_meta = tempfile.mkstemp(prefix=f".{name}.meta.tmp.", dir=abs_run)
-try:
-    os.chmod(tmp_meta, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, separators=(",", ":"))
-        fh.write("\n")
-    os.replace(tmp_meta, meta_path)
-except Exception:
+    ready_chunks = []
+    deadline = time.monotonic() + 10.0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out waiting for supervisor readiness handshake")
+        rlist, _, _ = select.select([ready_r], [], [], rem)
+        if not rlist:
+            raise TimeoutError("timed out waiting for supervisor readiness handshake")
+        chunk = os.read(ready_r, 4096)
+        if not chunk:
+            break
+        ready_chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    close_fd_quiet(ready_r); ready_r = None
+
+    ready_raw = b"".join(ready_chunks).decode("utf-8", errors="replace").strip()
+    if not ready_raw:
+        raise RuntimeError("supervisor exited before reporting readiness")
+    ready_info = json.loads(ready_raw)
+    sup_pid = int(ready_info["pid"])
+    pgid = int(ready_info["pgid"])
+    starttime = str(ready_info.get("starttime") or "")
+
+    meta = {
+        "version": 1,
+        "name": name,
+        "port": int(port_str),
+        "command": cmd,
+        "cwd": os.getcwd(),
+        "pid": sup_pid,
+        "pgid": pgid,
+        "starttime": starttime,
+        "instance_id": instance_id,
+        "state_dir": canon_state,
+        "started_at": int(time.time()),
+        "supervised": True,
+    }
+    fd, tmp_meta = tempfile.mkstemp(prefix=f".{name}.meta.tmp.", dir=abs_run)
     try:
-        os.unlink(tmp_meta)
-    except OSError:
-        pass
-    raise
+        os.chmod(tmp_meta, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, separators=(",", ":"))
+            fh.write("\n")
+        os.replace(tmp_meta, meta_path)
+    except Exception:
+        try:
+            os.unlink(tmp_meta)
+        except OSError:
+            pass
+        raise
 
-print(pid)
-' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$name" "$port" "$cmd"
+    os.write(go_w, b"1")
+    close_fd_quiet(go_w); go_w = None
+except Exception as exc:
+    close_fd_quiet(go_w); go_w = None
+    if sup_pid and sup_pid > 1:
+        import signal
+        try:
+            os.kill(sup_pid, signal.SIGKILL)
+        except OSError:
+            pass
+    sys.stderr.write(f"failed to launch supervised daemon \x27{name}\x27: {exc}\n")
+    sys.exit(1)
+finally:
+    for fd in (log_fd, cfg_r, cfg_w, ready_r, ready_w, go_r, go_w):
+        close_fd_quiet(fd)
+
+print(sup_pid)
+' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$PROJ_LIB_DIR" "$name" "$port" "$cmd"
 }
 
 _web_inspect_service() {
@@ -1351,11 +1547,21 @@ try:
     if not handles:
         sys.exit(10)
 
-    for pid, pfd in list(handles.items()):
-        if not send_sig_fd(pfd, signal.SIGTERM):
-            os.close(handles.pop(pid))
+    if meta.get("supervised") is True and recorded_pid is not None and recorded_pid in handles:
+        if not send_sig_fd(handles[recorded_pid], signal.SIGTERM):
+            os.close(handles.pop(recorded_pid))
+        wait_handles(handles, 4.5)
+        if handles:
+            for pid, pfd in list(handles.items()):
+                if not send_sig_fd(pfd, signal.SIGTERM):
+                    os.close(handles.pop(pid))
+            wait_handles(handles, 0.5)
+    else:
+        for pid, pfd in list(handles.items()):
+            if not send_sig_fd(pfd, signal.SIGTERM):
+                os.close(handles.pop(pid))
 
-    wait_handles(handles, 5.0)
+        wait_handles(handles, 5.0)
 
     if handles:
         newly_found = collect_descendants(handles)
@@ -1437,13 +1643,88 @@ web_status_json() { # <name> → single JSON object
 	local row name port status pid cmd
 	row=$(web_status "${1:-}") || return 1
 	IFS=$'\t' read -r name port status pid cmd <<< "$row"
-	jq -cn \
-		--arg name "$name" \
-		--arg port "$port" \
-		--arg status "$status" \
-		--arg pid "$pid" \
-		--arg command "$cmd" \
-		'{name:$name, port:$port, status:$status, pid:$pid, command:$command}'
+	python3 -c '
+import errno, json, os, stat, sys
+
+run_dir, name, port, status, pid_str, cmd = sys.argv[1:7]
+meta_path = os.path.join(run_dir, f"{name}.meta")
+sup_path = os.path.join(run_dir, f"{name}.supervisor.json")
+stopped_path = os.path.join(run_dir, f"{name}.stopped")
+
+def read_json_safe(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+
+def is_regular_safe(path):
+    try:
+        st = os.lstat(path)
+        return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+    except OSError:
+        return False
+
+meta = read_json_safe(meta_path)
+sup = read_json_safe(sup_path)
+stopped_intentionally = is_regular_safe(stopped_path)
+
+supervised = bool(meta and meta.get("name") == name and meta.get("supervised") is True)
+child_pid = None
+restarts = 0
+supervisor_state = None
+last_exit_code = None
+last_exit_signal = None
+
+if status == "running" and meta and sup and meta.get("name") == name and sup.get("name") == name:
+    meta_inst = str(meta.get("instance_id") or "")
+    sup_inst = str(sup.get("instance_id") or "")
+    if meta_inst and meta_inst == sup_inst:
+        supervised = True
+        cpid = sup.get("child_pid")
+        if isinstance(cpid, int) and not isinstance(cpid, bool) and cpid > 1:
+            child_pid = str(cpid)
+        rst = sup.get("restarts")
+        if isinstance(rst, int) and not isinstance(rst, bool) and rst >= 0:
+            restarts = rst
+        sstate = sup.get("state")
+        if isinstance(sstate, str) and sstate:
+            supervisor_state = sstate
+        lec = sup.get("last_exit_code")
+        if isinstance(lec, int) and not isinstance(lec, bool):
+            last_exit_code = lec
+        les = sup.get("last_exit_signal")
+        if isinstance(les, str) and les:
+            last_exit_signal = les
+
+print(json.dumps({
+    "name": name,
+    "port": port,
+    "status": status,
+    "pid": pid_str,
+    "command": cmd,
+    "supervised": supervised,
+    "stopped_intentionally": stopped_intentionally,
+    "child_pid": child_pid,
+    "restarts": restarts,
+    "supervisor_state": supervisor_state,
+    "last_exit_code": last_exit_code,
+    "last_exit_signal": last_exit_signal,
+}, separators=(",", ":")))
+' "$PROJ_WEB_RUN" "$name" "$port" "$status" "$pid" "$cmd"
 }
 
 _web_registry_touch() {
@@ -1500,6 +1781,8 @@ _web_start_locked() {
 		return 1
 	fi
 	_web_remove_meta_safe "$name" || return 1
+	_web_remove_supervisor_state_safe "$name" || return 1
+	_web_remove_stopped_marker "$name" || return 1
 	pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
 	if ! {
 		cat "$PROJ_WEB_REGISTRY"
@@ -1507,6 +1790,7 @@ _web_start_locked() {
 	} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
 		_web_stop_verified_service "$name" >/dev/null 2>&1 || true
 		_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
+		_web_remove_supervisor_state_safe "$name" >/dev/null 2>&1 || true
 		return 1
 	fi
 	if ! _web_wait_for_bind_or_exit "$port" "$pid"; then
@@ -1532,14 +1816,19 @@ _web_stop_locked() {
 	case "$stop_rc" in
 		0)
 			_web_remove_meta_safe "$name" || return 1
+			_web_remove_supervisor_state_safe "$name" || return 1
+			_web_write_stopped_marker "$name" || return 1
 			return 0 ;;
 		10)
 			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
 				_web_remove_meta_safe "$name" || return 1
+				_web_remove_supervisor_state_safe "$name" || return 1
 				echo "refusing to signal unmanaged process (pid ${busy_pid:-unknown}) listening on port $port for service '$name'" >&2
 				return 2
 			fi
 			_web_remove_meta_safe "$name" || return 1
+			_web_remove_supervisor_state_safe "$name" || return 1
+			_web_write_stopped_marker "$name" || return 1
 			return 0 ;;
 		*)
 			return 1 ;;
@@ -1567,6 +1856,8 @@ _web_restart_locked() {
 		echo "port $port is already in use (pid ${busy_pid:-unknown})" >&2
 		return 1
 	fi
+	_web_remove_supervisor_state_safe "$name" || return 1
+	_web_remove_stopped_marker "$name" || return 1
 	pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
 	_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
 	return 0
@@ -1588,6 +1879,8 @@ _web_rm_locked() {
 		fi
 	fi
 	_web_remove_meta_safe "$name" || return 1
+	_web_remove_supervisor_state_safe "$name" || return 1
+	_web_remove_stopped_marker "$name" || return 1
 	awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
 		| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"
 }
@@ -1652,7 +1945,7 @@ _web_autostart_locked() {
 		case "$status" in
 			running) ;;
 			port-conflict)
-				if ! _web_remove_meta_safe "$name"; then
+				if ! _web_remove_meta_safe "$name" || ! _web_remove_supervisor_state_safe "$name"; then
 					had_hard_err=1
 					continue
 				fi
@@ -1662,11 +1955,13 @@ _web_autostart_locked() {
 				echo "web autostart error: $name (process ownership unverifiable; preserving metadata)" >&2
 				had_hard_err=1 ;;
 			stopped)
-				if ! _web_remove_meta_safe "$name"; then
+				if ! _web_remove_meta_safe "$name" || ! _web_remove_supervisor_state_safe "$name"; then
 					had_hard_err=1
 					continue
 				fi
-				if _web_launch_daemon "$name" "$port" "$cmd" >/dev/null; then
+				if _web_is_intentionally_stopped "$name"; then
+					echo "web autostart: $name (skipped; explicitly stopped)"
+				elif _web_launch_daemon "$name" "$port" "$cmd" >/dev/null; then
 					echo "web autostart: $name (port $port)"
 				else
 					had_hard_err=1
@@ -1685,6 +1980,182 @@ _web_autostart_locked() {
 # exit 0 = ok, exit 2 = port-conflict only, exit 1 = hard verification/launch/registry error)
 web_autostart() {
 	_web_with_lock _web_autostart_locked "$@"
+}
+
+_web_emit_ensure_result() {
+	local name="$1" port="$2" action="$3" status="$4" pid="$5" json_out="$6"
+	if [ "$json_out" = "1" ]; then
+		jq -cn \
+			--arg name "$name" \
+			--arg port "$port" \
+			--arg action "$action" \
+			--arg status "$status" \
+			--arg pid "$pid" \
+			'{name:$name, port:$port, action:$action, status:$status, pid:$pid}'
+	else
+		printf '%s\n' "$action"
+	fi
+}
+
+_web_ensure_locked() {
+	local name="${1:-}" port="${2:-}" reload="${3:-0}" respect_stopped="${4:-0}" json_out="${5:-0}"
+	shift 5 || true
+	[ $# -gt 0 ] || { echo "usage: web_ensure <name> <port> <reload> <respect_stopped> <json> <command...>" >&2; return 2; }
+	local IFS=' ' cmd="$*"
+	_web_validate_service_paths "$name" || return 1
+	_web_validate_port "$port" || return 1
+	_web_validate_command "$cmd" || return 1
+	_web_preflight_pidfd || return 1
+	_web_registry_touch || return 1
+
+	local conflict_svc
+	conflict_svc=$(awk -F'\t' -v n="$name" -v p="$port" '$1 !~ /^[[:space:]]*(#|$)/ && $1 != n && $2 == p {print $1; exit}' "$PROJ_WEB_REGISTRY")
+	if [ -n "$conflict_svc" ]; then
+		echo "port-conflict: port $port is registered to '$conflict_svc'" >&2
+		return 2
+	fi
+
+	local existing_row="" inspect_out st old_pid old_pids _stale busy_pid pid stop_rc=0
+	existing_row=$(awk -F'\t' -v n="$name" '$1==n{print $0; exit}' "$PROJ_WEB_REGISTRY")
+
+	if [ -z "$existing_row" ]; then
+		if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+			echo "port $port is already in use (pid ${busy_pid:-unknown}) — port-conflict" >&2
+			return 2
+		fi
+		inspect_out=$(_web_inspect_service "$name" "$port") || return 1
+		IFS=$'\t' read -r st old_pid old_pids _stale <<< "$inspect_out"
+		if [ "$st" = "unverifiable" ]; then
+			echo "refusing to ensure '$name': process ownership unverifiable; preserving metadata" >&2
+			return 1
+		fi
+		if [ "$st" = "running" ]; then
+			echo "service '$name' already has an active managed process (pid $old_pid)" >&2
+			return 1
+		fi
+		_web_remove_meta_safe "$name" || return 1
+		_web_remove_supervisor_state_safe "$name" || return 1
+		_web_remove_stopped_marker "$name" || return 1
+		pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+		if ! {
+			cat "$PROJ_WEB_REGISTRY"
+			printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
+		} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
+			_web_stop_verified_service "$name" >/dev/null 2>&1 || true
+			_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
+			_web_remove_supervisor_state_safe "$name" >/dev/null 2>&1 || true
+			return 1
+		fi
+		_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
+		_web_emit_ensure_result "$name" "$port" "started" "running" "$pid" "$json_out"
+		return 0
+	fi
+
+	local cur_port cur_cmd config_changed=0 was_stopped_intentionally=0
+	cur_port=$(printf '%s' "$existing_row" | cut -f2)
+	cur_cmd=$(printf '%s' "$existing_row" | cut -f3-)
+	_web_validate_port "$cur_port" || return 1
+	inspect_out=$(_web_inspect_service "$name" "$cur_port") || return 1
+	IFS=$'\t' read -r st old_pid old_pids _stale <<< "$inspect_out"
+	if [ "$st" = "unverifiable" ]; then
+		echo "refusing to ensure '$name': process ownership unverifiable; preserving metadata" >&2
+		return 1
+	fi
+
+	if [ "$cur_port" != "$port" ] || [ "$cur_cmd" != "$cmd" ]; then
+		config_changed=1
+	fi
+
+	if [ "$config_changed" -eq 1 ]; then
+		if [ "$cur_port" != "$port" ] && busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+			echo "port-conflict: port $port is already in use (pid ${busy_pid:-unknown})" >&2
+			return 2
+		fi
+		if [ "$cur_port" = "$port" ] && [ "$st" = "port-conflict" ]; then
+			echo "port-conflict: port $port is already in use (pid ${old_pids:-unknown})" >&2
+			return 2
+		fi
+		if [ "$st" = "stopped" ] && [ "$respect_stopped" = "1" ] && _web_is_intentionally_stopped "$name"; then
+			was_stopped_intentionally=1
+		fi
+		if [ "$st" = "running" ]; then
+			stop_rc=0
+			_web_stop_verified_service "$name" || stop_rc=$?
+			if [ "$stop_rc" -ne 0 ] && [ "$stop_rc" -ne 10 ]; then
+				return 1
+			fi
+		fi
+		_web_remove_meta_safe "$name" || return 1
+		_web_remove_supervisor_state_safe "$name" || return 1
+		_web_registry_upsert_locked "$name" "$port" "$cmd" || return 1
+		if [ "$was_stopped_intentionally" = "1" ]; then
+			_web_emit_ensure_result "$name" "$port" "stopped" "stopped" "0" "$json_out"
+			return 0
+		fi
+		if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+			echo "port-conflict: port $port is already in use (pid ${busy_pid:-unknown})" >&2
+			return 2
+		fi
+		_web_remove_stopped_marker "$name" || return 1
+		pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+		_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
+		_web_emit_ensure_result "$name" "$port" "restarted" "running" "$pid" "$json_out"
+		return 0
+	fi
+
+	case "$st" in
+		port-conflict)
+			_web_remove_meta_safe "$name" || return 1
+			_web_remove_supervisor_state_safe "$name" || return 1
+			echo "port-conflict: port $port is already in use (pid ${old_pids:-unknown})" >&2
+			return 2 ;;
+		running)
+			if [ "$reload" = "0" ]; then
+				_web_emit_ensure_result "$name" "$port" "running" "running" "$old_pid" "$json_out"
+				return 0
+			fi
+			stop_rc=0
+			_web_stop_verified_service "$name" || stop_rc=$?
+			if [ "$stop_rc" -ne 0 ] && [ "$stop_rc" -ne 10 ]; then
+				return 1
+			fi
+			_web_remove_meta_safe "$name" || return 1
+			_web_remove_supervisor_state_safe "$name" || return 1
+			_web_remove_stopped_marker "$name" || return 1
+			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+				echo "port-conflict: port $port is already in use (pid ${busy_pid:-unknown})" >&2
+				return 2
+			fi
+			pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+			_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
+			_web_emit_ensure_result "$name" "$port" "restarted" "running" "$pid" "$json_out"
+			return 0 ;;
+		stopped)
+			_web_remove_meta_safe "$name" || return 1
+			_web_remove_supervisor_state_safe "$name" || return 1
+			if [ "$respect_stopped" = "1" ] && _web_is_intentionally_stopped "$name"; then
+				_web_emit_ensure_result "$name" "$port" "stopped" "stopped" "0" "$json_out"
+				return 0
+			fi
+			if busy_pid=$(_web_port_in_use "$port" 2>/dev/null); then
+				echo "port-conflict: port $port is already in use (pid ${busy_pid:-unknown})" >&2
+				return 2
+			fi
+			_web_remove_stopped_marker "$name" || return 1
+			pid=$(_web_launch_daemon "$name" "$port" "$cmd") || return 1
+			_web_wait_for_bind_or_exit "$port" "$pid" >/dev/null 2>&1 || true
+			_web_emit_ensure_result "$name" "$port" "restarted" "running" "$pid" "$json_out"
+			return 0 ;;
+		*)
+			echo "web ensure error: unexpected status '$st' for '$name'" >&2
+			return 1 ;;
+	esac
+}
+
+# web_ensure <name> <port> <reload:0|1> <respect_stopped:0|1> <json:0|1> <command...>
+# Single atomic startup owner under $PROJ_STATE/web.lock.
+web_ensure() {
+	_web_with_lock _web_ensure_locked "$@"
 }
 
 _web_registry_row() { # <name> → registry row, or fail

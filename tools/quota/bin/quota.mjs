@@ -1035,7 +1035,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const authToken =
       parsed.flags.authToken !== null ? parsed.flags.authToken : undefined;
     const allowedHosts = undefined;
-    const { waitForClose } = await runHttpServer({
+    const { close, waitForClose } = await runHttpServer({
       stateDir,
       port,
       host,
@@ -1043,8 +1043,36 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
       allowedHosts,
       env,
     });
-    await waitForClose;
-    return 0;
+
+    let fatalHandling = false;
+    const onFatal = (kind, err) => {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = sanitizeErrorMessage(rawMsg, 240) || "Unknown fatal error";
+      const codePart = typeof err?.code === "string" ? ` code=${err.code}` : "";
+      process.stderr.write(
+        `[${new Date().toISOString()}] [quota-serve] fatal: ${kind} (pid=${process.pid}${codePart}): ${safeMsg}\n`
+      );
+      if (fatalHandling) return;
+      fatalHandling = true;
+      process.exitCode = 1;
+      const forceTimer = setTimeout(() => process.exit(1), 500);
+      forceTimer.unref?.();
+      void Promise.resolve(close()).finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(1);
+      });
+    };
+    const onUncaughtException = (err) => onFatal("uncaughtException", err);
+    const onUnhandledRejection = (reason) => onFatal("unhandledRejection", reason);
+    process.on("uncaughtException", onUncaughtException);
+    process.on("unhandledRejection", onUnhandledRejection);
+    try {
+      await waitForClose;
+    } finally {
+      process.off("uncaughtException", onUncaughtException);
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+    return process.exitCode && process.exitCode !== 0 ? process.exitCode : 0;
   }
 
   if (parsed.command === "setup") {

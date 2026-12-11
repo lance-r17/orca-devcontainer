@@ -314,7 +314,50 @@ function securityHeaders(extraHeaders = {}) {
   };
 }
 
+function logServeEvent(level, message) {
+  const safe = redactPublicText(sanitizeErrorMessage(message, 240), 240) || "event";
+  process.stderr.write(`[${new Date().toISOString()}] [quota-serve] ${level}: ${safe}\n`);
+}
+
+/**
+ * Distinguish HTTP server liveness from provider quota failures.
+ * Expected unauthenticated 401 on protected routes when QUOTA_HTTP_TOKEN is active
+ * proves the HTTP server is live and enforcing auth.
+ */
+export function classifyHttpLiveness({ statusCode, pathname = "/health", body = null } = {}) {
+  if (typeof statusCode !== "number" || !Number.isInteger(statusCode)) {
+    return { http_live: false, reason: "unreachable" };
+  }
+  if (statusCode >= 500) {
+    return { http_live: false, reason: `server_error_${statusCode}` };
+  }
+  if (pathname === "/health") {
+    if (statusCode === 200 && body && body.ok === true && body.service === "quota-mcp") {
+      return { http_live: true, reason: "health_ok" };
+    }
+    return { http_live: false, reason: "unhealthy_response" };
+  }
+  if (statusCode === 401) {
+    return { http_live: true, reason: "auth_required" };
+  }
+  if (statusCode === 403) {
+    return { http_live: true, reason: "forbidden_request" };
+  }
+  if (statusCode >= 200 && statusCode < 400) {
+    return { http_live: true, reason: "ok" };
+  }
+  return { http_live: true, reason: `client_error_${statusCode}` };
+}
+
 function sendJson(res, statusCode, data, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    try {
+      res.destroy();
+    } catch {
+      // Ignore socket teardown errors.
+    }
+    return;
+  }
   const payload = JSON.stringify(data);
   res.writeHead(
     statusCode,
@@ -327,6 +370,14 @@ function sendJson(res, statusCode, data, extraHeaders = {}) {
 }
 
 function sendHtml(res, statusCode, html, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    try {
+      res.destroy();
+    } catch {
+      // Ignore socket teardown errors.
+    }
+    return;
+  }
   res.writeHead(
     statusCode,
     securityHeaders({
@@ -1538,15 +1589,22 @@ export function createHttpServer({
             { Allow: "GET" }
           );
         }
-        const db = openQuotaStore(resolvedStateDir);
         let poolsCount = 0;
+        let ledgerOk = true;
         try {
-          poolsCount = getLatestSnapshots(db).length;
-        } finally {
-          db.close();
+          const db = openQuotaStore(resolvedStateDir);
+          try {
+            poolsCount = getLatestSnapshots(db).length;
+          } finally {
+            db.close();
+          }
+        } catch {
+          ledgerOk = false;
         }
         return sendJson(res, 200, {
           ok: true,
+          http_live: true,
+          ledger_ok: ledgerOk,
           service: "quota-mcp",
           version: QUOTA_VERSION,
           pools: poolsCount,
@@ -2066,6 +2124,12 @@ export function createHttpServer({
       return sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const code = typeof err?.statusCode === "number" ? err.statusCode : 500;
+      if (code >= 500) {
+        logServeEvent(
+          "error",
+          `request error (${err?.code || err?.name || "Error"}): ${err?.message || "internal error"}`
+        );
+      }
       const msg =
         code >= 500
           ? "Internal server error"
@@ -2073,6 +2137,7 @@ export function createHttpServer({
       return sendJson(res, code, { error: msg });
     }
   });
+  server.authEnabled = authEnabled;
   server.clearSessions = () => {
     sessions.clear();
   };
@@ -2101,9 +2166,10 @@ export async function runHttpServer({
   authRateLimitWindowMs = AUTH_RATE_LIMIT_WINDOW_MS,
   maxAuthRateLimitKeys = MAX_AUTH_RATE_LIMIT_KEYS,
 } = {}) {
+  const effectiveHost = host || DEFAULT_QUOTA_HOST;
   const server = createHttpServer({
     stateDir,
-    host,
+    host: effectiveHost,
     port,
     authToken,
     allowedHosts,
@@ -2133,37 +2199,79 @@ export async function runHttpServer({
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    server.listen(port, host);
+    server.listen(port, effectiveHost);
   });
 
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
   process.stderr.write(
-    `orca-quota listening on http://${host}:${actualPort} (UI: GET /, MCP: POST /mcp, statusLine: POST /statusline/claude)\n`
+    `orca-quota listening on http://${effectiveHost}:${actualPort} (UI: GET /, MCP: POST /mcp, statusLine: POST /statusline/claude)\n`
   );
+  logServeEvent(
+    "info",
+    `started (pid=${process.pid}, host=${effectiveHost}, port=${actualPort}, auth=${server.authEnabled ? "on" : "off"})`
+  );
+
+  const onRuntimeError = (err) => {
+    const code = err?.code ? ` code=${err.code}` : "";
+    logServeEvent(
+      "error",
+      `HTTP server runtime error${code}: ${err?.message || "unknown error"}`
+    );
+  };
+  server.on("error", onRuntimeError);
 
   let closing = false;
   const close = () => {
     if (closing) return Promise.resolve();
     closing = true;
     return new Promise((resolve) => {
-      server.closeAllConnections?.();
-      server.close(() => resolve());
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(safetyTimer);
+        resolve();
+      };
+      const safetyTimer = setTimeout(done, 3_000);
+      safetyTimer.unref?.();
+      try {
+        server.closeAllConnections?.();
+      } catch {
+        // Ignore connection-close errors during shutdown.
+      }
+      server.close(done);
     });
   };
 
   const waitForClose = new Promise((resolve) => {
     const cleanupSignals = () => {
+      server.off("error", onRuntimeError);
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
+      process.off("SIGHUP", onSighup);
     };
-    const onSignal = () => {
+    const onSighup = () => {
+      logServeEvent(
+        "info",
+        `received SIGHUP (pid=${process.pid}); ignoring in detached daemon mode`
+      );
+    };
+    const onSignal = (sig) => {
       cleanupSignals();
-      void close().then(resolve);
+      logServeEvent(
+        "info",
+        `received ${sig} (pid=${process.pid}); shutting down HTTP server`
+      );
+      void close().then(() => {
+        logServeEvent("info", `HTTP server closed cleanly (signal=${sig})`);
+        resolve();
+      });
     };
     if (installSignalHandlers) {
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
+      process.on("SIGHUP", onSighup);
     }
     server.once("close", () => {
       cleanupSignals();
