@@ -9,6 +9,8 @@ import { ALL_PROVIDERS, collectQuota } from "../lib/cache.mjs";
 import {
   DEFAULT_QUOTA_HOST,
   DEFAULT_QUOTA_PORT,
+  logServeEvent,
+  normalizeAllowlistedErrorCode,
   runHttpServer,
 } from "../lib/http.mjs";
 import { runStdioServer } from "../lib/mcp.mjs";
@@ -1035,16 +1037,61 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const authToken =
       parsed.flags.authToken !== null ? parsed.flags.authToken : undefined;
     const allowedHosts = undefined;
-    const { waitForClose } = await runHttpServer({
-      stateDir,
-      port,
-      host,
-      authToken,
-      allowedHosts,
-      env,
-    });
-    await waitForClose;
-    return 0;
+    let serverHandle;
+    try {
+      serverHandle = await runHttpServer({
+        stateDir,
+        port,
+        host,
+        authToken,
+        allowedHosts,
+        env,
+      });
+    } catch (err) {
+      if (err?.isUsageError) throw err;
+      logServeEvent({
+        level: "fatal",
+        event: "server_startup_error",
+        pid: process.pid,
+        errorCode: normalizeAllowlistedErrorCode(err),
+      });
+      return 1;
+    }
+    const { close, waitForClose } = serverHandle;
+
+    let fatalHandling = false;
+    const onFatal = (kind, err) => {
+      const event =
+        kind === "uncaughtException"
+          ? "fatal_uncaught_exception"
+          : "fatal_unhandled_rejection";
+      logServeEvent({
+        level: "fatal",
+        event,
+        pid: process.pid,
+        errorCode: normalizeAllowlistedErrorCode(err),
+      });
+      if (fatalHandling) return;
+      fatalHandling = true;
+      process.exitCode = 1;
+      const forceTimer = setTimeout(() => process.exit(1), 500);
+      forceTimer.unref?.();
+      void Promise.resolve(close()).finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(1);
+      });
+    };
+    const onUncaughtException = (err) => onFatal("uncaughtException", err);
+    const onUnhandledRejection = (reason) => onFatal("unhandledRejection", reason);
+    process.on("uncaughtException", onUncaughtException);
+    process.on("unhandledRejection", onUnhandledRejection);
+    try {
+      await waitForClose;
+    } finally {
+      process.off("uncaughtException", onUncaughtException);
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+    return process.exitCode && process.exitCode !== 0 ? process.exitCode : 0;
   }
 
   if (parsed.command === "setup") {

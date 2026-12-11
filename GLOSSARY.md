@@ -32,10 +32,15 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   repository (`.repo-managed`, `.proj-bot-ignore`, Git tracking, `SOUL.md`/`bot.json`
   repo provenance, or exclude globs) and always refused by `proj bot-sync`.
 - **Managed service** — a daemonized command registered in
-  `${PROJ_STATE}/web.tsv` (`proj web start`) whose runtime identity (`pid`,
-  `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, and canonical
-  `$PROJ_STATE`) is persisted in `${PROJ_STATE}/web-run/<name>.meta` and
-  verified via kernel `pidfd` before signaling.
+  `${PROJ_STATE}/web.tsv` (`proj web start` or `proj web ensure`) running
+  under `tools/proj/web-supervisor.py`, with distinct **supervisor identity**
+  (`pid`, `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, canonical
+  `$PROJ_STATE`, and `supervised: true` in `${PROJ_STATE}/web-run/<name>.meta`)
+  and **child identity** (`child_pid`, `child_starttime`, restart counters, and
+  `state` in `${PROJ_STATE}/web-run/<name>.supervisor.json`), verified via kernel
+  `pidfd` before signaling across explicit states (`running`, `restarting`,
+  `stopping`, `legacy`, `unsupervised`, `stopped` with optional `.stopped`
+  marker, `port-conflict`, `unverifiable`).
 - **Discovered listener** — an active TCP listening socket reported by
   `proj web list` (live socket inspection via `ss`), independent of whether it
   was launched by `proj web`.

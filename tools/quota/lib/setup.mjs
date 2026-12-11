@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateAuthTokenConfig } from "./http.mjs";
+import { classifyHttpLiveness, validateAuthTokenConfig } from "./http.mjs";
 import {
   ensureVerifiedStateDir,
   loadHttpEnvFileWithMeta,
@@ -30,6 +30,37 @@ const QUOTA_TOOL_DIR = path.resolve(
 );
 const MAX_MCP_CONFIG_BYTES = 1024 * 1024;
 const HTTP_ENV_RELOAD_PENDING_META_KEY = "http_env_reload_pending";
+const FLOCK_BIN = "/usr/bin/flock";
+const SETUP_LOCK_FILENAME = "setup.lock";
+
+function withSetupLock(stateDir, fn, { env = process.env, timeoutSec = 30 } = {}) {
+  const realStateDir = fs.realpathSync(stateDir);
+  const lockPath = path.join(realStateDir, SETUP_LOCK_FILENAME);
+  assertSafeRegularPath(lockPath, "setup lock");
+
+  const openFlags =
+    fs.constants.O_RDWR |
+    fs.constants.O_CREAT |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(lockPath, openFlags, 0o600);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing non-regular setup lock: ${lockPath}`);
+    }
+    execFileSync(FLOCK_BIN, ["-x", "-w", String(timeoutSec), "3"], {
+      env,
+      stdio: ["ignore", "ignore", "pipe", fd],
+    });
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore close error on cleanup path.
+    }
+  }
+}
 
 function assertNoSymlinkDirs(dirs) {
   for (const dir of dirs) {
@@ -362,22 +393,6 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isLoopbackPortOccupiedSync(port) {
-  try {
-    execFileSync(
-      process.execPath,
-      [
-        "-e",
-        `const net=require("node:net");const p=${Number(port)};const probe=(h)=>new Promise((r)=>{const s=net.createConnection({host:h,port:p});let done=false;const fin=(v)=>{if(done)return;done=true;try{s.destroy()}catch{}r(v)};s.setTimeout(250,()=>fin(false));s.on("connect",()=>fin(true));s.on("error",()=>fin(false))});Promise.all([probe("127.0.0.1"),probe("::1")]).then((rs)=>process.exit(rs.some(Boolean)?0:1));`,
-      ],
-      { timeout: 1500, stdio: ["ignore", "ignore", "ignore"] }
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Strictly match only our canonical quota-managed Claude statusLine hook command.
  */
@@ -426,23 +441,188 @@ function resolveStatePath(childEnv, envKey, defaultRel, projState) {
   return path.join(projState, defaultRel);
 }
 
-function checkQuotaHealthSync(port) {
+export function probeHttpLivenessSync(port, pathname = "/health") {
+  let statusCode = null;
+  let body = null;
   try {
-    execFileSync(
+    const out = execFileSync(
       process.execPath,
       [
         "-e",
-        `const http=require("node:http");const req=http.get({host:"127.0.0.1",port:${Number(port)},path:"/health"},res=>{let b="";res.on("data",d=>b+=d);res.on("end",()=>{try{const j=JSON.parse(b);process.exit(res.statusCode===200&&j&&j.ok===true&&j.service==="quota-mcp"?0:1)}catch{process.exit(1)}})});req.on("error",()=>process.exit(1));req.setTimeout(1000,()=>{req.destroy();process.exit(1)});`,
+        `const http=require("node:http");const req=http.get({host:"127.0.0.1",port:${Number(port)},path:${JSON.stringify(String(pathname || "/health"))}},res=>{let b="";res.on("data",d=>b+=d);res.on("end",()=>{let parsed=null;try{parsed=JSON.parse(b)}catch{}process.stdout.write(JSON.stringify({statusCode:res.statusCode,body:parsed}));process.exit(0)})});req.on("error",()=>process.exit(1));req.setTimeout(1000,()=>{req.destroy();process.exit(1)});`,
       ],
-      { timeout: 2000, stdio: ["ignore", "pipe", "pipe"] }
-    );
-    return true;
+      { timeout: 2000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    ).trim();
+    if (out) {
+      const parsed = JSON.parse(out);
+      statusCode = parsed.statusCode ?? null;
+      body = parsed.body ?? null;
+    }
   } catch {
-    return false;
+    statusCode = null;
+    body = null;
+  }
+  const classification = classifyHttpLiveness({
+    statusCode,
+    pathname,
+    body,
+  });
+  return { ...classification, statusCode, body };
+}
+
+function readProcStatBasic(pid) {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8").trim();
+    const rparen = raw.lastIndexOf(")");
+    if (rparen === -1) return null;
+    const fields = raw.slice(rparen + 2).trim().split(/\s+/);
+    if (fields.length <= 1) return null;
+    const state = fields[0];
+    if (state === "Z" || state === "X" || state === "x") return null;
+    const ppid = Number(fields[1]);
+    if (!Number.isInteger(ppid) || ppid < 0) return null;
+    return { state, ppid };
+  } catch {
+    return null;
   }
 }
 
-function verifyWebServiceReady(projBin, port, projEnv, { timeoutMs = 3000 } = {}) {
+export function verifyProcessOwnsLoopbackListener(supPid, childPid, port) {
+  if (
+    !Number.isInteger(supPid) ||
+    supPid <= 1 ||
+    !Number.isInteger(childPid) ||
+    childPid <= 1 ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    return false;
+  }
+  if (typeof process.getuid !== "function") {
+    return false;
+  }
+  const myUid = process.getuid();
+
+  const loopbackHex = os.endianness() === "BE" ? "7F000001" : "0100007F";
+  const targetAddr = `${loopbackHex}:${port.toString(16).toUpperCase().padStart(4, "0")}`;
+  const listeningInodes = new Set();
+  try {
+    const lines = fs.readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1);
+    for (const line of lines) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 10) continue;
+      if (cols[3] !== "0A") continue;
+      if (cols[1].toUpperCase() !== targetAddr) continue;
+      if (Number(cols[7]) !== myUid) continue;
+      if (/^\d+$/.test(cols[9]) && Number(cols[9]) > 0) {
+        listeningInodes.add(cols[9]);
+      }
+    }
+  } catch {
+    return false;
+  }
+  if (listeningInodes.size === 0) {
+    return false;
+  }
+
+  try {
+    if (fs.statSync(`/proc/${supPid}`).uid !== myUid) return false;
+    if (fs.statSync(`/proc/${childPid}`).uid !== myUid) return false;
+  } catch {
+    return false;
+  }
+  const supStat = readProcStatBasic(supPid);
+  const childStat = readProcStatBasic(childPid);
+  if (!supStat || !childStat || childStat.ppid !== supPid) {
+    return false;
+  }
+
+  const ownedPids = new Set([childPid]);
+  try {
+    const ppidMap = new Map();
+    const candidates = [];
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const p = Number(entry);
+      if (p <= 1 || p === supPid || p === childPid) continue;
+      try {
+        if (fs.statSync(`/proc/${p}`).uid !== myUid) continue;
+      } catch {
+        continue;
+      }
+      const st = readProcStatBasic(p);
+      if (!st) continue;
+      ppidMap.set(p, st.ppid);
+      candidates.push(p);
+    }
+    for (const p of candidates) {
+      let cur = p;
+      for (let depth = 0; depth < 32; depth += 1) {
+        const parent = ppidMap.get(cur);
+        if (parent === childPid) {
+          ownedPids.add(p);
+          break;
+        }
+        if (parent === undefined || parent <= 1 || !ppidMap.has(parent)) {
+          break;
+        }
+        cur = parent;
+      }
+    }
+  } catch {
+    // Fallback to checking childPid directly below if /proc enumeration fails mid-scan.
+  }
+
+  for (const p of ownedPids) {
+    try {
+      const fds = fs.readdirSync(`/proc/${p}/fd`);
+      for (const fdName of fds) {
+        try {
+          const target = fs.readlinkSync(`/proc/${p}/fd/${fdName}`);
+          if (target.startsWith("socket:[") && target.endsWith("]")) {
+            const inode = target.slice(8, -1);
+            if (listeningInodes.has(inode)) {
+              return true;
+            }
+          }
+        } catch {
+          // Ignore closed fd races during scan.
+        }
+      }
+    } catch {
+      // Ignore short-lived descendant exits.
+    }
+  }
+  return false;
+}
+
+function isFreshSupervisedInstance(st, prevStatus) {
+  if (!prevStatus) return true;
+  const supChanged =
+    String(st.pid || "") !== String(prevStatus.pid || "") ||
+    (Boolean(st.starttime) && st.starttime !== prevStatus.starttime);
+  if (!supChanged) return false;
+  if (prevStatus.child_pid) {
+    const childChanged =
+      String(st.child_pid || "") !== String(prevStatus.child_pid || "") ||
+      (Boolean(st.child_starttime) && st.child_starttime !== prevStatus.child_starttime);
+    if (!childChanged) return false;
+  }
+  return true;
+}
+
+export function verifyWebServiceReady(
+  projBin,
+  port,
+  projEnv,
+  {
+    timeoutMs = 5000,
+    expectedSupPid = null,
+    prevStatus = null,
+    requireFreshInstance = false,
+  } = {}
+) {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const raw = execFileSync(projBin, ["web", "status", "quota-mcp", "--json"], {
@@ -451,17 +631,42 @@ function verifyWebServiceReady(projBin, port, projEnv, { timeoutMs = 3000 } = {}
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
     const st = raw ? JSON.parse(raw) : null;
-    if (!st || st.status !== "running") {
+    if (
+      !st ||
+      st.status === "stopped" ||
+      st.status === "port-conflict" ||
+      st.status === "unverifiable" ||
+      st.status === "legacy" ||
+      st.status === "unsupervised"
+    ) {
       throw new Error(
         `quota-mcp failed to stay running on port ${port} (status: ${st?.status || "unknown"})`
       );
     }
-    if (checkQuotaHealthSync(port)) {
-      return { pid: st.pid, ready: true };
+    const supPid = Number(st.pid);
+    const childPid = Number(st.child_pid);
+    const matchesExpectedSup =
+      !expectedSupPid || String(st.pid || "") === String(expectedSupPid);
+    const readyState =
+      st.status === "running" &&
+      st.supervised === true &&
+      st.supervisor_state === "running" &&
+      Number.isInteger(supPid) &&
+      supPid > 1 &&
+      Number.isInteger(childPid) &&
+      childPid > 1 &&
+      matchesExpectedSup &&
+      (!requireFreshInstance || isFreshSupervisedInstance(st, prevStatus));
+
+    if (readyState && verifyProcessOwnsLoopbackListener(supPid, childPid, Number(port))) {
+      const liveness = probeHttpLivenessSync(port, "/health");
+      if (liveness.http_live) {
+        return { pid: st.pid, child_pid: st.child_pid, ready: true, liveness };
+      }
     }
     if (Date.now() >= deadline) {
       throw new Error(
-        `quota-mcp did not become ready on port ${port} within ${timeoutMs}ms`
+        `quota-mcp did not become ready as verified listener on 127.0.0.1:${port} within ${timeoutMs}ms (status: ${st.status}, supervisor_state: ${st.supervisor_state || "unknown"})`
       );
     }
     sleepMs(100);
@@ -684,140 +889,83 @@ function configureProjWeb(
     PROJ_WEB_LOGS: resolveStatePath(childEnv, "PROJ_WEB_LOGS", "web-logs", projState),
     PROJ_WEB_RUN: resolveStatePath(childEnv, "PROJ_WEB_RUN", "web-run", projState),
     PROJ_WEB_LOCK: resolveStatePath(childEnv, "PROJ_WEB_LOCK", "web.lock", projState),
+    PROJ_WEB_START_WAIT_MS: childEnv.PROJ_WEB_START_WAIT_MS || "5000",
   };
   delete projEnv.QUOTA_HTTP_TOKEN;
   delete projEnv.QUOTA_ALLOWED_HOSTS;
 
-  const readAllRegistered = () => {
-    const regRaw = execFileSync(projBin, ["web", "registered", "--json"], {
+  let prevStatus = null;
+  try {
+    const prevRaw = execFileSync(projBin, ["web", "status", "quota-mcp", "--json"], {
       env: projEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    return regRaw ? JSON.parse(regRaw) : [];
-  };
-
-  const readActiveListeners = () => {
-    try {
-      const listRaw = execFileSync(projBin, ["web", "list", "--json"], {
-        env: projEnv,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      }).trim();
-      return listRaw ? JSON.parse(listRaw) : [];
-    } catch {
-      return [];
-    }
-  };
-
-  const registeredEntries = readAllRegistered();
-  let existing = registeredEntries.find((e) => e.name === "quota-mcp");
-  const desiredCmd = `${quotaCmd} serve --port ${port} --host 127.0.0.1`;
-
-  // Pre-check target port occupancy BEFORE touching or removing any healthy existing service.
-  const otherRegistered = registeredEntries.find(
-    (e) => e.name !== "quota-mcp" && String(e.port) === String(port)
-  );
-  if (otherRegistered) {
-    throw new Error(
-      `Cannot start quota-mcp on port ${port}: port-conflict with registered service '${otherRegistered.name}'`
-    );
+    prevStatus = prevRaw ? JSON.parse(prevRaw) : null;
+  } catch {
+    prevStatus = null;
   }
 
-  const targetNeedsBind =
-    !existing ||
-    String(existing.port) !== String(port) ||
-    existing.status !== "running";
+  const ensureArgs = [
+    "web",
+    "ensure",
+    "quota-mcp",
+    String(port),
+    "--respect-stopped",
+    "--json",
+    ...(httpEnvNeedsReload ? ["--reload"] : []),
+    "--",
+    quotaCmd,
+    "serve",
+    "--port",
+    String(port),
+    "--host",
+    "127.0.0.1",
+  ];
 
-  if (targetNeedsBind) {
-    if (
-      existing &&
-      existing.status === "port-conflict" &&
-      String(existing.port) === String(port)
-    ) {
-      throw new Error(
-        `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
-      );
-    }
-    const activeListeners = readActiveListeners();
-    const listedConflict = activeListeners.some(
-      (entry) => String(entry.port) === String(port)
-    );
-    if (listedConflict || isLoopbackPortOccupiedSync(port)) {
-      throw new Error(
-        `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
-      );
-    }
-  }
-
-  if (existing && (existing.command !== desiredCmd || String(existing.port) !== String(port))) {
-    execFileSync(projBin, ["web", "rm", "quota-mcp", "--yes"], {
-      env: projEnv,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    existing = null;
-  }
-
-  if (!existing) {
-    try {
-      execFileSync(
-        projBin,
-        [
-          "web",
-          "start",
-          "quota-mcp",
-          String(port),
-          "--",
-          quotaCmd,
-          "serve",
-          "--port",
-          String(port),
-          "--host",
-          "127.0.0.1",
-        ],
-        { env: projEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-      );
-    } catch (err) {
-      const stderrText = String(err?.stderr || "");
-      if (/already in use|port-conflict/i.test(stderrText)) {
-        throw new Error(
-          `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
-        );
-      }
-      throw err;
-    }
-    verifyWebServiceReady(projBin, port, projEnv);
-    return { status: "started", port };
-  }
-
-  if (existing.status === "port-conflict") {
-    throw new Error(
-      `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
-    );
-  }
-
-  if (existing.status === "running" && !httpEnvNeedsReload) {
-    verifyWebServiceReady(projBin, port, projEnv);
-    return { status: "running", port };
-  }
-
+  let outRaw;
   try {
-    execFileSync(projBin, ["web", "restart", "quota-mcp"], {
+    outRaw = execFileSync(projBin, ensureArgs, {
       env: projEnv,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-    });
+    }).trim();
   } catch (err) {
     const stderrText = String(err?.stderr || "");
-    if (/already in use|port-conflict/i.test(stderrText)) {
+    if (err?.status === 2 || /already in use|port-conflict/i.test(stderrText)) {
       throw new Error(
         `Cannot start quota-mcp on port ${port}: port-conflict with unmanaged listener`
       );
     }
     throw err;
   }
-  verifyWebServiceReady(projBin, port, projEnv);
-  return { status: "restarted", port };
+
+  const ensured = outRaw ? JSON.parse(outRaw) : null;
+  const action = ensured?.action || ensured?.status || "unknown";
+  if (action === "stopped" || ensured?.status === "stopped") {
+    return { status: "stopped", port, ready: false };
+  }
+  if (!ensured || ensured.status !== "running") {
+    throw new Error(
+      `quota-mcp failed to become ready on port ${port} (status: ${ensured?.status || "unknown"})`
+    );
+  }
+
+  const requireFreshInstance =
+    httpEnvNeedsReload &&
+    Boolean(
+      prevStatus &&
+        prevStatus.status !== "stopped" &&
+        prevStatus.status !== "port-conflict" &&
+        Number(prevStatus.pid) > 1
+    );
+
+  verifyWebServiceReady(projBin, port, projEnv, {
+    expectedSupPid: ensured.pid || null,
+    prevStatus,
+    requireFreshInstance,
+  });
+  return { status: action, port, ready: true };
 }
 
 /**
@@ -854,105 +1002,114 @@ export function runSetup({
   }
 
   // Phase 1: Validate state dir, existing/incoming http.env values, and <= 16 KiB size
-  // completely BEFORE opening/mutating the ledger or replacing http.env.
-  const httpEnvPlan = prepareHttpEnvUpdate(resolvedStateDir, env);
+  // completely BEFORE opening/mutating the ledger, acquiring setup.lock, or replacing http.env.
+  prepareHttpEnvUpdate(resolvedStateDir, env);
 
-  // Phase 2: Open Quota ledger and durably record reload intent BEFORE replacing http.env.
-  const db = openQuotaStore(resolvedStateDir);
-  let httpEnvReloadPending = false;
-  try {
-    if (httpEnvPlan.willWriteOrUpdate) {
-      setQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY, "1");
-      httpEnvReloadPending = true;
-    } else {
-      httpEnvReloadPending =
-        getQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY) === "1";
-    }
-  } finally {
-    db.close();
-  }
+  return withSetupLock(
+    resolvedStateDir,
+    () => {
+      const httpEnvPlan = prepareHttpEnvUpdate(resolvedStateDir, env);
 
-  // Phase 3: Atomically replace http.env ONLY after durable reload intent is recorded.
-  let httpEnv = httpEnvPlan.httpEnv;
-  if (httpEnvPlan.willWriteOrUpdate) {
-    const writtenPath = persistHttpEnvFile(
-      resolvedStateDir,
-      httpEnvPlan.nextValues
-    );
-    httpEnv = { ...httpEnv, path: writtenPath };
-  }
+      // Phase 2: Open Quota ledger and durably record reload intent BEFORE replacing http.env.
+      const db = openQuotaStore(resolvedStateDir);
+      let httpEnvReloadPending = false;
+      try {
+        if (httpEnvPlan.willWriteOrUpdate) {
+          setQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY, "1");
+          httpEnvReloadPending = true;
+        } else {
+          httpEnvReloadPending =
+            getQuotaMeta(db, HTTP_ENV_RELOAD_PENDING_META_KEY) === "1";
+        }
+      } finally {
+        db.close();
+      }
 
-  const childEnv = {
-    ...env,
-    HOME: resolvedHome,
-    CODEX_HOME: env.CODEX_HOME || path.join(resolvedHome, ".codex"),
-    PI_CODING_AGENT_DIR:
-      env.PI_CODING_AGENT_DIR || path.join(resolvedHome, ".pi", "agent"),
-    PROJ_STATE: env.PROJ_STATE || path.join(resolvedHome, ".config", "proj"),
-    QUOTA_STATE: resolvedStateDir,
-  };
+      // Phase 3: Atomically replace http.env ONLY after durable reload intent is recorded.
+      let httpEnv = httpEnvPlan.httpEnv;
+      if (httpEnvPlan.willWriteOrUpdate) {
+        const writtenPath = persistHttpEnvFile(
+          resolvedStateDir,
+          httpEnvPlan.nextValues
+        );
+        httpEnv = { ...httpEnv, path: writtenPath };
+      }
 
-  const selfBin = fs.realpathSync(path.join(toolDir, "quota"));
-  if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
-    fs.chmodSync(selfBin, 0o755);
-  }
+      const childEnv = {
+        ...env,
+        HOME: resolvedHome,
+        CODEX_HOME: env.CODEX_HOME || path.join(resolvedHome, ".codex"),
+        PI_CODING_AGENT_DIR:
+          env.PI_CODING_AGENT_DIR || path.join(resolvedHome, ".pi", "agent"),
+        PROJ_STATE: env.PROJ_STATE || path.join(resolvedHome, ".config", "proj"),
+        QUOTA_STATE: resolvedStateDir,
+      };
 
-  const targetSysBin = sysBin || env.QUOTA_SYS_BIN || "/usr/local/bin/quota";
-  const allowSudo = targetSysBin === "/usr/local/bin/quota";
-  const sysLinked = symlinkForce(selfBin, targetSysBin, {
-    allowSudo,
-    env: childEnv,
-  });
-  const localBin = path.join(resolvedHome, ".local", "bin", "quota");
-  const localLinked = symlinkForce(selfBin, localBin, {
-    allowSudo: false,
-    env: childEnv,
-  });
+      const selfBin = fs.realpathSync(path.join(toolDir, "quota"));
+      if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
+        fs.chmodSync(selfBin, 0o755);
+      }
 
-  const quotaCmd = fs.existsSync(targetSysBin) ? targetSysBin : selfBin;
-  const skill = installQuotaBrokerSkill(resolvedHome, toolDir, childEnv);
-  const antigravity = configureAntigravityMcp(resolvedHome, quotaCmd);
-  const codex = configureCodexMcp(quotaCmd, childEnv);
-  const pi = configurePiMcp(quotaCmd, childEnv);
-  const claudeStatusLine = configureClaudeStatusLine(
-    resolvedHome,
-    resolvedPort,
-    toolDir,
-    childEnv
-  );
-
-  const web = skipWeb
-    ? { status: "skipped (--skip-web)", port: resolvedPort }
-    : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv, {
-        httpEnvNeedsReload: httpEnvReloadPending,
+      const targetSysBin = sysBin || env.QUOTA_SYS_BIN || "/usr/local/bin/quota";
+      const allowSudo = targetSysBin === "/usr/local/bin/quota";
+      const sysLinked = symlinkForce(selfBin, targetSysBin, {
+        allowSudo,
+        env: childEnv,
+      });
+      const localBin = path.join(resolvedHome, ".local", "bin", "quota");
+      const localLinked = symlinkForce(selfBin, localBin, {
+        allowSudo: false,
+        env: childEnv,
       });
 
-  if (
-    !skipWeb &&
-    httpEnvReloadPending &&
-    (web.status === "started" || web.status === "restarted")
-  ) {
-    const clearDb = openQuotaStore(resolvedStateDir);
-    try {
-      setQuotaMeta(clearDb, HTTP_ENV_RELOAD_PENDING_META_KEY, "0");
-    } finally {
-      clearDb.close();
-    }
-  }
+      const quotaCmd = fs.existsSync(targetSysBin) ? targetSysBin : selfBin;
+      const skill = installQuotaBrokerSkill(resolvedHome, toolDir, childEnv);
+      const antigravity = configureAntigravityMcp(resolvedHome, quotaCmd);
+      const codex = configureCodexMcp(quotaCmd, childEnv);
+      const pi = configurePiMcp(quotaCmd, childEnv);
+      const claudeStatusLine = configureClaudeStatusLine(
+        resolvedHome,
+        resolvedPort,
+        toolDir,
+        childEnv
+      );
 
-  return {
-    stateDir: resolvedStateDir,
-    quotaBin: quotaCmd,
-    sysLinked,
-    localLinked,
-    skill,
-    mcp: {
-      antigravity,
-      codex: codex.status,
-      pi: pi.status,
+      const web = skipWeb
+        ? { status: "skipped (--skip-web)", port: resolvedPort }
+        : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv, {
+            httpEnvNeedsReload: httpEnvReloadPending,
+          });
+
+      if (
+        !skipWeb &&
+        httpEnvReloadPending &&
+        web.ready === true &&
+        (web.status === "started" || web.status === "restarted")
+      ) {
+        const clearDb = openQuotaStore(resolvedStateDir);
+        try {
+          setQuotaMeta(clearDb, HTTP_ENV_RELOAD_PENDING_META_KEY, "0");
+        } finally {
+          clearDb.close();
+        }
+      }
+
+      return {
+        stateDir: resolvedStateDir,
+        quotaBin: quotaCmd,
+        sysLinked,
+        localLinked,
+        skill,
+        mcp: {
+          antigravity,
+          codex: codex.status,
+          pi: pi.status,
+        },
+        claudeStatusLine,
+        httpEnv,
+        web,
+      };
     },
-    claudeStatusLine,
-    httpEnv,
-    web,
-  };
+    { env }
+  );
 }

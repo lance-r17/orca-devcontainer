@@ -59,6 +59,7 @@ Web services (registered daemons; issue #5):
   proj web registered [--json]
   proj web status [<name>] [--json]
   proj web start <name> <port> -- <command...>
+  proj web ensure <name> <port> [--reload] [--respect-stopped] [--json] -- <command...>
   proj web stop|restart <name>
   proj web logs <name>
   proj web rm <name> --yes
@@ -335,6 +336,22 @@ cli_main() {
 			web_logs "$1" ;;
 		"web autostart")
 			web_autostart ;;
+		"web ensure")
+			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj web ensure <name> <port> [--reload] [--respect-stopped] [--json] -- <command...>" >&2; return 2; }
+			local ensure_name="$1" ensure_port="$2" reload=0 respect_stopped=0 json_out=0
+			shift 2
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--reload) reload=1; shift ;;
+					--respect-stopped) respect_stopped=1; shift ;;
+					--json) json_out=1; shift ;;
+					--) shift; break ;;
+					-*) echo "unknown flag for web ensure: $1" >&2; return 2 ;;
+					*) break ;;
+				esac
+			done
+			[ $# -gt 0 ] || { echo "usage: proj web ensure <name> <port> [--reload] [--respect-stopped] [--json] -- <command...>" >&2; return 2; }
+			web_ensure "$ensure_name" "$ensure_port" "$reload" "$respect_stopped" "$json_out" "$@" ;;
 		*)
 			cli_usage
 			return 2 ;;
