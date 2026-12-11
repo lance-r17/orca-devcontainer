@@ -3200,6 +3200,179 @@ assert not os.path.exists(abort_log) or os.stat(abort_log).st_mode & 0o777 == 0o
 	fi
 	rm -f "$sb/state/web-logs/sym-start.log"
 	assert_eq "$(cat "$sb/outside/canary.txt")" "OUTSIDE_SUP_CANARY" "outside canary untouched after log hardening checks"
+
+	# 10. Revision Round 2: Fail-closed readiness & registry-write rollback preservation
+	local shim_eperm_stop="$sb/shim-eperm-stop" shim_fail_webtsv="$sb/shim-fail-webtsv" real_mktemp
+	local port_rb svc_name rb_meta rb_sup rb_pid
+	real_mktemp=$(command -v mktemp)
+	mkdir -p "$shim_eperm_stop" "$shim_fail_webtsv"
+
+	cat > "$shim_eperm_stop/python3" <<SHIM_EPERM_STOP
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-c" ] && [[ "\${2:-}" == *"send_sig_fd"* ]]; then
+	code="\$2"
+	shift 2
+	exec "$REAL_PYTHON3" -c '
+import errno, os, sys
+def _deny_stop_pidfd(pid, flags=0):
+    raise PermissionError(errno.EPERM, "Operation not permitted")
+os.pidfd_open = _deny_stop_pidfd
+script = sys.argv[1]
+sys.argv = ["-c"] + sys.argv[2:]
+exec(compile(script, "<eperm-stop-shim>", "exec"), {"__name__": "__main__"})
+' "\$code" "\$@"
+fi
+exec "$REAL_PYTHON3" "\$@"
+SHIM_EPERM_STOP
+	chmod +x "$shim_eperm_stop/python3"
+
+	cat > "$shim_fail_webtsv/mktemp" <<SHIM_FAIL_WEBTSV
+#!/usr/bin/env bash
+for arg in "\$@"; do
+	case "\$arg" in
+		*".web.tsv.tmp."*)
+			echo "simulated web.tsv atomic write failure" >&2
+			exit 1 ;;
+	esac
+done
+exec "$real_mktemp" "\$@"
+SHIM_FAIL_WEBTSV
+	chmod +x "$shim_fail_webtsv/mktemp"
+
+	# 10a. Readiness failure + _web_stop_verified_service rc=3 (unverifiable):
+	#      preserve .meta, .supervisor.json, and web.tsv row intact and distinguish refusal on stderr.
+	for svc_name in rb-unv-start rb-unv-ens; do
+		port_rb=$(alloc_free_port)
+		rc=0
+		if [ "$svc_name" = "rb-unv-start" ]; then
+			out=$(PATH="$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=350 \
+				run_proj "$sb" web start "$svc_name" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		else
+			out=$(PATH="$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=350 \
+				run_proj "$sb" web ensure "$svc_name" "$port_rb" --json -- sleep 60 2>&1) || rc=$?
+		fi
+		[ "$rc" -ne 0 ] || fail "$svc_name must fail non-zero on readiness timeout + unverifiable stop"
+		assert_contains "$out" "did not become ready" "$svc_name must report primary readiness timeout"
+		assert_contains "$out" "rollback cleanup refused (unverifiable stop, rc=3)" "$svc_name must explicitly report rollback cleanup refusal"
+		assert_contains "$out" "preserving metadata and registration" "$svc_name must report preserving metadata and registration"
+
+		rb_meta="$sb/state/web-run/$svc_name.meta"
+		rb_sup="$sb/state/web-run/$svc_name.supervisor.json"
+		[ -f "$rb_meta" ] || fail "$svc_name must preserve .meta on unverifiable rollback"
+		[ -f "$rb_sup" ] || fail "$svc_name must preserve .supervisor.json on unverifiable rollback"
+		grep -q "^${svc_name}	" "$sb/state/web.tsv" || fail "$svc_name must preserve web.tsv registration row on unverifiable rollback"
+		rb_pid=$(jq -r '.pid' "$rb_meta")
+		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name preserved supervisor $rb_pid should remain inspectable"
+		run_proj "$sb" web status "$svc_name" --json | jq -e '.supervised == true' >/dev/null || fail "$svc_name status should reflect preserved ownership"
+		run_proj "$sb" web rm "$svc_name" --yes
+		! kill -0 "$rb_pid" 2>/dev/null || fail "web rm should clean up $svc_name once verification is restored"
+	done
+
+	# 10b. Readiness failure + confirmed stop (rc=0): delete .meta, .supervisor.json, and web.tsv row.
+	for svc_name in rb-ok-start rb-ok-ens; do
+		port_rb=$(alloc_free_port)
+		rc=0
+		if [ "$svc_name" = "rb-ok-start" ]; then
+			out=$(PROJ_WEB_START_WAIT_MS=350 run_proj "$sb" web start "$svc_name" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		else
+			out=$(PROJ_WEB_START_WAIT_MS=350 run_proj "$sb" web ensure "$svc_name" "$port_rb" --json -- sleep 60 2>&1) || rc=$?
+		fi
+		[ "$rc" -ne 0 ] || fail "$svc_name must fail non-zero on readiness timeout"
+		assert_contains "$out" "did not become ready" "$svc_name should report readiness timeout"
+		assert_contains "$out" "rolled back cleanly" "$svc_name should confirm clean rollback"
+		if [[ "$out" == *"rollback cleanup refused"* ]]; then
+			fail "$svc_name must not emit cleanup refusal when stop succeeded: $out"
+		fi
+		[ ! -e "$sb/state/web-run/$svc_name.meta" ] || fail "$svc_name must remove .meta when stop confirmed"
+		[ ! -e "$sb/state/web-run/$svc_name.supervisor.json" ] || fail "$svc_name must remove .supervisor.json when stop confirmed"
+		! grep -q "^${svc_name}	" "$sb/state/web.tsv" || fail "$svc_name must roll back web.tsv row when stop confirmed"
+		"$REAL_PYTHON3" -c '
+import os, sys
+svc = ("PROJ_WEB_NAME=" + sys.argv[1]).encode("utf-8")
+for e in os.listdir("/proc"):
+    if not e.isdigit():
+        continue
+    try:
+        if svc in open(f"/proc/{e}/environ", "rb").read().split(b"\0"):
+            sys.exit(1)
+    except OSError:
+        continue
+' "$svc_name" || fail "$svc_name left orphaned process after confirmed rollback"
+	done
+
+	# 10c. Registry-write rollback under rc=3 (preserve) vs rc=0 (delete) for both web start and web ensure.
+	[ -f "$sb/state/web.tsv" ] || : > "$sb/state/web.tsv"
+	for svc_name in reg-unv-start reg-unv-ens; do
+		port_rb=$(alloc_free_port)
+		rc=0
+		if [ "$svc_name" = "reg-unv-start" ]; then
+			out=$(PATH="$shim_fail_webtsv:$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+				run_proj "$sb" web start "$svc_name" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		else
+			out=$(PATH="$shim_fail_webtsv:$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+				run_proj "$sb" web ensure "$svc_name" "$port_rb" --json -- sleep 60 2>&1) || rc=$?
+		fi
+		[ "$rc" -ne 0 ] || fail "$svc_name must fail on registry write failure"
+		assert_contains "$out" "failed to update web registry" "$svc_name must report registry update failure"
+		assert_contains "$out" "rollback cleanup refused (unverifiable stop, rc=3)" "$svc_name must report cleanup refusal on rc=3"
+		assert_contains "$out" "preserving metadata" "$svc_name must report preserving metadata"
+
+		rb_meta="$sb/state/web-run/$svc_name.meta"
+		rb_sup="$sb/state/web-run/$svc_name.supervisor.json"
+		[ -f "$rb_meta" ] || fail "$svc_name must preserve .meta when registry-write rollback stop is unverifiable"
+		for _ in $(seq 1 20); do
+			[ -f "$rb_sup" ] && break
+			sleep 0.05
+		done
+		[ -f "$rb_sup" ] || fail "$svc_name must preserve .supervisor.json when registry-write rollback stop is unverifiable"
+		rb_pid=$(jq -r '.pid' "$rb_meta")
+		kill -0 "$rb_pid" 2>/dev/null || fail "$svc_name preserved supervisor $rb_pid must still be alive"
+		# Stop via verified pidfd helper and clear metadata once verification is available
+		(
+			export HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+				PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+				PROJ_WEB_REGISTRY="$sb/state/web.tsv" PROJ_WEB_LOGS="$sb/state/web-logs" \
+				PROJ_WEB_RUN="$sb/state/web-run" PROJ_WEB_LOCK="$sb/state/web.lock"
+			# shellcheck source=/dev/null
+			source "$PROJ_DIR/lib.sh"
+			_web_stop_verified_service "$svc_name"
+			_web_remove_meta_safe "$svc_name"
+			_web_remove_supervisor_state_safe "$svc_name"
+		)
+		! kill -0 "$rb_pid" 2>/dev/null || fail "verified cleanup should stop preserved $svc_name supervisor"
+	done
+
+	for svc_name in reg-ok-start reg-ok-ens; do
+		port_rb=$(alloc_free_port)
+		rc=0
+		if [ "$svc_name" = "reg-ok-start" ]; then
+			out=$(PATH="$shim_fail_webtsv:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+				run_proj "$sb" web start "$svc_name" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		else
+			out=$(PATH="$shim_fail_webtsv:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+				run_proj "$sb" web ensure "$svc_name" "$port_rb" --json -- sleep 60 2>&1) || rc=$?
+		fi
+		[ "$rc" -ne 0 ] || fail "$svc_name must fail on registry write failure"
+		assert_contains "$out" "failed to update web registry" "$svc_name must report registry failure"
+		assert_contains "$out" "rolled back newly launched supervisor cleanly" "$svc_name must report confirmed rollback"
+		if [[ "$out" == *"rollback cleanup refused"* ]]; then
+			fail "$svc_name must not report cleanup refusal when stop succeeded: $out"
+		fi
+		[ ! -e "$sb/state/web-run/$svc_name.meta" ] || fail "$svc_name must remove .meta after confirmed rollback"
+		[ ! -e "$sb/state/web-run/$svc_name.supervisor.json" ] || fail "$svc_name must remove .supervisor.json after confirmed rollback"
+		"$REAL_PYTHON3" -c '
+import os, sys
+svc = ("PROJ_WEB_NAME=" + sys.argv[1]).encode("utf-8")
+for e in os.listdir("/proc"):
+    if not e.isdigit():
+        continue
+    try:
+        if svc in open(f"/proc/{e}/environ", "rb").read().split(b"\0"):
+            sys.exit(1)
+    except OSError:
+        continue
+' "$svc_name" || fail "$svc_name left orphaned process after confirmed registry rollback"
+	done
 }
 
 # ----------------------------------------------------------------------------

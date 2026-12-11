@@ -1062,17 +1062,25 @@ try:
 except Exception as exc:
     # Closing go_w without sending b"1" triggers fail-closed EOF exit in the supervisor.
     close_fd_quiet(go_w); go_w = None
+    sup_confirmed_dead = sup_pfd is None
     if sup_pfd is not None:
         try:
             poller = select.poll()
             poller.register(sup_pfd, select.POLLIN)
-            if not poller.poll(1000):
+            if poller.poll(1000):
+                sup_confirmed_dead = True
+            else:
                 signal.pidfd_send_signal(sup_pfd, signal.SIGTERM)
-                if not poller.poll(500):
+                if poller.poll(500):
+                    sup_confirmed_dead = True
+                else:
                     signal.pidfd_send_signal(sup_pfd, signal.SIGKILL)
-        except OSError:
-            pass
-    if meta_written:
+                    if poller.poll(500):
+                        sup_confirmed_dead = True
+        except OSError as sig_exc:
+            if sig_exc.errno == errno.ESRCH:
+                sup_confirmed_dead = True
+    if meta_written and sup_confirmed_dead:
         try:
             os.unlink(meta_path)
         except OSError:
@@ -1691,6 +1699,10 @@ try:
 
     if handles:
         wait_handles(handles, 1.0)
+    if handles:
+        rem_csv = ",".join(str(p) for p in sorted(handles.keys()))
+        sys.stderr.write(f"error: unable to confirm termination of service \x27{name}\x27 (remaining pids: {rem_csv}); preserving metadata\n")
+        sys.exit(1)
 except UnverifiableError as exc:
     sys.stderr.write(f"error: unable to verify or signal service \x27{name}\x27 ({exc}); preserving metadata\n")
     sys.exit(3)
@@ -1893,19 +1905,53 @@ while True:
 ' "$PROJ_STATE" "$PROJ_WEB_RUN" "$name" "$port" "$pid" "$wait_ms"
 }
 
+_web_rollback_failed_launch() {
+	local name="$1" port="$2" rollback_registry="${3:-0}" cause="${4:-readiness}"
+	local stop_rc=0 primary_msg cleanup_msg preserved_target="metadata"
+	if [ "$rollback_registry" = "1" ]; then
+		preserved_target="metadata and registration"
+	fi
+	if [ "$cause" = "registry-write" ]; then
+		primary_msg="failed to update web registry for '$name' (port $port)"
+	else
+		primary_msg="service '$name' did not become ready on port $port within ${PROJ_WEB_START_WAIT_MS:-2000}ms (failed to stay running)"
+	fi
+
+	_web_stop_verified_service "$name" >/dev/null || stop_rc=$?
+	if [ "$stop_rc" -eq 0 ]; then
+		_web_remove_meta_safe "$name" || true
+		_web_remove_supervisor_state_safe "$name" || true
+		if [ "$rollback_registry" = "1" ] && [ -f "$PROJ_WEB_REGISTRY" ]; then
+			awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
+				| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")" || true
+		fi
+		if [ "$cause" = "registry-write" ]; then
+			echo "error: ${primary_msg}; rolled back newly launched supervisor cleanly" >&2
+		else
+			echo "error: ${primary_msg}; rolled back cleanly; see $PROJ_WEB_LOGS/$name.log" >&2
+		fi
+		return 1
+	fi
+
+	if [ "$stop_rc" -eq 3 ]; then
+		cleanup_msg="rollback cleanup refused (unverifiable stop, rc=3); preserving ${preserved_target}"
+	else
+		cleanup_msg="rollback cleanup did not confirm stop (rc=$stop_rc); preserving ${preserved_target}"
+	fi
+	if [ "$cause" = "registry-write" ]; then
+		echo "error: ${primary_msg}; ${cleanup_msg}" >&2
+	else
+		echo "error: ${primary_msg}; ${cleanup_msg}; see $PROJ_WEB_LOGS/$name.log" >&2
+	fi
+	return 1
+}
+
 _web_await_ready_or_fail() {
 	local name="$1" port="$2" pid="$3" rollback_registry="${4:-0}"
 	if _web_wait_for_bind_or_exit "$name" "$port" "$pid"; then
 		return 0
 	fi
-	_web_stop_verified_service "$name" >/dev/null 2>&1 || true
-	_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
-	_web_remove_supervisor_state_safe "$name" >/dev/null 2>&1 || true
-	if [ "$rollback_registry" = "1" ] && [ -f "$PROJ_WEB_REGISTRY" ]; then
-		awk -F'\t' -v n="$name" '$1!=n' "$PROJ_WEB_REGISTRY" \
-			| _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")" || true
-	fi
-	echo "error: service '$name' did not become ready on port $port within ${PROJ_WEB_START_WAIT_MS:-2000}ms (failed to stay running); see $PROJ_WEB_LOGS/$name.log" >&2
+	_web_rollback_failed_launch "$name" "$port" "$rollback_registry" "readiness"
 	return 1
 }
 
@@ -2101,9 +2147,7 @@ _web_start_locked() {
 		cat "$PROJ_WEB_REGISTRY"
 		printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
 	} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
-		_web_stop_verified_service "$name" >/dev/null 2>&1 || true
-		_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
-		_web_remove_supervisor_state_safe "$name" >/dev/null 2>&1 || true
+		_web_rollback_failed_launch "$name" "$port" 0 "registry-write"
 		return 1
 	fi
 	_web_await_ready_or_fail "$name" "$port" "$pid" 1 || return 1
@@ -2374,9 +2418,7 @@ _web_ensure_locked() {
 			cat "$PROJ_WEB_REGISTRY"
 			printf '%s\t%s\t%s\n' "$name" "$port" "$cmd"
 		} | _atomic_write_file "$(dirname "$PROJ_WEB_REGISTRY")" "$(basename "$PROJ_WEB_REGISTRY")"; then
-			_web_stop_verified_service "$name" >/dev/null 2>&1 || true
-			_web_remove_meta_safe "$name" >/dev/null 2>&1 || true
-			_web_remove_supervisor_state_safe "$name" >/dev/null 2>&1 || true
+			_web_rollback_failed_launch "$name" "$port" 0 "registry-write"
 			return 1
 		fi
 		_web_await_ready_or_fail "$name" "$port" "$pid" 1 || return 1
