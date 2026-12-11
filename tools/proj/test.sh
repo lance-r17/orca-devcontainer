@@ -4390,7 +4390,101 @@ sys.exit(1)
 	printf '%s' "$out" | jq -e '(.checks.services.items | map(select(.name == "sleep-svc" and .status == "fail" and .service_status == "port-conflict" and .port_conflict == true and .error_code == "port_conflict")) | length == 1)' >/dev/null || fail "expected port-conflict for outside listener: $out"
 	run_proj "$sb" web rm sleep-svc --yes >/dev/null
 
-	# 7. Round 1 Blocking #1: status-only read passes stalled-body /health, and 4 stalled services finish strictly < 2s with deadline_exceeded
+	# 7. Round 1 & Round 2 Blocking #1: status-only read stops strictly at status-line \n without consuming body bytes, passes stalled-body /health, and bounds total runtime < 2s with deadline_exceeded
+	"$REAL_PYTHON3" - "$PROJ_DIR/web-doctor.py" <<'TEST_STATUS_DELIM'
+import importlib.util
+import socket
+import sys
+import threading
+import time
+
+doc_path = sys.argv[1]
+spec = importlib.util.spec_from_file_location("web_doctor", doc_path)
+web_doctor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(web_doctor)
+
+def run_single_packet_case(payload):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    keep_open = threading.Event()
+    def serve():
+        try:
+            conn, _ = srv.accept()
+            try:
+                conn.recv(1024)
+                conn.sendall(payload)
+                keep_open.wait(2.0)
+            finally:
+                conn.close()
+        finally:
+            srv.close()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+
+    recv_sizes = []
+    read_chunks = []
+    unread_at_close = []
+    real_socket_cls = socket.socket
+
+    class SpySocket:
+        def __new__(cls, *args, **kwargs):
+            if "fileno" in kwargs:
+                return real_socket_cls(*args, **kwargs)
+            return super().__new__(cls)
+        def __init__(self, *args, **kwargs):
+            self._sock = real_socket_cls(*args, **kwargs)
+        def settimeout(self, timeout):
+            return self._sock.settimeout(timeout)
+        def connect(self, addr):
+            return self._sock.connect(addr)
+        def send(self, data):
+            return self._sock.send(data)
+        def recv(self, bufsize, flags=0):
+            recv_sizes.append(bufsize)
+            chunk = self._sock.recv(bufsize, flags)
+            if flags == 0:
+                read_chunks.append(chunk)
+            return chunk
+        def close(self):
+            try:
+                unread_at_close.append(self._sock.recv(4096, socket.MSG_PEEK | socket.MSG_DONTWAIT))
+            except BlockingIOError:
+                unread_at_close.append(b"")
+            return self._sock.close()
+
+    web_doctor.socket.socket = SpySocket
+    try:
+        dl = time.monotonic() + 1.5
+        status = web_doctor.probe_http_status_only(
+            port, "GET", "/health", [("Host", f"127.0.0.1:{port}"), ("Connection", "close")], dl
+        )
+        return status, recv_sizes, b"".join(read_chunks), b"".join(unread_at_close)
+    except Exception as exc:
+        return exc, recv_sizes, b"".join(read_chunks), b"".join(unread_at_close)
+    finally:
+        web_doctor.socket.socket = real_socket_cls
+        keep_open.set()
+        t.join(timeout=1.0)
+
+payload = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\nSECRETBODY"
+res, sizes, consumed, unread = run_single_packet_case(payload)
+assert res == 200, f"expected HTTP 200, got {res!r}"
+assert consumed == b"HTTP/1.1 200 OK\r\n", f"consumed wrong bytes: {consumed!r}"
+assert len(consumed) == 17, f"expected strictly 17 status-line bytes consumed, got {len(consumed)}"
+assert sizes and max(sizes) == 1, f"expected strict recv(1) calls, got {sizes}"
+assert b"SECRETBODY" not in consumed, "body bytes were consumed past status line"
+assert unread == payload[17:], f"expected unread tail {payload[17:]!r}, got {unread!r}"
+
+long_payload = b"HTTP/1.1 200 " + (b"A" * 300) + b"\r\n"
+res_long, sizes_long, consumed_long, _ = run_single_packet_case(long_payload)
+assert isinstance(res_long, web_doctor.ProbeError) and res_long.code == "response_too_large", f"expected response_too_large, got {res_long!r}"
+assert len(consumed_long) == web_doctor.MAX_HEALTH_STATUS_BYTES, f"expected cap {web_doctor.MAX_HEALTH_STATUS_BYTES}, read {len(consumed_long)}"
+assert sizes_long and max(sizes_long) == 1
+TEST_STATUS_DELIM
+
 	cat > "$sb/stall-health.py" <<'STALL_HEALTH'
 import socket, sys, threading, time
 port = int(sys.argv[1])
@@ -4402,7 +4496,9 @@ srv.listen(16)
 def handle(conn):
     try:
         conn.recv(1024)
-        if mode == "stalled_body":
+        if mode == "stalled_after_status":
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+        elif mode == "stalled_body":
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
         time.sleep(5.0)
     except OSError:
@@ -4417,7 +4513,14 @@ while True:
     threading.Thread(target=handle, args=(c,), daemon=True).start()
 STALL_HEALTH
 
-	local p_sbody
+	local p_safter p_sbody
+	p_safter=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure stall-after-status "$p_safter" --json -- \
+		"$REAL_PYTHON3" "$sb/stall-health.py" "$p_safter" stalled_after_status >/dev/null
+	out=$(run_proj "$sb" web doctor --json 2>&1)
+	printf '%s' "$out" | jq -e '.ok == true and .duration_ms < 1000 and (.checks.services.items | map(select(.name == "stall-after-status" and .status == "pass" and .http_status == 200)) | length == 1)' >/dev/null || fail "stalled-after-status /health must succeed fast: $out"
+	run_proj "$sb" web rm stall-after-status --yes >/dev/null
+
 	p_sbody=$(alloc_free_port)
 	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web ensure stall-body "$p_sbody" --json -- \
 		"$REAL_PYTHON3" "$sb/stall-health.py" "$p_sbody" stalled_body >/dev/null
@@ -4462,6 +4565,96 @@ print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout}))
 	for idx in 1 2 3 4; do
 		run_proj "$sb" web rm "stall-$idx" --yes >/dev/null
 	done
+
+	# 8. Round 2 Blocking #1b: stalled local listener lookup and stalled descendant walk finish strictly < 2s with deadline_exceeded (never not_running)
+	local sb_fi p_slow p_later p_kept p_fi_quota p_fi_kb fi_res fi_wall_ms
+	sb_fi=$(make_sandbox)
+	p_slow=$(alloc_free_port)
+	p_later=$(alloc_free_port)
+	p_kept=$(alloc_free_port)
+	p_fi_quota=$(alloc_free_port)
+	p_fi_kb=$(alloc_free_port)
+	mkdir -p "$sb_fi/state/web-run"
+	printf 'slow-unstarted\t%s\techo slow\nlater-active\t%s\techo later\nkept-stopped\t%s\techo stopped\nquota-mcp\t%s\techo quota\nkb-mcp\t%s\techo kb\n' \
+		"$p_slow" "$p_later" "$p_kept" "$p_fi_quota" "$p_fi_kb" > "$sb_fi/state/web.tsv"
+	printf 'stopped\n' > "$sb_fi/state/web-run/kept-stopped.stopped"
+
+	fi_res=$("$REAL_PYTHON3" -c '
+import json, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+ms = int((time.monotonic() - t0) * 1000)
+print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout, "err": proc.stderr}))
+' env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST -u QUOTA_HTTP_TOKEN -u QUOTA_ALLOWED_HOSTS \
+		HOME="$sb_fi/home" CODEX_HOME="$sb_fi/home/.codex" CLAUDE_CONFIG_DIR="$sb_fi/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb_fi/home/.pi/agent" GH_CONFIG_DIR="$sb_fi/home/.config/gh" \
+		QUOTA_STATE="$sb_fi/quota-state" PROJ_ROOT="$sb_fi/projects" PROJ_STATE="$sb_fi/state" \
+		PROJ_CACHE="$sb_fi/cache" PROJ_SOURCES_FILE="$sb_fi/state/sources.tsv" PROJ_MANIFEST="$sb_fi/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_fi/state/web.tsv" PROJ_WEB_LOGS="$sb_fi/state/web-logs" \
+		PROJ_WEB_RUN="$sb_fi/state/web-run" PROJ_WEB_LOCK="$sb_fi/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb_fi/orca-bots" KB_ROOT="$sb_fi/kb" \
+		"$REAL_PYTHON3" -c '
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("web_doctor", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+wd.listening_inodes_for_port = lambda port: (time.sleep(3.0), (set(), False))[1]
+sys.argv = [sys.argv[1], "--json"]
+wd.main()
+' "$PROJ_DIR/web-doctor.py")
+	fi_wall_ms=$(printf '%s' "$fi_res" | jq -r '.wall_ms')
+	[ "$fi_wall_ms" -lt 2000 ] || fail "stalled listener lookup exceeded 2s wall clock (${fi_wall_ms}ms): $fi_res"
+	printf '%s' "$fi_res" | jq -e '
+		.rc == 1 and
+		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			(.checks.services.items | map(select(.name == "slow-unstarted" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
+			(.checks.services.items | map(select(.name == "later-active" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
+			(.checks.services.items | map(select(.name == "kept-stopped" and .status == "stopped" and .stopped_intentionally == true)) | length == 1) and
+			(.checks.services.items | map(select(.name == "quota-mcp" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
+			(.checks.services.items | map(select(.name == "kb-mcp" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
+			(.checks.services.items | map(select(.error_code == "not_running")) | length == 0) and
+			.checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.error_code == "deadline_exceeded" and
+			.checks.kb_mcp_write_fence.status == "fail" and .checks.kb_mcp_write_fence.error_code == "deadline_exceeded"
+		)
+	' >/dev/null || fail "fault-injected listener lookup deadline assertions failed: $fi_res"
+
+	local sb_fi2 p_live fi2_res fi2_wall_ms
+	sb_fi2=$(make_sandbox)
+	p_live=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb_fi2" web ensure live-svc "$p_live" --json -- \
+		"$REAL_PYTHON3" "$sb/ok-health.py" "$p_live" >/dev/null
+	fi2_res=$("$REAL_PYTHON3" -c '
+import json, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+ms = int((time.monotonic() - t0) * 1000)
+print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout, "err": proc.stderr}))
+' env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST -u QUOTA_HTTP_TOKEN -u QUOTA_ALLOWED_HOSTS \
+		HOME="$sb_fi2/home" CODEX_HOME="$sb_fi2/home/.codex" CLAUDE_CONFIG_DIR="$sb_fi2/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb_fi2/home/.pi/agent" GH_CONFIG_DIR="$sb_fi2/home/.config/gh" \
+		QUOTA_STATE="$sb_fi2/quota-state" PROJ_ROOT="$sb_fi2/projects" PROJ_STATE="$sb_fi2/state" \
+		PROJ_CACHE="$sb_fi2/cache" PROJ_SOURCES_FILE="$sb_fi2/state/sources.tsv" PROJ_MANIFEST="$sb_fi2/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_fi2/state/web.tsv" PROJ_WEB_LOGS="$sb_fi2/state/web-logs" \
+		PROJ_WEB_RUN="$sb_fi2/state/web-run" PROJ_WEB_LOCK="$sb_fi2/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb_fi2/orca-bots" KB_ROOT="$sb_fi2/kb" \
+		"$REAL_PYTHON3" -c '
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("web_doctor", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+wd.collect_child_tree_pids = lambda child_pid: (time.sleep(3.0), {child_pid})[1]
+sys.argv = [sys.argv[1], "--json"]
+wd.main()
+' "$PROJ_DIR/web-doctor.py")
+	run_proj "$sb_fi2" web rm live-svc --yes >/dev/null
+	fi2_wall_ms=$(printf '%s' "$fi2_res" | jq -r '.wall_ms')
+	[ "$fi2_wall_ms" -lt 2000 ] || fail "stalled descendant walk exceeded 2s wall clock (${fi2_wall_ms}ms): $fi2_res"
+	printf '%s' "$fi2_res" | jq -e '
+		.rc == 1 and
+		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			(.checks.services.items | map(select(.name == "live-svc" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1)
+		)
+	' >/dev/null || fail "fault-injected descendant walk deadline assertions failed: $fi2_res"
 }
 
 # ----------------------------------------------------------------------------

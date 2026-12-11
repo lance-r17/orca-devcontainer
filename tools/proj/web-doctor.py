@@ -9,7 +9,10 @@ import signal
 import socket
 import stat
 import sys
+import threading
 import time
+
+_PROCESS_START = time.monotonic()
 
 
 SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -25,7 +28,7 @@ MAX_META_BYTES = 64 * 1024
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_ANCESTOR_SYMLINK_DEPTH = 8
 MAX_HTTP_HEADER_BYTES = 32 * 1024
-MAX_HEALTH_STATUS_BYTES = 16 * 1024
+MAX_HEALTH_STATUS_BYTES = 256
 MAX_MCP_BODY_BYTES = 256 * 1024
 DOCTOR_BUDGET_SEC = 1.5
 PER_PROBE_MAX_SEC = 0.45
@@ -40,6 +43,52 @@ class ProbeError(Exception):
 class DeadlineExceededError(ProbeError):
     def __init__(self):
         super().__init__("deadline_exceeded")
+
+
+_DEADLINE_TLS = threading.local()
+
+
+def _get_active_deadline(deadline=None):
+    if deadline is not None:
+        return deadline
+    return getattr(_DEADLINE_TLS, "deadline", None)
+
+
+def check_deadline(deadline=None):
+    dl = _get_active_deadline(deadline)
+    if dl is not None and time.monotonic() >= dl:
+        raise DeadlineExceededError()
+
+
+def remaining_budget(deadline):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise DeadlineExceededError()
+    return rem
+
+
+def run_with_deadline(deadline, fn, *args, **kwargs):
+    rem = remaining_budget(deadline)
+    done = threading.Event()
+    box = {}
+
+    def worker():
+        _DEADLINE_TLS.deadline = deadline
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except BaseException as exc:
+            box["error"] = exc
+        finally:
+            _DEADLINE_TLS.deadline = None
+            done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    if not done.wait(timeout=rem):
+        raise DeadlineExceededError()
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
 
 
 def usage(exit_code=0):
@@ -300,8 +349,11 @@ def supervisor_cmdline_matches(pid, name, port):
     return has_name and has_port
 
 
-def verify_recorded_supervisor(sup_pid, meta_pgid, meta_start, name, port, supervised_flag):
+def verify_recorded_supervisor(
+    sup_pid, meta_pgid, meta_start, name, port, supervised_flag, deadline=None
+):
     """Verify the recorded supervisor (or legacy) process strictly via pidfd + /proc/stat + cmdline."""
+    check_deadline(deadline)
     if not isinstance(sup_pid, int) or isinstance(sup_pid, bool) or sup_pid <= 1 or sup_pid == os.getpid():
         return False
     my_uid = os.geteuid()
@@ -318,6 +370,7 @@ def verify_recorded_supervisor(sup_pid, meta_pgid, meta_start, name, port, super
 
         if fdinfo_pid(pfd) != sup_pid:
             return False
+        check_deadline(deadline)
         st = read_proc_stat(sup_pid)
         if st is None:
             return False
@@ -326,8 +379,10 @@ def verify_recorded_supervisor(sup_pid, meta_pgid, meta_start, name, port, super
             return False
         if meta_pgid is None or live_pgid != meta_pgid:
             return False
+        check_deadline(deadline)
         if supervised_flag and not supervisor_cmdline_matches(sup_pid, name, port):
             return False
+        check_deadline(deadline)
         if fdinfo_pid(pfd) != sup_pid:
             return False
         return True
@@ -339,8 +394,9 @@ def verify_recorded_supervisor(sup_pid, meta_pgid, meta_start, name, port, super
                 pass
 
 
-def verify_recorded_child(sup_pid, child_pid, child_starttime):
+def verify_recorded_child(sup_pid, child_pid, child_starttime, deadline=None):
     """Verify child_pid is alive, owned by current UID, direct child of sup_pid, with exact starttime."""
+    check_deadline(deadline)
     if (
         not isinstance(child_pid, int)
         or isinstance(child_pid, bool)
@@ -354,6 +410,8 @@ def verify_recorded_child(sup_pid, child_pid, child_starttime):
         if os.stat(f"/proc/{child_pid}").st_uid != my_uid:
             return False
         st = read_proc_stat(child_pid)
+    except DeadlineExceededError:
+        raise
     except (OSError, ProbeError):
         return False
     if st is None:
@@ -362,17 +420,19 @@ def verify_recorded_child(sup_pid, child_pid, child_starttime):
     return live_ppid == sup_pid and live_start == child_starttime
 
 
-def listening_inodes_for_port(port):
+def listening_inodes_for_port(port, deadline=None):
     """Return (my_uid_inodes, other_uid_present) from /proc/net/tcp and tcp6."""
     my_uid = os.geteuid()
     port_hex = f"{int(port):04X}"
     my_inodes = set()
     other_uid_present = False
     for proc_net in ("/proc/net/tcp", "/proc/net/tcp6"):
+        check_deadline(deadline)
         try:
             with open(proc_net, "r", encoding="utf-8", errors="ignore") as fh:
                 next(fh, None)
                 for line in fh:
+                    check_deadline(deadline)
                     cols = line.split()
                     if len(cols) < 10 or cols[3] != "0A":
                         continue
@@ -397,16 +457,18 @@ def listening_inodes_for_port(port):
     return my_inodes, other_uid_present
 
 
-def collect_child_tree_pids(child_pid):
+def collect_child_tree_pids(child_pid, deadline=None):
     """Walk /proc/<pid>/stat PPids strictly scoped to child_pid's tree; tolerate unreadable unrelated PIDs."""
     my_uid = os.geteuid()
     children_by_ppid = {}
+    check_deadline(deadline)
     try:
         entries = os.listdir("/proc")
     except OSError:
         return {child_pid}
 
     for entry in entries:
+        check_deadline(deadline)
         if not entry.isdigit():
             continue
         p = int(entry)
@@ -416,6 +478,8 @@ def collect_child_tree_pids(child_pid):
             if os.stat(f"/proc/{p}").st_uid != my_uid:
                 continue
             st = read_proc_stat(p)
+        except DeadlineExceededError:
+            raise
         except (OSError, ProbeError):
             continue
         if st is None:
@@ -426,6 +490,7 @@ def collect_child_tree_pids(child_pid):
     tree = {child_pid}
     frontier = [child_pid]
     for _ in range(32):
+        check_deadline(deadline)
         next_frontier = []
         for parent in frontier:
             for kid in children_by_ppid.get(parent, ()):
@@ -438,14 +503,16 @@ def collect_child_tree_pids(child_pid):
     return tree
 
 
-def collect_pid_socket_inodes(pids):
+def collect_pid_socket_inodes(pids, deadline=None):
     inodes = set()
     for p in pids:
+        check_deadline(deadline)
         try:
             fds = os.listdir(f"/proc/{p}/fd")
         except OSError:
             continue
         for fd_name in fds:
+            check_deadline(deadline)
             try:
                 target = os.readlink(f"/proc/{p}/fd/{fd_name}")
             except OSError:
@@ -499,25 +566,22 @@ def probe_http_status_only(port, method, path, headers, deadline):
     try:
         buf = bytearray()
         while True:
-            nl_idx = buf.find(b"\n")
-            if nl_idx != -1:
-                status_line = bytes(buf[:nl_idx]).rstrip(b"\r")
-                break
             if len(buf) >= MAX_HEALTH_STATUS_BYTES:
                 raise ProbeError("response_too_large")
             try:
                 sock.settimeout(next_socket_timeout(deadline, probe_deadline))
-                chunk = sock.recv(4096)
+                byte = sock.recv(1)
             except Exception as exc:
                 raise map_socket_exception(exc, deadline) from exc
-            if not chunk:
+            if not byte:
                 if not buf:
                     raise ProbeError("connection_reset")
                 status_line = bytes(buf).rstrip(b"\r")
                 break
-            buf.extend(chunk)
-            if len(buf) > MAX_HEALTH_STATUS_BYTES:
-                raise ProbeError("response_too_large")
+            if byte == b"\n":
+                status_line = bytes(buf).rstrip(b"\r")
+                break
+            buf.extend(byte)
 
         m = re.match(rb"^HTTP/1\.[01] (\d{3})(?:[ \t][^\r\n]*)?$", status_line)
         if not m:
@@ -695,8 +759,8 @@ def probe_http_full(port, method, path, headers, body, deadline):
             pass
 
 
-def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline):
-    item = {
+def make_service_item_skeleton(name, port):
+    return {
         "name": name,
         "port": port,
         "status": "fail",
@@ -711,14 +775,16 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         "detail": "",
     }
 
+
+def check_stopped_marker(name, port, run_fd, item):
     if not SERVICE_NAME_RE.match(name):
         item["error_code"] = "invalid_service_name"
         item["detail"] = "invalid service name"
-        return item
+        return None, True
     if not isinstance(port, int) or port < 1 or port > 65535:
         item["error_code"] = "invalid_port"
         item["detail"] = "invalid port"
-        return item
+        return None, True
 
     stopped_intentionally = False
     if run_fd is not None:
@@ -728,9 +794,32 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         if stopped_err not in (None, "ENOENT"):
             item["error_code"] = "unsafe_stopped_marker"
             item["detail"] = f"unsafe .stopped marker ({stopped_err})"
-            return item
+            return None, True
         stopped_intentionally = stopped_bytes is not None
         item["stopped_intentionally"] = stopped_intentionally
+    return stopped_intentionally, False
+
+
+def make_deadline_exceeded_service_item(name, port, run_fd):
+    item = make_service_item_skeleton(name, port)
+    stopped_intentionally, early_return = check_stopped_marker(name, port, run_fd, item)
+    if early_return:
+        return item
+    if stopped_intentionally:
+        item["status"] = "stopped"
+        item["service_status"] = "stopped"
+        item["detail"] = "intentionally stopped (.stopped marker)"
+        return item
+    item["error_code"] = "deadline_exceeded"
+    item["detail"] = "deadline_exceeded"
+    return item
+
+
+def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline):
+    item = make_service_item_skeleton(name, port)
+    stopped_intentionally, early_return = check_stopped_marker(name, port, run_fd, item)
+    if early_return:
+        return item
 
     if not stopped_intentionally and time.monotonic() >= deadline:
         item["error_code"] = "deadline_exceeded"
@@ -738,6 +827,10 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         return item
 
     if not pidfd_ok:
+        if pidfd_err == "deadline_exceeded":
+            item["error_code"] = "deadline_exceeded"
+            item["detail"] = "deadline_exceeded"
+            return item
         item["service_status"] = "unverifiable"
         item["error_code"] = pidfd_err or "pidfd_unavailable"
         item["detail"] = "process verification unavailable"
@@ -792,9 +885,20 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         supervised_flag = meta.get("supervised") is True
         if recorded_pid is not None:
             try:
-                supervisor_alive = verify_recorded_supervisor(
-                    recorded_pid, meta_pgid, meta_start, name, port, supervised_flag
+                supervisor_alive = run_with_deadline(
+                    deadline,
+                    verify_recorded_supervisor,
+                    recorded_pid,
+                    meta_pgid,
+                    meta_start,
+                    name,
+                    port,
+                    supervised_flag,
                 )
+            except DeadlineExceededError:
+                item["error_code"] = "deadline_exceeded"
+                item["detail"] = "deadline_exceeded"
+                return item
             except ProbeError as exc:
                 item["service_status"] = "unverifiable"
                 item["error_code"] = exc.code
@@ -812,7 +916,14 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         item["detail"] = "intentionally stopped (.stopped marker)"
         return item
 
-    my_inodes, other_uid_present = listening_inodes_for_port(port)
+    try:
+        my_inodes, other_uid_present = run_with_deadline(
+            deadline, listening_inodes_for_port, port
+        )
+    except DeadlineExceededError:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
     any_listener = bool(my_inodes) or other_uid_present
 
     if not supervisor_alive:
@@ -834,6 +945,11 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         return item
 
     item["supervised"] = True
+
+    if time.monotonic() >= deadline:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
 
     if run_fd is None:
         item["error_code"] = "missing_supervisor_state"
@@ -894,14 +1010,30 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         item["detail"] = "missing valid supervised child_pid"
         return item
 
-    if not verify_recorded_child(recorded_pid, child_pid, child_starttime):
+    try:
+        child_verified = run_with_deadline(
+            deadline, verify_recorded_child, recorded_pid, child_pid, child_starttime
+        )
+    except DeadlineExceededError:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
+    if not child_verified:
         item["error_code"] = "child_identity_mismatch"
         item["detail"] = "child_starttime or ancestry mismatch"
         return item
 
+    try:
+        owned_pids = run_with_deadline(deadline, collect_child_tree_pids, child_pid)
+        owned_socket_inodes = run_with_deadline(
+            deadline, collect_pid_socket_inodes, owned_pids
+        )
+    except DeadlineExceededError:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
+
     item["service_status"] = "running"
-    owned_pids = collect_child_tree_pids(child_pid)
-    owned_socket_inodes = collect_pid_socket_inodes(owned_pids)
 
     if not any_listener:
         item["owns_listener"] = False
@@ -970,7 +1102,8 @@ def verify_leaf_dir_stat(st, my_uid):
         raise ProbeError("unsafe_quota_state_dir")
 
 
-def verify_ancestor_chain_ro(ancestor_dir, depth=0):
+def verify_ancestor_chain_ro(ancestor_dir, depth=0, deadline=None):
+    check_deadline(deadline)
     if depth > MAX_ANCESTOR_SYMLINK_DEPTH:
         raise ProbeError("unsafe_quota_state_path")
     my_uid = os.geteuid()
@@ -988,6 +1121,7 @@ def verify_ancestor_chain_ro(ancestor_dir, depth=0):
     cur = root_dir
 
     for seg in parts:
+        check_deadline(deadline)
         cur = os.path.join(cur, seg)
         try:
             st = os.lstat(cur)
@@ -1001,7 +1135,7 @@ def verify_ancestor_chain_ro(ancestor_dir, depth=0):
                 raise ProbeError("unsafe_quota_state_path")
             link_target = os.readlink(cur)
             resolved_link = os.path.abspath(os.path.join(os.path.dirname(cur), link_target))
-            sub = verify_ancestor_chain_ro(resolved_link, depth=depth + 1)
+            sub = verify_ancestor_chain_ro(resolved_link, depth=depth + 1, deadline=deadline)
             if sub is None:
                 return None
             cur = sub
@@ -1132,7 +1266,14 @@ def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
         }
 
     try:
-        canon_anc = verify_ancestor_chain_ro(os.path.dirname(resolved_dir))
+        canon_anc = verify_ancestor_chain_ro(os.path.dirname(resolved_dir), deadline=deadline)
+    except DeadlineExceededError:
+        return {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "http_status": None,
+            "detail": "deadline_exceeded",
+        }
     except ProbeError as exc:
         return {"status": "fail", "error_code": exc.code, "detail": f"unsafe QUOTA_STATE path ({exc.code})"}
     if canon_anc is None:
@@ -1197,6 +1338,14 @@ def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
             os.close(dir_fd)
         except OSError:
             pass
+
+    if time.monotonic() >= deadline:
+        return {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "http_status": None,
+            "detail": "deadline_exceeded",
+        }
 
     try:
         values = parse_http_env_text(raw_bytes.decode("utf-8"))
@@ -1459,8 +1608,8 @@ def check_kb_mcp_write_fence(kb_item, deadline):
     }
 
 
-def run_doctor():
-    started = time.monotonic()
+def run_doctor(started=None):
+    started = time.monotonic() if started is None else started
     deadline = started + DOCTOR_BUDGET_SEC
 
     home_dir = os.environ.get("HOME") or os.path.expanduser("~")
@@ -1644,14 +1793,23 @@ def run_doctor():
             entries.append((svc_name, int(port_raw)))
 
         canon_state = os.path.realpath(os.path.abspath(state_dir))
-        pidfd_ok, pidfd_err = preflight_pidfd()
+        if time.monotonic() >= deadline:
+            pidfd_ok, pidfd_err = False, "deadline_exceeded"
+        else:
+            try:
+                pidfd_ok, pidfd_err = run_with_deadline(deadline, preflight_pidfd)
+            except DeadlineExceededError:
+                pidfd_ok, pidfd_err = False, "deadline_exceeded"
 
         items = list(parse_errors)
         by_name = {}
         for svc_name, port in entries:
-            item = inspect_managed_service(
-                svc_name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline
-            )
+            if time.monotonic() >= deadline:
+                item = make_deadline_exceeded_service_item(svc_name, port, run_fd)
+            else:
+                item = inspect_managed_service(
+                    svc_name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline
+                )
             items.append(item)
             by_name[svc_name] = item
     finally:
@@ -1722,7 +1880,7 @@ def format_human(report):
 
 def main():
     json_out = parse_args(sys.argv[1:])
-    report = run_doctor()
+    report = run_doctor(started=_PROCESS_START)
     if json_out:
         sys.stdout.write(json.dumps(report, separators=(",", ":")) + "\n")
     else:
