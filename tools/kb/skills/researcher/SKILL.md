@@ -163,18 +163,24 @@ external video scrapers:
      all remaining Pass 1 / Pass 2 requests in the same run, appending a redacted
      entry to `warnings[]`. JSON output always reports both `requestedModel` and
      effective `model`. Explicitly pinned models (including pinning
-     `gemini-flash-latest`) fail closed without silent substitution.
-   - **Per-slice fault isolation (`partial_degraded`)**: If an individual Pass 2
-     slice fails with HTTP `400` (`INVALID_ARGUMENT`), HTTP `503`
-     (`UNAVAILABLE`), or a request timeout (after default-model fallback when
-     unpinned), `kb` appends a secret-redacted warning to `warnings[]`, sets
-     `zoomStatus: "partial_degraded"` (unless later upgraded to
-     `"partial_quota_limited"`), preserves Pass 0 metadata, Pass 1 structural
-     output, and other valid Pass 2 slices, and continues the remaining windows.
-     If `429` / `RESOURCE_EXHAUSTED` persists, `kb` sets
-     `zoomStatus: "partial_quota_limited"` and stops Pass 2 with Pass 0, Pass 1,
-     and completed slices preserved. `401` / `403` authentication errors and
-     unexpected `500` server errors still fail closed immediately.
+     `gemini-flash-latest`) are **never substituted**: Pass 1 fails closed on
+     pinned `503`/timeout without substitution, whereas a pinned Pass 2 request
+     never substitutes another model and can still isolate a recoverable slice
+     failure (`400`/`503`/timeout) into `zoomStatus: "partial_degraded"`.
+   - **Per-slice fault isolation (`partial_degraded`)**: Definitive non-2xx HTTP
+     statuses (`>= 400`) take precedence over body-read timeout classification.
+     If an individual Pass 2 slice fails with HTTP `400` (`INVALID_ARGUMENT`),
+     HTTP `503` (`UNAVAILABLE`), or a request timeout (after bounded retry and
+     default-model fallback when unpinned), `kb` appends a secret-redacted
+     warning to `warnings[]`, sets `zoomStatus: "partial_degraded"` (unless
+     later upgraded to `"partial_quota_limited"`), preserves Pass 0 metadata,
+     Pass 1 structural output, and other valid Pass 2 slices, and continues the
+     remaining windows. If `429` / `RESOURCE_EXHAUSTED` persists, `kb` always
+     follows the quota path (`zoomStatus: "partial_quota_limited"`, stops Pass 2
+     with Pass 0, Pass 1, and completed slices preserved, and never substitutes
+     the model). `401` / `403` authentication errors and unexpected `500` server
+     errors always fail closed immediately without model substitution or Pass 2
+     continuation.
 
 ### Credentials & Epistemic Hygiene
 - **Credentials**: Resolved via `GEMINI_API_KEY` / `GOOGLE_API_KEY` env or
