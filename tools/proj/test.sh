@@ -2688,20 +2688,27 @@ launch_env.update({
     "PROJ_WEB_START_WAIT_MS": "2000",
     "ORCA_AGENT_SESSION_SPAWN_TOKEN": "spawn-canary-999",
     "ORCA_AGENT_SESSION_ID": "sess-canary-999",
+    "ORCA_AGENT_CUSTOM_CANARY": "agent-prefix-999",
+    "ORCA_SESSION_CUSTOM_CANARY": "sess-prefix-999",
     "ORCA_TERMINAL_HANDLE": "term-canary-999",
     "ORCA_PAIRING_CODE": "pair-canary-999",
     "ANTIGRAVITY_CSRF_TOKEN": "csrf-canary-999",
+    "ANTIGRAVITY_CUSTOM_CANARY": "agy-prefix-999",
     "TMUX_PANE": "%99",
+    "TMUX_TMPDIR": "/tmp/tmux-canary-999",
     "VSCODE_IPC_HOOK_CLI": "/tmp/fake-ipc.sock",
+    "VSCODE_CUSTOM_CANARY": "vscode-prefix-999",
 })
 
 def preexec_pty():
     os.setsid()
     fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
+done_marker = f"{sb}/pty-start-done"
 launch_cmd = (
     f"{proj_bin} web start pty-svc {port_str} -- "
-    f"python3 -m http.server {port_str} --bind 127.0.0.1 --directory {sb}/www && sleep 60"
+    f"python3 -m http.server {port_str} --bind 127.0.0.1 --directory {sb}/www && "
+    f"touch {done_marker} && sleep 60"
 )
 launcher = subprocess.Popen(
     ["bash", "-c", launch_cmd],
@@ -2717,31 +2724,37 @@ os.close(slave_fd)
 os.close(extra_r)
 launch_sid = os.getsid(launcher.pid)
 
-status_env = {k: v for k, v in launch_env.items() if not k.startswith(("ORCA_AGENT_", "ORCA_TERMINAL_", "ORCA_PAIRING_", "ANTIGRAVITY_", "TMUX", "VSCODE_"))}
+status_env = {
+    k: v
+    for k, v in launch_env.items()
+    if k not in ("ORCA_PAIRING_CODE",)
+    and not k.startswith(("ORCA_AGENT_", "ORCA_SESSION_", "ORCA_TERMINAL_", "ANTIGRAVITY_", "TMUX", "VSCODE_"))
+}
 sup_pid = None
 child_pid = None
-for _ in range(60):
-    try:
-        raw = subprocess.check_output([proj_bin, "web", "status", "pty-svc", "--json"], env=status_env, text=True)
-        st = json.loads(raw)
-        if st.get("status") == "running" and st.get("child_pid"):
-            with urllib.request.urlopen(f"http://127.0.0.1:{port_str}/", timeout=1) as resp:
-                if resp.status == 200:
-                    sup_pid = int(st["pid"])
-                    child_pid = int(st["child_pid"])
-                    break
-    except Exception:
-        pass
+for _ in range(100):
+    if os.path.exists(done_marker):
+        try:
+            raw = subprocess.check_output([proj_bin, "web", "status", "pty-svc", "--json"], env=status_env, text=True)
+            st = json.loads(raw)
+            if st.get("status") == "running" and st.get("child_pid"):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port_str}/", timeout=1) as resp:
+                    if resp.status == 200:
+                        sup_pid = int(st["pid"])
+                        child_pid = int(st["child_pid"])
+                        break
+        except Exception:
+            pass
     time.sleep(0.05)
 
 if not sup_pid or not child_pid:
     sys.stderr.write("pty-svc failed to become ready\n")
     sys.exit(1)
 
-# Verify web.lock is not inherited/held by supervisor or child
+# Verify web.lock is not inherited/held by supervisor or child (after launcher finished proj web start)
 subprocess.check_call(["flock", "-n", f"{sb}/state/web.lock", "true"])
 
-# Verify double-fork session detachment, non-leader status, tty=0, stdin=/dev/null, and stripped env
+# Verify double-fork session detachment, non-leader status, tty=0, stdin=/dev/null, FD hygiene, and stripped env
 for p in (sup_pid, child_pid):
     stat_raw = open(f"/proc/{p}/stat", "r", encoding="utf-8").read().strip()
     f = stat_raw[stat_raw.rfind(")") + 2:].split()
@@ -2751,8 +2764,28 @@ for p in (sup_pid, child_pid):
     assert tty_nr == 0, f"pid {p} still has controlling tty {tty_nr}"
     stdin_target = os.readlink(f"/proc/{p}/fd/0")
     assert stdin_target == "/dev/null", f"pid {p} stdin={stdin_target}"
+    for fd_entry in os.listdir(f"/proc/{p}/fd"):
+        try:
+            ft = os.readlink(f"/proc/{p}/fd/{fd_entry}")
+        except OSError:
+            continue
+        assert "web.lock" not in ft, f"pid {p} leaked lock fd {fd_entry}->{ft}"
+        assert not ft.startswith("/dev/pts/"), f"pid {p} leaked pty fd {fd_entry}->{ft}"
     env_bytes = open(f"/proc/{p}/environ", "rb").read()
-    for forbidden in (b"ORCA_AGENT_SESSION_SPAWN_TOKEN=", b"ORCA_AGENT_SESSION_ID=", b"ORCA_TERMINAL_HANDLE=", b"ORCA_PAIRING_CODE=", b"ANTIGRAVITY_CSRF_TOKEN=", b"TMUX_PANE=", b"VSCODE_IPC_HOOK_CLI="):
+    for forbidden in (
+        b"ORCA_AGENT_SESSION_SPAWN_TOKEN=",
+        b"ORCA_AGENT_SESSION_ID=",
+        b"ORCA_AGENT_CUSTOM_CANARY=",
+        b"ORCA_SESSION_CUSTOM_CANARY=",
+        b"ORCA_TERMINAL_HANDLE=",
+        b"ORCA_PAIRING_CODE=",
+        b"ANTIGRAVITY_CSRF_TOKEN=",
+        b"ANTIGRAVITY_CUSTOM_CANARY=",
+        b"TMUX_PANE=",
+        b"TMUX_TMPDIR=",
+        b"VSCODE_IPC_HOOK_CLI=",
+        b"VSCODE_CUSTOM_CANARY=",
+    ):
         assert forbidden not in env_bytes, f"pid {p} leaked {forbidden!r}"
 
 # Simulate launch session teardown: close PTY master, send SIGHUP/SIGTERM/SIGKILL to launch pgrp, and reap spawn-token holders
@@ -2850,8 +2883,20 @@ print(json.dumps({"sup_pid": sup_pid, "child_pid": child_pid}))
 	PROJ_WEB_BACKOFF_INITIAL_MS=100 PROJ_WEB_BACKOFF_MAX_MS=250 PROJ_WEB_STABLE_UPTIME_MS=5000 PROJ_WEB_START_WAIT_MS=0 \
 		run_proj "$sb" web start flap-svc "$port_flap" -- 'echo FLAP_ATTEMPT; exit 42' >/dev/null
 	sleep 0.9
-	status_json=$(run_proj "$sb" web status flap-svc --json)
-	printf '%s' "$status_json" | jq -e '.status == "running" and .supervised == true and .last_exit_code == 42 and .restarts >= 3 and .restarts <= 12' >/dev/null || fail "flap-svc backoff out of bounds: $status_json"
+	local saw_restarting=0
+	for _ in $(seq 1 20); do
+		status_json=$(run_proj "$sb" web status flap-svc --json)
+		if printf '%s' "$status_json" | jq -e '.status == "restarting" and .supervisor_state == "backoff" and .supervised == true' >/dev/null 2>&1; then
+			saw_restarting=1
+			break
+		fi
+		sleep 0.04
+	done
+	assert_eq "$saw_restarting" "1" "flap-svc during backoff must report status=restarting and supervisor_state=backoff"
+	printf '%s' "$status_json" | jq -e '(.status == "restarting" or .status == "running") and .supervised == true and .last_exit_code == 42 and .restarts >= 3 and .restarts <= 12' >/dev/null || fail "flap-svc backoff out of bounds: $status_json"
+	if PROJ_WEB_START_WAIT_MS=100 run_proj "$sb" web ensure flap-svc "$port_flap" --json -- 'echo FLAP_ATTEMPT; exit 42' >/dev/null 2>&1; then
+		fail "web ensure must fail closed when supervisor is restarting/backoff without listening"
+	fi
 	out=$(run_proj "$sb" web logs flap-svc)
 	assert_contains "$out" "exit_code=42" "flap log records exit_code=42"
 	assert_contains "$out" "backoff_capped" "flap log records backoff cap"
@@ -2945,6 +2990,216 @@ print(json.dumps({"sup_pid": sup_pid, "child_pid": child_pid}))
 	printf '%s' "$ens_out" | jq -e '.action == "restarted" and .status == "running"' >/dev/null
 	[ "$new_sup_pid" != "$sup_pid" ] || fail "ensure --reload should launch fresh supervisor PID"
 	run_proj "$sb" web rm par-ens --yes
+
+	# 6. Blocking 1: Port change with old port occupied by unrelated listener must honor .stopped
+	local port_mv_a port_mv_b mv_busy_pid
+	port_mv_a=$(alloc_free_port)
+	port_mv_b=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web start stop-move-svc "$port_mv_a" -- \
+		python3 -m http.server "$port_mv_a" --bind 127.0.0.1 --directory "$sb/www" >/dev/null
+	run_proj "$sb" web stop stop-move-svc
+	[ -f "$sb/state/web-run/stop-move-svc.stopped" ] || fail "stop-move-svc.stopped should exist"
+	"$REAL_PYTHON3" -c '
+import socket, sys, time
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(5)
+while True:
+    time.sleep(1)
+' "$port_mv_a" &
+	mv_busy_pid=$!
+	for _ in $(seq 1 30); do
+		ss -tlnH 2>/dev/null | grep -q ":${port_mv_a}\b" && break
+		sleep 0.05
+	done
+	ens_out=$(run_proj "$sb" web ensure stop-move-svc "$port_mv_b" --respect-stopped --json -- \
+		python3 -m http.server "$port_mv_b" --bind 127.0.0.1 --directory "$sb/www")
+	printf '%s' "$ens_out" | jq -e --arg p "$port_mv_b" '.action == "stopped" and .status == "stopped" and .pid == "0" and .port == $p' >/dev/null \
+		|| fail "ensure --respect-stopped must remain stopped on port change even when old port is occupied: $ens_out"
+	[ -f "$sb/state/web-run/stop-move-svc.stopped" ] || fail ".stopped marker must remain intact on port change"
+	status_json=$(run_proj "$sb" web status stop-move-svc --json)
+	printf '%s' "$status_json" | jq -e --arg p "$port_mv_b" '.status == "stopped" and .stopped_intentionally == true and .port == $p' >/dev/null \
+		|| fail "web status after stopped port move mismatch: $status_json"
+	kill -0 "$mv_busy_pid" 2>/dev/null || fail "unrelated listener on old port must remain untouched"
+	kill "$mv_busy_pid" 2>/dev/null || true
+	wait "$mv_busy_pid" 2>/dev/null || true
+	run_proj "$sb" web rm stop-move-svc --yes
+
+	# 7. Blocking 2: Bind-wait failures in start/ensure fail closed, plus legacy & unsupervised transitions
+	local port_nobind port_legacy canon_sb_state legacy_inst legacy_pid legacy_pgid legacy_start surviving_child
+	port_nobind=$(alloc_free_port)
+	if PROJ_WEB_START_WAIT_MS=350 run_proj "$sb" web start nobind-start "$port_nobind" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start must fail closed when bind-wait fails"
+	fi
+	! grep -q '^nobind-start	' "$sb/state/web.tsv" || fail "failed bind-wait start must roll back web.tsv"
+	[ ! -e "$sb/state/web-run/nobind-start.meta" ] || fail "failed bind-wait start must clean .meta"
+	if out=$(PROJ_WEB_START_WAIT_MS=350 run_proj "$sb" web ensure nobind-ensure "$port_nobind" --json -- sleep 60 2>&1); then
+		fail "web ensure must fail closed when bind-wait fails: $out"
+	fi
+	! printf '%s' "$out" | grep -q '"status":"running"' || fail "failed web ensure must not return status=running"
+	! grep -q '^nobind-ensure	' "$sb/state/web.tsv" || fail "failed bind-wait ensure must roll back web.tsv"
+
+	# 7b. Pre-upgrade legacy .meta (missing supervised:true) & unsupervised surviving child transitions
+	port_legacy=$(alloc_free_port)
+	canon_sb_state=$(readlink -f "$sb/state")
+	legacy_inst="legacy-inst-0011223344556677"
+	env PROJ_WEB_MANAGED=1 \
+		PROJ_WEB_NAME=legacy-svc \
+		PROJ_WEB_SERVICE=legacy-svc \
+		PROJ_WEB_INSTANCE_ID="$legacy_inst" \
+		PROJ_WEB_STATE_DIR="$canon_sb_state" \
+		"$REAL_PYTHON3" -m http.server "$port_legacy" --bind 127.0.0.1 --directory "$sb/www" >/dev/null 2>&1 &
+	legacy_pid=$!
+	for _ in $(seq 1 40); do
+		ss -tlnH 2>/dev/null | grep -q ":${port_legacy}\b" && break
+		sleep 0.05
+	done
+	read -r legacy_pgid legacy_start < <("$REAL_PYTHON3" -c '
+import sys
+raw = open(f"/proc/{sys.argv[1]}/stat").read().strip()
+f = raw[raw.rfind(")") + 2:].split()
+print(f[2], f[19])
+' "$legacy_pid")
+	mkdir -p "$sb/state/web-run"
+	printf 'legacy-svc\t%s\t%s -m http.server %s --bind 127.0.0.1 --directory %s/www\n' \
+		"$port_legacy" "$REAL_PYTHON3" "$port_legacy" "$sb" >> "$sb/state/web.tsv"
+	printf '{"version":1,"name":"legacy-svc","port":%s,"command":"legacy","pid":%s,"pgid":%s,"starttime":"%s","instance_id":"%s","state_dir":"%s"}\n' \
+		"$port_legacy" "$legacy_pid" "$legacy_pgid" "$legacy_start" "$legacy_inst" "$canon_sb_state" \
+		> "$sb/state/web-run/legacy-svc.meta"
+	chmod 600 "$sb/state/web-run/legacy-svc.meta"
+
+	status_json=$(run_proj "$sb" web status legacy-svc --json)
+	printf '%s' "$status_json" | jq -e --arg p "$legacy_pid" '.status == "legacy" and .supervised == false and .pid == $p' >/dev/null \
+		|| fail "pre-upgrade daemon should report legacy/unsupervised: $status_json"
+	ens_out=$(PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web ensure legacy-svc "$port_legacy" --json -- \
+		"$REAL_PYTHON3" -m http.server "$port_legacy" --bind 127.0.0.1 --directory "$sb/www")
+	printf '%s' "$ens_out" | jq -e '.action == "restarted" and .status == "running"' >/dev/null \
+		|| fail "web ensure must transition legacy daemon cleanly to supervised: $ens_out"
+	! kill -0 "$legacy_pid" 2>/dev/null || fail "old legacy PID $legacy_pid should be terminated after ensure transition"
+	status_json=$(run_proj "$sb" web status legacy-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "running" and .supervised == true and .supervisor_state == "running"' >/dev/null \
+		|| fail "transitioned legacy-svc must be verified supervised running: $status_json"
+	sup_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+	surviving_child=$(printf '%s' "$status_json" | jq -r '.child_pid')
+
+	# Kill supervisor to create unsupervised surviving child, verify detection & ensure recovery
+	kill -KILL "$sup_pid"
+	wait "$sup_pid" 2>/dev/null || true
+	sleep 0.1
+	status_json=$(run_proj "$sb" web status legacy-svc --json)
+	printf '%s' "$status_json" | jq -e '.status == "unsupervised" and .supervised == false' >/dev/null \
+		|| fail "surviving child after supervisor SIGKILL must report unsupervised: $status_json"
+	ens_out=$(PROJ_WEB_START_WAIT_MS=2000 run_proj "$sb" web ensure legacy-svc "$port_legacy" --json -- \
+		"$REAL_PYTHON3" -m http.server "$port_legacy" --bind 127.0.0.1 --directory "$sb/www")
+	printf '%s' "$ens_out" | jq -e '.action == "restarted" and .status == "running"' >/dev/null \
+		|| fail "web ensure must recover unsupervised child cleanly to supervised: $ens_out"
+	! kill -0 "$surviving_child" 2>/dev/null || fail "old unsupervised child $surviving_child should be terminated"
+	run_proj "$sb" web status legacy-svc --json | jq -e '.status == "running" and .supervised == true and .supervisor_state == "running"' >/dev/null \
+		|| fail "recovered legacy-svc must report supervised running"
+	run_proj "$sb" web rm legacy-svc --yes
+
+	# 8. Blocking 3: Handshake abort EOF cleanup (zero bare kill) & verified descendant cleanup on child crash
+	! grep -n 'os\.kill\b' "$PROJ_DIR/lib.sh" >/dev/null || fail "tools/proj/lib.sh must not use bare os.kill"
+	! grep -nE 'killpg|os\.kill\b|child\.(kill|send_signal)' "$PROJ_DIR/web-supervisor.py" >/dev/null || fail "web-supervisor.py must use pidfd signaling only"
+	"$REAL_PYTHON3" -c '
+import json, os, select, subprocess, sys, time
+
+sup_script, sb = sys.argv[1:3]
+abort_log = f"{sb}/state/web-logs/abort-hs.log"
+spec = json.dumps({
+    "name": "abort-hs",
+    "port": 65500,
+    "command": f"touch {sb}/should-never-exist && sleep 60",
+    "cwd": sb,
+    "state_dir": f"{sb}/state",
+    "logs_dir": f"{sb}/state/web-logs",
+    "run_dir": f"{sb}/state/web-run",
+    "instance_id": "abort-hs-inst-001",
+    "backoff_initial_ms": 100,
+    "backoff_max_ms": 200,
+    "stable_uptime_ms": 1000,
+    "stop_grace_ms": 500,
+}).encode("utf-8")
+
+cfg_r, cfg_w = os.pipe()
+ready_r, ready_w = os.pipe()
+go_r, go_w = os.pipe()
+proc = subprocess.Popen(
+    [sys.executable, sup_script, "--config-fd", str(cfg_r), "--ready-fd", str(ready_w), "--go-fd", str(go_r), "--name", "abort-hs", "--port", "65500"],
+    pass_fds=(cfg_r, ready_w, go_r),
+    close_fds=True,
+)
+os.close(cfg_r); os.close(ready_w); os.close(go_r)
+os.write(cfg_w, spec)
+os.close(cfg_w)
+assert proc.wait(timeout=5) == 0
+rlist, _, _ = select.select([ready_r], [], [], 5.0)
+assert rlist
+info = json.loads(os.read(ready_r, 4096).decode("utf-8").strip())
+os.close(ready_r)
+sup_pid = int(info["pid"])
+pfd = os.pidfd_open(sup_pid, 0)
+os.close(go_w)  # Abort handshake cleanly without sending b"1"
+poller = select.poll()
+poller.register(pfd, select.POLLIN)
+ev = poller.poll(2000)
+os.close(pfd)
+assert ev, f"supervisor {sup_pid} did not exit on go_fd EOF abort"
+assert not os.path.exists(f"{sb}/should-never-exist"), "aborted supervisor must never spawn child"
+assert not os.path.exists(abort_log) or os.stat(abort_log).st_mode & 0o777 == 0o600
+' "$PROJ_DIR/web-supervisor.py" "$sb"
+
+	# Verified descendant cleanup during unexpected child exit while unrelated canary stays untouched
+	local port_desc desc_gc_pid desc_canary_pid
+	port_desc=$(alloc_free_port)
+	sleep 60 &
+	desc_canary_pid=$!
+	PROJ_WEB_BACKOFF_INITIAL_MS=120 PROJ_WEB_BACKOFF_MAX_MS=300 PROJ_WEB_START_WAIT_MS=0 \
+		run_proj "$sb" web start desc-svc "$port_desc" -- \
+		'sleep 60 & echo "GC_PID:$!"; wait' >/dev/null
+	for _ in $(seq 1 40); do
+		grep -q '^GC_PID:[0-9]\+' "$sb/state/web-logs/desc-svc.log" 2>/dev/null && break
+		sleep 0.05
+	done
+	status_json=$(run_proj "$sb" web status desc-svc --json)
+	child_pid=$(printf '%s' "$status_json" | jq -r '.child_pid')
+	desc_gc_pid=$(sed -n 's/^GC_PID:\([0-9]*\).*/\1/p' "$sb/state/web-logs/desc-svc.log" | head -1)
+	[ -n "$desc_gc_pid" ] && [ -n "$child_pid" ] || fail "missing desc-svc child or grandchild PID"
+	kill -0 "$desc_gc_pid" 2>/dev/null || fail "grandchild $desc_gc_pid should be running"
+	kill -KILL "$child_pid"
+	for _ in $(seq 1 40); do
+		! kill -0 "$desc_gc_pid" 2>/dev/null && break
+		sleep 0.05
+	done
+	! kill -0 "$desc_gc_pid" 2>/dev/null || fail "supervisor must clean up verified grandchild $desc_gc_pid on child exit"
+	kill -0 "$desc_canary_pid" 2>/dev/null || fail "descendant cleanup must never touch unrelated process $desc_canary_pid"
+	kill "$desc_canary_pid" 2>/dev/null || true
+	wait "$desc_canary_pid" 2>/dev/null || true
+	run_proj "$sb" web rm desc-svc --yes
+
+	# 9. Blocking 4: Pre-existing 0644 log tightened to 0600 & unsafe FIFO/symlink logs fail closed
+	local port_perm
+	port_perm=$(alloc_free_port)
+	mkdir -p "$sb/state/web-logs" "$sb/state/web-run"
+	: > "$sb/state/web-logs/perm-svc.log"
+	chmod 644 "$sb/state/web-logs/perm-svc.log"
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start perm-svc "$port_perm" -- sleep 60 >/dev/null
+	assert_eq "$(stat -c '%a' "$sb/state/web-logs/perm-svc.log")" "600" "pre-existing 0644 log must be tightened to 0600"
+	run_proj "$sb" web rm perm-svc --yes
+
+	mkfifo "$sb/state/web-logs/fifo-start.log"
+	rc=0
+	PROJ_WEB_START_WAIT_MS=0 run_proj_timeout 5 "$sb" web start fifo-start "$port_perm" -- sleep 60 >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] || fail "web start on FIFO log must fail closed immediately (rc=$rc)"
+	rm -f "$sb/state/web-logs/fifo-start.log"
+
+	ln -s "$sb/outside/canary.txt" "$sb/state/web-logs/sym-start.log"
+	if PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start sym-start "$port_perm" -- sleep 60 >/dev/null 2>&1; then
+		fail "web start on symlinked log must fail closed"
+	fi
+	rm -f "$sb/state/web-logs/sym-start.log"
+	assert_eq "$(cat "$sb/outside/canary.txt")" "OUTSIDE_SUP_CANARY" "outside canary untouched after log hardening checks"
 }
 
 # ----------------------------------------------------------------------------

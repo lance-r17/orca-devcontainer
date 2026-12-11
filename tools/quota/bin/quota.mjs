@@ -9,6 +9,8 @@ import { ALL_PROVIDERS, collectQuota } from "../lib/cache.mjs";
 import {
   DEFAULT_QUOTA_HOST,
   DEFAULT_QUOTA_PORT,
+  logServeEvent,
+  normalizeAllowlistedErrorCode,
   runHttpServer,
 } from "../lib/http.mjs";
 import { runStdioServer } from "../lib/mcp.mjs";
@@ -1035,23 +1037,40 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     const authToken =
       parsed.flags.authToken !== null ? parsed.flags.authToken : undefined;
     const allowedHosts = undefined;
-    const { close, waitForClose } = await runHttpServer({
-      stateDir,
-      port,
-      host,
-      authToken,
-      allowedHosts,
-      env,
-    });
+    let serverHandle;
+    try {
+      serverHandle = await runHttpServer({
+        stateDir,
+        port,
+        host,
+        authToken,
+        allowedHosts,
+        env,
+      });
+    } catch (err) {
+      if (err?.isUsageError) throw err;
+      logServeEvent({
+        level: "fatal",
+        event: "server_startup_error",
+        pid: process.pid,
+        errorCode: normalizeAllowlistedErrorCode(err),
+      });
+      return 1;
+    }
+    const { close, waitForClose } = serverHandle;
 
     let fatalHandling = false;
     const onFatal = (kind, err) => {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = sanitizeErrorMessage(rawMsg, 240) || "Unknown fatal error";
-      const codePart = typeof err?.code === "string" ? ` code=${err.code}` : "";
-      process.stderr.write(
-        `[${new Date().toISOString()}] [quota-serve] fatal: ${kind} (pid=${process.pid}${codePart}): ${safeMsg}\n`
-      );
+      const event =
+        kind === "uncaughtException"
+          ? "fatal_uncaught_exception"
+          : "fatal_unhandled_rejection";
+      logServeEvent({
+        level: "fatal",
+        event,
+        pid: process.pid,
+        errorCode: normalizeAllowlistedErrorCode(err),
+      });
       if (fatalHandling) return;
       fatalHandling = true;
       process.exitCode = 1;

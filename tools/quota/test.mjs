@@ -80,6 +80,8 @@ import {
   createHttpServer,
   isAllowedHostHeader,
   isAllowedOrigin,
+  logServeEvent,
+  normalizeAllowlistedErrorCode,
   runHttpServer,
   sanitizeHttpMcpReply,
 } from "./lib/http.mjs";
@@ -105,7 +107,13 @@ import {
   validateTaskRole,
   validateTaskSize,
 } from "./lib/router.mjs";
-import { isQuotaManagedStatusLine, runSetup } from "./lib/setup.mjs";
+import {
+  isQuotaManagedStatusLine,
+  probeHttpLivenessSync,
+  runSetup,
+  verifyProcessOwnsLoopbackListener,
+  verifyWebServiceReady,
+} from "./lib/setup.mjs";
 import {
   SCHEMA_VERSION,
   canonicalizeTelemetryModel,
@@ -12292,9 +12300,10 @@ print(json.dumps({"launch_sid": launch_sid}))
           env,
           encoding: "utf8",
         });
-        assert.match(logText, /received SIGHUP.*ignoring/);
-        assert.match(logText, /received SIGTERM.*shutting down HTTP server/);
-        assert.match(logText, /HTTP server closed cleanly \(signal=SIGTERM\)/);
+        assert.match(logText, /event=server_started .*auth=on/);
+        assert.match(logText, /event=signal_ignored .*signal=SIGHUP/);
+        assert.match(logText, /event=signal_shutdown .*signal=SIGTERM/);
+        assert.match(logText, /event=server_closed .*signal=SIGTERM/);
         assert.match(logText, /signal=SIGKILL\/9/);
         assert.equal(logText.includes(secretToken), false);
         assert.equal(
@@ -12398,6 +12407,393 @@ print(json.dumps({"launch_sid": launch_sid}))
           // Best-effort cleanup of test daemon.
         }
       }
+    });
+
+    // 25e. Blocking 1: Port change while old port is occupied must keep quota-mcp intentionally stopped & preserve http_env_reload_pending
+    await withSandbox(async ({ homeDir, stateDir, projState, sysBin, env }) => {
+      const portOld = await allocFreePort();
+      const portNew = await allocFreePort();
+      const oldPortOccupier = net.createServer();
+      try {
+        const sInit = runSetup({ stateDir, skipWeb: false, port: portOld, homeDir, sysBin, env });
+        assert.equal(sInit.web.status, "started");
+        execFileSync(repoProj, ["web", "stop", "quota-mcp"], { env, stdio: "ignore" });
+        const stoppedMarker = path.join(projState, "web-run", "quota-mcp.stopped");
+        assert.equal(fs.existsSync(stoppedMarker), true);
+
+        await new Promise((r) => oldPortOccupier.listen(portOld, "127.0.0.1", r));
+        assert.equal(oldPortOccupier.listening, true);
+
+        const rotatedSecret = "rotated_stopped_port_change_canary_2026";
+        const sMovedStopped = runSetup({
+          stateDir,
+          skipWeb: false,
+          port: portNew,
+          homeDir,
+          sysBin,
+          env: { ...env, QUOTA_HTTP_TOKEN: rotatedSecret },
+        });
+        assert.equal(sMovedStopped.web.status, "stopped");
+        assert.equal(sMovedStopped.web.port, portNew);
+        assert.equal(fs.existsSync(stoppedMarker), true, ".stopped marker must survive port change");
+        assert.equal(oldPortOccupier.listening, true, "Unrelated listener on old port must remain untouched");
+
+        const stMoved = JSON.parse(
+          execFileSync(repoProj, ["web", "status", "quota-mcp", "--json"], {
+            env,
+            encoding: "utf8",
+          })
+        );
+        assert.equal(stMoved.status, "stopped");
+        assert.equal(stMoved.stopped_intentionally, true);
+        assert.equal(Number(stMoved.port), portNew);
+
+        const reloadPending = await withQuotaStore(stateDir, (db) =>
+          getQuotaMeta(db, "http_env_reload_pending")
+        );
+        assert.equal(reloadPending, "1", "http_env_reload_pending must NOT clear while quota-mcp remains stopped");
+        assert.equal(fs.readFileSync(path.join(projState, "web.tsv"), "utf8").includes(rotatedSecret), false);
+      } finally {
+        await new Promise((r) => (oldPortOccupier.listening ? oldPortOccupier.close(r) : r()));
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+            env,
+            stdio: "ignore",
+          });
+        } catch {
+          // Best-effort cleanup of test daemon.
+        }
+      }
+    });
+
+    // 25f. Blocking 2 & Non-blocking 2: Live probeHttpLivenessSync wiring + spoofed /health listener ownership rejection
+    await withSandbox(async ({ homeDir, stateDir, binDir, projState, sysBin, env }) => {
+      const portProbe = await allocFreePort();
+      const portDead = await allocFreePort();
+      const probeToken = "probe_liveness_secret_canary_2026";
+      const probeChild = spawn(
+        QUOTA_BIN,
+        ["serve", "--port", String(portProbe), "--host", "127.0.0.1"],
+        {
+          env: { ...env, QUOTA_HTTP_TOKEN: probeToken },
+          stdio: ["ignore", "ignore", "pipe"],
+        }
+      );
+      try {
+        await waitForHttpHealth(portProbe, 4000);
+        const healthProbe = probeHttpLivenessSync(portProbe, "/health");
+        assert.equal(healthProbe.http_live, true);
+        assert.equal(healthProbe.reason, "health_ok");
+
+        const authProbe = probeHttpLivenessSync(portProbe, "/api/state");
+        assert.equal(authProbe.http_live, true);
+        assert.equal(authProbe.statusCode, 401);
+        assert.equal(authProbe.reason, "auth_required");
+
+        const deadProbe = probeHttpLivenessSync(portDead, "/health");
+        assert.equal(deadProbe.http_live, false);
+        assert.equal(deadProbe.reason, "unreachable");
+      } finally {
+        probeChild.kill("SIGTERM");
+        await new Promise((r) => probeChild.once("exit", r));
+      }
+
+      const startExternalSpoofer = (portNum) =>
+        new Promise((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              "-e",
+              `const http=require("node:http");const s=http.createServer((req,res)=>{res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({ok:true,http_live:true,service:"quota-mcp"}))});s.listen(${Number(portNum)},"127.0.0.1",()=>process.stdout.write("READY\\n"));process.on("SIGTERM",()=>s.close(()=>process.exit(0)));`,
+            ],
+            { stdio: ["ignore", "pipe", "pipe"] }
+          );
+          let out = "";
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error(`Timed out waiting for external spoofer on port ${portNum}`));
+          }, 3000);
+          child.stdout.on("data", (d) => {
+            out += d.toString("utf8");
+            if (out.includes("READY")) {
+              clearTimeout(timer);
+              resolve(child);
+            }
+          });
+          child.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.once("exit", (code) => {
+            if (!out.includes("READY")) {
+              clearTimeout(timer);
+              reject(new Error(`External spoofer exited early (${code})`));
+            }
+          });
+        });
+
+      const stopChild = async (child) => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) return;
+        child.kill("SIGTERM");
+        await new Promise((r) => child.once("exit", r));
+      };
+
+      const portSpoof = await allocFreePort();
+      let spoofChild = null;
+      const projEnv = {
+        ...env,
+        PROJ_WEB_START_WAIT_MS: "0",
+      };
+      try {
+        // 1) Pre-bound spoofed /health listener blocks runSetup via port-conflict and preserves http_env_reload_pending
+        spoofChild = await startExternalSpoofer(portSpoof);
+        assert.throws(
+          () =>
+            runSetup({
+              stateDir,
+              skipWeb: false,
+              port: portSpoof,
+              homeDir,
+              sysBin,
+              env: { ...env, QUOTA_HTTP_TOKEN: "spoof_canary_token_alpha_2026" },
+            }),
+          /port-conflict/i
+        );
+        assert.equal(
+          await withQuotaStore(stateDir, (db) => getQuotaMeta(db, "http_env_reload_pending")),
+          "1"
+        );
+        await stopChild(spoofChild);
+        spoofChild = null;
+
+        // 2) Supervised non-binding child + external /health spoofer on portSpoof in a clean sandbox:
+        //    /health returns 200 OK, yet kernel socket-inode ownership fails closed in BOTH verifyWebServiceReady and runSetup!
+        await withSandbox(async ({
+          homeDir: home2,
+          stateDir: state2,
+          binDir: bin2,
+          projState: projState2,
+          sysBin: sysBin2,
+          env: env2,
+        }) => {
+          const portSpoof2 = await allocFreePort();
+          const projLink2 = path.join(bin2, "proj");
+          if (!fs.existsSync(projLink2)) {
+            fs.symlinkSync(repoProj, projLink2);
+          }
+          const mockQuotaDir = path.join(path.dirname(state2), "mock-quota-nobind");
+          fs.mkdirSync(path.join(mockQuotaDir, "skills", "quota-broker"), { recursive: true });
+          fs.copyFileSync(
+            path.join(QUOTA_DIR, "skills", "quota-broker", "SKILL.md"),
+            path.join(mockQuotaDir, "skills", "quota-broker", "SKILL.md")
+          );
+          const mockQuotaBin = path.join(mockQuotaDir, "quota");
+          writeExecutable(mockQuotaBin, "#!/usr/bin/env bash\nsleep 60\n");
+
+          const projEnv2 = {
+            ...env2,
+            PROJ_WEB_START_WAIT_MS: "0",
+          };
+          let spoofChild2 = null;
+          try {
+            // Seed exact sysBin2 symlink that runSetup will resolve to, so config matches web.tsv identically
+            fs.mkdirSync(path.dirname(sysBin2), { recursive: true });
+            fs.symlinkSync(mockQuotaBin, sysBin2);
+            execFileSync(
+              repoProj,
+              ["web", "start", "quota-mcp", String(portSpoof2), "--", sysBin2, "serve", "--port", String(portSpoof2), "--host", "127.0.0.1"],
+              { env: projEnv2, stdio: "ignore" }
+            );
+            const stNoBind = JSON.parse(
+              execFileSync(repoProj, ["web", "status", "quota-mcp", "--json"], {
+                env: projEnv2,
+                encoding: "utf8",
+              })
+            );
+            assert.equal(stNoBind.status, "running");
+            assert.equal(stNoBind.supervised, true);
+
+            spoofChild2 = await startExternalSpoofer(portSpoof2);
+            assert.equal(probeHttpLivenessSync(portSpoof2, "/health").http_live, true);
+            assert.equal(
+              verifyProcessOwnsLoopbackListener(Number(stNoBind.pid), Number(stNoBind.child_pid), portSpoof2),
+              false,
+              "Unrelated /health spoofer must NOT pass child_pid socket-inode ownership check"
+            );
+            assert.throws(
+              () => verifyWebServiceReady(repoProj, portSpoof2, projEnv2, { timeoutMs: 300 }),
+              /did not become ready as verified listener/
+            );
+
+            // Without http.env reload and with PROJ_WEB_START_WAIT_MS=0, runSetup reaches
+            // verifyWebServiceReady directly and MUST still fail closed on listener ownership.
+            assert.throws(
+              () =>
+                runSetup({
+                  stateDir: state2,
+                  skipWeb: false,
+                  port: portSpoof2,
+                  homeDir: home2,
+                  sysBin: sysBin2,
+                  toolDir: mockQuotaDir,
+                  env: projEnv2,
+                }),
+              /did not become ready as verified listener/
+            );
+            assert.equal(fs.existsSync(path.join(projState2, "web-run", "quota-mcp.meta")), true);
+
+            // With http.env update and PROJ_WEB_START_WAIT_MS=500, ensure --reload refuses
+            // port-conflict against the spoofer and preserves http_env_reload_pending="1".
+            assert.throws(
+              () =>
+                runSetup({
+                  stateDir: state2,
+                  skipWeb: false,
+                  port: portSpoof2,
+                  homeDir: home2,
+                  sysBin: sysBin2,
+                  toolDir: mockQuotaDir,
+                  env: {
+                    ...env2,
+                    PROJ_WEB_START_WAIT_MS: "500",
+                    QUOTA_HTTP_TOKEN: "spoof_canary_token_gamma_2026",
+                  },
+                }),
+              /did not become ready|failed to stay running|port-conflict/i
+            );
+            assert.equal(
+              await withQuotaStore(state2, (db) => getQuotaMeta(db, "http_env_reload_pending")),
+              "1"
+            );
+            assert.equal(fs.existsSync(path.join(projState2, "web-run", "quota-mcp.meta")), false);
+          } finally {
+            await stopChild(spoofChild2);
+            try {
+              execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+                env: env2,
+                stdio: "ignore",
+              });
+            } catch {
+              // Best-effort cleanup of test daemon.
+            }
+          }
+        });
+      } finally {
+        await stopChild(spoofChild);
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], {
+            env,
+            stdio: "ignore",
+          });
+        } catch {
+          // Best-effort cleanup of test daemon.
+        }
+      }
+    });
+
+    // 25g. Blocking 4: Strict allowlisted quota-serve logging never leaks arbitrary unlabelled tokens in Error message/code/props
+    await withSandbox(async ({ stateDir, env }) => {
+      const unlabelledCanary = "qZx8vM3pL9wR2nK7tY4jH6cF5bN1dS0_UNLABELLED";
+      const hostileErr = Object.assign(
+        new Error(`hostile internal failure ${unlabelledCanary}`),
+        {
+          code: `CUSTOM_${unlabelledCanary}`,
+          leakedProp: unlabelledCanary,
+        }
+      );
+
+      assert.equal(normalizeAllowlistedErrorCode(hostileErr), "UNKNOWN");
+      assert.equal(normalizeAllowlistedErrorCode({ code: "EADDRINUSE" }), "EADDRINUSE");
+
+      const captured = [];
+      const line = logServeEvent(
+        {
+          level: "error",
+          event: "request_error",
+          pid: 1234,
+          statusCode: 500,
+          errorCode: normalizeAllowlistedErrorCode(hostileErr),
+        },
+        { write: (s) => captured.push(s) }
+      );
+      assert.match(line, /event=request_error .*status=500 code=UNKNOWN/);
+      assert.equal(captured.join("").includes(unlabelledCanary), false);
+
+      // Capture stderr during live createHttpServer request 500 error & server runtime "error" event
+      const stderrChunks = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (chunk, ...rest) => {
+        stderrChunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+        return origWrite(chunk, ...rest);
+      };
+      let throwingNow = false;
+      const srv = await runHttpServer({
+        stateDir,
+        port: 0,
+        host: "127.0.0.1",
+        env,
+        installSignalHandlers: false,
+        now: () => {
+          if (throwingNow) throw hostileErr;
+          return Date.now();
+        },
+      });
+      try {
+        throwingNow = true;
+        const errRes = await sendRawHttp(srv.port, { path: "/api/state" });
+        assert.equal(errRes.status, 500);
+        assert.equal(errRes.body.includes(unlabelledCanary), false);
+
+        srv.server.emit("error", hostileErr);
+      } finally {
+        throwingNow = false;
+        process.stderr.write = origWrite;
+        await srv.close();
+      }
+      const runtimeLogs = stderrChunks.join("");
+      assert.match(runtimeLogs, /event=request_error .*status=500 code=UNKNOWN/);
+      assert.match(runtimeLogs, /event=server_runtime_error .*code=UNKNOWN/);
+      assert.equal(runtimeLogs.includes(unlabelledCanary), false);
+
+      // Fatal handler in `quota serve`: uncaughtException carrying unlabelled token emits code=UNKNOWN only
+      const fatalPort = await allocFreePort();
+      const cliModuleUrl = pathToFileURL(path.join(QUOTA_DIR, "bin", "quota.mjs")).href;
+      const fatalProc = await new Promise((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { runCli } from ${JSON.stringify(cliModuleUrl)};
+const origWrite = process.stderr.write.bind(process.stderr);
+process.stderr.write = (c, ...r) => {
+  const s = typeof c === "string" ? c : c.toString("utf8");
+  origWrite(c, ...r);
+  if (s.includes("event=server_started")) {
+    setTimeout(() => {
+      const err = Object.assign(new Error(${JSON.stringify("fatal boom " + unlabelledCanary)}), {
+        code: ${JSON.stringify("ERR_" + unlabelledCanary)},
+      });
+      throw err;
+    }, 20);
+  }
+  return true;
+};
+await runCli(["serve", "--port", ${JSON.stringify(String(fatalPort))}, "--host", "127.0.0.1"]);`,
+          ],
+          { env, stdio: ["ignore", "pipe", "pipe"] }
+        );
+        let out = "";
+        let errOut = "";
+        child.stdout.on("data", (d) => (out += d.toString("utf8")));
+        child.stderr.on("data", (d) => (errOut += d.toString("utf8")));
+        child.on("error", reject);
+        child.on("exit", (code) => resolve({ code, out, errOut }));
+      });
+      assert.equal(fatalProc.code, 1);
+      assert.match(fatalProc.errOut, /event=fatal_uncaught_exception .*code=UNKNOWN/);
+      assert.equal(fatalProc.errOut.includes(unlabelledCanary), false);
+      assert.equal(fatalProc.out.includes(unlabelledCanary), false);
     });
   });
 

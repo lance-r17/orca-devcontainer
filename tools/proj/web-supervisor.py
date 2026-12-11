@@ -15,6 +15,42 @@ import tempfile
 import time
 
 
+STRIPPED_SESSION_ENV_PREFIXES = (
+    "ANTIGRAVITY_",
+    "TMUX",
+    "VSCODE_",
+    "ORCA_AGENT_",
+    "ORCA_TERMINAL_",
+    "ORCA_CHAT_",
+    "ORCA_STRUCTURED_",
+    "ORCA_SESSION_",
+    "ORCA_WORKTREE_",
+    "ORCA_DISPATCH_",
+)
+
+STRIPPED_SESSION_ENV_EXACT = frozenset((
+    "ORCA_PAIRING_CODE",
+    "TERM_SESSION_ID",
+    "STY",
+    "WINDOW",
+    "WT_SESSION",
+    "ITERM_SESSION_ID",
+    "SSH_TTY",
+    "GPG_TTY",
+    "_PROJ_WEB_LOCK_BASHPID",
+))
+
+
+def sanitize_child_env(sup_pid):
+    cleaned = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in STRIPPED_SESSION_ENV_EXACT and not k.startswith(STRIPPED_SESSION_ENV_PREFIXES)
+    }
+    cleaned["PROJ_WEB_SUPERVISOR_PID"] = str(sup_pid)
+    return cleaned
+
+
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config-fd", type=int, required=True)
@@ -78,6 +114,7 @@ def read_proc_stat_info(pid):
 
 def verify_contained_paths(state_dir, logs_dir, run_dir, name):
     canon_state = os.path.realpath(os.path.abspath(state_dir))
+    my_uid = os.getuid()
     for dpath in (logs_dir, run_dir):
         abs_d = os.path.abspath(dpath)
         st = os.lstat(abs_d)
@@ -102,6 +139,8 @@ def verify_contained_paths(state_dir, logs_dir, run_dir, name):
             fst = os.lstat(abs_f)
             if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
                 raise RuntimeError(f"Refusing symlink or non-regular file: {abs_f}")
+            if fst.st_uid != my_uid:
+                raise RuntimeError(f"Refusing file not owned by uid {my_uid}: {abs_f}")
     return canon_state
 
 
@@ -163,7 +202,7 @@ def atomic_write_supervisor_state(run_dir, name, payload):
     if os.path.lexists(target):
         try:
             tst = os.lstat(target)
-            if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
+            if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode) or tst.st_uid != os.getuid():
                 return
         except OSError:
             return
@@ -230,20 +269,32 @@ def env_matches(pid, name, instance_id, canon_state):
     )
 
 
-def cleanup_verified_descendants(name, instance_id, canon_state, exclude_pids):
+def send_pidfd_signal(pfd, sig):
+    try:
+        signal.pidfd_send_signal(pfd, sig)
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        raise
+
+
+def collect_verified_descendant_pidfds(
+    handles, name, instance_id, canon_state, exclude_pids, pinned_pgid=None
+):
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-        return
+        raise RuntimeError("os.pidfd_open or signal.pidfd_send_signal unavailable")
     my_uid = os.getuid()
-    handles = {}
+    added = []
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return
+        return added
     for entry in entries:
         if not entry.isdigit():
             continue
         p = int(entry)
-        if p <= 1 or p in exclude_pids:
+        if p <= 1 or p in exclude_pids or p in handles:
             continue
         pfd = None
         try:
@@ -253,55 +304,95 @@ def cleanup_verified_descendants(name, instance_id, canon_state, exclude_pids):
             if fdinfo_pid(pfd) != p:
                 os.close(pfd)
                 continue
-            if read_proc_stat_info(p) is None:
+            st = read_proc_stat_info(p)
+            if st is None:
                 os.close(pfd)
                 continue
-            if not env_matches(p, name, instance_id, canon_state) or fdinfo_pid(pfd) != p:
+            _, live_pgid, _ = st
+            pgid_match = pinned_pgid is not None and live_pgid == pinned_pgid
+            if not (pgid_match or env_matches(p, name, instance_id, canon_state)):
+                os.close(pfd)
+                continue
+            if fdinfo_pid(pfd) != p:
                 os.close(pfd)
                 continue
             handles[p] = pfd
+            added.append(p)
         except OSError:
             if pfd is not None:
                 try:
                     os.close(pfd)
                 except OSError:
                     pass
+    return added
 
-    if not handles:
-        return
 
-    try:
-        for p, pfd in list(handles.items()):
+def wait_pidfd_handles(handles, timeout_sec, keep_open_pids=()):
+    keep_open = set(keep_open_pids)
+
+    def drop_handle(pid):
+        pfd = handles.pop(pid, None)
+        if pfd is not None and pid not in keep_open:
             try:
-                signal.pidfd_send_signal(pfd, signal.SIGTERM)
-            except OSError:
-                os.close(handles.pop(p))
-
-        deadline = time.monotonic() + 1.0
-        while handles:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            poller = select.poll()
-            fd_to_pid = {}
-            for p, pfd in list(handles.items()):
-                fd_to_pid[pfd] = p
-                poller.register(pfd, select.POLLIN)
-            for ev_fd, _ in poller.poll(min(100, max(1, int(rem * 1000)))):
-                p = fd_to_pid.get(ev_fd)
-                if p is not None and p in handles:
-                    os.close(handles.pop(p))
-            for p, pfd in list(handles.items()):
-                try:
-                    signal.pidfd_send_signal(pfd, 0)
-                except OSError:
-                    os.close(handles.pop(p))
-
-        for p, pfd in list(handles.items()):
-            try:
-                signal.pidfd_send_signal(pfd, signal.SIGKILL)
+                os.close(pfd)
             except OSError:
                 pass
+
+    deadline = time.monotonic() + timeout_sec
+    while handles:
+        for p, pfd in list(handles.items()):
+            if fdinfo_pid(pfd) != p or read_proc_stat_info(p) is None:
+                drop_handle(p)
+        if not handles:
+            break
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        poller = select.poll()
+        fd_to_pid = {}
+        for p, pfd in list(handles.items()):
+            fd_to_pid[pfd] = p
+            poller.register(pfd, select.POLLIN)
+        for ev_fd, _ in poller.poll(min(100, max(1, int(rem * 1000)))):
+            p = fd_to_pid.get(ev_fd)
+            if p is not None and p in handles:
+                drop_handle(p)
+        for p, pfd in list(handles.items()):
+            if fdinfo_pid(pfd) != p or read_proc_stat_info(p) is None:
+                drop_handle(p)
+                continue
+            try:
+                signal.pidfd_send_signal(pfd, 0)
+            except OSError:
+                drop_handle(p)
+
+
+def cleanup_verified_descendants(name, instance_id, canon_state, exclude_pids, pinned_pgid=None):
+    handles = {}
+    try:
+        collect_verified_descendant_pidfds(
+            handles, name, instance_id, canon_state, exclude_pids, pinned_pgid=pinned_pgid
+        )
+        if not handles:
+            return
+        for p, pfd in list(handles.items()):
+            if not send_pidfd_signal(pfd, signal.SIGTERM):
+                os.close(handles.pop(p))
+        wait_pidfd_handles(handles, 1.0)
+        if handles:
+            newly_found = collect_verified_descendant_pidfds(
+                handles, name, instance_id, canon_state, exclude_pids, pinned_pgid=pinned_pgid
+            )
+            for p in newly_found:
+                if not send_pidfd_signal(handles[p], signal.SIGTERM):
+                    os.close(handles.pop(p))
+            if newly_found:
+                wait_pidfd_handles(handles, 0.25)
+        for p, pfd in list(handles.items()):
+            if not send_pidfd_signal(pfd, signal.SIGKILL):
+                os.close(handles.pop(p))
+        if handles:
+            wait_pidfd_handles(handles, 0.5)
     finally:
         for pfd in handles.values():
             try:
@@ -329,12 +420,25 @@ def daemonize_and_handshake(args, log_path):
         if devnull_fd > 2:
             os.close(devnull_fd)
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     log_fd = os.open(log_path, flags, 0o600)
     try:
         lst = os.fstat(log_fd)
         if not stat.S_ISREG(lst.st_mode):
             raise RuntimeError(f"Refusing non-regular log file: {log_path}")
+        if lst.st_uid != os.getuid():
+            raise RuntimeError(f"Refusing log file not owned by current user: {log_path}")
+        os.fchmod(log_fd, 0o600)
+        if hasattr(os, "O_NONBLOCK"):
+            log_fl = fcntl.fcntl(log_fd, fcntl.F_GETFL)
+            if log_fl & os.O_NONBLOCK:
+                fcntl.fcntl(log_fd, fcntl.F_SETFL, log_fl & ~os.O_NONBLOCK)
         os.dup2(log_fd, 1)
         os.dup2(log_fd, 2)
         os.set_inheritable(1, True)
@@ -413,21 +517,6 @@ def drain_pipe(fd):
             break
 
 
-def kill_child_group(child, child_pgid, sig):
-    try:
-        os.killpg(child_pgid, sig)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        try:
-            if sig == signal.SIGKILL:
-                child.kill()
-            else:
-                child.send_signal(sig)
-        except OSError:
-            pass
-
-
 def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
     name = spec["name"]
     port = int(spec["port"])
@@ -451,7 +540,13 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
     last_exit_code = None
     last_exit_signal = None
 
-    def persist_state(sup_state_name, child_pid=None, next_restart_at=None, backoff_ms=0):
+    def persist_state(
+        sup_state_name,
+        child_pid=None,
+        child_starttime=None,
+        next_restart_at=None,
+        backoff_ms=0,
+    ):
         atomic_write_supervisor_state(
             run_dir,
             name,
@@ -461,6 +556,7 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
                 "instance_id": instance_id,
                 "supervisor_pid": sup_pid,
                 "child_pid": child_pid,
+                "child_starttime": child_starttime,
                 "state": sup_state_name,
                 "restarts": restarts,
                 "consecutive_failures": consecutive_failures,
@@ -474,6 +570,7 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
         )
 
     log_event(name, f"supervisor started (pid={sup_pid}, pgid={sup_pgid}, port={port})")
+    persist_state("starting", child_pid=None, child_starttime=None, next_restart_at=None, backoff_ms=0)
 
     while True:
         if sig_state["stop_signal"] is not None:
@@ -493,10 +590,10 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
         attempt += 1
         child_start_mono = time.monotonic()
         last_start_at = int(time.time())
+        child_env = sanitize_child_env(sup_pid)
 
-        child_env = os.environ.copy()
-        child_env["PROJ_WEB_SUPERVISOR_PID"] = str(sup_pid)
-
+        child = None
+        child_pfd = None
         try:
             child = subprocess.Popen(
                 ["bash", "-c", cmd],
@@ -515,77 +612,156 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
             last_exit_signal = None
             log_event(name, f"failed to spawn child ({exc.strerror or exc})")
             rc = 127
-            child_pgid = None
             uptime_ms = 0
         else:
             child_pgid = child.pid
+            child_pfd = os.pidfd_open(child.pid, 0)
+            if fdinfo_pid(child_pfd) != child.pid:
+                raise RuntimeError(f"pidfd mismatch for spawned child {child.pid}")
+            child_starttime = read_proc_starttime(child.pid)
             log_event(name, f"starting child (pid={child.pid}, pgid={child_pgid}, attempt={attempt})")
-            persist_state("running", child_pid=child.pid, next_restart_at=None, backoff_ms=0)
+            persist_state(
+                "running",
+                child_pid=child.pid,
+                child_starttime=child_starttime,
+                next_restart_at=None,
+                backoff_ms=0,
+            )
 
-            while True:
-                rc = child.poll()
-                if rc is not None or sig_state["stop_signal"] is not None:
-                    break
-                try:
-                    select.select([sig_r], [], [], 0.5)
-                except InterruptedError:
-                    continue
-                drain_pipe(sig_r)
+            try:
+                child_exited = False
+                while True:
+                    if sig_state["stop_signal"] is not None:
+                        break
+                    if read_proc_stat_info(child.pid) is None:
+                        child_exited = True
+                        break
+                    try:
+                        readable, _, _ = select.select([sig_r, child_pfd], [], [], 0.5)
+                    except InterruptedError:
+                        continue
+                    if sig_r in readable:
+                        drain_pipe(sig_r)
+                    if sig_state["stop_signal"] is not None:
+                        break
+                    if child_pfd in readable or read_proc_stat_info(child.pid) is None:
+                        child_exited = True
+                        break
 
-            if sig_state["stop_signal"] is not None:
-                stop_sig = sig_state["stop_signal"]
+                if sig_state["stop_signal"] is not None:
+                    stop_sig = sig_state["stop_signal"]
+                    log_event(
+                        name,
+                        f"explicit stop requested (signal={format_signal_name(stop_sig)}/{stop_sig})",
+                    )
+                    persist_state(
+                        "stopping",
+                        child_pid=child.pid,
+                        child_starttime=child_starttime,
+                        next_restart_at=None,
+                        backoff_ms=0,
+                    )
+                    # Pin direct child via child_pfd before wait() reaps it, so child_pgid cannot be reused
+                    # while signaling the child and verified same-PGID / instance descendants via pidfd.
+                    handles = {}
+                    if read_proc_stat_info(child.pid) is not None:
+                        handles[child.pid] = child_pfd
+                    collect_verified_descendant_pidfds(
+                        handles,
+                        name,
+                        instance_id,
+                        canon_state,
+                        {sup_pid, child.pid},
+                        pinned_pgid=child_pgid,
+                    )
+                    try:
+                        if handles:
+                            for p, pfd in list(handles.items()):
+                                if not send_pidfd_signal(pfd, signal.SIGTERM):
+                                    handles.pop(p, None)
+                                    if p != child.pid:
+                                        os.close(pfd)
+                            wait_pidfd_handles(
+                                handles,
+                                stop_grace_ms / 1000.0,
+                                keep_open_pids={child.pid},
+                            )
+                        newly_found = collect_verified_descendant_pidfds(
+                            handles,
+                            name,
+                            instance_id,
+                            canon_state,
+                            {sup_pid, child.pid},
+                            pinned_pgid=child_pgid,
+                        )
+                        if newly_found:
+                            for p in newly_found:
+                                pfd = handles.get(p)
+                                if pfd is not None and not send_pidfd_signal(pfd, signal.SIGTERM):
+                                    handles.pop(p, None)
+                                    os.close(pfd)
+                            wait_pidfd_handles(handles, 0.25, keep_open_pids={child.pid})
+                        if handles:
+                            for p, pfd in list(handles.items()):
+                                if not send_pidfd_signal(pfd, signal.SIGKILL):
+                                    handles.pop(p, None)
+                                    if p != child.pid:
+                                        os.close(pfd)
+                            wait_pidfd_handles(handles, 1.0, keep_open_pids={child.pid})
+                    finally:
+                        for p, pfd in list(handles.items()):
+                            if p != child.pid:
+                                try:
+                                    os.close(pfd)
+                                except OSError:
+                                    pass
+                        handles.clear()
+
+                    rc = child.wait()
+                    if rc < 0:
+                        s_num = -rc
+                        exit_desc = f"signal={format_signal_name(s_num)}/{s_num}"
+                    else:
+                        exit_desc = f"exit_code={rc}"
+                    log_event(name, f"child stopped (pid={child.pid}, {exit_desc})")
+                    log_event(name, f"supervisor stopped cleanly (pid={sup_pid})")
+                    return 0
+
+                # Unexpected exit: clean up verified descendants via pidfd while child is STILL
+                # un-reaped (keeping child_pgid pinned and non-reusable), then reap with child.wait().
+                assert child_exited
+                cleanup_verified_descendants(
+                    name,
+                    instance_id,
+                    canon_state,
+                    {sup_pid, child.pid},
+                    pinned_pgid=child_pgid,
+                )
+                rc = child.wait()
+                uptime_ms = int((time.monotonic() - child_start_mono) * 1000)
+                last_exit_at = int(time.time())
+                if rc < 0:
+                    sig_num = -rc
+                    sig_name = format_signal_name(sig_num)
+                    last_exit_code = None
+                    last_exit_signal = sig_name
+                    exit_detail = f"signal={sig_name}/{sig_num}"
+                else:
+                    last_exit_code = rc
+                    last_exit_signal = None
+                    exit_detail = f"exit_code={rc}"
+
                 log_event(
                     name,
-                    f"explicit stop requested (signal={format_signal_name(stop_sig)}/{stop_sig})",
+                    f"child exited unexpectedly (pid={child.pid}, {exit_detail}, uptime={uptime_ms / 1000.0:.2f}s)",
                 )
-                persist_state("stopping", child_pid=child.pid, next_restart_at=None, backoff_ms=0)
-                if child.poll() is None:
-                    kill_child_group(child, child_pgid, signal.SIGTERM)
-                    deadline = time.monotonic() + (stop_grace_ms / 1000.0)
-                    while child.poll() is None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            break
-                        try:
-                            select.select([sig_r], [], [], min(0.1, rem))
-                        except InterruptedError:
-                            continue
-                        drain_pipe(sig_r)
-                    if child.poll() is None:
-                        kill_child_group(child, child_pgid, signal.SIGKILL)
-                    rc = child.wait()
-                else:
-                    rc = child.poll()
-
-                if rc < 0:
-                    s_num = -rc
-                    exit_desc = f"signal={format_signal_name(s_num)}/{s_num}"
-                else:
-                    exit_desc = f"exit_code={rc}"
-                log_event(name, f"child stopped (pid={child.pid}, {exit_desc})")
-                cleanup_verified_descendants(name, instance_id, canon_state, {sup_pid, child.pid})
-                log_event(name, f"supervisor stopped cleanly (pid={sup_pid})")
-                return 0
-
-            rc = child.wait()
-            uptime_ms = int((time.monotonic() - child_start_mono) * 1000)
-            last_exit_at = int(time.time())
-            if rc < 0:
-                sig_num = -rc
-                sig_name = format_signal_name(sig_num)
-                last_exit_code = None
-                last_exit_signal = sig_name
-                exit_detail = f"signal={sig_name}/{sig_num}"
-            else:
-                last_exit_code = rc
-                last_exit_signal = None
-                exit_detail = f"exit_code={rc}"
-
-            log_event(
-                name,
-                f"child exited unexpectedly (pid={child.pid}, {exit_detail}, uptime={uptime_ms / 1000.0:.2f}s)",
-            )
-            cleanup_verified_descendants(name, instance_id, canon_state, {sup_pid, child.pid})
+            finally:
+                if child_pfd is not None:
+                    try:
+                        os.close(child_pfd)
+                    except OSError:
+                        pass
+                    child_pfd = None
 
         if sig_state["stop_signal"] is not None:
             sig_num = sig_state["stop_signal"]
@@ -620,6 +796,7 @@ def run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state):
         persist_state(
             "backoff",
             child_pid=None,
+            child_starttime=None,
             next_restart_at=next_restart_at,
             backoff_ms=delay_ms,
         )
@@ -686,7 +863,8 @@ def main():
     try:
         return run_supervisor(spec, sup_pid, sup_pgid, sig_r, sig_w, sig_state)
     except Exception as exc:
-        log_event(args.name, f"supervisor fatal error: {type(exc).__name__}: {exc}")
+        err_code = f" errno={exc.errno}" if isinstance(exc, OSError) and exc.errno else ""
+        log_event(args.name, f"supervisor fatal error: {type(exc).__name__}{err_code}")
         return 1
     finally:
         for fd in (sig_r, sig_w):

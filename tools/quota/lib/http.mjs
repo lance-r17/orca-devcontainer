@@ -314,9 +314,137 @@ function securityHeaders(extraHeaders = {}) {
   };
 }
 
-function logServeEvent(level, message) {
-  const safe = redactPublicText(sanitizeErrorMessage(message, 240), 240) || "event";
-  process.stderr.write(`[${new Date().toISOString()}] [quota-serve] ${level}: ${safe}\n`);
+const ALLOWED_SERVE_LOG_LEVELS = new Set(["info", "warn", "error", "fatal"]);
+const ALLOWED_SERVE_EVENT_IDS = new Set([
+  "server_started",
+  "server_startup_error",
+  "request_error",
+  "server_runtime_error",
+  "signal_ignored",
+  "signal_shutdown",
+  "server_closed",
+  "fatal_uncaught_exception",
+  "fatal_unhandled_rejection",
+]);
+const ALLOWED_SERVE_SIGNALS = new Set([
+  "SIGHUP",
+  "SIGINT",
+  "SIGTERM",
+  "SIGQUIT",
+  "SIGPIPE",
+]);
+const ALLOWED_SERVE_ERROR_CODES = new Set([
+  "EACCES",
+  "EADDRINUSE",
+  "EADDRNOTAVAIL",
+  "EAGAIN",
+  "EBADF",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EEXIST",
+  "EFAULT",
+  "EFBIG",
+  "EINTR",
+  "EINVAL",
+  "EIO",
+  "EISDIR",
+  "ELOOP",
+  "EMFILE",
+  "ENFILE",
+  "ENOENT",
+  "ENOMEM",
+  "ENOSPC",
+  "ENOTDIR",
+  "ENOTFOUND",
+  "EPERM",
+  "EPIPE",
+  "EROFS",
+  "ESRCH",
+  "ETIMEDOUT",
+  "ERR_HTTP_HEADERS_SENT",
+  "ERR_HTTP_INVALID_HEADER_VALUE",
+  "ERR_INVALID_ARG_TYPE",
+  "ERR_INVALID_URL",
+  "ERR_SOCKET_CLOSED",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "ERR_UNHANDLED_ERROR",
+  "SQLITE_BUSY",
+  "SQLITE_CANTOPEN",
+  "SQLITE_CORRUPT",
+  "SQLITE_FULL",
+  "SQLITE_IOERR",
+  "SQLITE_LOCKED",
+  "SQLITE_NOMEM",
+  "SQLITE_PERM",
+  "SQLITE_READONLY",
+  "SQLITE_CONSTRAINT",
+]);
+
+export function normalizeAllowlistedErrorCode(err) {
+  try {
+    const rawCode = err && typeof err === "object" ? err.code : null;
+    if (typeof rawCode === "string" && ALLOWED_SERVE_ERROR_CODES.has(rawCode)) {
+      return rawCode;
+    }
+  } catch {
+    // Ignore hostile or inaccessible error properties.
+  }
+  return "UNKNOWN";
+}
+
+export function normalizeAllowlistedSignal(sig) {
+  return typeof sig === "string" && ALLOWED_SERVE_SIGNALS.has(sig) ? sig : "UNKNOWN";
+}
+
+export function formatServeEvent({
+  level = "info",
+  event = "server_runtime_error",
+  pid = process.pid,
+  port = undefined,
+  auth = undefined,
+  signal = undefined,
+  errorCode = undefined,
+  statusCode = undefined,
+} = {}) {
+  const safeLevel = ALLOWED_SERVE_LOG_LEVELS.has(level) ? level : "error";
+  const safeEvent = ALLOWED_SERVE_EVENT_IDS.has(event)
+    ? event
+    : "server_runtime_error";
+  const parts = [`event=${safeEvent}`];
+  if (Number.isInteger(pid) && pid > 0) {
+    parts.push(`pid=${pid}`);
+  }
+  if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+    parts.push(`port=${port}`);
+  }
+  if (typeof auth === "boolean") {
+    parts.push(`auth=${auth ? "on" : "off"}`);
+  }
+  if (Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599) {
+    parts.push(`status=${statusCode}`);
+  }
+  if (signal !== undefined) {
+    parts.push(`signal=${normalizeAllowlistedSignal(signal)}`);
+  }
+  if (errorCode !== undefined) {
+    const normalizedCode =
+      typeof errorCode === "string" && ALLOWED_SERVE_ERROR_CODES.has(errorCode)
+        ? errorCode
+        : "UNKNOWN";
+    parts.push(`code=${normalizedCode}`);
+  }
+  return `[${new Date().toISOString()}] [quota-serve] ${safeLevel}: ${parts.join(" ")}\n`;
+}
+
+export function logServeEvent(
+  fields,
+  { write = (line) => process.stderr.write(line) } = {}
+) {
+  const line = formatServeEvent(fields);
+  write(line);
+  return line;
 }
 
 /**
@@ -2125,10 +2253,13 @@ export function createHttpServer({
     } catch (err) {
       const code = typeof err?.statusCode === "number" ? err.statusCode : 500;
       if (code >= 500) {
-        logServeEvent(
-          "error",
-          `request error (${err?.code || err?.name || "Error"}): ${err?.message || "internal error"}`
-        );
+        logServeEvent({
+          level: "error",
+          event: "request_error",
+          pid: process.pid,
+          statusCode: code,
+          errorCode: normalizeAllowlistedErrorCode(err),
+        });
       }
       const msg =
         code >= 500
@@ -2207,17 +2338,21 @@ export async function runHttpServer({
   process.stderr.write(
     `orca-quota listening on http://${effectiveHost}:${actualPort} (UI: GET /, MCP: POST /mcp, statusLine: POST /statusline/claude)\n`
   );
-  logServeEvent(
-    "info",
-    `started (pid=${process.pid}, host=${effectiveHost}, port=${actualPort}, auth=${server.authEnabled ? "on" : "off"})`
-  );
+  logServeEvent({
+    level: "info",
+    event: "server_started",
+    pid: process.pid,
+    port: actualPort,
+    auth: server.authEnabled,
+  });
 
   const onRuntimeError = (err) => {
-    const code = err?.code ? ` code=${err.code}` : "";
-    logServeEvent(
-      "error",
-      `HTTP server runtime error${code}: ${err?.message || "unknown error"}`
-    );
+    logServeEvent({
+      level: "error",
+      event: "server_runtime_error",
+      pid: process.pid,
+      errorCode: normalizeAllowlistedErrorCode(err),
+    });
   };
   server.on("error", onRuntimeError);
 
@@ -2252,19 +2387,28 @@ export async function runHttpServer({
       process.off("SIGHUP", onSighup);
     };
     const onSighup = () => {
-      logServeEvent(
-        "info",
-        `received SIGHUP (pid=${process.pid}); ignoring in detached daemon mode`
-      );
+      logServeEvent({
+        level: "info",
+        event: "signal_ignored",
+        pid: process.pid,
+        signal: "SIGHUP",
+      });
     };
     const onSignal = (sig) => {
       cleanupSignals();
-      logServeEvent(
-        "info",
-        `received ${sig} (pid=${process.pid}); shutting down HTTP server`
-      );
+      logServeEvent({
+        level: "info",
+        event: "signal_shutdown",
+        pid: process.pid,
+        signal: sig,
+      });
       void close().then(() => {
-        logServeEvent("info", `HTTP server closed cleanly (signal=${sig})`);
+        logServeEvent({
+          level: "info",
+          event: "server_closed",
+          pid: process.pid,
+          signal: sig,
+        });
         resolve();
       });
     };
