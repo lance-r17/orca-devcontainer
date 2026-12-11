@@ -7,6 +7,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -16,6 +17,7 @@ import {
   validateSlug,
 } from "./lib/frontmatter.mjs";
 import { createHttpServer } from "./lib/http.mjs";
+import { runStdioServer } from "./lib/mcp.mjs";
 import { runSetup } from "./lib/setup.mjs";
 import {
   getNote,
@@ -26,6 +28,19 @@ import {
   saveDraft,
   searchNotes,
 } from "./lib/store.mjs";
+import {
+  extractOutboundLinks,
+  fetchVideoMetadata,
+  ingestYouTube,
+  normalizeYouTubeUrl,
+  parseChapters,
+  parseClipRange,
+  parseIso8601Duration,
+  parseTimestampSeconds,
+  planZoomWindows,
+  redactSecrets,
+  resolveCredentials,
+} from "./lib/youtube.mjs";
 
 const KB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const KB_BIN = path.join(KB_DIR, "kb");
@@ -452,7 +467,8 @@ async function run() {
         id: 2,
         method: "tools/list",
       });
-      assert.equal(toolsRes.result.tools.length, 7);
+      assert.equal(toolsRes.result.tools.length, 8);
+      assert.ok(toolsRes.result.tools.some((t) => t.name === "kb_ingest_youtube"));
 
       const draftRes = await rpc({
         jsonrpc: "2.0",
@@ -619,7 +635,7 @@ async function run() {
         }).then((r) => r.json());
         assert.equal(JSON.parse(noDraftLeak.result.content[0].text).count, 0);
 
-        // Authenticated MCP: all 7 tools listed and write succeeds.
+        // Authenticated MCP: all 8 tools listed and write succeeds.
         const listAuth = await fetch(`${baseUrl}/mcp`, {
           method: "POST",
           headers: {
@@ -628,7 +644,8 @@ async function run() {
           },
           body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }),
         }).then((r) => r.json());
-        assert.equal(listAuth.result.tools.length, 7);
+        assert.equal(listAuth.result.tools.length, 8);
+        assert.ok(listAuth.result.tools.some((t) => t.name === "kb_ingest_youtube"));
 
         const allowPromote = await fetch(`${baseUrl}/mcp`, {
           method: "POST",
@@ -1101,6 +1118,784 @@ async function run() {
           } catch {}
         }
       });
+    });
+
+    await test("youtube strict URL normalization, SSRF guard, and timestamp/clip parsing", () => {
+      const n1 = normalizeYouTubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125s");
+      assert.equal(n1.videoId, "dQw4w9WgXcQ");
+      assert.equal(n1.canonicalUrl, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+      assert.equal(n1.anchorSec, 125);
+
+      const n2 = normalizeYouTubeUrl("https://youtu.be/abcDEF12_34?t=2m05s");
+      assert.equal(n2.videoId, "abcDEF12_34");
+      assert.equal(n2.canonicalUrl, "https://www.youtube.com/watch?v=abcDEF12_34");
+      assert.equal(n2.anchorSec, 125);
+
+      const n3 = normalizeYouTubeUrl("http://m.youtube.com/live/xyz12345678?start=1h02m03s");
+      assert.equal(n3.videoId, "xyz12345678");
+      assert.equal(n3.canonicalUrl, "https://www.youtube.com/watch?v=xyz12345678");
+      assert.equal(n3.anchorSec, 3723);
+
+      const n4 = normalizeYouTubeUrl("https://youtube.com/shorts/shortID_901?t=15");
+      assert.equal(n4.videoId, "shortID_901");
+      assert.equal(n4.canonicalUrl, "https://www.youtube.com/watch?v=shortID_901");
+      assert.equal(n4.anchorSec, 15);
+
+      assert.equal(parseTimestampSeconds("0"), 0);
+      assert.equal(parseTimestampSeconds("125"), 125);
+      assert.equal(parseTimestampSeconds("2m05s"), 125);
+      assert.equal(parseTimestampSeconds("1h02m03s"), 3723);
+
+      assert.deepEqual(parseClipRange("120..180"), { startSec: 120, endSec: 180 });
+      assert.deepEqual(parseClipRange("2m00s..3m00s"), { startSec: 120, endSec: 180 });
+      assert.deepEqual(parseClipRange("02:00..03:00"), { startSec: 120, endSec: 180 });
+      assert.deepEqual(parseClipRange("1:02:03..1:03:03"), { startSec: 3723, endSec: 3783 });
+
+      const invalidUrls = [
+        "",
+        "not a url",
+        "file:///etc/passwd",
+        "ftp://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "http://127.0.0.1/watch?v=dQw4w9WgXcQ",
+        "http://169.254.169.254/latest/meta-data",
+        "https://localhost/watch?v=dQw4w9WgXcQ",
+        "https://youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com./watch?v=dQw4w9WgXcQ",
+        "https://user:pass@www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/playlist?list=PL12345",
+        "https://www.youtube.com/watch?list=PL12345",
+        "https://www.youtube.com/watch?v=short",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=abcDEF12_34",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=-5",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=bad",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&start=1.5",
+        "https://youtu.be/dQw4w9WgXcQ/extra",
+      ];
+      for (const bad of invalidUrls) {
+        assert.throws(() => normalizeYouTubeUrl(bad), /./, `Expected rejection for ${bad}`);
+      }
+      assert.throws(() => parseClipRange("180..120"), /greater than start/);
+      assert.throws(() => parseClipRange("120..120"), /greater than start/);
+      assert.throws(() => parseClipRange("02:75..03:00"), /Invalid clip timestamp/);
+    });
+
+    await test("youtube zero-secret redaction, CLI --api-key/--focus guards, and pi auth chain", () => {
+      const secretA = "AIzaSyMockSecretGeminiKey999999";
+      const secretB = "yt-mock-secret-key-8888";
+      const scrubbed = redactSecrets(
+        `fail key=${secretA}&other=1 x-goog-api-key: ${secretB} encoded=${encodeURIComponent(secretB)}`,
+        [secretA, secretB]
+      );
+      assert.ok(!scrubbed.includes(secretA));
+      assert.ok(!scrubbed.includes(secretB));
+      assert.ok(!scrubbed.includes("AIzaSy"));
+      assert.match(scrubbed, /\[REDACTED\]/);
+
+      const sandbox = makeTempVault();
+      tmpRoots.push(sandbox);
+      const fakeBin = path.join(sandbox, "bin");
+      fs.mkdirSync(fakeBin, { recursive: true });
+      const piLog = path.join(sandbox, "pi-calls.log");
+      fs.writeFileSync(
+        path.join(fakeBin, "pi"),
+        `#!/bin/sh\necho "$*" >> '${piLog}'\nif [ "$1" = "auth" ] && [ "$2" = "print-api-key" ] && [ "$3" = "--provider" ] && [ "$4" = "google" ]; then\n  echo "pi-resolved-gemini-key-1234"\n  exit 0\nfi\nexit 1\n`,
+        { mode: 0o755 }
+      );
+
+      // KB_DISABLE_PI_AUTH=1 skips pi lookup
+      const disabledCreds = resolveCredentials(
+        {},
+        { KB_DISABLE_PI_AUTH: "1", PATH: `${fakeBin}:/usr/bin:/bin` }
+      );
+      assert.equal(disabledCreds.geminiApiKey, "");
+      assert.equal(disabledCreds.youtubeApiKey, "");
+      assert.equal(fs.existsSync(piLog), false);
+
+      // Mocked pi binary on PATH resolves Gemini key & inherits to youtubeApiKey
+      const piCreds = resolveCredentials(
+        {},
+        { PATH: `${fakeBin}:/usr/bin:/bin` }
+      );
+      assert.equal(piCreds.geminiApiKey, "pi-resolved-gemini-key-1234");
+      assert.equal(piCreds.youtubeApiKey, "pi-resolved-gemini-key-1234");
+      assert.match(fs.readFileSync(piLog, "utf8"), /auth print-api-key --provider google/);
+
+      // Env precedence over pi; explicit option precedence over env
+      const envCreds = resolveCredentials(
+        {},
+        { GEMINI_API_KEY: "env-gemini", YOUTUBE_API_KEY: "env-yt", KB_DISABLE_PI_AUTH: "1" }
+      );
+      assert.equal(envCreds.geminiApiKey, "env-gemini");
+      assert.equal(envCreds.youtubeApiKey, "env-yt");
+
+      // CLI rejects --api-key variants without echoing the secret
+      const isoEnv = {
+        ...process.env,
+        HOME: sandbox,
+        KB_ROOT: path.join(sandbox, "kb"),
+        KB_DISABLE_PI_AUTH: "1",
+      };
+      for (const badFlagArgs of [
+        ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--api-key", "superSecretVal123"],
+        ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--api-key=superSecretVal123"],
+        ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--gemini-api-key=superSecretVal123"],
+        ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--youtube-api-key", "superSecretVal123"],
+      ]) {
+        assert.throws(
+          () => execFileSync(KB_BIN, badFlagArgs, { env: isoEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }),
+          (err) => {
+            const stderr = String(err.stderr || err.message || "");
+            assert.match(stderr, /Refusing --/);
+            assert.ok(!stderr.includes("superSecretVal123"));
+            return true;
+          }
+        );
+      }
+
+      // CLI rejects focus > 500 chars via --focus and --focus-file
+      const longFocus = "a".repeat(501);
+      assert.throws(
+        () =>
+          execFileSync(KB_BIN, ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--focus", longFocus], {
+            env: isoEnv,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        (err) => /500/.test(String(err.stderr || ""))
+      );
+
+      const focusFile = path.join(sandbox, "focus.txt");
+      fs.writeFileSync(focusFile, longFocus, "utf8");
+      assert.throws(
+        () =>
+          execFileSync(KB_BIN, ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--focus-file", focusFile], {
+            env: isoEnv,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        (err) => /500/.test(String(err.stderr || ""))
+      );
+
+      // CLI --help mentions ingest-youtube and invalid --max-zooms fails closed
+      const helpText = execFileSync(KB_BIN, ["--help"], { env: isoEnv, encoding: "utf8" });
+      assert.match(helpText, /kb ingest-youtube/);
+      assert.throws(
+        () =>
+          execFileSync(KB_BIN, ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--max-zooms=-1"], {
+            env: isoEnv,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        (err) => /--max-zooms/.test(String(err.stderr || ""))
+      );
+    });
+
+    await test("youtube Pass 0 videos.list parsing, 403 -> oembed fallback, and local kb dedupe", async () => {
+      const vault = makeTempVault();
+      tmpRoots.push(vault);
+      saveDraft(vault, {
+        slug: "mcp-video-canonical",
+        title: "MCP Streamable Architecture Deep Dive",
+        domain: "protocols",
+        summary: "Canonical note about MCP transport and Zoom-In.",
+        sources: ["https://modelcontextprotocol.io/"],
+        body: "Canonical body.",
+      });
+      promoteDraft(vault, { slug: "mcp-video-canonical" });
+      saveDraft(vault, {
+        slug: "mcp-video-draft",
+        title: "MCP Streamable Draft Notes",
+        domain: "protocols",
+        summary: "Unpromoted draft on MCP transport.",
+        sources: ["https://modelcontextprotocol.io/"],
+        body: "Draft body.",
+      });
+
+      const desc = [
+        "00:00 Intro",
+        "02:15 - Architecture Overview",
+        "1:02:03 Benchmarks & Code",
+        "Repo: https://github.com/example/mcp-zoom,",
+        "Paper: https://arxiv.org/abs/2501.00001.",
+        "Wiki: https://en.wikipedia.org/wiki/Model_Context_Protocol_(MCP))",
+        "Duplicate: https://github.com/example/mcp-zoom",
+        "Skip YouTube: https://www.youtube.com/watch?v=otherVideo1 and https://youtu.be/otherVideo2",
+      ].join("\n");
+
+      assert.equal(parseIso8601Duration("PT1H2M10S"), 3730);
+      assert.equal(parseIso8601Duration("PT45M"), 2700);
+      assert.equal(parseChapters(desc).length, 3);
+      assert.deepEqual(extractOutboundLinks(desc), [
+        "https://github.com/example/mcp-zoom",
+        "https://arxiv.org/abs/2501.00001",
+        "https://en.wikipedia.org/wiki/Model_Context_Protocol_(MCP)",
+      ]);
+
+      // Primary videos.list path with header-only auth
+      const ytSecret = "AIzaSyTestYoutubeSecret1234";
+      const calls = [];
+      const metaPrimary = await fetchVideoMetadata(
+        normalizeYouTubeUrl("https://youtu.be/dQw4w9WgXcQ"),
+        {
+          youtubeApiKey: ytSecret,
+          secrets: [ytSecret],
+          fetchImpl: async (url, init) => {
+            calls.push({ url, init });
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: {
+                      title: "MCP Streamable Architecture",
+                      channelTitle: "Protocol Lab",
+                      publishedAt: "2026-01-15T12:00:00Z",
+                      description: desc,
+                    },
+                    contentDetails: { duration: "PT1H2M10S" },
+                    topicDetails: { topicCategories: ["https://en.wikipedia.org/wiki/Software"] },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          },
+        }
+      );
+      assert.equal(calls.length, 1);
+      assert.ok(!calls[0].url.includes(ytSecret));
+      assert.equal(calls[0].init.headers["x-goog-api-key"], ytSecret);
+      assert.equal(calls[0].init.redirect, "error");
+      assert.equal(metaPrimary.metadataSource, "youtube_data_api");
+      assert.equal(metaPrimary.durationSec, 3730);
+      assert.equal(metaPrimary.chapters.length, 3);
+      assert.equal(metaPrimary.outboundLinks.length, 3);
+
+      // 403 accessNotConfigured -> zero-auth oembed fallback (never send x-goog-api-key to oembed)
+      const fallbackCalls = [];
+      const metaFallback = await fetchVideoMetadata(
+        normalizeYouTubeUrl("https://youtu.be/dQw4w9WgXcQ"),
+        {
+          youtubeApiKey: ytSecret,
+          secrets: [ytSecret],
+          fetchImpl: async (url, init) => {
+            fallbackCalls.push({ url, init });
+            if (url.includes("googleapis.com/youtube/v3")) {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 403,
+                    message: `YouTube Data API v3 disabled for ${ytSecret}`,
+                    errors: [{ reason: "accessNotConfigured" }],
+                  },
+                }),
+                { status: 403 }
+              );
+            }
+            return new Response(
+              JSON.stringify({ title: "MCP Streamable Talk", author_name: "Protocol Lab" }),
+              { status: 200 }
+            );
+          },
+        }
+      );
+      assert.equal(fallbackCalls.length, 2);
+      assert.equal(fallbackCalls[1].init.headers["x-goog-api-key"], undefined);
+      assert.equal(metaFallback.metadataSource, "oembed");
+      assert.equal(metaFallback.title, "MCP Streamable Talk");
+      assert.equal(metaFallback.channelTitle, "Protocol Lab");
+      assert.ok(metaFallback.warnings.some((w) => w.includes("403") && !w.includes(ytSecret)));
+
+      // Full ingest check verifies local KB dedupe returns both canonical & draft matches without leaking vault content
+      const geminiSecret = "AIzaSyGeminiKeyTestPass0";
+      const geminiBodies = [];
+      const ingestRes = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+        kbRoot: vault,
+        geminiApiKey: geminiSecret,
+        youtubeApiKey: "",
+        fetchImpl: async (url, init) => {
+          if (url.includes("oembed")) {
+            return new Response(
+              JSON.stringify({ title: "MCP: Streamable? Transport!", author_name: "Lab" }),
+              { status: 200 }
+            );
+          }
+          geminiBodies.push(String(init.body || ""));
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          executiveThesis: "MCP thesis.",
+                          speakerClaims: [{ timestampSec: 12, claim: "Uses HTTP POST.", kind: "architecture" }],
+                          mentionedArtifacts: ["MCP"],
+                          visualDenseSegments: [],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+            }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.ok(ingestRes.relatedKbMatches.some((m) => m.id === "protocols/mcp-video-canonical"));
+      assert.ok(ingestRes.relatedKbMatches.some((m) => m.id === "draft:mcp-video-draft"));
+      assert.ok(!geminiBodies[0].includes("Canonical body."));
+      assert.ok(!geminiBodies[0].includes("Draft body."));
+    });
+
+    await test("youtube Pass 1 Privacy Firewall and Pass 2 window planning, sequential execution & token aggregation", async () => {
+      // Window planner: merge <= 20s, clamp [10s, 120s], anchor/clip priority, maxZooms cap & 0 skip
+      const planned = planZoomWindows({
+        visualDenseSegments: [
+          { startSec: 10, endSec: 14, reason: "Short slide" },
+          { startSec: 25, endSec: 50, reason: "Code walkthrough" },
+          { startSec: 200, endSec: 360, reason: "Long diagram" },
+          { startSec: 400, endSec: 420, reason: "Slide 3" },
+        ],
+        anchorSec: 600,
+        clip: { startSec: 800, endSec: 830 },
+        durationSec: 1000,
+        maxZooms: 3,
+      });
+      assert.equal(planned.length, 3);
+      // Merged [10..50] kept + anchor [570..630] + clip [800..830]; 200..360 and 400..420 dropped by priority cap
+      assert.deepEqual(
+        planned.map((w) => [w.startSec, w.endSec]),
+        [
+          [10, 50],
+          [570, 630],
+          [800, 830],
+        ]
+      );
+      const clampedOnly = planZoomWindows({
+        visualDenseSegments: [
+          { startSec: 5, endSec: 8, reason: "Too short" },
+          { startSec: 100, endSec: 280, reason: "Too long" },
+        ],
+        durationSec: 500,
+        maxZooms: 4,
+      });
+      assert.deepEqual(
+        clampedOnly.map((w) => [w.startSec, w.endSec]),
+        [
+          [5, 15],
+          [100, 220],
+        ]
+      );
+      assert.deepEqual(planZoomWindows({ visualDenseSegments: [{ startSec: 10, endSec: 30, reason: "x" }], maxZooms: 0 }), []);
+
+      const geminiSecret = "AIzaSyGeminiPass12Secret";
+      const requests = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      const res = await ingestYouTube("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=9m00s", {
+        geminiApiKey: geminiSecret,
+        youtubeApiKey: geminiSecret,
+        focus: "Extract MCP flags",
+        clip: "12m00s..12m25s",
+        maxZooms: 3,
+        fetchImpl: async (url, init) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: { title: "Demo Video", channelTitle: "Dev", description: "See https://example.com/spec" },
+                    contentDetails: { duration: "PT20M" },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 10));
+          const body = JSON.parse(String(init.body));
+          requests.push({ url, headers: init.headers, redirect: init.redirect, body });
+          inFlight -= 1;
+
+          const isPass1 = body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW";
+          if (isPass1) {
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            executiveThesis: "Demonstrates zoom pipeline.",
+                            speakerClaims: [{ timestampSec: 65, claim: "0.5fps saves tokens", kind: "benchmark" }],
+                            mentionedArtifacts: ["kb", "gemini"],
+                            visualDenseSegments: [
+                              { startSec: 60, endSec: 80, reason: "CLI table" },
+                              { startSec: 95, endSec: 110, reason: "Config snippet" },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 200, totalTokenCount: 1200 },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          summary: "Readable slide OCR",
+                          slidesAndCode: [
+                            {
+                              timestampSec: 68,
+                              title: "CLI Flags",
+                              ocrText: "--max-zooms 4",
+                              codeSnippet: "kb ingest-youtube <url>",
+                              visualTakeaway: "Zoom-In caps slices at 4 by default",
+                            },
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 100, totalTokenCount: 500 },
+            }),
+            { status: 200 }
+          );
+        },
+      });
+
+      assert.equal(maxInFlight, 1);
+      // 1 Pass 1 request + 3 Pass 2 requests (merged 60..110, anchor 510..570, clip 720..745)
+      assert.equal(requests.length, 4);
+      for (const req of requests) {
+        assert.ok(!req.url.includes(geminiSecret));
+        assert.equal(req.headers["x-goog-api-key"], geminiSecret);
+        assert.equal(req.redirect, "error");
+        assert.equal(req.body.contents[0].parts[0].fileData.fileUri, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+      }
+      assert.equal(requests[0].body.generationConfig.mediaResolution, "MEDIA_RESOLUTION_LOW");
+      assert.equal(requests[0].body.contents[0].parts[0].videoMetadata.fps, 0.5);
+      for (const p2 of requests.slice(1)) {
+        assert.equal(p2.body.generationConfig.mediaResolution, "MEDIA_RESOLUTION_HIGH");
+        assert.equal(p2.body.contents[0].parts[0].videoMetadata.fps, 1.0);
+      }
+      assert.equal(res.pass2.zoomStatus, "complete");
+      assert.equal(res.pass2.zoomSlices.length, 3);
+      assert.deepEqual(res.usageMetadata, {
+        promptTokenCount: 2200,
+        candidatesTokenCount: 500,
+        totalTokenCount: 2700,
+        requests: { pass1: 1, pass2: 3, total: 4 },
+      });
+    });
+
+    await test("youtube > 2h chunked Pass 1, bounded Retry-After retry, and partial_quota_limited degradation", async () => {
+      const geminiSecret = "AIzaSyChunkAndRetrySecret";
+      const sleepCalls = [];
+      const pass1Offsets = [];
+      let slice2Attempts = 0;
+
+      const res = await ingestYouTube("https://www.youtube.com/watch?v=longTalk123", {
+        geminiApiKey: geminiSecret,
+        youtubeApiKey: geminiSecret,
+        sleepImpl: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        fetchImpl: async (url, init) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: { title: "2.5h Deep Architecture Talk", channelTitle: "Conf" },
+                    contentDetails: { duration: "PT2H30M" },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          const body = JSON.parse(String(init.body));
+          const part0 = body.contents[0].parts[0];
+          if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+            pass1Offsets.push([part0.videoMetadata.startOffset, part0.videoMetadata.endOffset]);
+            const idx = pass1Offsets.length;
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            executiveThesis: `Chunk ${idx} thesis.`,
+                            speakerClaims: [{ timestampSec: (idx - 1) * 3600 + 30, claim: `Claim ${idx}`, kind: "claim" }],
+                            mentionedArtifacts: [`Artifact${idx}`],
+                            visualDenseSegments:
+                              idx === 1
+                                ? [
+                                    { startSec: 100, endSec: 120, reason: "Slice 1" },
+                                    { startSec: 300, endSec: 320, reason: "Slice 2" },
+                                    { startSec: 600, endSec: 620, reason: "Slice 3" },
+                                  ]
+                                : [],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 100, totalTokenCount: 600 },
+              }),
+              { status: 200 }
+            );
+          }
+
+          // Pass 2: Slice 1 retries once on 429 Retry-After: 2, Slice 2 hits persistent 429 Retry-After: 60 (> 15s cap)
+          const startOffset = part0.videoMetadata.startOffset;
+          if (startOffset === "100s") {
+            slice2Attempts += 1;
+            if (slice2Attempts === 1) {
+              return new Response(
+                JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: `rate limit ${geminiSecret}` } }),
+                { status: 429, headers: { "Retry-After": "2" } }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            summary: "Recovered Slice 1",
+                            slidesAndCode: [],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 50, totalTokenCount: 300 },
+              }),
+              { status: 200 }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({ error: { status: "RESOURCE_EXHAUSTED", message: `quota exceeded ${geminiSecret}` } }),
+            { status: 429, headers: { "Retry-After": "60" } }
+          );
+        },
+      });
+
+      assert.deepEqual(pass1Offsets, [
+        ["0s", "3600s"],
+        ["3600s", "7200s"],
+        ["7200s", "9000s"],
+      ]);
+      assert.deepEqual(sleepCalls, [2000]);
+      assert.equal(res.pass1.chunks, 3);
+      assert.equal(res.pass1.speakerClaims.length, 3);
+      assert.equal(res.pass2.zoomStatus, "partial_quota_limited");
+      assert.equal(res.pass2.zoomSlices.length, 1);
+      assert.equal(res.pass2.zoomSlices[0].summary, "Recovered Slice 1");
+      assert.ok(res.warnings.some((w) => w.includes("partial") || w.includes("quota")));
+      assert.ok(res.warnings.every((w) => !w.includes(geminiSecret)));
+    });
+
+    await test("async kb_ingest_youtube over ordered stdio MCP queue and auth-gated HTTP POST /mcp", async () => {
+      const vault = makeTempVault();
+      tmpRoots.push(vault);
+      initVault(vault);
+      process.env.KB_MCP_TOKEN = "yt-mcp-secret-token";
+
+      const geminiSecret = "AIzaSyMcpMockKey12345";
+      const mockYoutubeOpts = {
+        geminiApiKey: geminiSecret,
+        youtubeApiKey: "",
+        fetchImpl: async (url) => {
+          if (url.includes("oembed")) {
+            return new Response(JSON.stringify({ title: "MCP Async Talk", author_name: "Host" }), { status: 200 });
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          executiveThesis: "Async stdio & HTTP work cleanly.",
+                          speakerClaims: [{ timestampSec: 15, claim: "Ordered queue prevents interleaving", kind: "architecture" }],
+                          mentionedArtifacts: ["MCP"],
+                          visualDenseSegments: [],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+            }),
+            { status: 200 }
+          );
+        },
+      };
+
+      // 1. In-process stdio server sequential promise queue test
+      const inStream = new PassThrough();
+      const outStream = new PassThrough();
+      const stdioLines = [];
+      let outBuf = "";
+      outStream.on("data", (chunk) => {
+        outBuf += chunk.toString("utf8");
+        let idx;
+        while ((idx = outBuf.indexOf("\n")) !== -1) {
+          const line = outBuf.slice(0, idx).trim();
+          outBuf = outBuf.slice(idx + 1);
+          if (line) stdioLines.push(JSON.parse(line));
+        }
+      });
+
+      const rl = runStdioServer(vault, {
+        input: inStream,
+        output: outStream,
+        youtubeOptions: mockYoutubeOpts,
+      });
+
+      inStream.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: { name: "kb_ingest_youtube", arguments: { url: "https://youtu.be/dQw4w9WgXcQ", max_zooms: 0 } },
+        }) + "\n"
+      );
+      inStream.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "kb_status", arguments: {} },
+        }) + "\n"
+      );
+      inStream.write(
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 12, method: "ping" },
+          { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "kb_ingest_youtube", arguments: { url: "https://youtu.be/dQw4w9WgXcQ" } } },
+        ]) + "\n"
+      );
+      inStream.end();
+      await rl.done;
+
+      assert.equal(stdioLines.length, 3);
+      assert.equal(stdioLines[0].id, 10);
+      assert.equal(stdioLines[1].id, 11);
+      assert.ok(Array.isArray(stdioLines[2]));
+      assert.deepEqual(
+        stdioLines[2].map((r) => r.id),
+        [12, 13]
+      );
+      const stdioIngest = JSON.parse(stdioLines[0].result.content[0].text);
+      assert.equal(stdioIngest.videoId, "dQw4w9WgXcQ");
+
+      // 2. Streamable HTTP POST /mcp auth gating & batch execution
+      const server = createHttpServer(vault, { youtubeOptions: mockYoutubeOpts });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address();
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      try {
+        const unauthList = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        }).then((r) => r.json());
+        assert.ok(!unauthList.result.tools.some((t) => t.name === "kb_ingest_youtube"));
+
+        const unauthCall = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "kb_ingest_youtube", arguments: { url: "https://youtu.be/dQw4w9WgXcQ" } },
+          }),
+        }).then((r) => r.json());
+        assert.equal(unauthCall.error.code, -32001);
+
+        const authCall = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer yt-mcp-secret-token",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: {
+              name: "kb_ingest_youtube",
+              arguments: { url: "https://youtu.be/dQw4w9WgXcQ", focus: "Check async HTTP" },
+            },
+          }),
+        }).then((r) => r.json());
+        assert.ok(!authCall.error && !authCall.result.isError);
+        const httpIngest = JSON.parse(authCall.result.content[0].text);
+        assert.equal(httpIngest.pass1.executiveThesis, "Async stdio & HTTP work cleanly.");
+
+        // Batch HTTP call + fail-closed focus > 500
+        const batchRes = await fetch(`${baseUrl}/mcp`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer yt-mcp-secret-token",
+          },
+          body: JSON.stringify([
+            {
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/call",
+              params: {
+                name: "kb_ingest_youtube",
+                arguments: { url: "https://youtu.be/dQw4w9WgXcQ", focus: "x".repeat(501) },
+              },
+            },
+            { jsonrpc: "2.0", id: 5, method: "ping" },
+          ]),
+        }).then((r) => r.json());
+        assert.equal(batchRes.length, 2);
+        assert.equal(batchRes[0].id, 4);
+        assert.equal(batchRes[0].result.isError, true);
+        assert.match(batchRes[0].result.content[0].text, /500/);
+        assert.equal(batchRes[1].id, 5);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
     });
 
     process.stdout.write("\nAll tools/kb tests passed.\n");

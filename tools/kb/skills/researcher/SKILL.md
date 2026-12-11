@@ -96,3 +96,47 @@ When the user asks follow-up questions, corrections, comparisons, or deeper dive
    change cleanly to the vault Git repository.
 3. Report the recorded canonical ID (`<domain>/<slug>`), file path, and Git commit
    SHA, plus remind the user if they want to push to a GitHub remote via `kb remote push`.
+
+---
+
+## YouTube Technical Video Ingestion (`kb ingest-youtube` / `kb_ingest_youtube`)
+
+When a research source is a public technical YouTube talk, demo, or conference
+session, use the zero-scrape multimodal Two-Pass Zoom-In pipeline instead of
+external video scrapers:
+
+- **CLI**: `kb ingest-youtube <url> [--focus "..."] [--focus-file <path>] [--clip <start..end>] [--max-zooms N] [--model M] [--json]`
+- **MCP**: `kb_ingest_youtube` (write-gated inside `WRITE_TOOL_DEFS`: exposed over
+  `kb mcp` stdio and `POST /mcp` with `Bearer KB_MCP_TOKEN`; hidden from
+  unauthenticated HTTP `tools/list` and rejected with JSON-RPC `-32001`).
+
+### Two-Pass Zoom-In & Free-Tier Pacing
+1. **Pass 0 (Metadata & Vault Dedupe)**: Queries YouTube Data API v3 (`videos.list`,
+   falling back automatically to zero-auth `oembed` when `YOUTUBE_API_KEY` /
+   `GEMINI_API_KEY` is missing or restricted) to extract duration, chapters, and
+   non-YouTube `outboundLinks` (`github.com/*`, `arxiv.org/*`, docs/RFCs), then
+   checks the local **Knowledge vault** (canonical **Topic notes** + **Drafts**)
+   for `relatedKbMatches`.
+2. **Pass 1 (`0.5fps` Global Index)**: Sends ONLY the canonical public YouTube
+   `fileUri` and optional bounded `focus` (`<= 500` chars) at `MEDIA_RESOLUTION_LOW`
+   (auto-chunking talks `> 120m` into sequential `60m` windows). Never sends
+   local vault notes, workspace files, or `.env` values.
+3. **Pass 2 (`1.0fps` Sequential Zoom-In)**: Merges dense slide/code segments
+   (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors, clamps windows to
+   `10s–120s`, caps to `maxZooms` (default `4`, max `12`, `0` skips Pass 2), and
+   runs sequentially at `MEDIA_RESOLUTION_HIGH` with bounded `Retry-After <= 15s`
+   backoff. If `429` / `RESOURCE_EXHAUSTED` persists, `kb` returns
+   `zoomStatus: "partial_quota_limited"` with Pass 0, Pass 1, and completed Pass 2
+   slices preserved.
+
+### Credentials & Epistemic Hygiene
+- **Credentials**: Resolved via `GEMINI_API_KEY` / `GOOGLE_API_KEY` env or
+  `pi auth login google --api-key` (`execFileSync("pi", ["auth", "print-api-key", "--provider", "google"])`),
+  plus optional `YOUTUBE_API_KEY`. Never pass API keys on CLI `argv` (`--api-key`
+  is rejected fail-closed).
+- **Separate Video Claims from Verified Primary Sources**: In **Drafts** and
+  round briefs, record spoken/slide takeaways under a dedicated
+  **Video Claims (`[MM:SS]`)** section and keep **Verified Primary Sources**
+  separate. Corroborate architecture claims, flags, code, and benchmarks against
+  `outboundLinks`, official docs, RFCs, or upstream repositories before promoting
+  a **Topic note**.
