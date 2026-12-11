@@ -508,14 +508,28 @@ function addProtectedRootVariants(set, candidateDir) {
   }
 }
 
+function resolveTmpRoot(env = process.env) {
+  return path.resolve(trimNonEmpty(env.TMPDIR) || os.tmpdir());
+}
+
+export function defaultPublicFocusDir(env = process.env) {
+  return path.join(resolveTmpRoot(env), "kb-public-focus");
+}
+
 function buildProtectedFocusRoots({ kbRoot = "", env = process.env } = {}) {
   const roots = new Set();
   addProtectedRootVariants(roots, kbRoot);
   addProtectedRootVariants(roots, trimNonEmpty(env.KB_ROOT));
   addProtectedRootVariants(roots, "/workspaces/projects/personal/knowledge");
 
-  const homeDir = trimNonEmpty(env.HOME) || os.homedir();
-  if (homeDir) {
+  // Block workspaces and project checkouts even when outside a Git subdirectory.
+  addProtectedRootVariants(roots, "/workspaces");
+  addProtectedRootVariants(roots, trimNonEmpty(env.PROJ_ROOT) || "/workspaces/projects");
+  addProtectedRootVariants(roots, "/workspaces/projects");
+
+  const homeCandidates = new Set([trimNonEmpty(env.HOME), os.homedir()].filter(Boolean));
+  for (const homeDir of homeCandidates) {
+    addProtectedRootVariants(roots, path.join(homeDir, "orca", "workspaces"));
     for (const sub of PROTECTED_HOME_SUBDIRS) {
       addProtectedRootVariants(roots, path.join(homeDir, sub));
     }
@@ -526,36 +540,162 @@ function buildProtectedFocusRoots({ kbRoot = "", env = process.env } = {}) {
   return [...roots];
 }
 
+function buildBareForbiddenFocusRoots(env = process.env) {
+  const roots = new Set(["/"]);
+  const candidates = [
+    trimNonEmpty(env.HOME),
+    os.homedir(),
+    resolveTmpRoot(env),
+    os.tmpdir(),
+    "/tmp",
+    "/var/tmp",
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    addProtectedRootVariants(roots, c);
+  }
+  return roots;
+}
+
+function assertNoGitAncestor(targetPath) {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    const gitMarker = path.join(cur, ".git");
+    let hasGit = false;
+    try {
+      fs.lstatSync(gitMarker);
+      hasGit = true;
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        throw new Error(
+          "Refusing --focus-file: unable to verify ancestor Git repository boundary"
+        );
+      }
+    }
+    if (hasGit) {
+      throw new Error(
+        "Refusing --focus-file inside a Git repository checkout: place public focus files in a dedicated kb-public-focus directory outside Git repositories"
+      );
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
 function assertPublicFocusPathAllowed(targetPath, protectedRoots) {
   const segments = path.resolve(targetPath).split(path.sep);
   for (const seg of segments) {
     if (PROTECTED_PATH_SEGMENTS.has(seg)) {
       throw new Error(
-        `Refusing --focus-file inside protected "${seg}" directory: only explicit public .txt/.md files are allowed`
+        `Refusing --focus-file inside protected "${seg}" directory: only explicit public .txt/.md files inside kb-public-focus are allowed`
       );
     }
   }
   for (const root of protectedRoots) {
     if (isSameOrInsidePath(targetPath, root)) {
       throw new Error(
-        "Refusing --focus-file inside protected Knowledge vault, credential, or system directory: pass a separate public .txt/.md prompt file"
+        "Refusing --focus-file inside protected Knowledge vault, workspace, credential, or system directory: use a dedicated kb-public-focus directory"
       );
     }
   }
 }
 
+function resolveAndValidatePublicFocusDir({
+  publicFocusDir = "",
+  kbRoot = "",
+  env = process.env,
+} = {}) {
+  let rawDir = "";
+  if (publicFocusDir !== undefined && publicFocusDir !== null && String(publicFocusDir) !== "") {
+    if (typeof publicFocusDir !== "string" || publicFocusDir.includes("\0")) {
+      throw new Error("Invalid publicFocusDir path");
+    }
+    rawDir = publicFocusDir.trim();
+    if (!rawDir) {
+      throw new Error("Refusing empty publicFocusDir");
+    }
+  } else if (
+    env.KB_PUBLIC_FOCUS_DIR !== undefined &&
+    String(env.KB_PUBLIC_FOCUS_DIR) !== ""
+  ) {
+    if (typeof env.KB_PUBLIC_FOCUS_DIR !== "string" || env.KB_PUBLIC_FOCUS_DIR.includes("\0")) {
+      throw new Error("Invalid KB_PUBLIC_FOCUS_DIR path");
+    }
+    rawDir = env.KB_PUBLIC_FOCUS_DIR.trim();
+    if (!rawDir) {
+      rawDir = defaultPublicFocusDir(env);
+    }
+  } else {
+    rawDir = defaultPublicFocusDir(env);
+  }
+
+  const protectedRoots = buildProtectedFocusRoots({ kbRoot, env });
+  const bareForbiddenRoots = buildBareForbiddenFocusRoots(env);
+  const absDir = path.resolve(rawDir);
+
+  if (bareForbiddenRoots.has(absDir)) {
+    throw new Error(
+      "Refusing public-input directory: must be a dedicated subdirectory, not /, $HOME, or bare temp root"
+    );
+  }
+  assertPublicFocusPathAllowed(absDir, protectedRoots);
+  assertNoGitAncestor(absDir);
+
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(absDir);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      throw new Error(
+        `Designated public focus directory does not exist (${absDir}): create it outside workspaces, Git checkouts, and the Knowledge vault`
+      );
+    }
+    throw err;
+  }
+  if (dirStat.isSymbolicLink()) {
+    throw new Error(
+      "Refusing public-input directory: symbolic links are not allowed"
+    );
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error(
+      "Refusing public-input directory: expected a directory"
+    );
+  }
+
+  const realDir = fs.realpathSync(absDir);
+  if (bareForbiddenRoots.has(realDir)) {
+    throw new Error(
+      "Refusing public-input directory: must be a dedicated subdirectory, not /, $HOME, or bare temp root"
+    );
+  }
+  assertPublicFocusPathAllowed(realDir, protectedRoots);
+  assertNoGitAncestor(realDir);
+
+  return { absDir, realDir, protectedRoots };
+}
+
 /**
- * Fail-closed reader for `--focus-file`: enforces extension allowlist, protected-directory
- * boundaries, no-symlink/no-device open flags, bounded 2048-byte read, and secret screening
+ * Fail-closed reader for `--focus-file`: enforces a designated non-workspace, non-vault,
+ * non-Git `kb-public-focus` directory, extension allowlist, segment-by-segment non-symlink
+ * checks, no-symlink/no-device open flags, bounded 2048-byte read, and secret screening
  * BEFORE opening or uploading anything to Gemini.
  */
 export function readPublicFocusFile(
   filePath,
-  { kbRoot = "", env = process.env, secrets = [] } = {}
+  { kbRoot = "", env = process.env, secrets = [], publicFocusDir = "" } = {}
 ) {
   if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) {
     throw new Error("Invalid --focus-file path");
   }
+
+  const { absDir, realDir, protectedRoots } = resolveAndValidatePublicFocusDir({
+    publicFocusDir,
+    kbRoot,
+    env,
+  });
+
   const absPath = path.resolve(filePath.trim());
   const base = path.basename(absPath);
   const lowerBase = base.toLowerCase();
@@ -577,25 +717,62 @@ export function readPublicFocusFile(
     );
   }
 
-  const protectedRoots = buildProtectedFocusRoots({ kbRoot, env });
   assertPublicFocusPathAllowed(absPath, protectedRoots);
+  assertNoGitAncestor(absPath);
 
-  const parentReal = fs.realpathSync(path.dirname(absPath));
-  const candidate = path.join(parentReal, base);
-  assertPublicFocusPathAllowed(candidate, protectedRoots);
-
-  const lst = fs.lstatSync(candidate);
-  if (lst.isSymbolicLink()) {
-    throw new Error("Refusing --focus-file: symbolic links are not allowed");
-  }
-  if (!lst.isFile()) {
-    throw new Error("Refusing --focus-file: expected a regular file");
-  }
-  if (lst.size > MAX_FOCUS_FILE_BYTES) {
+  const matchedRoot = isSameOrInsidePath(absPath, absDir) && absPath !== absDir
+    ? absDir
+    : isSameOrInsidePath(absPath, realDir) && absPath !== realDir
+      ? realDir
+      : null;
+  if (!matchedRoot) {
     throw new Error(
-      `--focus-file exceeds ${MAX_FOCUS_FILE_BYTES} byte limit (${lst.size} bytes)`
+      `Refusing --focus-file outside designated public-input directory (${absDir}): copy public .txt/.md prompt files there or set KB_PUBLIC_FOCUS_DIR`
     );
   }
+
+  const rel = path.relative(matchedRoot, absPath);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      `Refusing --focus-file outside designated public-input directory (${absDir})`
+    );
+  }
+
+  const segments = rel.split(path.sep).filter(Boolean);
+  let cur = matchedRoot;
+  let lst = null;
+  for (let i = 0; i < segments.length; i++) {
+    cur = path.join(cur, segments[i]);
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error("Refusing --focus-file: symbolic links are not allowed");
+    }
+    const isLeaf = i === segments.length - 1;
+    if (isLeaf) {
+      if (!st.isFile()) {
+        throw new Error("Refusing --focus-file: expected a regular file");
+      }
+      lst = st;
+    } else if (!st.isDirectory()) {
+      throw new Error("Refusing --focus-file: expected directory segment");
+    }
+  }
+
+  if (!lst || lst.size > MAX_FOCUS_FILE_BYTES) {
+    throw new Error(
+      `--focus-file exceeds ${MAX_FOCUS_FILE_BYTES} byte limit (${lst?.size ?? 0} bytes)`
+    );
+  }
+
+  const parentReal = fs.realpathSync(path.dirname(absPath));
+  if (!isSameOrInsidePath(parentReal, realDir)) {
+    throw new Error(
+      `Refusing --focus-file outside designated public-input directory (${absDir})`
+    );
+  }
+  const candidate = path.join(parentReal, base);
+  assertPublicFocusPathAllowed(candidate, protectedRoots);
+  assertNoGitAncestor(candidate);
 
   const openFlags =
     fs.constants.O_RDONLY |
@@ -1584,7 +1761,7 @@ export async function ingestYouTube(rawUrl, options = {}) {
     const warnings = [...metadata.warnings];
     if (!Number.isFinite(metadata.durationSec)) {
       warnings.push(
-        "Video duration is unavailable (oEmbed fallback does not provide durationSec); automatic > 120m chunking cannot be pre-planned, so Pass 1 runs as a single unchunked request. Enable YouTube Data API v3 on the same Google Cloud project or pass --clip for long talks."
+        "Video duration is unavailable (oEmbed fallback does not provide durationSec); automatic > 120m Pass 1 chunking cannot be pre-planned, so Pass 1 sends one unchunked request over the full video (--clip only affects Pass 2 high-res OCR zoom windows, not Pass 1). Enable YouTube Data API v3 on your Google Cloud project or set YOUTUBE_API_KEY to restore duration detection, > 120m Pass 1 chunking, chapters, and description links."
       );
     }
     const resolvedKbRoot = options.kbRoot || env.KB_ROOT || "";

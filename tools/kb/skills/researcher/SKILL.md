@@ -117,9 +117,11 @@ external video scrapers:
    non-YouTube `outboundLinks` (`github.com/*`, `arxiv.org/*`, docs/RFCs), then
    checks the local **Knowledge vault** (canonical **Topic notes** + **Drafts**)
    for `relatedKbMatches`. Note: when Pass 0 falls back to `oembed`, `durationSec`
-   is unavailable, so automatic `> 120m` chunking cannot be pre-planned and
-   Pass 1 runs as a single unchunked request (enable YouTube Data API v3 on the
-   same Google Cloud project or pass `--clip` for long talks).
+   is unavailable, so automatic `> 120m` Pass 1 chunking cannot be pre-planned and
+   Pass 1 sends one unchunked request over the full video (`--clip` only affects
+   Pass 2 high-res OCR zoom windows, not Pass 1); enable YouTube Data API v3 on
+   the same Google Cloud project or supply `YOUTUBE_API_KEY` to restore exact
+   duration detection, `> 120m` Pass 1 chunking, chapters, and description links.
 2. **Pass 1 (`0.5fps` Global Index)**: Uploads to Gemini ONLY the canonical
    public YouTube URL (`https://www.youtube.com/watch?v=<videoId>`), generic
    JSON extraction schema prompt, and optional bounded public `focus`
@@ -127,9 +129,14 @@ external video scrapers:
    sequential `60m` windows when duration is known). Never uploads local
    **Knowledge vault** notes, workspace files, or `.env` values. When
    `--focus-file <path>` is passed, its `.txt`/`.md` text is uploaded verbatim
-   as the public `focus` prompt; symlinks, files `> 2048` bytes, vault paths,
-   dotfiles, credential/system directories, non-`.txt`/`.md` files, binary
-   bytes, and secret-like markers are rejected fail-closed before opening.
+   as the public `focus` prompt and must reside strictly inside the designated
+   public-input directory (`${TMPDIR:-/tmp}/kb-public-focus`, overridable via
+   `KB_PUBLIC_FOCUS_DIR` to a dedicated non-workspace, non-vault, non-Git
+   directory) — outside `/workspaces`, `$PROJ_ROOT`, `~/orca/workspaces`, any
+   Git checkout (`.git` ancestor walk), and the **Knowledge vault**; symlinks,
+   files `> 2048` bytes, dotfiles, credential/system directories, non-`.txt`/`.md`
+   files, binary bytes, and secret-like markers are rejected fail-closed before
+   opening.
 3. **Pass 2 (`1.0fps` Sequential Zoom-In)**: Merges dense slide/code segments
    (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors (keeping explicit
    focal windows uncropped if a merged span would exceed `120s`), clamps windows

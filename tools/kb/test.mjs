@@ -1258,7 +1258,7 @@ async function run() {
         );
       }
 
-      // CLI rejects focus > 500 chars via --focus and --focus-file
+      // CLI rejects focus > 500 chars via --focus and --focus-file inside designated kb-public-focus
       const longFocus = "a".repeat(501);
       assert.throws(
         () =>
@@ -1270,12 +1270,14 @@ async function run() {
         (err) => /500/.test(String(err.stderr || ""))
       );
 
-      const focusFile = path.join(sandbox, "focus.txt");
+      const cliPublicFocusDir = path.join(sandbox, "kb-public-focus");
+      fs.mkdirSync(cliPublicFocusDir, { recursive: true });
+      const focusFile = path.join(cliPublicFocusDir, "focus.txt");
       fs.writeFileSync(focusFile, longFocus, "utf8");
       assert.throws(
         () =>
           execFileSync(KB_BIN, ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--focus-file", focusFile], {
-            env: isoEnv,
+            env: { ...isoEnv, TMPDIR: sandbox },
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
           }),
@@ -1455,7 +1457,14 @@ async function run() {
       assert.ok(!geminiBodies[0].includes("Canonical body."));
       assert.ok(!geminiBodies[0].includes("Draft body."));
       assert.ok(
-        ingestRes.warnings.some((w) => /duration/i.test(w) && /unchunked/i.test(w))
+        ingestRes.warnings.some(
+          (w) =>
+            /duration/i.test(w) &&
+            /unchunked request over the full video/i.test(w) &&
+            /--clip only affects Pass 2/i.test(w) &&
+            /YouTube Data API v3/i.test(w) &&
+            !/pass --clip for long talks/i.test(w)
+        )
       );
     });
 
@@ -1908,28 +1917,47 @@ async function run() {
       }
     });
 
-    await test("youtube --focus-file & --focus public-input boundary (synthetic files only)", async () => {
+    await test("youtube --focus-file & --focus public-input boundary (designated kb-public-focus + synthetic files)", async () => {
       const sandbox = makeTempVault();
       tmpRoots.push(sandbox);
 
       const tmpHome = path.join(sandbox, "home");
       const tmpKb = path.join(sandbox, "kb");
-      const publicDir = path.join(sandbox, "public");
+      const tmpProjRoot = path.join(sandbox, "projects");
+      const tmpWorkspaces = path.join(tmpHome, "orca", "workspaces");
+      const tmpRootDir = path.join(sandbox, "tmp");
+      const publicDir = path.join(tmpRootDir, "kb-public-focus");
+      const customPublicDir = path.join(sandbox, "custom-public-focus");
       const repoDir = path.join(sandbox, "repo");
+      const worktreeDir = path.join(sandbox, "worktree-repo");
+
       fs.mkdirSync(path.join(tmpHome, ".pi", "agent"), { recursive: true });
       fs.mkdirSync(path.join(tmpHome, ".ssh"), { recursive: true });
       fs.mkdirSync(path.join(tmpKb, "notes", "security"), { recursive: true });
       fs.mkdirSync(path.join(tmpKb, "drafts"), { recursive: true });
+      fs.mkdirSync(path.join(tmpProjRoot, "oss"), { recursive: true });
+      fs.mkdirSync(path.join(tmpWorkspaces, "proj"), { recursive: true });
       fs.mkdirSync(path.join(repoDir, ".devcontainer"), { recursive: true });
       fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+      fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+      fs.mkdirSync(path.join(worktreeDir, "docs"), { recursive: true });
+      fs.writeFileSync(path.join(worktreeDir, ".git"), "gitdir: ../.git/worktrees/wt\n", "utf8");
       fs.mkdirSync(publicDir, { recursive: true });
+      fs.mkdirSync(customPublicDir, { recursive: true });
 
-      const env = { HOME: tmpHome, KB_ROOT: tmpKb };
+      const env = {
+        HOME: tmpHome,
+        KB_ROOT: tmpKb,
+        PROJ_ROOT: tmpProjRoot,
+        TMPDIR: tmpRootDir,
+      };
 
       const validTxt = path.join(publicDir, "angle.txt");
       const validMd = path.join(publicDir, "NOTES.MD");
+      const customMd = path.join(customPublicDir, "custom.md");
       fs.writeFileSync(validTxt, "  Focus on CLI flags and SQLite schema.  \n", "utf8");
       fs.writeFileSync(validMd, "# Focus\nExtract token counts.\n", "utf8");
+      fs.writeFileSync(customMd, "Custom designated public focus.\n", "utf8");
 
       assert.equal(
         readPublicFocusFile(validTxt, { kbRoot: tmpKb, env }),
@@ -1939,12 +1967,90 @@ async function run() {
         readPublicFocusFile(validMd, { kbRoot: tmpKb, env }),
         "# Focus\nExtract token counts."
       );
+      assert.equal(
+        readPublicFocusFile(customMd, {
+          kbRoot: tmpKb,
+          env: { ...env, KB_PUBLIC_FOCUS_DIR: customPublicDir },
+        }),
+        "Custom designated public focus."
+      );
 
-      // Synthetic protected/disallowed inputs must fail closed before reading
+      // 1 & 2. Ordinary benign .md/.txt files inside synthetic Git repos/worktrees or outside kb-public-focus fail BEFORE reading
+      const repoBenignMd = path.join(repoDir, "docs", "notes.md");
+      const worktreeBenignMd = path.join(worktreeDir, "docs", "notes.md");
+      const randomOutsideMd = path.join(sandbox, "random.md");
+      const projNotesMd = path.join(tmpProjRoot, "oss", "notes.md");
+      const wsNotesMd = path.join(tmpWorkspaces, "proj", "notes.md");
+      fs.writeFileSync(repoBenignMd, "# Benign repo note\nArchitecture summary.\n", { mode: 0o000 });
+      fs.writeFileSync(worktreeBenignMd, "# Benign worktree note\n", { mode: 0o000 });
+      fs.writeFileSync(randomOutsideMd, "Random file outside kb-public-focus.", { mode: 0o000 });
+      fs.writeFileSync(projNotesMd, "Project note.", { mode: 0o000 });
+      fs.writeFileSync(wsNotesMd, "Workspace note.", { mode: 0o000 });
+
+      for (const [outsidePath, pat] of [
+        [repoBenignMd, /Git repository/i],
+        [worktreeBenignMd, /Git repository/i],
+        [randomOutsideMd, /designated public-input directory/i],
+        [projNotesMd, /protected Knowledge vault, workspace/i],
+        [wsNotesMd, /protected Knowledge vault, workspace/i],
+      ]) {
+        assert.throws(
+          () => readPublicFocusFile(outsidePath, { kbRoot: tmpKb, env }),
+          (err) => {
+            assert.match(err.message, pat, `Unexpected error for ${outsidePath}: ${err.message}`);
+            assert.ok(!/EACCES|permission denied/i.test(err.message), `File was opened before guard: ${err.message}`);
+            return true;
+          }
+        );
+      }
+
+      // 3. Misconfigured KB_PUBLIC_FOCUS_DIR pointing at Git checkout, vault, workspaces, bare TMPDIR/HOME, or symlink fails closed
+      const symlinkPublicDir = path.join(sandbox, "symlink-public-focus");
+      fs.symlinkSync(customPublicDir, symlinkPublicDir);
+      const misconfiguredDirs = [
+        [repoDir, /Git repository/i],
+        [path.join(repoDir, "docs"), /Git repository/i],
+        [worktreeDir, /Git repository/i],
+        [tmpKb, /protected Knowledge vault, workspace/i],
+        [tmpProjRoot, /protected Knowledge vault, workspace/i],
+        [tmpWorkspaces, /protected Knowledge vault, workspace/i],
+        [tmpRootDir, /bare temp root/i],
+        [tmpHome, /bare temp root/i],
+        ["/", /bare temp root/i],
+        [symlinkPublicDir, /symbolic links/i],
+      ];
+      for (const [badDir, pat] of misconfiguredDirs) {
+        assert.throws(
+          () =>
+            readPublicFocusFile(path.join(badDir, "notes.md"), {
+              kbRoot: tmpKb,
+              env: { ...env, KB_PUBLIC_FOCUS_DIR: badDir },
+            }),
+          (err) => {
+            assert.match(err.message, pat, `Unexpected dir error for ${badDir}: ${err.message}`);
+            return true;
+          }
+        );
+      }
+
+      // 4. Symlink inside kb-public-focus pointing out to a repo .md file (and symlinked subdir) rejected BEFORE reading
+      const symlinkOutMd = path.join(publicDir, "out-link.md");
+      const symlinkSubdir = path.join(publicDir, "sub-link");
+      fs.symlinkSync(repoBenignMd, symlinkOutMd);
+      fs.symlinkSync(path.join(repoDir, "docs"), symlinkSubdir);
+
+      assert.throws(
+        () => readPublicFocusFile(symlinkOutMd, { kbRoot: tmpKb, env }),
+        /symbolic links/i
+      );
+      assert.throws(
+        () => readPublicFocusFile(path.join(symlinkSubdir, "notes.md"), { kbRoot: tmpKb, env }),
+        /symbolic links/i
+      );
+
+      // Round 1 protected/disallowed inputs inside or outside kb-public-focus also fail closed before reading
       const vaultMd = path.join(tmpKb, "notes", "security", "private-note.md");
       const vaultDraft = path.join(tmpKb, "drafts", "draft.txt");
-      const symlinkTxt = path.join(publicDir, "symlink.txt");
-      const symlinkParentDir = path.join(publicDir, "vault-link");
       const envFile = path.join(publicDir, ".env");
       const dotTxt = path.join(publicDir, ".hidden.txt");
       const piAuth = path.join(tmpHome, ".pi", "agent", "auth.json");
@@ -1959,8 +2065,6 @@ async function run() {
 
       fs.writeFileSync(vaultMd, "PRIVATE_VAULT_SENTINEL", "utf8");
       fs.writeFileSync(vaultDraft, "PRIVATE_DRAFT_SENTINEL", "utf8");
-      fs.symlinkSync(validTxt, symlinkTxt);
-      fs.symlinkSync(path.join(tmpKb, "notes"), symlinkParentDir);
       fs.writeFileSync(envFile, "GEMINI_API_KEY=fakeSecretEnvValue1234", "utf8");
       fs.writeFileSync(dotTxt, "hidden text", "utf8");
       fs.writeFileSync(piAuth, "{\"google\":{\"key\":\"fakePiAuth123\"}}", "utf8");
@@ -1976,8 +2080,6 @@ async function run() {
       const rejectedFiles = [
         [vaultMd, /protected/i],
         [vaultDraft, /protected/i],
-        [symlinkTxt, /symbolic links/i],
-        [path.join(symlinkParentDir, "security", "private-note.md"), /protected/i],
         [envFile, /dotfiles/i],
         [dotTxt, /dotfiles/i],
         [piAuth, /credential|protected/i],
@@ -2057,11 +2159,13 @@ async function run() {
       );
       assert.equal(fetchCalled, false);
 
-      // CLI rejects protected --focus-file before network without echoing contents
+      // CLI rejects protected --focus-file & outside files before network, and accepts valid file inside kb-public-focus
       const isoCliEnv = {
         ...process.env,
         HOME: tmpHome,
         KB_ROOT: tmpKb,
+        PROJ_ROOT: tmpProjRoot,
+        TMPDIR: tmpRootDir,
         KB_DISABLE_PI_AUTH: "1",
       };
       assert.throws(
@@ -2079,7 +2183,17 @@ async function run() {
         }
       );
 
-      // Valid synthetic public .txt focus file passes CLI focus-file gate and proceeds to key check
+      assert.throws(
+        () =>
+          execFileSync(
+            KB_BIN,
+            ["ingest-youtube", "https://youtu.be/dQw4w9WgXcQ", "--focus-file", repoBenignMd],
+            { env: isoCliEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+          ),
+        (err) => /Git repository/i.test(String(err.stderr || ""))
+      );
+
+      // 5. Valid synthetic public .txt focus file inside isolated kb-public-focus passes CLI gate and proceeds to key check
       assert.throws(
         () =>
           execFileSync(

@@ -49,10 +49,15 @@ YouTube Ingestion Privacy & Limits:
   Uploads to Gemini ONLY: https://www.youtube.com/watch?v=<videoId>, generic schema prompt,
   and optional bounded public focus (<= ${MAX_FOCUS_LENGTH} chars).
   --focus-file <path> uploads that public .txt/.md file (<= 2048 bytes) verbatim as the focus
-  prompt; symlinks, vault paths, dotfiles, credential/system dirs, code files, and secret-like
-  markers are rejected fail-closed before opening.
-  If YouTube Data API v3 falls back to oEmbed, duration is unknown and Pass 1 runs unchunked
-  (enable YouTube Data API v3 on your Google Cloud project or pass --clip for > 120m talks).
+  prompt and must reside inside the designated public-input directory
+  (\${TMPDIR:-/tmp}/kb-public-focus, overridable via KB_PUBLIC_FOCUS_DIR to a dedicated
+  non-workspace, non-vault, non-Git directory). Paths outside it, symlinks, workspace/vault/Git
+  paths, dotfiles, credential/system dirs, code files, and secret markers are rejected fail-closed
+  before opening.
+  If YouTube Data API v3 falls back to oEmbed, durationSec is unknown and Pass 1 sends one
+  unchunked request over the full video (--clip only affects Pass 2 high-res OCR zoom windows,
+  not Pass 1). Enable YouTube Data API v3 on your Google Cloud project or set YOUTUBE_API_KEY to
+  restore exact duration detection, > 120m Pass 1 chunking, chapters, and description links.
 `;
 
 const FORBIDDEN_SECRET_FLAGS = new Set([
