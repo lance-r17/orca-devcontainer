@@ -12,6 +12,11 @@ import {
   saveDraft,
   searchNotes,
 } from "./store.mjs";
+import {
+  ingestYouTube,
+  MAX_ALLOWED_ZOOMS,
+  MAX_FOCUS_LENGTH,
+} from "./youtube.mjs";
 
 const SUPPORTED_PROTOCOLS = new Set([
   "2025-11-25",
@@ -196,6 +201,42 @@ const WRITE_TOOL_DEFS = [
       required: ["slug"],
     },
   },
+  {
+    name: "kb_ingest_youtube",
+    description:
+      "Ingest a public technical YouTube video using zero-scrape Two-Pass Zoom-In (metadata + local vault dedupe, low-res 0.5fps global index, and sequential high-res 1.0fps slide/code OCR). Returns structured claims, outbound links, and OCR slices without writing to the vault.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description:
+            "Public YouTube video URL (youtube.com/watch?v=, youtu.be/, /live/, or /shorts/).",
+        },
+        focus: {
+          type: "string",
+          maxLength: MAX_FOCUS_LENGTH,
+          description: "Optional <= 500 character focus angle for extraction.",
+        },
+        clip: {
+          type: "string",
+          description:
+            "Optional explicit zoom range <start..end> (e.g. '120..180', '2m00s..3m00s', '02:00..03:00').",
+        },
+        max_zooms: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_ALLOWED_ZOOMS,
+          description: "Maximum Pass 2 high-res zoom windows (0-12, default 4).",
+        },
+        model: {
+          type: "string",
+          description: "Optional Gemini model override (default gemini-flash-latest).",
+        },
+      },
+      required: ["url"],
+    },
+  },
 ];
 
 const WRITE_TOOL_NAMES = new Set(WRITE_TOOL_DEFS.map((t) => t.name));
@@ -222,7 +263,12 @@ function toolFail(message) {
   };
 }
 
-function executeTool(kbRoot, name, args, { canWrite }) {
+async function executeTool(
+  kbRoot,
+  name,
+  args,
+  { canWrite, youtubeOptions = undefined } = {}
+) {
   if (WRITE_TOOL_NAMES.has(name) && !canWrite) {
     const err = new Error(
       "Unauthorized: read-only MCP endpoint requires Bearer KB_MCP_TOKEN for write operations"
@@ -281,6 +327,31 @@ function executeTool(kbRoot, name, args, { canWrite }) {
       case "kb_delete_draft": {
         const deleted = deleteDraft(kbRoot, args?.slug);
         return toolOk(deleted);
+      }
+      case "kb_ingest_youtube": {
+        const url = args?.url;
+        if (typeof url !== "string" || !url.trim()) {
+          return toolFail("Missing required parameter: url");
+        }
+        const maxZooms = args?.max_zooms;
+        if (
+          maxZooms !== undefined &&
+          (!Number.isInteger(maxZooms) || maxZooms < 0 || maxZooms > MAX_ALLOWED_ZOOMS)
+        ) {
+          return toolFail(
+            `Invalid max_zooms: expected integer between 0 and ${MAX_ALLOWED_ZOOMS}`
+          );
+        }
+        // Forward only whitelisted MCP fields so callers cannot inject keys or endpoints.
+        const ingested = await ingestYouTube(url, {
+          ...(youtubeOptions || {}),
+          kbRoot,
+          focus: args?.focus,
+          clip: args?.clip,
+          maxZooms,
+          model: args?.model,
+        });
+        return toolOk(ingested);
       }
       default: {
         const err = new Error(`Unknown tool: ${name}`);
@@ -350,7 +421,11 @@ function readResource(kbRoot, uri) {
  * Process a single JSON-RPC 2.0 MCP message.
  * Returns null for notifications (messages without an `id`).
  */
-export function handleMcpMessage(kbRoot, msg, { canWrite = false } = {}) {
+export async function handleMcpMessage(
+  kbRoot,
+  msg,
+  { canWrite = false, youtubeOptions = undefined } = {}
+) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
     return jsonRpcError(msg?.id ?? null, -32600, "Invalid JSON-RPC 2.0 request");
   }
@@ -409,7 +484,10 @@ export function handleMcpMessage(kbRoot, msg, { canWrite = false } = {}) {
         if (!toolName || typeof toolName !== "string") {
           return jsonRpcError(msg.id, -32602, "Missing tool name");
         }
-        const result = executeTool(kbRoot, toolName, args, { canWrite });
+        const result = await executeTool(kbRoot, toolName, args, {
+          canWrite,
+          youtubeOptions,
+        });
         return jsonRpcResult(msg.id, result);
       }
       case "resources/list": {
@@ -435,41 +513,73 @@ export function handleMcpMessage(kbRoot, msg, { canWrite = false } = {}) {
 
 /**
  * Start a newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout (full read+write).
+ * Serializes lines through a sequential promise queue so async tools never interleave out of order.
  */
-export function runStdioServer(kbRoot) {
+export function runStdioServer(
+  kbRoot,
+  { input = process.stdin, output = process.stdout, youtubeOptions = undefined } = {}
+) {
   const rl = readline.createInterface({
-    input: process.stdin,
+    input,
     crlfDelay: Infinity,
     terminal: false,
   });
 
-  rl.on("line", (line) => {
+  const processLine = async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let parsed;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      process.stdout.write(
+      output.write(
         JSON.stringify(jsonRpcError(null, -32700, "Parse error")) + "\n"
       );
       return;
     }
 
     if (Array.isArray(parsed)) {
-      const responses = parsed
-        .map((item) => handleMcpMessage(kbRoot, item, { canWrite: true }))
-        .filter(Boolean);
+      const responses = [];
+      for (const item of parsed) {
+        const reply = await handleMcpMessage(kbRoot, item, {
+          canWrite: true,
+          youtubeOptions,
+        });
+        if (reply) responses.push(reply);
+      }
       if (responses.length > 0) {
-        process.stdout.write(JSON.stringify(responses) + "\n");
+        output.write(JSON.stringify(responses) + "\n");
       }
       return;
     }
 
-    const res = handleMcpMessage(kbRoot, parsed, { canWrite: true });
+    const res = await handleMcpMessage(kbRoot, parsed, {
+      canWrite: true,
+      youtubeOptions,
+    });
     if (res) {
-      process.stdout.write(JSON.stringify(res) + "\n");
+      output.write(JSON.stringify(res) + "\n");
     }
+  };
+
+  let queue = Promise.resolve();
+
+  rl.on("line", (line) => {
+    queue = queue
+      .then(() => processLine(line))
+      .catch((err) => {
+        output.write(
+          JSON.stringify(
+            jsonRpcError(null, -32603, err?.message || "Internal error")
+          ) + "\n"
+        );
+      });
+  });
+
+  rl.done = new Promise((resolve) => {
+    rl.on("close", () => {
+      queue.then(resolve, resolve);
+    });
   });
 
   return rl;

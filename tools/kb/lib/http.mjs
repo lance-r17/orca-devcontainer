@@ -548,7 +548,7 @@ const READER_HTML = `<!doctype html>
 /**
  * Create the Streamable HTTP MCP + Web Reader HTTP server instance (caller listens).
  */
-export function createHttpServer(kbRoot) {
+export function createHttpServer(kbRoot, { youtubeOptions = undefined } = {}) {
   return http.createServer(async (req, res) => {
     try {
       const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
@@ -581,9 +581,14 @@ export function createHttpServer(kbRoot) {
         const canWrite = isAuthorizedWrite(req);
 
         if (Array.isArray(body)) {
-          const replies = body
-            .map((msg) => handleMcpMessage(kbRoot, msg, { canWrite }))
-            .filter(Boolean);
+          const replies = [];
+          for (const msg of body) {
+            const reply = await handleMcpMessage(kbRoot, msg, {
+              canWrite,
+              youtubeOptions,
+            });
+            if (reply) replies.push(reply);
+          }
           if (replies.length === 0) {
             res.writeHead(202);
             res.end();
@@ -592,7 +597,10 @@ export function createHttpServer(kbRoot) {
           return sendJson(res, 200, replies);
         }
 
-        const reply = handleMcpMessage(kbRoot, body, { canWrite });
+        const reply = await handleMcpMessage(kbRoot, body, {
+          canWrite,
+          youtubeOptions,
+        });
         if (!reply) {
           res.writeHead(202);
           res.end();
@@ -673,9 +681,13 @@ export function createHttpServer(kbRoot) {
 
 export function runHttpServer(
   kbRoot,
-  { port = Number(process.env.KB_PORT || 6770), host = "0.0.0.0" } = {}
+  {
+    port = Number(process.env.KB_PORT || 6770),
+    host = "0.0.0.0",
+    youtubeOptions = undefined,
+  } = {}
 ) {
-  const server = createHttpServer(kbRoot);
+  const server = createHttpServer(kbRoot, { youtubeOptions });
   server.listen(port, host, () => {
     const addr = server.address();
     process.stderr.write(

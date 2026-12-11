@@ -96,3 +96,64 @@ When the user asks follow-up questions, corrections, comparisons, or deeper dive
    change cleanly to the vault Git repository.
 3. Report the recorded canonical ID (`<domain>/<slug>`), file path, and Git commit
    SHA, plus remind the user if they want to push to a GitHub remote via `kb remote push`.
+
+---
+
+## YouTube Technical Video Ingestion (`kb ingest-youtube` / `kb_ingest_youtube`)
+
+When a research source is a public technical YouTube talk, demo, or conference
+session, use the zero-scrape multimodal Two-Pass Zoom-In pipeline instead of
+external video scrapers:
+
+- **CLI**: `kb ingest-youtube <url> [--focus "..."] [--focus-file <path>] [--clip <start..end>] [--max-zooms N] [--model M] [--json]`
+- **MCP**: `kb_ingest_youtube` (write-gated inside `WRITE_TOOL_DEFS`: exposed over
+  `kb mcp` stdio and `POST /mcp` with `Bearer KB_MCP_TOKEN`; hidden from
+  unauthenticated HTTP `tools/list` and rejected with JSON-RPC `-32001`).
+
+### Two-Pass Zoom-In & Free-Tier Pacing
+1. **Pass 0 (Metadata & Vault Dedupe)**: Queries YouTube Data API v3 (`videos.list`,
+   falling back automatically to zero-auth `oembed` when `YOUTUBE_API_KEY` /
+   `GEMINI_API_KEY` is missing or restricted) to extract duration, chapters, and
+   non-YouTube `outboundLinks` (`github.com/*`, `arxiv.org/*`, docs/RFCs), then
+   checks the local **Knowledge vault** (canonical **Topic notes** + **Drafts**)
+   for `relatedKbMatches`. Note: when Pass 0 falls back to `oembed`, `durationSec`
+   is unavailable, so automatic `> 120m` Pass 1 chunking cannot be pre-planned and
+   Pass 1 sends one unchunked request over the full video (`--clip` only affects
+   Pass 2 high-res OCR zoom windows, not Pass 1); enable YouTube Data API v3 on
+   the same Google Cloud project or supply `YOUTUBE_API_KEY` to restore exact
+   duration detection, `> 120m` Pass 1 chunking, chapters, and description links.
+2. **Pass 1 (`0.5fps` Global Index)**: Uploads to Gemini ONLY the canonical
+   public YouTube URL (`https://www.youtube.com/watch?v=<videoId>`), generic
+   JSON extraction schema prompt, and optional bounded public `focus`
+   (`<= 500` chars) at `MEDIA_RESOLUTION_LOW` (auto-chunking talks `> 120m` into
+   sequential `60m` windows when duration is known). Never uploads local
+   **Knowledge vault** notes, workspace files, or `.env` values. When
+   `--focus-file <path>` is passed, its `.txt`/`.md` text is uploaded verbatim
+   as the public `focus` prompt and must reside strictly inside the designated
+   public-input directory (`${TMPDIR:-/tmp}/kb-public-focus`, overridable via
+   `KB_PUBLIC_FOCUS_DIR` to a dedicated non-workspace, non-vault, non-Git
+   directory) — outside `/workspaces`, `$PROJ_ROOT`, `~/orca/workspaces`, any
+   Git checkout (`.git` ancestor walk), and the **Knowledge vault**; symlinks,
+   files `> 2048` bytes, dotfiles, credential/system directories, non-`.txt`/`.md`
+   files, binary bytes, and secret-like markers are rejected fail-closed before
+   opening.
+3. **Pass 2 (`1.0fps` Sequential Zoom-In)**: Merges dense slide/code segments
+   (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors (keeping explicit
+   focal windows uncropped if a merged span would exceed `120s`), clamps windows
+   to `10s–120s`, caps to `maxZooms` (default `4`, max `12`, `0` skips Pass 2),
+   and runs sequentially at `MEDIA_RESOLUTION_HIGH` with bounded
+   `Retry-After <= 15s` backoff. If `429` / `RESOURCE_EXHAUSTED` persists, `kb`
+   returns `zoomStatus: "partial_quota_limited"` with Pass 0, Pass 1, and
+   completed Pass 2 slices preserved.
+
+### Credentials & Epistemic Hygiene
+- **Credentials**: Resolved via `GEMINI_API_KEY` / `GOOGLE_API_KEY` env or
+  `pi auth login google --api-key` (`execFileSync("pi", ["auth", "print-api-key", "--provider", "google"])`),
+  plus optional `YOUTUBE_API_KEY`. Never pass API keys on CLI `argv` (`--api-key`
+  is rejected fail-closed).
+- **Separate Video Claims from Verified Primary Sources**: In **Drafts** and
+  round briefs, record spoken/slide takeaways under a dedicated
+  **Video Claims (`[MM:SS]`)** section and keep **Verified Primary Sources**
+  separate. Corroborate architecture claims, flags, code, and benchmarks against
+  `outboundLinks`, official docs, RFCs, or upstream repositories before promoting
+  a **Topic note**.

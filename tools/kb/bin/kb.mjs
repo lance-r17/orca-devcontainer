@@ -18,6 +18,13 @@ import {
   saveDraft,
   searchNotes,
 } from "../lib/store.mjs";
+import {
+  formatTimestamp,
+  ingestYouTube,
+  MAX_FOCUS_LENGTH,
+  readPublicFocusFile,
+  validatePublicFocusText,
+} from "../lib/youtube.mjs";
 
 const USAGE = `kb — environment Knowledge Base & research manager
 
@@ -31,17 +38,46 @@ Usage:
   kb save-draft <slug> [--stdin | --title T --domain D --summary S --body B --source U ...] [--json]
   kb promote <slug> [--domain D] [--into <slug>] [--note "..."] [--json]
   kb delete-draft <slug> [--json]
+  kb ingest-youtube <url> [--focus "..."] [--focus-file <path>] [--clip <start..end>] [--max-zooms N] [--model M] [--json]
   kb reindex [--json]                      Rebuild INDEX.md and SQLite FTS5 from Markdown
   kb remote <set <url> | create-github [name] | push> [--json]
   kb setup [--skip-web] [--port 6770] [--json]
   kb mcp                                   Run stdio MCP server (read+write)
   kb serve [--port 6770] [--host 0.0.0.0]  Run Streamable HTTP MCP (/mcp) + Web Reader (/)
+
+YouTube Ingestion Privacy & Limits:
+  Uploads to Gemini ONLY: https://www.youtube.com/watch?v=<videoId>, generic schema prompt,
+  and optional bounded public focus (<= ${MAX_FOCUS_LENGTH} chars).
+  --focus-file <path> uploads that public .txt/.md file (<= 2048 bytes) verbatim as the focus
+  prompt and must reside inside the designated public-input directory
+  (\${TMPDIR:-/tmp}/kb-public-focus, overridable via KB_PUBLIC_FOCUS_DIR to a dedicated
+  non-workspace, non-vault, non-Git directory). Paths outside it, symlinks, workspace/vault/Git
+  paths, dotfiles, credential/system dirs, code files, and secret markers are rejected fail-closed
+  before opening.
+  If YouTube Data API v3 falls back to oEmbed, durationSec is unknown and Pass 1 sends one
+  unchunked request over the full video (--clip only affects Pass 2 high-res OCR zoom windows,
+  not Pass 1). Enable YouTube Data API v3 on your Google Cloud project or set YOUTUBE_API_KEY to
+  restore exact duration detection, > 120m Pass 1 chunking, chapters, and description links.
 `;
+
+const FORBIDDEN_SECRET_FLAGS = new Set([
+  "api-key",
+  "gemini-api-key",
+  "youtube-api-key",
+]);
 
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
   const multi = new Set(["tag", "source", "related", "question"]);
+  const booleanFlags = new Set([
+    "json",
+    "drafts",
+    "stale",
+    "skip-web",
+    "stdin",
+    "help",
+  ]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -50,13 +86,20 @@ function parseArgs(argv) {
       break;
     }
     if (arg.startsWith("--")) {
-      const key = arg.slice(2);
-      if (
-        ["json", "drafts", "stale", "skip-web", "stdin", "help"].includes(key)
-      ) {
+      const eqIdx = arg.indexOf("=");
+      const key = eqIdx === -1 ? arg.slice(2) : arg.slice(2, eqIdx);
+      if (FORBIDDEN_SECRET_FLAGS.has(key.toLowerCase())) {
+        throw new Error(
+          `Refusing --${key} on command-line argv: set GEMINI_API_KEY / YOUTUBE_API_KEY in environment or use \`pi auth login google --api-key\`.`
+        );
+      }
+      if (booleanFlags.has(key)) {
+        if (eqIdx !== -1) {
+          throw new Error(`Boolean flag --${key} does not take a value`);
+        }
         flags[key] = true;
       } else {
-        const val = argv[++i];
+        const val = eqIdx === -1 ? argv[++i] : arg.slice(eqIdx + 1);
         if (val === undefined) {
           throw new Error(`Flag --${key} requires a value`);
         }
@@ -74,6 +117,78 @@ function parseArgs(argv) {
     }
   }
   return { positionals, flags };
+}
+
+function formatIngestYouTubeHuman(d) {
+  const lines = [
+    `Title:    ${d.metadata.title || "(untitled)"}`,
+    `Channel:  ${d.metadata.channelTitle || "(unknown)"}`,
+    `URL:      ${d.canonicalUrl}`,
+    `Duration: ${
+      Number.isFinite(d.metadata.durationSec)
+        ? `${formatTimestamp(d.metadata.durationSec)} (${d.metadata.durationSec}s)`
+        : "unknown"
+    } | Metadata: ${d.metadata.source} | Model: ${d.model}`,
+    "",
+    "Executive Thesis:",
+    d.pass1.executiveThesis || "(none)",
+  ];
+
+  if (d.relatedKbMatches.length > 0) {
+    lines.push("", "Related Knowledge Vault Matches:");
+    for (const m of d.relatedKbMatches) {
+      lines.push(
+        `- [${m.status}] ${m.id} — ${m.title}${m.stale ? " [STALE]" : ""}`
+      );
+    }
+  }
+
+  if (d.metadata.outboundLinks.length > 0) {
+    lines.push("", "Outbound Links:");
+    for (const u of d.metadata.outboundLinks) {
+      lines.push(`- ${u}`);
+    }
+  }
+
+  if (d.pass1.speakerClaims.length > 0) {
+    lines.push("", "Video Claims:");
+    for (const c of d.pass1.speakerClaims) {
+      lines.push(`- [${c.timestamp}] (${c.kind}) ${c.claim}`);
+    }
+  }
+
+  if (d.pass1.mentionedArtifacts.length > 0) {
+    lines.push("", `Mentioned Artifacts: ${d.pass1.mentionedArtifacts.join(", ")}`);
+  }
+
+  lines.push(
+    "",
+    `Pass 2 Zoom-In (${d.pass2.zoomStatus}, ${d.pass2.zoomSlices.length}/${d.pass2.plannedWindows.length} slices):`
+  );
+  for (const s of d.pass2.zoomSlices) {
+    lines.push(`- [${s.startTimestamp}..${s.endTimestamp}] ${s.summary}`);
+    for (const item of s.slidesAndCode) {
+      lines.push(
+        `  * [${item.timestamp}] ${item.title ? `${item.title}: ` : ""}${item.visualTakeaway}`
+      );
+    }
+  }
+
+  const logicalRequests = d.usageMetadata.requests?.total ?? 0;
+  const httpAttempts = d.usageMetadata.httpAttempts?.total ?? logicalRequests;
+  lines.push(
+    "",
+    `Token Usage: prompt=${d.usageMetadata.promptTokenCount}, candidates=${d.usageMetadata.candidatesTokenCount}, total=${d.usageMetadata.totalTokenCount} (logical requests: ${logicalRequests}, HTTP attempts: ${httpAttempts})`
+  );
+
+  if (d.warnings.length > 0) {
+    lines.push("", "Warnings:");
+    for (const w of d.warnings) {
+      lines.push(`- ${w}`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 function readStdin() {
@@ -235,6 +350,55 @@ async function main() {
       printOut(res, asJson, (d) => `Deleted ${d.rel_path}`);
       break;
     }
+    case "ingest-youtube": {
+      const url = positionals[1];
+      if (!url) {
+        throw new Error(
+          'Usage: kb ingest-youtube <url> [--focus "..."] [--focus-file <path>] [--clip <start..end>] [--max-zooms N] [--model M] [--json]'
+        );
+      }
+      if (flags.focus !== undefined && flags["focus-file"] !== undefined) {
+        throw new Error("Specify either --focus or --focus-file, not both");
+      }
+      const envSecrets = [
+        process.env.GEMINI_API_KEY,
+        process.env.GOOGLE_API_KEY,
+        process.env.YOUTUBE_API_KEY,
+        process.env.KB_MCP_TOKEN,
+      ].filter((s) => typeof s === "string" && s.trim().length >= 4);
+
+      let focus = flags.focus;
+      if (flags["focus-file"] !== undefined) {
+        focus = readPublicFocusFile(String(flags["focus-file"]), {
+          kbRoot,
+          env: process.env,
+          secrets: envSecrets,
+        });
+      } else if (focus !== undefined) {
+        focus = validatePublicFocusText(String(focus), envSecrets);
+      }
+
+      let maxZooms;
+      if (flags["max-zooms"] !== undefined) {
+        const rawZooms = String(flags["max-zooms"]).trim();
+        if (!/^\d+$/.test(rawZooms)) {
+          throw new Error(
+            `Invalid --max-zooms "${rawZooms}": expected non-negative integer`
+          );
+        }
+        maxZooms = Number(rawZooms);
+      }
+
+      const res = await ingestYouTube(url, {
+        kbRoot,
+        focus,
+        clip: flags.clip,
+        maxZooms,
+        model: flags.model,
+      });
+      printOut(res, asJson, formatIngestYouTubeHuman);
+      break;
+    }
     case "reindex": {
       const res = reindexVault(kbRoot);
       printOut(res, asJson, (d) =>
@@ -273,7 +437,8 @@ async function main() {
     }
     case "mcp": {
       initVault(kbRoot);
-      runStdioServer(kbRoot);
+      const rl = runStdioServer(kbRoot);
+      await rl.done;
       break;
     }
     case "serve": {
