@@ -31,6 +31,9 @@ import {
   searchNotes,
 } from "./lib/store.mjs";
 import {
+  buildPass1Prompt,
+  DEFAULT_FALLBACK_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODEL,
   extractOutboundLinks,
   fetchVideoMetadata,
   ingestYouTube,
@@ -39,6 +42,7 @@ import {
   parseClipRange,
   parseIso8601Duration,
   parseTimestampSeconds,
+  PASS1_RESPONSE_SCHEMA,
   planZoomWindows,
   readPublicFocusFile,
   redactSecrets,
@@ -2438,6 +2442,1262 @@ async function run() {
       assert.match(clampedWins[0].reason, /Keep A/);
       assert.match(clampedWins[0].reason, /Keep B/);
       assert.ok(!clampedWins[0].reason.includes("Drop C"));
+    });
+
+    await test("youtube default-model 503/timeout fallback to gemini-flash-lite-latest vs pinned model fail-closed", async () => {
+      assert.equal(DEFAULT_GEMINI_MODEL, "gemini-flash-latest");
+      assert.equal(DEFAULT_FALLBACK_GEMINI_MODEL, "gemini-flash-lite-latest");
+
+      const makePass1Ok = (segments = [{ startSec: 20, endSec: 40, reason: "Code slide" }]) =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        executiveThesis: "Resilient talk summary.",
+                        observedDurationSec: 600,
+                        speakerClaims: [{ timestampSec: 25, claim: "Fallback claim.", kind: "architecture" }],
+                        mentionedArtifacts: ["kb"],
+                        visualDenseSegments: segments,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 25, totalTokenCount: 125 },
+          }),
+          { status: 200 }
+        );
+
+      const makePass2Ok = (summary = "Zoom OCR OK") =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        summary,
+                        slidesAndCode: [
+                          { timestampSec: 25, title: "Slide", ocrText: "kb", codeSnippet: "", visualTakeaway: summary },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 15, totalTokenCount: 65 },
+          }),
+          { status: 200 }
+        );
+
+      const extractModel = (url) => {
+        const m = String(url).match(/\/models\/([^/:]+):generateContent/);
+        return m ? decodeURIComponent(m[1]) : "";
+      };
+
+      // 1. Healthy unpinned default -> requestedModel === model === DEFAULT_GEMINI_MODEL
+      {
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: "AIzaSyFallbackHealthy123",
+          youtubeApiKey: "",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Healthy Talk", author_name: "Host" }), { status: 200 });
+            }
+            calledModels.push(extractModel(url));
+            const body = JSON.parse(String(init.body));
+            return body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW"
+              ? makePass1Ok()
+              : makePass2Ok();
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_GEMINI_MODEL);
+        assert.deepEqual(calledModels, [DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]);
+      }
+
+      // 2. Unpinned default hits 503 UNAVAILABLE on Pass 1 -> retries default once, falls back to lite, persists across Pass 2
+      {
+        const secret = "AIzaSySecret503FallbackTest";
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "503 Talk", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            calledModels.push(usedModel);
+            const body = JSON.parse(String(init.body));
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              return new Response(
+                JSON.stringify({
+                  error: { code: 503, status: "UNAVAILABLE", message: `overloaded key=${secret}` },
+                }),
+                { status: 503 }
+              );
+            }
+            return body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW"
+              ? makePass1Ok([
+                  { startSec: 20, endSec: 40, reason: "Slice 1" },
+                  { startSec: 120, endSec: 140, reason: "Slice 2" },
+                ])
+              : makePass2Ok("Lite OCR OK");
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.equal(res.pass2.zoomStatus, "complete");
+        assert.equal(res.pass2.zoomSlices.length, 2);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+        assert.ok(
+          res.warnings.some(
+            (w) =>
+              w.includes(DEFAULT_GEMINI_MODEL) &&
+              w.includes(DEFAULT_FALLBACK_GEMINI_MODEL) &&
+              /503|UNAVAILABLE/.test(w)
+          )
+        );
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+      }
+
+      // 3a. Unpinned default hits AbortError timeout on Pass 1 -> bounded retry on Flash, then falls back to lite & persists through Pass 2
+      {
+        const secret = "AIzaSySecretTimeoutPass1";
+        const calledModels = [];
+        const sleepCalls = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          sleepImpl: async (ms) => {
+            sleepCalls.push(ms);
+          },
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Timeout Talk", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            calledModels.push(usedModel);
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              const err = new Error(`Request timed out for ${secret}`);
+              err.name = "AbortError";
+              throw err;
+            }
+            const body = JSON.parse(String(init.body));
+            return body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW"
+              ? makePass1Ok()
+              : makePass2Ok();
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.deepEqual(sleepCalls, [1000]);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+        assert.ok(res.warnings.some((w) => w.includes(DEFAULT_FALLBACK_GEMINI_MODEL) && /timeout/i.test(w)));
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+
+        // maxZooms: 0 case asserts exact Pass 1 transition ["gemini-flash-latest", "gemini-flash-latest", "gemini-flash-lite-latest"]
+        const pass1OnlyModels = [];
+        const pass1Only = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          maxZooms: 0,
+          sleepImpl: async () => {},
+          fetchImpl: async (url) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Pass 1 Only Timeout", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            pass1OnlyModels.push(usedModel);
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              const err = new Error("Request timed out");
+              err.name = "AbortError";
+              throw err;
+            }
+            return makePass1Ok([]);
+          },
+        });
+        assert.equal(pass1Only.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.deepEqual(pass1OnlyModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+      }
+
+      // 3b. Unpinned default succeeds on Pass 1, then hits status=0 timeout on Pass 2 slice 1 -> bounded Flash retry, falls back mid-run and persists to slice 2
+      {
+        const calledModels = [];
+        const sleepCalls = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: "AIzaSyTimeoutMidRun123",
+          youtubeApiKey: "",
+          sleepImpl: async (ms) => {
+            sleepCalls.push(ms);
+          },
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "MidRun Timeout", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            calledModels.push(usedModel);
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1Ok([
+                { startSec: 20, endSec: 40, reason: "S1" },
+                { startSec: 100, endSec: 120, reason: "S2" },
+              ]);
+            }
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              throw new Error("socket timed out");
+            }
+            return makePass2Ok("Recovered mid-run");
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.equal(res.pass2.zoomSlices.length, 2);
+        assert.deepEqual(sleepCalls, [1000]);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+      }
+
+      // 4. Fallback model ALSO failing 503 or timeout does not loop infinitely and fails closed
+      for (const mode of ["503", "timeout"]) {
+        const secret = `AIzaSyDoubleFail_${mode}`;
+        const calledModels = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: secret,
+              youtubeApiKey: "",
+              sleepImpl: async () => {},
+              fetchImpl: async (url) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: `Double ${mode}`, author_name: "Host" }), { status: 200 });
+                }
+                calledModels.push(extractModel(url));
+                if (mode === "timeout") {
+                  const err = new Error(`Request timed out with ${secret}`);
+                  err.name = "AbortError";
+                  throw err;
+                }
+                return new Response(
+                  JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: `busy ${secret}` } }),
+                  { status: 503 }
+                );
+              },
+            }),
+          (err) => {
+            if (mode === "503") assert.equal(err.status, 503);
+            else assert.match(err.message, /timed out/i);
+            assert.ok(!err.message.includes(secret));
+            return true;
+          }
+        );
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+      }
+
+      // 5. Pinned models (options.model including "gemini-flash-latest", and KB_YOUTUBE_GEMINI_MODEL) fail closed after bounded retry without substitution
+      const pinnedConfigs = [
+        { label: "pinned options.model=gemini-flash-latest (503)", opts: { model: DEFAULT_GEMINI_MODEL }, expectedModel: DEFAULT_GEMINI_MODEL, mode: "503" },
+        { label: "pinned options.model=gemini-flash-latest (timeout)", opts: { model: DEFAULT_GEMINI_MODEL }, expectedModel: DEFAULT_GEMINI_MODEL, mode: "timeout" },
+        { label: "pinned options.model=gemini-2.5-flash (503)", opts: { model: "gemini-2.5-flash" }, expectedModel: "gemini-2.5-flash", mode: "503" },
+        {
+          label: "pinned env KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest (503)",
+          opts: { env: { KB_YOUTUBE_GEMINI_MODEL: DEFAULT_GEMINI_MODEL, KB_DISABLE_PI_AUTH: "1" } },
+          expectedModel: DEFAULT_GEMINI_MODEL,
+          mode: "503",
+        },
+        {
+          label: "pinned env KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest (timeout)",
+          opts: { env: { KB_YOUTUBE_GEMINI_MODEL: DEFAULT_GEMINI_MODEL, KB_DISABLE_PI_AUTH: "1" } },
+          expectedModel: DEFAULT_GEMINI_MODEL,
+          mode: "timeout",
+        },
+      ];
+
+      for (const cfg of pinnedConfigs) {
+        const calledModels = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: "AIzaSyPinnedFailClosed",
+              youtubeApiKey: "",
+              sleepImpl: async () => {},
+              ...cfg.opts,
+              fetchImpl: async (url) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: cfg.label, author_name: "Host" }), { status: 200 });
+                }
+                calledModels.push(extractModel(url));
+                if (cfg.mode === "timeout") {
+                  const err = new Error("Request timed out");
+                  err.name = "AbortError";
+                  throw err;
+                }
+                return new Response(
+                  JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "unavailable" } }),
+                  { status: 503 }
+                );
+              },
+            }),
+          (err) => {
+            if (cfg.mode === "503") assert.equal(err.status, 503);
+            else assert.match(err.message, /timed out/i);
+            return true;
+          }
+        );
+        assert.deepEqual(
+          calledModels,
+          [cfg.expectedModel, cfg.expectedModel],
+          `${cfg.label} unexpected call sequence: ${calledModels.join(",")}`
+        );
+      }
+    });
+
+    await test("youtube elapsed-seconds schema/prompt guard and observedDurationSec clamp under oEmbed", async () => {
+      // 1. Schema and prompt annotations enforce strict integer elapsed seconds and optional observedDurationSec
+      const tsDesc = PASS1_RESPONSE_SCHEMA.properties.speakerClaims.items.properties.timestampSec.description;
+      const startDesc = PASS1_RESPONSE_SCHEMA.properties.visualDenseSegments.items.properties.startSec.description;
+      const endDesc = PASS1_RESPONSE_SCHEMA.properties.visualDenseSegments.items.properties.endSec.description;
+      for (const desc of [tsDesc, startDesc, endDesc]) {
+        assert.match(desc, /integer elapsed seconds/i);
+        assert.match(desc, /571/);
+        assert.match(desc, /779/);
+        assert.match(desc, /NEVER decimal MMSS/i);
+      }
+      assert.equal(PASS1_RESPONSE_SCHEMA.properties.observedDurationSec.type, "INTEGER");
+      assert.ok(PASS1_RESPONSE_SCHEMA.properties.observedDurationSec.description.length > 0);
+      assert.ok(!PASS1_RESPONSE_SCHEMA.required.includes("observedDurationSec"));
+
+      const promptText = buildPass1Prompt("check timing");
+      assert.match(promptText, /observedDurationSec/);
+      assert.match(promptText, /9m31s = 571/);
+      assert.match(promptText, /NEVER decimal MMSS/i);
+
+      // 2. planZoomWindows drops out-of-range segments and clamps overlapping tail windows safely
+      const planned = planZoomWindows({
+        visualDenseSegments: [
+          { startSec: 120, endSec: 150, reason: "Valid early" },
+          { startSec: 860, endSec: 950, reason: "Overlapping tail" },
+          { startSec: 900, endSec: 920, reason: "Exact boundary out-of-range" },
+          { startSec: 1299, endSec: 1320, reason: "MMSS bug out-of-range" },
+        ],
+        anchorSec: 940,
+        clip: { startSec: 910, endSec: 940 },
+        durationSec: 900,
+        maxZooms: 6,
+      });
+      assert.deepEqual(
+        planned.map((w) => [w.startSec, w.endSec]),
+        [
+          [120, 150],
+          [860, 900],
+        ]
+      );
+      assert.ok(planned.every((w) => w.startSec < w.endSec && w.endSec <= 900));
+
+      const shortTail = planZoomWindows({
+        visualDenseSegments: [{ startSec: 896, endSec: 930, reason: "Short tail" }],
+        durationSec: 900,
+      });
+      assert.deepEqual(
+        shortTail.map((w) => [w.startSec, w.endSec]),
+        [[890, 900]]
+      );
+
+      // 3. End-to-end oEmbed fallback (401 CREDENTIALS_MISSING -> oembed -> durationSec: null) + Pass 1 observedDurationSec clamp
+      const pass1Payloads = [];
+      const pass2Offsets = [];
+      const resOembed = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+        geminiApiKey: "gen-lang-client-test-key-123",
+        sleepImpl: async () => {},
+        fetchImpl: async (url, init) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 401,
+                  status: "UNAUTHENTICATED",
+                  message: "API keys are not supported by this API. Expected OAuth2 access token or other authentication credentials",
+                  errors: [{ reason: "CREDENTIALS_MISSING" }],
+                },
+              }),
+              { status: 401 }
+            );
+          }
+          if (url.includes("oembed")) {
+            return new Response(JSON.stringify({ title: "AI Engineer Talk", author_name: "Conf" }), { status: 200 });
+          }
+          const body = JSON.parse(String(init.body));
+          if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+            pass1Payloads.push(body);
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            executiveThesis: "Observed duration guards out-of-range zoom slices.",
+                            observedDurationSec: 900,
+                            speakerClaims: [{ timestampSec: 571, claim: "9m31s benchmark", kind: "benchmark" }],
+                            mentionedArtifacts: ["kb"],
+                            visualDenseSegments: [
+                              { startSec: 100, endSec: 120, reason: "Valid architecture slide" },
+                              { startSec: 860, endSec: 950, reason: "Tail slide overlapping 900s" },
+                              { startSec: 1299, endSec: 1320, reason: "Erroneous MMSS segment" },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 50, totalTokenCount: 250 },
+              }),
+              { status: 200 }
+            );
+          }
+          const meta = body.contents[0].parts[0].videoMetadata;
+          pass2Offsets.push([meta.startOffset, meta.endOffset]);
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ text: JSON.stringify({ summary: "OK", slidesAndCode: [] }) }],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.equal(resOembed.metadata.source, "oembed");
+      assert.equal(resOembed.metadata.durationSec, null);
+      assert.equal(resOembed.pass1.observedDurationSec, 900);
+      assert.equal(
+        pass1Payloads[0].generationConfig.responseSchema.properties.observedDurationSec.type,
+        "INTEGER"
+      );
+      assert.match(pass1Payloads[0].contents[0].parts[1].text, /NEVER decimal MMSS/);
+      assert.deepEqual(pass2Offsets, [
+        ["100s", "120s"],
+        ["860s", "900s"],
+      ]);
+
+      // 4. Invalid observedDurationSec normalizes to null, and known Data API v3 durationSec is never overridden
+      const invalidPass1 = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+        geminiApiKey: "AIzaSyInvalidObserved",
+        youtubeApiKey: "AIzaSyValidYtKey123",
+        fetchImpl: async (url) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: { title: "Known Duration", channelTitle: "Dev", description: "" },
+                    contentDetails: { duration: "PT10M" },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          executiveThesis: "Known duration wins.",
+                          observedDurationSec: -15,
+                          speakerClaims: [],
+                          mentionedArtifacts: [],
+                          visualDenseSegments: [{ startSec: 550, endSec: 700, reason: "Clamped to 600" }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.equal(invalidPass1.metadata.durationSec, 600);
+      assert.equal(invalidPass1.pass1.observedDurationSec, null);
+      assert.deepEqual(
+        invalidPass1.pass2.plannedWindows.map((w) => [w.startSec, w.endSec]),
+        [[550, 600]]
+      );
+
+      // Even when Pass 1 reports a bogus larger observedDurationSec, known Data API v3 durationSec governs planZoomWindows
+      const knownDurationWins = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+        geminiApiKey: "AIzaSyKnownDurationWins",
+        youtubeApiKey: "AIzaSyValidYtKey123",
+        fetchImpl: async (url) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: { title: "Known Duration 600s", channelTitle: "Dev", description: "" },
+                    contentDetails: { duration: "PT10M" },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          executiveThesis: "Known duration still clamps.",
+                          observedDurationSec: 5000,
+                          speakerClaims: [],
+                          mentionedArtifacts: [],
+                          visualDenseSegments: [{ startSec: 700, endSec: 750, reason: "Out of true 600s video" }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.equal(knownDurationWins.metadata.durationSec, 600);
+      assert.equal(knownDurationWins.pass1.observedDurationSec, 5000);
+      assert.deepEqual(knownDurationWins.pass2.plannedWindows, []);
+      assert.equal(knownDurationWins.pass2.zoomStatus, "skipped");
+    });
+
+    await test("youtube Pass 2 per-slice fault isolation (partial_degraded) and fail-closed auth/500", async () => {
+      const makePass1WithSlices = (slices) =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        executiveThesis: "Pass 1 thesis preserved.",
+                        observedDurationSec: 900,
+                        speakerClaims: [{ timestampSec: 15, claim: "Preserved claim", kind: "architecture" }],
+                        mentionedArtifacts: ["kb"],
+                        visualDenseSegments: slices,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 },
+          }),
+          { status: 200 }
+        );
+
+      const twoSlices = [
+        { startSec: 20, endSec: 40, reason: "Slice 1" },
+        { startSec: 120, endSec: 140, reason: "Slice 2" },
+      ];
+
+      // 1. Slice 1 HTTP 400 INVALID_ARGUMENT (secret echoed), Slice 2 succeeds -> partial_degraded, Pass 0 + Pass 1 + Slice 2 preserved
+      {
+        const secret = "AIzaSySlice400SecretEcho";
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "400 Slice Talk", author_name: "Host" }), { status: 200 });
+            }
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1WithSlices(twoSlices);
+            }
+            if (body.contents[0].parts[0].videoMetadata.startOffset === "20s") {
+              return new Response(
+                JSON.stringify({
+                  error: {
+                    code: 400,
+                    status: "INVALID_ARGUMENT",
+                    message: `offset out of bounds with key=${secret}`,
+                  },
+                }),
+                { status: 400 }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [{ text: JSON.stringify({ summary: "Slice 2 OCR preserved", slidesAndCode: [] }) }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+        });
+        assert.equal(res.metadata.title, "400 Slice Talk");
+        assert.equal(res.pass1.executiveThesis, "Pass 1 thesis preserved.");
+        assert.equal(res.pass2.zoomStatus, "partial_degraded");
+        assert.equal(res.pass2.zoomSlices.length, 1);
+        assert.equal(res.pass2.zoomSlices[0].startSec, 120);
+        assert.equal(res.pass2.zoomSlices[0].summary, "Slice 2 OCR preserved");
+        assert.ok(res.warnings.some((w) => /20s\.\.40s/.test(w) && /400/.test(w)));
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+      }
+
+      // 2. Unpinned Slice 1 fails with 503 on default AND lite fallback -> partial_degraded, Slice 2 succeeds on lite
+      {
+        const secret = "AIzaSySlice503Fallback";
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "503 Slice Talk", author_name: "Host" }), { status: 200 });
+            }
+            const m = url.match(/\/models\/([^/:]+):generateContent/);
+            calledModels.push(m ? m[1] : "");
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1WithSlices(twoSlices);
+            }
+            if (body.contents[0].parts[0].videoMetadata.startOffset === "20s") {
+              return new Response(
+                JSON.stringify({
+                  error: { code: 503, status: "UNAVAILABLE", message: `overloaded ${secret}` },
+                }),
+                { status: 503 }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [{ text: JSON.stringify({ summary: "Slice 2 lite OK", slidesAndCode: [] }) }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.equal(res.pass2.zoomStatus, "partial_degraded");
+        assert.equal(res.pass2.zoomSlices.length, 1);
+        assert.equal(res.pass2.zoomSlices[0].summary, "Slice 2 lite OK");
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+      }
+
+      // 3. Pinned Slice 1 fails with 503 or timeout -> partial_degraded without switching to lite, Slice 2 succeeds
+      for (const mode of ["503", "timeout"]) {
+        const secret = `AIzaSyPinnedSlice_${mode}`;
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          model: "gemini-2.5-flash",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: `Pinned ${mode}`, author_name: "Host" }), { status: 200 });
+            }
+            const m = url.match(/\/models\/([^/:]+):generateContent/);
+            calledModels.push(m ? m[1] : "");
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1WithSlices(twoSlices);
+            }
+            if (body.contents[0].parts[0].videoMetadata.startOffset === "20s") {
+              if (mode === "timeout") {
+                const err = new Error(`Request timed out with ${secret}`);
+                err.name = "AbortError";
+                throw err;
+              }
+              return new Response(
+                JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: `503 ${secret}` } }),
+                { status: 503 }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [{ text: JSON.stringify({ summary: `Slice 2 ${mode} OK`, slidesAndCode: [] }) }],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+        });
+        assert.equal(res.requestedModel, "gemini-2.5-flash");
+        assert.equal(res.model, "gemini-2.5-flash");
+        assert.equal(res.pass2.zoomStatus, "partial_degraded");
+        assert.equal(res.pass2.zoomSlices.length, 1);
+        assert.deepEqual(calledModels, [
+          "gemini-2.5-flash",
+          "gemini-2.5-flash",
+          "gemini-2.5-flash",
+          "gemini-2.5-flash",
+        ]);
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+      }
+
+      // 4. Slice 1 hits 400 (partial_degraded), Slice 2 hits 429 RESOURCE_EXHAUSTED -> upgrades to partial_quota_limited, stops before Slice 3
+      {
+        const secret = "AIzaSyDegradedToQuota";
+        const offsets = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: secret,
+          youtubeApiKey: "",
+          sleepImpl: async () => {},
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Upgrade Status", author_name: "Host" }), { status: 200 });
+            }
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1WithSlices([
+                { startSec: 20, endSec: 40, reason: "S1" },
+                { startSec: 100, endSec: 120, reason: "S2" },
+                { startSec: 200, endSec: 220, reason: "S3" },
+              ]);
+            }
+            const startOffset = body.contents[0].parts[0].videoMetadata.startOffset;
+            offsets.push(startOffset);
+            if (startOffset === "20s") {
+              return new Response(
+                JSON.stringify({ error: { code: 400, status: "INVALID_ARGUMENT", message: `bad slice ${secret}` } }),
+                { status: 400 }
+              );
+            }
+            return new Response(
+              JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: `quota ${secret}` } }),
+              { status: 429, headers: { "Retry-After": "60" } }
+            );
+          },
+        });
+        assert.equal(res.pass2.zoomStatus, "partial_quota_limited");
+        assert.deepEqual(offsets, ["20s", "100s"]);
+        assert.equal(res.pass2.zoomSlices.length, 0);
+        assert.ok(res.warnings.every((w) => !w.includes(secret)));
+      }
+
+      // 5. Auth errors (401/403) and unexpected 500 fail closed immediately without continuing to Slice 2
+      for (const [status, apiStatus] of [
+        [401, "UNAUTHENTICATED"],
+        [403, "PERMISSION_DENIED"],
+        [500, "INTERNAL"],
+      ]) {
+        const secret = `AIzaSyFailClosed_${status}`;
+        const offsets = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: secret,
+              youtubeApiKey: "",
+              sleepImpl: async () => {},
+              fetchImpl: async (url, init) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: `Fail ${status}`, author_name: "Host" }), { status: 200 });
+                }
+                const body = JSON.parse(String(init.body));
+                if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+                  return makePass1WithSlices(twoSlices);
+                }
+                offsets.push(body.contents[0].parts[0].videoMetadata.startOffset);
+                return new Response(
+                  JSON.stringify({ error: { code: status, status: apiStatus, message: `fatal ${secret}` } }),
+                  { status }
+                );
+              },
+            }),
+          (err) => {
+            assert.equal(err.status, status);
+            assert.equal(err.apiStatus, apiStatus);
+            assert.ok(!err.message.includes(secret));
+            return true;
+          }
+        );
+        assert.deepEqual(offsets, ["20s"]);
+      }
+    });
+
+    await test("youtube preserves known HTTP status across stalled/aborting response bodies and enforces status precedence", async () => {
+      const makeStalledBodyResponse = (status, headers = {}) => {
+        const stream = new ReadableStream({
+          pull() {
+            return new Promise(() => {});
+          },
+        });
+        return new Response(stream, { status, headers });
+      };
+
+      const extractModel = (url) => {
+        const m = String(url).match(/\/models\/([^/:]+):generateContent/);
+        return m ? decodeURIComponent(m[1]) : "";
+      };
+
+      const makePass1Ok = (segments = [
+        { startSec: 20, endSec: 40, reason: "Slice 1" },
+        { startSec: 120, endSec: 140, reason: "Slice 2" },
+      ]) =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        executiveThesis: "Status precedence thesis.",
+                        observedDurationSec: 900,
+                        speakerClaims: [{ timestampSec: 25, claim: "Claim.", kind: "architecture" }],
+                        mentionedArtifacts: ["kb"],
+                        visualDenseSegments: segments,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+
+      // 1. Pass 1 unpinned stalled 401/403/500 fail closed immediately without timeout misclassification or model switch
+      for (const status of [401, 403, 500]) {
+        const calledModels = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: "AIzaSyStalledPass1AuthErr",
+              youtubeApiKey: "",
+              timeoutMs: 25,
+              sleepImpl: async () => {},
+              fetchImpl: async (url) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: `Stalled ${status}`, author_name: "Host" }), { status: 200 });
+                }
+                calledModels.push(extractModel(url));
+                return makeStalledBodyResponse(status);
+              },
+            }),
+          (err) => {
+            assert.equal(err.status, status);
+            return true;
+          }
+        );
+        assert.deepEqual(calledModels, [DEFAULT_GEMINI_MODEL]);
+      }
+
+      // 2. Pass 2 slice 1 unpinned stalled 401/403/500 fail closed immediately (no model switch, no Slice 2 continuation)
+      for (const status of [401, 403, 500]) {
+        const calledModels = [];
+        const offsets = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: "AIzaSyStalledPass2AuthErr",
+              youtubeApiKey: "",
+              timeoutMs: 25,
+              sleepImpl: async () => {},
+              fetchImpl: async (url, init) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: `Pass2 Stalled ${status}`, author_name: "Host" }), { status: 200 });
+                }
+                calledModels.push(extractModel(url));
+                const body = JSON.parse(String(init.body));
+                if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+                  return makePass1Ok();
+                }
+                offsets.push(body.contents[0].parts[0].videoMetadata.startOffset);
+                return makeStalledBodyResponse(status);
+              },
+            }),
+          (err) => {
+            assert.equal(err.status, status);
+            return true;
+          }
+        );
+        assert.deepEqual(calledModels, [DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_MODEL]);
+        assert.deepEqual(offsets, ["20s"]);
+      }
+
+      // 3. Stalled 429 honors Retry-After (>15s fails immediately on Pass 1) and never triggers fallback model
+      {
+        const calledModels = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: "AIzaSyStalled429Pass1",
+              youtubeApiKey: "",
+              timeoutMs: 25,
+              sleepImpl: async () => {},
+              fetchImpl: async (url) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: "Stalled 429 Pass 1", author_name: "Host" }), { status: 200 });
+                }
+                calledModels.push(extractModel(url));
+                return makeStalledBodyResponse(429, { "Retry-After": "60" });
+              },
+            }),
+          (err) => {
+            assert.equal(err.status, 429);
+            assert.match(err.message, /Retry-After 60s exceeds 15s cap/);
+            return true;
+          }
+        );
+        assert.deepEqual(calledModels, [DEFAULT_GEMINI_MODEL]);
+      }
+
+      // 4. Pass 2 slice 1 unpinned stalled 429 with Retry-After: 1 retries once on Flash, pauses with partial_quota_limited, never switches to lite, and stops before Slice 2
+      {
+        const calledModels = [];
+        const offsets = [];
+        const sleepCalls = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: "AIzaSyStalled429Pass2",
+          youtubeApiKey: "",
+          timeoutMs: 25,
+          sleepImpl: async (ms) => {
+            sleepCalls.push(ms);
+          },
+          fetchImpl: async (url, init) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Stalled 429 Pass 2", author_name: "Host" }), { status: 200 });
+            }
+            calledModels.push(extractModel(url));
+            const body = JSON.parse(String(init.body));
+            if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+              return makePass1Ok();
+            }
+            offsets.push(body.contents[0].parts[0].videoMetadata.startOffset);
+            return makeStalledBodyResponse(429, { "Retry-After": "1" });
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.pass2.zoomStatus, "partial_quota_limited");
+        assert.deepEqual(sleepCalls, [1000]);
+        assert.deepEqual(offsets, ["20s", "20s"]);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+        ]);
+      }
+
+      // 5. Pass 1 unpinned stalled 503 retries once on Flash then falls back to lite and succeeds
+      {
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: "AIzaSyStalled503Pass1",
+          youtubeApiKey: "",
+          maxZooms: 0,
+          timeoutMs: 25,
+          sleepImpl: async () => {},
+          fetchImpl: async (url) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Stalled 503", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            calledModels.push(usedModel);
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              return makeStalledBodyResponse(503);
+            }
+            return makePass1Ok([]);
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+      }
+
+      // 6. Pass 1 unpinned stalled 200 body IS treated as timeout: retries once on Flash then falls back to lite and succeeds
+      {
+        const calledModels = [];
+        const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+          geminiApiKey: "AIzaSyStalled200Pass1",
+          youtubeApiKey: "",
+          maxZooms: 0,
+          timeoutMs: 25,
+          sleepImpl: async () => {},
+          fetchImpl: async (url) => {
+            if (url.includes("oembed")) {
+              return new Response(JSON.stringify({ title: "Stalled 200", author_name: "Host" }), { status: 200 });
+            }
+            const usedModel = extractModel(url);
+            calledModels.push(usedModel);
+            if (usedModel === DEFAULT_GEMINI_MODEL) {
+              return makeStalledBodyResponse(200);
+            }
+            return makePass1Ok([]);
+          },
+        });
+        assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+        assert.equal(res.model, DEFAULT_FALLBACK_GEMINI_MODEL);
+        assert.deepEqual(calledModels, [
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_GEMINI_MODEL,
+          DEFAULT_FALLBACK_GEMINI_MODEL,
+        ]);
+      }
+
+      // 7. Definitive HTTP 403/500 with "RESOURCE_EXHAUSTED" in body text must still fail closed (never downgrade to partial_quota_limited)
+      for (const status of [403, 500]) {
+        const offsets = [];
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: "AIzaSyFreeTextQuotaTrap",
+              youtubeApiKey: "",
+              sleepImpl: async () => {},
+              fetchImpl: async (url, init) => {
+                if (url.includes("oembed")) {
+                  return new Response(JSON.stringify({ title: "Free Text Trap", author_name: "Host" }), { status: 200 });
+                }
+                const body = JSON.parse(String(init.body));
+                if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+                  return makePass1Ok();
+                }
+                offsets.push(body.contents[0].parts[0].videoMetadata.startOffset);
+                return new Response(
+                  JSON.stringify({
+                    error: {
+                      code: status,
+                      message: "Upstream error mentioning RESOURCE_EXHAUSTED in prose",
+                    },
+                  }),
+                  { status }
+                );
+              },
+            }),
+          (err) => {
+            assert.equal(err.status, status);
+            return true;
+          }
+        );
+        assert.deepEqual(offsets, ["20s"]);
+      }
+    });
+
+    await test("youtube rejects credential-as-model inputs and deep-scrubs resolved secrets on success path", async () => {
+      // 1. Resolved credentials or API key patterns passed as model fail closed before any network fetch without echoing secret
+      const customGeminiKey = "custom-resolved-gemini-key-9999";
+      const customYoutubeKey = "custom-resolved-youtube-key-8888";
+      let networkCalled = false;
+      const failIfCalledFetch = async () => {
+        networkCalled = true;
+        throw new Error("Should not reach network");
+      };
+
+      const badModels = [
+        { label: "options.model = custom geminiApiKey", model: customGeminiKey, env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "options.model = AIza geminiApiKey", model: "AIzaSyModelCredLeak12345678", geminiApiKey: "AIzaSyModelCredLeak12345678", env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "options.model = custom youtubeApiKey", model: customYoutubeKey, env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "env KB_YOUTUBE_GEMINI_MODEL = custom geminiApiKey", model: undefined, env: { KB_YOUTUBE_GEMINI_MODEL: customGeminiKey, KB_DISABLE_PI_AUTH: "1" } },
+        { label: "options.model = unrelated AIza key", model: "AIzaSyUnrelatedKey1234567890", env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "options.model = ya29 OAuth token", model: "ya29.a0AfH6SMFakeOAuthToken12345", env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "options.model = gen-lang-client key", model: "gen-lang-client-0123456789", env: { KB_DISABLE_PI_AUTH: "1" } },
+        { label: "env KB_YOUTUBE_GEMINI_MODEL = gen-lang-client key", model: undefined, env: { KB_YOUTUBE_GEMINI_MODEL: "gen-lang-client-0123456789", KB_DISABLE_PI_AUTH: "1" } },
+      ];
+
+      for (const tc of badModels) {
+        const secretToCheck = tc.model || tc.env.KB_YOUTUBE_GEMINI_MODEL;
+        await assert.rejects(
+          () =>
+            ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+              geminiApiKey: tc.geminiApiKey || customGeminiKey,
+              youtubeApiKey: customYoutubeKey,
+              model: tc.model,
+              env: tc.env,
+              fetchImpl: failIfCalledFetch,
+            }),
+          (err) => {
+            assert.match(err.message, /Refusing Gemini model name/i, tc.label);
+            assert.ok(!err.message.includes(secretToCheck), `Secret echoed in error for ${tc.label}`);
+            return true;
+          }
+        );
+      }
+      assert.equal(networkCalled, false);
+
+      // 2. Success-path deep redaction scrubs resolved secrets and upstream Google key/token echoes across metadata, Pass 1, Pass 2, and warnings
+      const echoedAiza = "AIzaSyUpstreamEchoedKey123456";
+      const echoedOauth = "ya29.a0UpstreamOAuthEcho12345";
+      const res = await ingestYouTube("https://youtu.be/dQw4w9WgXcQ", {
+        geminiApiKey: customGeminiKey,
+        youtubeApiKey: customYoutubeKey,
+        fetchImpl: async (url, init) => {
+          if (url.includes("googleapis.com/youtube/v3")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    snippet: {
+                      title: `Title ${customGeminiKey} ${echoedAiza}`,
+                      channelTitle: `Channel ${customYoutubeKey}`,
+                      publishedAt: "2026-02-01T00:00:00Z",
+                      description: `00:10 Intro ${echoedOauth}\nDocs: https://example.com/spec?token=${customGeminiKey}`,
+                    },
+                    contentDetails: { duration: "PT15M" },
+                    topicDetails: { topicCategories: [`https://example.com/${echoedAiza}`] },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          const body = JSON.parse(String(init.body));
+          if (body.generationConfig.mediaResolution === "MEDIA_RESOLUTION_LOW") {
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            executiveThesis: `Thesis ${customGeminiKey} ${echoedOauth}`,
+                            observedDurationSec: 900,
+                            speakerClaims: [
+                              { timestampSec: 30, claim: `Claim ${customYoutubeKey}`, kind: "code" },
+                            ],
+                            mentionedArtifacts: [`artifact-${customGeminiKey}`, echoedAiza],
+                            visualDenseSegments: [
+                              { startSec: 20, endSec: 40, reason: `Reason ${customGeminiKey}` },
+                            ],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 25, totalTokenCount: 125 },
+              }),
+              { status: 200 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          summary: `OCR Summary ${customGeminiKey} ${echoedOauth}`,
+                          slidesAndCode: [
+                            {
+                              timestampSec: 25,
+                              title: `Slide ${customYoutubeKey}`,
+                              ocrText: `OCR ${echoedAiza}`,
+                              codeSnippet: `GEMINI_API_KEY=${customGeminiKey}`,
+                              visualTakeaway: `Takeaway ${echoedOauth}`,
+                            },
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 10, totalTokenCount: 60 },
+            }),
+            { status: 200 }
+          );
+        },
+      });
+
+      const serialized = JSON.stringify(res);
+      for (const secret of [customGeminiKey, customYoutubeKey, echoedAiza, echoedOauth]) {
+        assert.ok(!serialized.includes(secret), `Success output leaked ${secret}`);
+      }
+      assert.match(res.metadata.title, /\[REDACTED\]/);
+      assert.match(res.pass1.executiveThesis, /\[REDACTED\]/);
+      assert.match(res.pass2.zoomSlices[0].summary, /\[REDACTED\]/);
+      assert.match(res.pass2.zoomSlices[0].slidesAndCode[0].codeSnippet, /\[REDACTED\]/);
+      assert.equal(res.requestedModel, DEFAULT_GEMINI_MODEL);
+      assert.equal(res.model, DEFAULT_GEMINI_MODEL);
+      assert.equal(res.metadata.durationSec, 900);
+      assert.equal(res.pass1.observedDurationSec, 900);
+      assert.equal(res.pass2.zoomStatus, "complete");
     });
 
     process.stdout.write("\nAll tools/kb tests passed.\n");
