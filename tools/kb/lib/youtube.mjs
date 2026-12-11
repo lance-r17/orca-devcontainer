@@ -7,6 +7,7 @@ import path from "node:path";
 import { searchNotes } from "./store.mjs";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+export const DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-flash-lite-latest";
 export const DEFAULT_MAX_ZOOMS = 4;
 export const MAX_ALLOWED_ZOOMS = 12;
 export const MAX_FOCUS_LENGTH = 500;
@@ -146,16 +147,27 @@ const QUERY_STOPWORDS = new Set([
   "your",
 ]);
 
-const PASS1_RESPONSE_SCHEMA = {
+const ELAPSED_SECONDS_DESCRIPTION =
+  "strict integer elapsed seconds from 00:00 (e.g. 9m31s = 571, 12m59s = 779; NEVER decimal MMSS integers like 931 or 1299)";
+
+export const PASS1_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
     executiveThesis: { type: "STRING" },
+    observedDurationSec: {
+      type: "INTEGER",
+      description:
+        "Observed total video duration in integer elapsed seconds if visible/known.",
+    },
     speakerClaims: {
       type: "ARRAY",
       items: {
         type: "OBJECT",
         properties: {
-          timestampSec: { type: "INTEGER" },
+          timestampSec: {
+            type: "INTEGER",
+            description: ELAPSED_SECONDS_DESCRIPTION,
+          },
           claim: { type: "STRING" },
           kind: {
             type: "STRING",
@@ -181,8 +193,14 @@ const PASS1_RESPONSE_SCHEMA = {
       items: {
         type: "OBJECT",
         properties: {
-          startSec: { type: "INTEGER" },
-          endSec: { type: "INTEGER" },
+          startSec: {
+            type: "INTEGER",
+            description: ELAPSED_SECONDS_DESCRIPTION,
+          },
+          endSec: {
+            type: "INTEGER",
+            description: ELAPSED_SECONDS_DESCRIPTION,
+          },
           reason: { type: "STRING" },
         },
         required: ["startSec", "endSec", "reason"],
@@ -1344,7 +1362,49 @@ function accumulateUsage(usageTotals, usageMetadata) {
   if (Number.isFinite(total) && total >= 0) usageTotals.totalTokenCount += total;
 }
 
-async function callGeminiWithRetry(payload, ctx, phase = "pass1") {
+function isGeminiTimeoutError(err) {
+  if (!err) return false;
+  if (err.isTimeout === true) return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  if (err.code === "ABORT_ERR" || err.code === "ETIMEDOUT") return true;
+  return (
+    (err.status === 0 || err.status === undefined) &&
+    /\b(?:timed?\s*out|timeout|aborted)\b/i.test(String(err.message || ""))
+  );
+}
+
+function isGeminiFailClosedAuthOrInternal(err) {
+  if (!err) return false;
+  if (err.status === 401 || err.status === 403 || err.status === 500) {
+    return true;
+  }
+  return (
+    err.apiStatus === "UNAUTHENTICATED" ||
+    err.apiStatus === "PERMISSION_DENIED" ||
+    err.apiStatus === "INTERNAL"
+  );
+}
+
+function isGeminiUnavailableError(err) {
+  if (!err || isGeminiFailClosedAuthOrInternal(err)) return false;
+  return err.status === 503 || err.apiStatus === "UNAVAILABLE";
+}
+
+function isGeminiPass2RecoverableError(err) {
+  if (!err || isGeminiFailClosedAuthOrInternal(err)) return false;
+  if (isGeminiTimeoutError(err) || isGeminiUnavailableError(err)) {
+    return true;
+  }
+  return (
+    err.status === 400 &&
+    (err.apiStatus === null ||
+      err.apiStatus === undefined ||
+      err.apiStatus === "INVALID_ARGUMENT" ||
+      err.apiStatus === "OUT_OF_RANGE")
+  );
+}
+
+async function callGeminiSingleModelWithRetry(payload, ctx, phase = "pass1") {
   const endpoint = `${ctx.geminiApiBase}/models/${encodeURIComponent(
     ctx.model
   )}:generateContent`;
@@ -1370,12 +1430,17 @@ async function callGeminiWithRetry(payload, ctx, phase = "pass1") {
         { timeoutMs: ctx.timeoutMs }
       );
     } catch (err) {
+      const timedOut = isGeminiTimeoutError(err);
       const wrapped = new Error(
         redactSecrets(
           `Gemini API request failed: ${err?.message || "network error"}`,
           ctx.secrets
         )
       );
+      if (timedOut) {
+        wrapped.name = err?.name === "TimeoutError" ? "TimeoutError" : "AbortError";
+        wrapped.isTimeout = true;
+      }
       wrapped.status = 0;
       wrapped.apiStatus = null;
       throw wrapped;
@@ -1440,14 +1505,46 @@ async function callGeminiWithRetry(payload, ctx, phase = "pass1") {
   throw new Error("Gemini API retry loop exhausted");
 }
 
-function buildPass1Prompt(focus, chunkRange) {
+async function callGeminiWithRetry(payload, ctx, phase = "pass1") {
+  try {
+    return await callGeminiSingleModelWithRetry(payload, ctx, phase);
+  } catch (err) {
+    const canFallback =
+      !ctx.modelPinned &&
+      ctx.model === DEFAULT_GEMINI_MODEL &&
+      DEFAULT_FALLBACK_GEMINI_MODEL !== ctx.model &&
+      (isGeminiUnavailableError(err) || isGeminiTimeoutError(err));
+    if (!canFallback) {
+      throw err;
+    }
+
+    const previousModel = ctx.model;
+    ctx.model = DEFAULT_FALLBACK_GEMINI_MODEL;
+    const reason = isGeminiTimeoutError(err)
+      ? "request timeout"
+      : `HTTP ${err.status || 503}${err.apiStatus ? ` (${err.apiStatus})` : ""}`;
+    if (Array.isArray(ctx.warnings)) {
+      ctx.warnings.push(
+        redactSecrets(
+          `Default Gemini model "${previousModel}" failed during ${phase} (${reason}: ${err.message}); falling back to "${ctx.model}" for this and all remaining requests in this run.`,
+          ctx.secrets
+        )
+      );
+    }
+    return await callGeminiSingleModelWithRetry(payload, ctx, phase);
+  }
+}
+
+export function buildPass1Prompt(focus, chunkRange) {
   const lines = [
     "Analyze this public technical YouTube video as a global structural index.",
     "Extract ONLY information directly observed in the video audio/visuals:",
     "- executiveThesis: 1-2 sentence core technical thesis.",
+    "- observedDurationSec (optional): observed total video duration in integer elapsed seconds if visible/known.",
     "- speakerClaims: timestamped concrete technical claims, benchmarks, architecture facts, code mentions, or caveats.",
     "- mentionedArtifacts: named tools, RFCs, models, repos, papers, flags, or APIs shown or spoken.",
     "- visualDenseSegments: timestamp ranges [startSec, endSec] where dense slides, architecture diagrams, terminal output, or code blocks appear and require high-resolution OCR.",
+    `All timestamp fields (timestampSec, startSec, endSec, observedDurationSec) MUST be ${ELAPSED_SECONDS_DESCRIPTION}.`,
   ];
   if (chunkRange) {
     lines.push(
@@ -1476,10 +1573,15 @@ function clampSegmentToDuration(startSec, endSec, durationSec) {
   let start = Math.max(0, Math.round(startSec));
   let end = Math.max(start, Math.round(endSec));
   if (Number.isFinite(durationSec) && durationSec > 0) {
+    if (start >= durationSec) {
+      return null;
+    }
     end = Math.min(durationSec, end);
-    start = Math.min(start, Math.max(0, durationSec - 1));
-    if (end <= start && durationSec >= 1) {
+    if (end <= start) {
       end = Math.min(durationSec, start + 1);
+    }
+    if (end <= start) {
+      return null;
     }
   }
   return { startSec: start, endSec: end };
@@ -1507,6 +1609,7 @@ export function planZoomWindows({
   for (const seg of visualDenseSegments) {
     if (!seg || !Number.isFinite(seg.startSec) || !Number.isFinite(seg.endSec)) continue;
     const clamped = clampSegmentToDuration(seg.startSec, seg.endSec, durationSec);
+    if (!clamped) continue;
     candidates.push({
       startSec: clamped.startSec,
       endSec: clamped.endSec,
@@ -1515,30 +1618,39 @@ export function planZoomWindows({
     });
   }
 
-  if (anchorSec !== null && Number.isFinite(anchorSec) && anchorSec >= 0) {
+  if (
+    anchorSec !== null &&
+    Number.isFinite(anchorSec) &&
+    anchorSec >= 0 &&
+    !(Number.isFinite(durationSec) && durationSec > 0 && anchorSec >= durationSec)
+  ) {
     const clamped = clampSegmentToDuration(
       Math.max(0, anchorSec - 30),
       anchorSec + 30,
       durationSec
     );
-    candidates.push({
-      startSec: clamped.startSec,
-      endSec: clamped.endSec,
-      reason: `URL timestamp anchor (${formatTimestamp(anchorSec)})`,
-      priority: true,
-    });
+    if (clamped) {
+      candidates.push({
+        startSec: clamped.startSec,
+        endSec: clamped.endSec,
+        reason: `URL timestamp anchor (${formatTimestamp(anchorSec)})`,
+        priority: true,
+      });
+    }
   }
 
   if (clip && Number.isFinite(clip.startSec) && Number.isFinite(clip.endSec)) {
     const clamped = clampSegmentToDuration(clip.startSec, clip.endSec, durationSec);
-    candidates.push({
-      startSec: clamped.startSec,
-      endSec: clamped.endSec,
-      reason: `Explicit clip (${formatTimestamp(clamped.startSec)}..${formatTimestamp(
-        clamped.endSec
-      )})`,
-      priority: true,
-    });
+    if (clamped) {
+      candidates.push({
+        startSec: clamped.startSec,
+        endSec: clamped.endSec,
+        reason: `Explicit clip (${formatTimestamp(clamped.startSec)}..${formatTimestamp(
+          clamped.endSec
+        )})`,
+        priority: true,
+      });
+    }
   }
 
   if (candidates.length === 0) return [];
@@ -1614,8 +1726,8 @@ export function planZoomWindows({
     };
   });
 
-  const priorityWins = normalized.filter((w) => w.priority);
-  const regularWins = normalized.filter((w) => !w.priority);
+  const priorityWins = normalized.filter((w) => w.priority && w.endSec > w.startSec);
+  const regularWins = normalized.filter((w) => !w.priority && w.endSec > w.startSec);
   const selected = [...priorityWins, ...regularWins]
     .slice(0, maxZooms)
     .sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec)
@@ -1629,6 +1741,17 @@ export function planZoomWindows({
   return selected;
 }
 
+function parsePositiveInteger(raw) {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string" && /^\s*\d+\s*$/.test(raw)) {
+    const n = Number(raw.trim());
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
 function normalizePass1Results(chunkResults) {
   const theses = [];
   const claims = [];
@@ -1637,10 +1760,19 @@ function normalizePass1Results(chunkResults) {
   const seenArtifacts = new Set();
   const denseSegments = [];
   const seenSegments = new Set();
+  let observedDurationSec = null;
 
   for (const res of chunkResults) {
     const thesis = trimNonEmpty(res?.executiveThesis);
     if (thesis && !theses.includes(thesis)) theses.push(thesis);
+
+    const chunkObserved = parsePositiveInteger(res?.observedDurationSec);
+    if (chunkObserved !== null) {
+      observedDurationSec =
+        observedDurationSec === null
+          ? chunkObserved
+          : Math.max(observedDurationSec, chunkObserved);
+    }
 
     if (Array.isArray(res?.speakerClaims)) {
       for (const c of res.speakerClaims) {
@@ -1690,6 +1822,7 @@ function normalizePass1Results(chunkResults) {
 
   return {
     executiveThesis: theses.join("\n\n"),
+    observedDurationSec,
     speakerClaims: claims,
     mentionedArtifacts: artifacts,
     visualDenseSegments: denseSegments,
@@ -1706,12 +1839,19 @@ export async function ingestYouTube(rawUrl, options = {}) {
   try {
     const canonical = normalizeYouTubeUrl(rawUrl);
 
-    const model = trimNonEmpty(
-      options.model ?? env.KB_YOUTUBE_GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL
+    const hasExplicitOptionModel =
+      options.model !== undefined && options.model !== null;
+    const requestedModel = trimNonEmpty(
+      hasExplicitOptionModel
+        ? options.model
+        : trimNonEmpty(env.KB_YOUTUBE_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL
     );
-    if (!MODEL_NAME_RE.test(model)) {
+    const modelPinned = Boolean(
+      trimNonEmpty(options.model) || trimNonEmpty(env.KB_YOUTUBE_GEMINI_MODEL)
+    );
+    if (!MODEL_NAME_RE.test(requestedModel)) {
       throw new Error(
-        `Invalid Gemini model name "${model}": expected [A-Za-z0-9._-] (1-128 chars)`
+        `Invalid Gemini model name "${requestedModel}": expected [A-Za-z0-9._-] (1-128 chars)`
       );
     }
 
@@ -1782,7 +1922,9 @@ export async function ingestYouTube(rawUrl, options = {}) {
       sleepImpl,
       geminiApiBase,
       geminiApiKey: creds.geminiApiKey,
-      model,
+      model: requestedModel,
+      modelPinned,
+      warnings,
       secrets: creds.secrets,
       usageTotals,
       attemptTotals,
@@ -1841,13 +1983,15 @@ export async function ingestYouTube(rawUrl, options = {}) {
     }
 
     const pass1Normalized = normalizePass1Results(pass1Raw);
+    const effectiveDurationSec =
+      metadata.durationSec ?? pass1Normalized.observedDurationSec;
 
     // Pass 2: Sequential high-res 1.0fps slide/code OCR Zoom-In
     const plannedWindows = planZoomWindows({
       visualDenseSegments: pass1Normalized.visualDenseSegments,
       clip: parsedClip,
       anchorSec: canonical.anchorSec,
-      durationSec,
+      durationSec: effectiveDurationSec,
       maxZooms,
     });
 
@@ -1923,6 +2067,18 @@ export async function ingestYouTube(rawUrl, options = {}) {
           );
           break;
         }
+        if (isGeminiPass2RecoverableError(err)) {
+          if (zoomStatus !== "partial_quota_limited") {
+            zoomStatus = "partial_degraded";
+          }
+          warnings.push(
+            redactSecrets(
+              `Pass 2 zoom slice ${win.startSec}s..${win.endSec}s skipped due to recoverable error (${err.message}); continuing remaining slices.`,
+              creds.secrets
+            )
+          );
+          continue;
+        }
         throw err;
       }
     }
@@ -1931,7 +2087,8 @@ export async function ingestYouTube(rawUrl, options = {}) {
       videoId: canonical.videoId,
       canonicalUrl: canonical.canonicalUrl,
       anchorSec: canonical.anchorSec,
-      model,
+      requestedModel,
+      model: geminiCtx.model,
       focus: cleanFocus || null,
       metadata: {
         source: metadata.metadataSource,

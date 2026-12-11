@@ -116,35 +116,65 @@ external video scrapers:
    `GEMINI_API_KEY` is missing or restricted) to extract duration, chapters, and
    non-YouTube `outboundLinks` (`github.com/*`, `arxiv.org/*`, docs/RFCs), then
    checks the local **Knowledge vault** (canonical **Topic notes** + **Drafts**)
-   for `relatedKbMatches`. Note: when Pass 0 falls back to `oembed`, `durationSec`
-   is unavailable, so automatic `> 120m` Pass 1 chunking cannot be pre-planned and
-   Pass 1 sends one unchunked request over the full video (`--clip` only affects
-   Pass 2 high-res OCR zoom windows, not Pass 1); enable YouTube Data API v3 on
-   the same Google Cloud project or supply `YOUTUBE_API_KEY` to restore exact
-   duration detection, `> 120m` Pass 1 chunking, chapters, and description links.
-2. **Pass 1 (`0.5fps` Global Index)**: Uploads to Gemini ONLY the canonical
-   public YouTube URL (`https://www.youtube.com/watch?v=<videoId>`), generic
-   JSON extraction schema prompt, and optional bounded public `focus`
-   (`<= 500` chars) at `MEDIA_RESOLUTION_LOW` (auto-chunking talks `> 120m` into
-   sequential `60m` windows when duration is known). Never uploads local
-   **Knowledge vault** notes, workspace files, or `.env` values. When
-   `--focus-file <path>` is passed, its `.txt`/`.md` text is uploaded verbatim
-   as the public `focus` prompt and must reside strictly inside the designated
-   public-input directory (`${TMPDIR:-/tmp}/kb-public-focus`, overridable via
-   `KB_PUBLIC_FOCUS_DIR` to a dedicated non-workspace, non-vault, non-Git
-   directory) — outside `/workspaces`, `$PROJ_ROOT`, `~/orca/workspaces`, any
-   Git checkout (`.git` ancestor walk), and the **Knowledge vault**; symlinks,
-   files `> 2048` bytes, dotfiles, credential/system directories, non-`.txt`/`.md`
-   files, binary bytes, and secret-like markers are rejected fail-closed before
-   opening.
-3. **Pass 2 (`1.0fps` Sequential Zoom-In)**: Merges dense slide/code segments
-   (`gap <= 20s`) plus explicit `--clip` / `?t=` focal anchors (keeping explicit
-   focal windows uncropped if a merged span would exceed `120s`), clamps windows
-   to `10s–120s`, caps to `maxZooms` (default `4`, max `12`, `0` skips Pass 2),
-   and runs sequentially at `MEDIA_RESOLUTION_HIGH` with bounded
-   `Retry-After <= 15s` backoff. If `429` / `RESOURCE_EXHAUSTED` persists, `kb`
-   returns `zoomStatus: "partial_quota_limited"` with Pass 0, Pass 1, and
-   completed Pass 2 slices preserved.
+   for `relatedKbMatches`. Note: Google AI Studio quick keys (`gen-lang-client-*`)
+   may return `401 CREDENTIALS_MISSING` on YouTube Data API v3
+   (`youtube.googleapis.com`) and automatically fall back to `oembed`; when Pass 0
+   falls back to `oembed`, `durationSec` is `null`, so automatic `> 120m` Pass 1
+   chunking cannot be pre-planned and Pass 1 sends one unchunked request over the
+   full video (`--clip` only affects Pass 2 high-res OCR zoom windows, not
+   Pass 1). Enabling YouTube Data API v3 in a standard Google Cloud Console
+   project (or setting `YOUTUBE_API_KEY`) restores full `durationSec`, `> 120m`
+   Pass 1 chunking, chapters, and description `outboundLinks`.
+2. **Pass 1 (`0.5fps` Global Index & Elapsed-Seconds Guard)**: Uploads to Gemini
+   ONLY the canonical public YouTube URL
+   (`https://www.youtube.com/watch?v=<videoId>`), generic JSON extraction schema
+   prompt, and optional bounded public `focus` (`<= 500` chars) at
+   `MEDIA_RESOLUTION_LOW` (auto-chunking talks `> 120m` into sequential `60m`
+   windows when duration is known). `PASS1_RESPONSE_SCHEMA` and the Pass 1
+   prompt require `timestampSec`, `startSec`, and `endSec` as strict integer
+   elapsed seconds from `00:00` (never decimal `MMSS` integers) and accept an
+   optional `observedDurationSec` field; when `metadata.durationSec === null`
+   (`oembed` fallback) and Pass 1 reports a positive finite `observedDurationSec`,
+   `effectiveDurationSec = metadata.durationSec ?? observedDurationSec` is
+   passed to `planZoomWindows` without overriding a known Data API v3 duration.
+   Never uploads local **Knowledge vault** notes, workspace files, or `.env`
+   values. When `--focus-file <path>` is passed, its `.txt`/`.md` text is
+   uploaded verbatim as the public `focus` prompt and must reside strictly inside
+   the designated public-input directory (`${TMPDIR:-/tmp}/kb-public-focus`,
+   overridable via `KB_PUBLIC_FOCUS_DIR` to a dedicated non-workspace,
+   non-vault, non-Git directory) — outside `/workspaces`, `$PROJ_ROOT`,
+   `~/orca/workspaces`, any Git checkout (`.git` ancestor walk), and the
+   **Knowledge vault**; symlinks, files `> 2048` bytes, dotfiles,
+   credential/system directories, non-`.txt`/`.md` files, binary bytes, and
+   secret-like markers are rejected fail-closed before opening.
+3. **Pass 2 (`1.0fps` Sequential Zoom-In & Fault Isolation)**: Drops
+   out-of-range segments (`startSec >= effectiveDurationSec`), clamps overlapping
+   tail windows (`endSec > effectiveDurationSec`), merges nearby dense
+   slide/code segments (`gap <= 20s`) plus explicit `--clip` / `?t=` focal
+   anchors (keeping explicit focal windows uncropped if a merged span would
+   exceed `120s`), clamps windows to `10s–120s`, caps to `maxZooms` (default
+   `4`, max `12`, `0` skips Pass 2), and runs sequentially at
+   `MEDIA_RESOLUTION_HIGH` with bounded `Retry-After <= 15s` backoff.
+   - **Default-model `503` / timeout fallback**: When the caller did **not**
+     explicitly pin a model (`--model`, `options.model`, or
+     `KB_YOUTUBE_GEMINI_MODEL`), default `gemini-flash-latest` encountering HTTP
+     `503` (`UNAVAILABLE`) or a request timeout after its bounded retry
+     automatically switches to `gemini-flash-lite-latest` for that request and
+     all remaining Pass 1 / Pass 2 requests in the same run, appending a redacted
+     entry to `warnings[]`. JSON output always reports both `requestedModel` and
+     effective `model`. Explicitly pinned models (including pinning
+     `gemini-flash-latest`) fail closed without silent substitution.
+   - **Per-slice fault isolation (`partial_degraded`)**: If an individual Pass 2
+     slice fails with HTTP `400` (`INVALID_ARGUMENT`), HTTP `503`
+     (`UNAVAILABLE`), or a request timeout (after default-model fallback when
+     unpinned), `kb` appends a secret-redacted warning to `warnings[]`, sets
+     `zoomStatus: "partial_degraded"` (unless later upgraded to
+     `"partial_quota_limited"`), preserves Pass 0 metadata, Pass 1 structural
+     output, and other valid Pass 2 slices, and continues the remaining windows.
+     If `429` / `RESOURCE_EXHAUSTED` persists, `kb` sets
+     `zoomStatus: "partial_quota_limited"` and stops Pass 2 with Pass 0, Pass 1,
+     and completed slices preserved. `401` / `403` authentication errors and
+     unexpected `500` server errors still fail closed immediately.
 
 ### Credentials & Epistemic Hygiene
 - **Credentials**: Resolved via `GEMINI_API_KEY` / `GOOGLE_API_KEY` env or
