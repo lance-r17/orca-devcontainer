@@ -21,7 +21,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 - `kb save-draft` 支持重复传入多个 `--tag`、`--source`、`--related` 与 `--question` 参数，并支持 `--confidence high|medium|low`、`--review-after YYYY-MM-DD` 与 `--target-slug`。
 - `kb promote` 会校验 Frontmatter 与一手来源引用，生成或更新 `notes/DOMAIN/NOTE_SLUG.md`（使用 `--into` 或 `target_slug` 更新现有笔记时自动合并 `## Changelog`），删除 `drafts/NOTE_SLUG.md`，刷新索引，并**严格按路径**仅提交 `[relPath, "INDEX.md"]` 两个文件。
-- `kb ingest-youtube` 禁止同时传入 `--focus` 与 `--focus-file`，校验 `--max-zooms` 为非负整数（`0..12`，默认 `4`，传 `0` 跳过 Pass 2），对密钥参数（`--api-key`、`--gemini-api-key`、`--youtube-api-key`）执行 fail-closed 拒绝，在人类可读与 `--json` 输出中同时报告逻辑请求数 `requests` 与含重试的 `httpAttempts`，且**绝不**自动向 `$KB_ROOT` 写入草稿或规范笔记。
+- `kb ingest-youtube` 禁止同时传入 `--focus` 与 `--focus-file`，校验 `--max-zooms` 为非负整数（`0..12`，默认 `4`，传 `0` 跳过 Pass 2），对密钥参数（`--api-key`、`--gemini-api-key`、`--youtube-api-key`）执行 fail-closed 拒绝，在人类可读与 `--json` 输出中同时报告逻辑请求数 `requests` 与含重试的 `httpAttempts`，且**绝不**向 `$KB_ROOT` 保存草稿或规范笔记（Pass 0 本地去重调用 `searchNotes()` 时可能会初始化缺失目录或同步本地 `.kb/index.sqlite` FTS5 索引）。
 
 ## YouTube 多模态双阶段变焦摄取（`kb ingest-youtube`）
 
@@ -30,27 +30,27 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 1. **Pass 0**（元数据与本地知识库去重）：
    - 优先请求 YouTube Data API v3（`GET /youtube/v3/videos?part=snippet,contentDetails,topicDetails`，通过 `x-goog-api-key` 请求头鉴权、`redirect: "error"`、`15s` 全响应体 `AbortController` 超时控制与 `4 MiB` 上限），获取 `title`、`channelTitle`、`publishedAt`、ISO-8601 `durationIso` / `durationSec`、简介章节 `chapters`、非 YouTube 外链 `outboundLinks` 与 `topicCategories`（`metadata.source: "youtube_data_api"`）。
    - 若密钥缺失或 Data API v3 失败/返回空条目，自动降级为零鉴权 YouTube oEmbed（`GET /oembed`，不附带任何密钥或 `Authorization` 头，`metadata.source: "oembed"` 或 `"none"`）。由于 oEmbed 不返回 `durationSec`、`chapters` 与 `outboundLinks`，无法预先规划 `> 120m` 视频的 Pass 1 分片——此时 Pass 1 将对完整视频发送单次未分片请求，且 `--clip` **仅作用于** Pass 2 高清 OCR 窗口，不影响 Pass 1。请在 Google Cloud 项目中启用 YouTube Data API v3 或设置 `YOUTUBE_API_KEY`，以恢复精确时长探测、`> 120m` Pass 1 分片、章节与简介外链提取。
-   - 同步在本地执行 `$KB_ROOT` 检索（`searchNotes(..., { includeDrafts: true, limit: 5 })`，从 `title` 或 `focus` 提取最多 `8` 个非停用词），纯本地生成含 `[STALE]` 标识的 `relatedKbMatches`，绝不上传至 Gemini。
+   - 同步在本地调用 `searchNotes(..., { includeDrafts: true, limit: 5 })` 检索 `$KB_ROOT`（从 `title` 或 `focus` 提取最多 `8` 个非停用词；该调用可能会初始化缺失目录或同步本地 `.kb/index.sqlite` FTS5 索引），生成含 `[STALE]` 标识以及匹配暂存草稿标题与摘要的 `relatedKbMatches`。这些本地记录绝不上传至 Gemini，**但**会随响应载荷返回给 CLI、`stdio` MCP 以及持有有效 `Bearer KB_MCP_TOKEN` 的 HTTP `POST /mcp` 调用方。
 2. **Pass 1**（`0.5fps` 低清全局结构索引）：
    - 向 `POST /v1beta/models/MODEL_NAME:generateContent`（`120s` 全响应体 `AbortController` 超时、`4 MiB` 上限、`x-goog-api-key` 请求头、`redirect: "error"`）发送 `fileData`（`mimeType: "video/*"`、`fileUri`）、`videoMetadata: { fps: 0.5 }` 与 `MEDIA_RESOLUTION_LOW`。
    - 当 `durationSec > 7200`（`120m`）时自动按 `3600s`（`60m`）窗口顺序切片（`startOffset` / `endOffset`），提取结构化 `executiveThesis`、`speakerClaims`（`architecture`、`benchmark`、`code`、`caveat`、`definition`、`claim`）、`mentionedArtifacts` 与候选视觉密集区间 `visualDenseSegments`。
 3. **Pass 2**（`1.0fps` 串行高清幻灯片与代码 OCR 变焦）：
-   - `planZoomWindows()` 将相邻 `visualDenseSegments`（间隔 `gap <= 20s`）与来自 `--clip` 及 URL `?t=` / `?start=`（`±30s`，`?t=` 优先于 `?start=`）的显式优先焦点窗口合并；当合并区间会超出 `120s` 且任一侧属于显式优先窗口时拒绝合并，确保不裁切用户指定片段。
-   - 将每个窗口约束在 `10s–120s` 并仅保留时间重叠的原因描述，优先排列显式焦点窗口并截断至 `--max-zooms`（默认 `4`、上限 `12`，传 `0` 标记 `zoomStatus: "skipped"`），随后以 `videoMetadata.fps: 1.0` 和 `MEDIA_RESOLUTION_HIGH` 串行请求提取 `summary` 与 `slidesAndCode`（`timestampSec`、`title`、`ocrText`、`codeSnippet`、`visualTakeaway`）。
+   - `planZoomWindows()` 先将候选区间裁剪至已知视频时长（`0..durationSec`），再将相邻 `visualDenseSegments`（间隔 `gap <= 20s`）与来自 `--clip` 及 URL `?t=` / `?start=`（`±30s`，`?t=` 优先于 `?start=`）的优先焦点窗口合并；当任一侧为优先窗口且合并总长会超出 `120s` 时跳过合并，防止相邻片段拉伸或裁切该优先窗口。
+   - 执行单窗口长度约束：短于 `10s` 的窗口会扩展至 `10s` 并受 `durationSec` 上限约束（因此短于 `10s` 的短视频，例如 `5s`，仍会输出短于 `10s` 的窗口），而任意单窗超过 `120s` 时均截断为 `120s`——包括显式传入的超长 `--clip`（例如 `00:30..04:30` 会截断为 `00:30..02:30`）。优先级仅决定在 `--max-zooms`（默认 `4`、上限 `12`，传 `0` 标记 `zoomStatus: "skipped"`）下**选中哪些**窗口；选中切片随后按**时间顺序**（`startSec` 升序）以 `videoMetadata.fps: 1.0` 和 `MEDIA_RESOLUTION_HIGH` 串行请求 Gemini（除规范 URL、OCR Schema 提示词与可选公开 `focus` 外，还会发送各窗口的目标 `reason`），提取 `summary` 与 `slidesAndCode`（`timestampSec`、`title`、`ocrText`、`codeSnippet`、`visualTakeaway`）。
    - 遇 HTTP `429` 或 `503` 最多重试一次，遵循 `Retry-After <= 15s`（无响应头时默认等待 `1s`，超过 `15s` 立即失败）；若 Pass 2 仍触发 `429` 或 `RESOURCE_EXHAUSTED`，立即安全收敛为 `zoomStatus: "partial_quota_limited"`，完整保留 Pass 0、Pass 1 与已完成的 Pass 2 切片结果。
 
 | 参数 / 标志 | 格式与取值范围 | 默认值 | 行为与约束说明 |
 | :--- | :--- | :--- | :--- |
 | `YOUTUBE_URL` | `youtube.com/watch?v=`、`youtu.be/`、`/live/`、`/shorts/` | 必填 | 严格校验并归一化为 `https://www.youtube.com/watch?v=VIDEO_ID`；URL 中的 `?t=` / `?start=` 自动注入 `±30s` 优先变焦窗口。 |
 | `--focus` | `<= 500` 字符公开文本 | 未设置 | 与 `--focus-file` 互斥；拒绝控制字符、密钥模式及已解析 API 密钥子串。 |
-| `--focus-file` | `.txt` / `.md`（`<= 2048` 字节） | 未设置 | 必须位于 `${TMPDIR:-/tmp}/kb-public-focus`（或 `KB_PUBLIC_FOCUS_DIR`），且不得位于工作区、`$KB_ROOT` 或 Git 仓库内；符号链接与密钥标记 fail-closed 拒绝。 |
-| `--clip` | `120..180`、`2m00s..3m00s`、`02:00..03:00`、`1:02:03..1:03:03` | 未设置 | 添加 Pass 2 显式优先高清 OCR 窗口（要求 `end > start`；仅作用于 Pass 2，不切片 Pass 1）。 |
+| `--focus-file` | `.txt` / `.md`（`<= 2048` 字节且裁剪后 `<= 500` 字符） | 未设置 | 必须位于 `${TMPDIR:-/tmp}/kb-public-focus`（或 `KB_PUBLIC_FOCUS_DIR`），且不得位于工作区、`$KB_ROOT` 或 Git 仓库内；同时校验 `2048` 字节文件上限与裁剪后 `500` 字符焦点长度上限，符号链接与密钥标记 fail-closed 拒绝。 |
+| `--clip` | `120..180`、`2m00s..3m00s`、`02:00..03:00`、`1:02:03..1:03:03` | 未设置 | 添加 Pass 2 显式优先高清 OCR 窗口（要求 `end > start`；仅作用于 Pass 2，不切片 Pass 1；单段超过 `120s` 会截断为 `120s`）。 |
 | `--max-zooms` | 整数 `0..12` | `4` | 限制 Pass 2 串行高清变焦最大切片数（`0` 跳过 Pass 2）。 |
 | `--model` | `[A-Za-z0-9._-]{1,128}` | `KB_YOUTUBE_GEMINI_MODEL` 或 `gemini-flash-latest` | 覆盖发送给 `:generateContent` 的 Gemini 模型 ID。 |
 | `--json` | 布尔标志 | `false` | 输出完整结构化 JSON（含 `metadata`、`relatedKbMatches`、`pass1`、`pass2`、`usageMetadata`、`warnings`）。 |
 
 ```bash
-# 1. 基础双阶段变焦摄取（人类可读输出，不写入 $KB_ROOT）
+# 1. 基础双阶段变焦摄取（绝不保存草稿或规范笔记）
 kb ingest-youtube "https://www.youtube.com/watch?v=VIDEO_ID"
 
 # 2. 定向 JSON 提取：附带 focus 聚焦角度、Pass 2 片段裁剪与变焦上限
@@ -71,13 +71,13 @@ kb ingest-youtube "https://www.youtube.com/watch?v=VIDEO_ID" \
 
 ### 可选环境变量与凭据配置
 
-`resolveCredentials()`（`tools/kb/lib/youtube.mjs`）绝不直接读取本地凭据文件，亦禁止通过命令行参数传入 API 密钥：
+运行 `kb ingest-youtube` / `kb_ingest_youtube` **必须具备已解析的 Gemini API 密钥**（`ingestYouTube()` 在缺少可用 Gemini 密钥时会立即失败；零鉴权 oEmbed 仅作 Pass 0 元数据降级）。若改由 `GOOGLE_API_KEY` 或 `pi auth login google --api-key` 提供凭据，则在 `.devcontainer/.env` 中配置 `GEMINI_API_KEY` 属于可选项；`resolveCredentials()`（`tools/kb/lib/youtube.mjs`）绝不直接读取本地凭据文件，亦禁止通过命令行参数传入 API 密钥：
 
-- **Gemini API 密钥解析顺序**：`GEMINI_API_KEY` → `GOOGLE_API_KEY` → `pi auth print-api-key --provider google` 子进程（`5s` 超时，可通过 `pi auth login google --api-key` 配置；设置 `KB_DISABLE_PI_AUTH=1` 可禁用 `pi` 回退）。
-- **YouTube Data API v3 密钥解析顺序**：`YOUTUBE_API_KEY` → 回退至已解析的 Gemini API 密钥 → 自动降级为零鉴权 oEmbed。
+- **Gemini API 密钥解析顺序**（运行摄取必需）：`GEMINI_API_KEY` → `GOOGLE_API_KEY` → `pi auth print-api-key --provider google` 子进程（`5s` 超时，可通过 `pi auth login google --api-key` 配置；设置 `KB_DISABLE_PI_AUTH=1` 可禁用 `pi` 回退）。
+- **YouTube Data API v3 密钥解析顺序**（可选）：`YOUTUBE_API_KEY` → 回退至已解析的 Gemini API 密钥 → 自动降级为零鉴权 oEmbed（仅覆盖 Pass 0 元数据）。
 - **Gemini Free Tier 与 Paid Tier 差异**：Google Gemini 免费层级（`$0`）通过原生 `fileUri` 每日支持至多 `<= 8h/day` 的公开 YouTube 视频处理，但受限于较低的 RPM/RPD 配额——串行 Pass 2 执行、`Retry-After <= 15s` 上限控制以及 `partial_quota_limited` 降级机制可在触发限流时保留 Pass 0 与 Pass 1 成果；付费层级（Paid Tier）解除 `8h/day` 每日时长上限并提供更高 RPM/TPM/RPD 吞吐，适合超长会议视频与更高的 `--max-zooms`（`<= 12`）。
 
-按需在 `.devcontainer/.env` 中配置占位符（仅在创建或重建容器时通过 `--env-file` 加载；现有容器可在当前 Shell 导出环境变量或运行 `pi auth login google --api-key`）：
+按需在 `.devcontainer/.env` 中配置可选覆盖占位符（仅在创建或重建容器时通过 `--env-file` 加载；现有容器可在当前 Shell 导出环境变量或运行 `pi auth login google --api-key`）：
 
 ```dotenv
 # Optional API keys & model override for zero-scrape `kb ingest-youtube` /
@@ -89,9 +89,9 @@ KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest
 ```
 
 <Aside type="caution" title="严格隐私边界与 Fail-Closed 输入防护">
-- **最小化外发载荷**：发送至 Gemini 的内容**仅限**规范公开 URL `https://www.youtube.com/watch?v=VIDEO_ID`、通用 JSON 提取 Schema 提示词与可选有界公开 `focus`（`<= 500` 字符）。本地 `$KB_ROOT` 笔记、`relatedKbMatches`、工作区文件与 `.devcontainer/.env` 绝不上传。
+- **出站 Gemini 载荷与返回给调用方的本地数据区分**：Pass 1 发送至 Gemini 的内容**仅限**规范公开 URL `https://www.youtube.com/watch?v=VIDEO_ID`、通用 JSON 提取 Schema 提示词（分片时含分片起止秒数）与可选有界公开 `focus`（裁剪后 `<= 500` 字符）；Pass 2 除上述字段外还会发送各窗口的 `startOffset` / `endOffset` 与目标 `reason`（可能包含 Pass 1 生成的段落原因或 `--clip` / `?t=` 锚点说明）。本地 `$KB_ROOT` 笔记、`relatedKbMatches`、工作区文件与 `.devcontainer/.env` 绝不上传至 Gemini。另一方面，Pass 0 本地去重（`searchNotes(..., { includeDrafts: true, limit: 5 })`）**会**在 `relatedKbMatches` 中返回匹配的规范笔记及暂存草稿记录（含草稿标题与摘要，`status: "draft"`）给 CLI、`stdio` MCP 以及持有有效 `Bearer KB_MCP_TOKEN` 的 HTTP `POST /mcp` 调用方。
 - **SSRF 与 URL 走私防护**：仅允许 `http:` / `https:` 协议及白名单主机（`youtube.com`、`www.youtube.com`、`m.youtube.com`、`youtu.be`）下符合 11 位视频 ID 的路径（`/watch?v=`、`youtu.be/`、`/live/`、`/shorts/`），拒绝空白符、控制字符、内嵌 `@` 凭据与自定义 `:` 端口；所有出站 HTTP 请求强制 `redirect: "error"`。
-- **`--focus` 与 `--focus-file` 边界拦截**：`--focus` 拒绝控制字符、常见密钥特征（PEM 私钥头、`AIza...`、`sk-`、`ghp_` / `gho_` / `ghu_`、`github_pat_`、`orca://` 配对链接、`*_API_KEY=` / `*_TOKEN=` 赋值）以及已解析 API 密钥的原始或 URL 编码子串。`--focus-file` 强制要求普通 `.txt` / `.md` 文件（`<= 2048` 字节、无 NUL 字节、非点文件、非 `auth.json` / `http.env` / `id_*` 或含 `credentials` / `secret` / `token` 命名文件）且必须位于 `${TMPDIR:-/tmp}/kb-public-focus`（或 `KB_PUBLIC_FOCUS_DIR`），逐段 `lstatSync` 检查并拒绝符号链接（`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 及 `dev`/`ino` 校验）、根目录 `/`、`$HOME`、`$TMPDIR`、`$KB_ROOT`、`/workspaces`、`$PROJ_ROOT`、`~/orca/workspaces`、敏感家目录/系统目录（`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.config`、`~/.pi`、`~/.claude`、`~/.codex`、`~/.orca`、`~/.gemini`、`/etc`、`/proc`、`/sys`、`/dev`、`/run`）、`.git` / `.devcontainer` 目录段以及任何祖先 `.git` 仓库。
+- **`--focus` 与 `--focus-file` 边界拦截**：`--focus` 拒绝控制字符、常见密钥特征（PEM 私钥头、`AIza...`、`sk-`、`ghp_` / `gho_` / `ghu_`、`github_pat_`、`orca://` 配对链接、`*_API_KEY=` / `*_TOKEN=` 赋值）以及已解析 API 密钥的原始或 URL 编码子串。`--focus-file` 强制要求普通 `.txt` / `.md` 文件（同时校验 `<= 2048` 字节文件上限**与**裁剪后 `<= 500` 字符长度上限，无 NUL 字节、非点文件、非 `auth.json` / `http.env` / `id_*` 或含 `credentials` / `secret` / `token` 命名文件）且必须位于 `${TMPDIR:-/tmp}/kb-public-focus`（或 `KB_PUBLIC_FOCUS_DIR`），逐段 `lstatSync` 检查并拒绝符号链接（`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 及 `dev`/`ino` 校验）、根目录 `/`、`$HOME`、`$TMPDIR`、`$KB_ROOT`、`/workspaces`、`$PROJ_ROOT`、`~/orca/workspaces`、敏感家目录/系统目录（`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.config`、`~/.pi`、`~/.claude`、`~/.codex`、`~/.orca`、`~/.gemini`、`/etc`、`/proc`、`/sys`、`/dev`、`/run`）、`.git` / `.devcontainer` 目录段以及任何祖先 `.git` 仓库。
 - **请求头鉴权与脱敏**：密钥仅经 `x-goog-api-key` 请求头传输，CLI 拒绝 `--api-key` / `--gemini-api-key` / `--youtube-api-key` 参数，报错与告警经 `redactSecrets()` 清洗密钥、查询参数与 Bearer 令牌，并将 `apiStatus` 严格白名单归一化为规范 Google RPC 状态码（未识别项置 `null`）。
 </Aside>
 
@@ -108,7 +108,7 @@ KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest
 <KbSpecTable locale="zh-cn" kind="endpoints" />
 
 <Aside type="caution" title="HTTP 草稿隔离与 canWrite 写入保护">
-当 `KB_MCP_TOKEN` 未设置或 `POST /mcp` 请求头（`crypto.timingSafeEqual` 比对 `Authorization: Bearer`）校验失败时，全部 `4` 个 `canWrite` 受控工具（`kb_save_draft`、`kb_promote`、`kb_delete_draft`、`kb_ingest_youtube`）均从 `tools/list` 隐藏，直接调用将返回 JSON-RPC `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。
+当 `KB_MCP_TOKEN` 未设置或 `POST /mcp` 请求头（`crypto.timingSafeEqual` 比对 `Authorization: Bearer`）校验失败时，全部 `4` 个 `canWrite` 受控工具（`kb_save_draft`、`kb_promote`、`kb_delete_draft`、`kb_ingest_youtube`）均从 `tools/list` 隐藏，直接调用将返回 JSON-RPC `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。当提供有效 `Bearer KB_MCP_TOKEN` 调用 `kb_ingest_youtube` 时，响应中的 `relatedKbMatches` 会返回匹配的本地知识库记录——包含暂存草稿的标题与摘要（`includeDrafts: true`）。
 </Aside>
 
 ### MCP 工具与资源列表（共 8 个工具）
@@ -119,7 +119,7 @@ KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest
 - **`canWrite` 受控工具**（`4` 个，`stdio` 始终可用；HTTP 必须匹配 `Bearer KB_MCP_TOKEN`）：`kb_save_draft`、`kb_promote`、`kb_delete_draft`、`kb_ingest_youtube`。
 - **MCP 资源 URI**：`kb://index`（目录文件 `INDEX.md`）与 `kb://note/DOMAIN/NOTE_SLUG`。
 
-虽然 `kb_ingest_youtube` 仅返回结构化结果而不修改 `$KB_ROOT`，但因其使用容器凭据发起外部 Gemini/YouTube API 请求，故归入 `WRITE_TOOL_DEFS` 受 `canWrite` 保护。与 CLI 不同，MCP 接口**仅**转发白名单字段（`url`、`focus`、`clip`、`max_zooms`、`model`），不提供 `--focus-file` 参数且禁止调用方注入密钥或自定义端点：
+虽然 `kb_ingest_youtube` 绝不保存草稿或规范笔记（Pass 0 `searchNotes(..., { includeDrafts: true })` 可能会初始化缺失目录或同步本地 `.kb/index.sqlite`，并将含草稿标题与摘要的匹配记录写入 `relatedKbMatches` 返回给 `stdio` 与已鉴权 `Bearer KB_MCP_TOKEN` 调用方），但因其使用容器凭据发起外部 Gemini/YouTube API 请求，故归入 `WRITE_TOOL_DEFS` 受 `canWrite` 保护。与 CLI 不同，MCP 接口**仅**转发白名单字段（`url`、`focus`、`clip`、`max_zooms`、`model`），不提供 `--focus-file` 参数且禁止调用方注入密钥或自定义端点：
 
 | 参数 | 类型与约束 | 默认值 | 语义说明 |
 | :--- | :--- | :--- | :--- |

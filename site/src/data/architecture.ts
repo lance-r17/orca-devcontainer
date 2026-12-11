@@ -451,18 +451,18 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     requiredInEnvFile: false,
     sourceFile: 'tools/kb/lib/http.mjs & mcp.mjs',
     description: {
-      en: 'Optional Bearer token enabling the 4 canWrite-gated MCP tools (kb_save_draft, kb_promote, kb_delete_draft, kb_ingest_youtube) on POST /mcp (hidden from tools/list and rejected with -32001 when unset or mismatched).',
-      'zh-cn': '可选 Bearer Token，用于在 POST /mcp 启用 4 个 canWrite 受控 MCP 工具（kb_save_draft、kb_promote、kb_delete_draft、kb_ingest_youtube）；未设置或校验失败时从 tools/list 隐藏并以 JSON-RPC -32001 拒绝。',
+      en: 'Optional Bearer token enabling the 4 canWrite-gated MCP tools (kb_save_draft, kb_promote, kb_delete_draft, kb_ingest_youtube) on POST /mcp (hidden from tools/list and rejected with -32001 when unset or mismatched). Authenticated callers invoking kb_ingest_youtube also receive matching local vault metadata (including staged draft titles and summaries via includeDrafts: true) in relatedKbMatches.',
+      'zh-cn': '可选 Bearer Token，用于在 POST /mcp 启用 4 个 canWrite 受控 MCP 工具（kb_save_draft、kb_promote、kb_delete_draft、kb_ingest_youtube）；未设置或校验失败时从 tools/list 隐藏并以 JSON-RPC -32001 拒绝。携带有效令牌调用 kb_ingest_youtube 时，响应中的 relatedKbMatches 会返回匹配的本地知识库记录（含暂存草稿标题与摘要，includeDrafts: true）。',
     },
   },
   {
     name: 'GEMINI_API_KEY / GOOGLE_API_KEY',
-    defaultValue: '(optional, unset — falls back to pi auth)',
+    defaultValue: '(optional in .env; resolved key required for ingestion)',
     requiredInEnvFile: false,
     sourceFile: '.devcontainer/.env.example & tools/kb/lib/youtube.mjs',
     description: {
-      en: 'Optional Gemini API key for zero-scrape kb ingest-youtube and kb_ingest_youtube Two-Pass Zoom-In (resolution order: GEMINI_API_KEY -> GOOGLE_API_KEY -> pi auth print-api-key --provider google via pi auth login google --api-key; set KB_DISABLE_PI_AUTH=1 to disable pi fallback). Sent via x-goog-api-key header with redirect: error; transmits only canonical public YouTube URLs, generic schema prompts, and optional <=500-char public focus.',
-      'zh-cn': '可选 Gemini API 密钥，用于零抓取 kb ingest-youtube 与 kb_ingest_youtube 双阶段变焦摄取（解析顺序：GEMINI_API_KEY -> GOOGLE_API_KEY -> 通过 pi auth login google --api-key 配置的 pi auth print-api-key --provider google；设置 KB_DISABLE_PI_AUTH=1 可禁用 pi 回退）。通过 x-goog-api-key 请求头传输且 redirect: error；仅上传规范公开 YouTube URL、通用提取 Schema 提示词与可选 <=500 字符公开 focus。',
+      en: 'Gemini API key required to execute kb ingest-youtube and kb_ingest_youtube Two-Pass Zoom-In (the .env entry is optional when supplied via GOOGLE_API_KEY or pi auth login google --api-key; resolution order: GEMINI_API_KEY -> GOOGLE_API_KEY -> pi auth print-api-key --provider google, disable pi fallback with KB_DISABLE_PI_AUTH=1; zero-auth oEmbed is a Pass 0 metadata fallback only). Sent via x-goog-api-key header with redirect: error; Pass 1 sends canonical public YouTube URL, schema prompt, and optional <=500-char public focus, while Pass 2 also sends each window target reason (which may include Pass 1 reasons). Local relatedKbMatches (including draft titles/summaries) are never uploaded to Gemini though returned to the CLI/MCP caller.',
+      'zh-cn': '运行 kb ingest-youtube 与 kb_ingest_youtube 双阶段变焦摄取所必需的 Gemini API 密钥（若改由 GOOGLE_API_KEY 或 pi auth login google --api-key 提供，则 .devcontainer/.env 中可留空不配；解析顺序：GEMINI_API_KEY -> GOOGLE_API_KEY -> pi auth print-api-key --provider google，设 KB_DISABLE_PI_AUTH=1 可禁用 pi 回退；零鉴权 oEmbed 仅作 Pass 0 元数据降级）。经 x-goog-api-key 请求头传输且 redirect: error；Pass 1 仅传规范公开 YouTube URL、Schema 提示词与可选 <=500 字符公开 focus，Pass 2 额外发送窗口目标 reason（可能包含 Pass 1 生成原因）。本地 relatedKbMatches（含草稿标题与摘要）绝不上传至 Gemini，但会随响应返回给 CLI/MCP 调用方。',
     },
   },
   {
@@ -471,8 +471,8 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     requiredInEnvFile: false,
     sourceFile: '.devcontainer/.env.example & tools/kb/lib/youtube.mjs',
     description: {
-      en: 'Optional YouTube Data API v3 key (falls back to resolved Gemini key, then zero-auth oEmbed without durationSec, chapters, or outboundLinks), Gemini model override (default gemini-flash-latest, regex [A-Za-z0-9._-]{1,128}), and dedicated non-workspace/non-vault/non-Git directory for --focus-file (.txt/.md <=2048 bytes, default ${TMPDIR:-/tmp}/kb-public-focus).',
-      'zh-cn': '可选 YouTube Data API v3 密钥（未设时回退至已解析 Gemini 密钥，不可用时自动降级为零鉴权 oEmbed 且缺失 durationSec、chapters 与 outboundLinks）、Gemini 模型覆盖（默认 gemini-flash-latest，正则 [A-Za-z0-9._-]{1,128}），以及 --focus-file 专用非工作区/非知识库/非 Git 目录（仅限 <=2048 字节的 .txt/.md，默认 ${TMPDIR:-/tmp}/kb-public-focus）。',
+      en: 'Optional YouTube Data API v3 key (falls back to resolved Gemini key, then zero-auth oEmbed without durationSec, chapters, or outboundLinks), Gemini model override (default gemini-flash-latest, regex [A-Za-z0-9._-]{1,128}), and dedicated non-workspace/non-vault/non-Git directory for --focus-file (.txt/.md <=2048 bytes and <=500 trimmed chars, default ${TMPDIR:-/tmp}/kb-public-focus).',
+      'zh-cn': '可选 YouTube Data API v3 密钥（未设时回退至已解析 Gemini 密钥，不可用时自动降级为零鉴权 oEmbed 且缺失 durationSec、chapters 与 outboundLinks）、Gemini 模型覆盖（默认 gemini-flash-latest，正则 [A-Za-z0-9._-]{1,128}），以及 --focus-file 专用非工作区/非知识库/非 Git 目录（仅限 <=2048 字节且裁剪后 <=500 字符的 .txt/.md，默认 ${TMPDIR:-/tmp}/kb-public-focus）。',
     },
   },
   {
@@ -923,8 +923,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'kb ingest-youtube YOUTUBE_URL [--focus "PUBLIC_FOCUS"] [--focus-file FOCUS_FILE_PATH] [--clip START_END] [--max-zooms N] [--model MODEL_NAME] [--json]',
       description: {
-        en: 'Zero-scrape Two-Pass Zoom-In for public YouTube videos (Pass 0 Data API v3 / oEmbed + local vault dedupe, Pass 1 0.5fps low-res index auto-chunked >120m, Pass 2 sequential 1.0fps high-res OCR up to maxZooms default 4, max 12). Returns structured output without writing to the vault and rejects --api-key/--gemini-api-key/--youtube-api-key flags.',
-        'zh-cn': '面向公开 YouTube 视频的零抓取双阶段变焦摄取（Pass 0 Data API v3 / oEmbed 与本地知识库去重、Pass 1 0.5fps 低清全局索引且 >120m 自动分片、Pass 2 串行 1.0fps 高清 OCR 最多 maxZooms 个窗口，默认 4、上限 12）。仅返回结构化结果而不写入知识库，并强制拒绝 --api-key/--gemini-api-key/--youtube-api-key 参数。',
+        en: 'Zero-scrape Two-Pass Zoom-In for public YouTube videos (Pass 0 Data API v3 / oEmbed + local vault dedupe, Pass 1 0.5fps low-res index auto-chunked >120m, Pass 2 sequential 1.0fps high-res OCR up to maxZooms default 4, max 12). Never saves drafts or canonical notes (though Pass 0 searchNotes() may initialize vault scaffolding or sync the local SQLite FTS5 index), and rejects --api-key/--gemini-api-key/--youtube-api-key flags.',
+        'zh-cn': '面向公开 YouTube 视频的零抓取双阶段变焦摄取（Pass 0 Data API v3 / oEmbed 与本地知识库去重、Pass 1 0.5fps 低清全局索引且 >120m 自动分片、Pass 2 串行 1.0fps 高清 OCR 最多 maxZooms 个窗口，默认 4、上限 12）。绝不保存草稿或规范笔记（Pass 0 的 searchNotes() 可能会初始化缺失目录或同步本地 SQLite FTS5 索引），并强制拒绝 --api-key/--gemini-api-key/--youtube-api-key 参数。',
       },
     },
     {

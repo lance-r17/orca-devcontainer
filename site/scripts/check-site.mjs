@@ -294,6 +294,9 @@ function checkDist() {
         '-32001',
         'partial_quota_limited',
         'x-goog-api-key',
+        'relatedKbMatches',
+        'includeDrafts: true',
+        'startSec',
       ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required KB YouTube token "${requiredToken}"`);
@@ -1146,6 +1149,9 @@ function checkMarkdownAndLlms() {
       '-32001',
       'partial_quota_limited',
       'x-goog-api-key',
+      'relatedKbMatches',
+      'includeDrafts: true',
+      'startSec',
       '> [!CAUTION]',
     ],
     '/quota-broker/': [
