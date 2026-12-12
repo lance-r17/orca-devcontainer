@@ -413,6 +413,9 @@ function checkDist() {
     if (/rejects --json with exit 2|exit 2 if passed|do not accept --json and exit 2|传 --json 退出 2|传入时以退出码 2 拒绝/.test(htmlPlain)) {
       errors.push(`Overbroad --json exit-2 claim found in rendered HTML on ${route}`);
     }
+    if (/placed in a positional operand or option-value slot fails validation with exit 1|置于位置参数或选项取值槽位则因校验失败返回退出码 1/.test(htmlPlain)) {
+      errors.push(`Overbroad intro --json positional exit-1 claim found in rendered HTML on ${route}`);
+    }
 
     if (route === '/proj-cli/' || route === '/zh-cn/proj-cli/') {
       const isZhRoute = route === '/zh-cn/proj-cli/';
@@ -448,8 +451,8 @@ function checkDist() {
       }
 
       const proseJsonTokens = isZhRoute
-        ? ['不支持 --json', '位置参数槽位', '独立传入 --json', '--scope --json']
-        : ['does not support --json', 'operand slot', 'standalone --json', '--scope --json'];
+        ? ['不支持 --json', '详见下方对应命令条目的退出码说明', '位置参数槽位', '独立传入 --json', '--scope --json']
+        : ['does not support --json', 'see their command entries below for exact exit codes', 'operand slot', 'standalone --json', '--scope --json'];
       for (const tok of proseJsonTokens) {
         if (!htmlPlain.includes(tok)) {
           errors.push(`Rendered HTML prose on ${route} missing "${tok}"`);
@@ -1500,6 +1503,9 @@ function checkMarkdownAndLlms() {
       if (/rejects --json with exit 2|exit 2 if passed|do not accept --json and exit 2|传 --json 退出 2|传入时以退出码 2 拒绝/.test(mdPlain)) {
         errors.push(`${relMd} contains overbroad --json exit-2 claim`);
       }
+      if (/placed in a positional operand or option-value slot fails validation with exit 1|置于位置参数或选项取值槽位则因校验失败返回退出码 1/.test(mdPlain)) {
+        errors.push(`${relMd} contains overbroad intro --json positional exit-1 claim`);
+      }
 
       if (route === '/proj-cli/' || route === '/zh-cn/proj-cli/') {
         const isZhRoute = route === '/zh-cn/proj-cli/';
@@ -1534,8 +1540,8 @@ function checkMarkdownAndLlms() {
         }
 
         const mdProseTokens = isZhRoute
-          ? ['不支持 --json', '位置参数槽位', '独立传入 --json', '--scope --json']
-          : ['does not support --json', 'operand slot', 'standalone --json', '--scope --json'];
+          ? ['不支持 --json', '详见下方对应命令条目的退出码说明', '位置参数槽位', '独立传入 --json', '--scope --json']
+          : ['does not support --json', 'see their command entries below for exact exit codes', 'operand slot', 'standalone --json', '--scope --json'];
         for (const tok of mdProseTokens) {
           if (!mdPlain.includes(tok)) {
             errors.push(`${relMd} missing "${tok}"`);
