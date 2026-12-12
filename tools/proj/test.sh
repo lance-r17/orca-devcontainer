@@ -193,6 +193,27 @@ s.close()
 '
 }
 
+_wait_pid_gone() {
+	local target_pid="$1"
+	"$REAL_PYTHON3" -c '
+import sys, time
+pid = int(sys.argv[1])
+deadline = time.monotonic() + 1.0
+while time.monotonic() < deadline:
+    try:
+        raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore").read().strip()
+        rp = raw.rfind(")")
+        if rp != -1:
+            fields = raw[rp + 2:].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                sys.exit(0)
+    except OSError:
+        sys.exit(0)
+    time.sleep(0.02)
+sys.exit(1)
+' "$target_pid"
+}
+
 run_proj() {
 	local sb="$1"
 	shift
@@ -2454,14 +2475,18 @@ print(fields[2], fields[19])
 	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process lacking PROJ_WEB_* env markers"
 	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "unverified metadata should be cleaned up on stop"
 
-	# Empty starttime in metadata must NEVER bypass starttime verification
+	# Empty starttime in metadata must NEVER bypass starttime verification and must fail closed preserving .meta
 	printf '{"version":1,"name":"stale-svc","port":%s,"command":"sleep 60","pid":%s,"pgid":%s,"starttime":"","instance_id":"fake-id","state_dir":"%s"}\n' \
 		"$port" "$unrelated_pid" "$real_pgid" "$sb/state" > "$sb/state/web-run/stale-svc.meta"
-	status_json=$(run_proj "$sb" web status stale-svc --json)
-	printf '%s' "$status_json" | jq -e '.status == "stopped" and .pid == "0"' >/dev/null
-	run_proj "$sb" web stop stale-svc
+	status_json=$(run_proj "$sb" web status stale-svc --json 2>/dev/null)
+	printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "empty-starttime metadata must report unverifiable"
+	rc=0
+	out=$(run_proj "$sb" web stop stale-svc 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web stop must fail closed when starttime is empty and no supervisor fallback exists"
+	assert_contains "$out" "preserving metadata" "empty-starttime web stop must report preserving metadata"
 	kill -0 "$unrelated_pid" 2>/dev/null || fail "web stop must NEVER signal unrelated process when starttime is empty"
-	[ ! -e "$sb/state/web-run/stale-svc.meta" ] || fail "empty-starttime metadata should be cleaned up on stop"
+	[ -f "$sb/state/web-run/stale-svc.meta" ] || fail "empty-starttime metadata must be preserved on fail-closed stop"
+	rm -f "$sb/state/web-run/stale-svc.meta"
 
 	# Primary PID carrying exact PROJ_WEB_* env markers MUST still be rejected if starttime or pgid mismatches
 	# (never rescued by descendant scan)
@@ -3435,6 +3460,408 @@ for e in os.listdir("/proc"):
 	! kill -0 "$rb_pid" 2>/dev/null || fail "web rm must stop .supervisor.json-only orphan supervisor $rb_pid"
 	! kill -0 "$rb_child_pid" 2>/dev/null || fail "web rm must stop .supervisor.json-only orphan child $rb_child_pid"
 	[ ! -e "$sb/state/web-run/sup-only-orphan.supervisor.json" ] || fail "web rm must remove orphaned .supervisor.json"
+
+	# 10d. Issue #54: Truncated/partial/corrupt .meta must validate required identity fields
+	#      before suppressing .supervisor.json fallback, reconcile contradictory live state,
+	#      bound native PID integers, and fail closed when termination cannot be confirmed.
+	local trunc_svc trunc_meta trunc_sup trunc_action trunc_case_idx
+	local fc_port fc_meta fc_sup fc_payload fc_before fc_sup_before fc_canon fc_sup_pid
+	fc_canon=$(readlink -f "$sb/state")
+	for trunc_action in rm stop; do
+		trunc_svc="trunc-meta-${trunc_action}"
+		port_rb=$(alloc_free_port)
+		rc=0
+		out=$(PATH="$shim_fail_webtsv:$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+			run_proj "$sb" web start "$trunc_svc" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "$trunc_svc launch should fail on simulated web.tsv write failure"
+		trunc_meta="$sb/state/web-run/$trunc_svc.meta"
+		trunc_sup="$sb/state/web-run/$trunc_svc.supervisor.json"
+		rb_child_pid=""
+		for _ in $(seq 1 40); do
+			[ -f "$trunc_sup" ] && rb_child_pid=$(jq -r '.child_pid // empty' "$trunc_sup" 2>/dev/null || true) && [ -n "${rb_child_pid:-}" ] && break
+			sleep 0.05
+		done
+		[ -f "$trunc_sup" ] && [ -n "${rb_child_pid:-}" ] || fail "$trunc_svc missing live .supervisor.json fixture"
+		rb_pid=$(jq -r '.pid' "$trunc_meta")
+		kill -0 "$rb_pid" 2>/dev/null || fail "$trunc_svc supervisor $rb_pid must be alive before truncation"
+		kill -0 "$rb_child_pid" 2>/dev/null || fail "$trunc_svc child $rb_child_pid must be alive before truncation"
+
+		# Truncate .meta to {"name":"<svc>"} while .supervisor.json points to the live unregistered supervisor
+		printf '{"name":"%s"}\n' "$trunc_svc" > "$trunc_meta"
+		chmod 600 "$trunc_meta"
+
+		# Starting a new service under the same name must see the active fallback supervisor and refuse
+		rc=0
+		PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start "$trunc_svc" "$port_rb" -- sleep 60 >/dev/null 2>&1 || rc=$?
+		[ "$rc" -ne 0 ] || fail "web start must refuse when truncated .meta has live .supervisor.json supervisor ($trunc_svc)"
+		kill -0 "$rb_pid" 2>/dev/null || fail "refused web start must keep live supervisor $rb_pid intact"
+		[ -f "$trunc_meta" ] && [ -f "$trunc_sup" ] || fail "refused web start must preserve both runtime files"
+
+		if [ "$trunc_action" = "rm" ]; then
+			run_proj "$sb" web rm "$trunc_svc" --yes
+		else
+			run_proj "$sb" web stop "$trunc_svc"
+		fi
+		_wait_pid_gone "$rb_pid" || fail "web $trunc_action must NOT leave live supervisor $rb_pid running after truncated .meta"
+		_wait_pid_gone "$rb_child_pid" || fail "web $trunc_action must NOT leave live child $rb_child_pid running after truncated .meta"
+		[ ! -e "$trunc_meta" ] || fail "web $trunc_action must remove truncated .meta only after confirmed stop"
+		[ ! -e "$trunc_sup" ] || fail "web $trunc_action must remove .supervisor.json only after confirmed stop"
+		"$REAL_PYTHON3" -c '
+import os, sys
+svc = ("PROJ_WEB_NAME=" + sys.argv[1]).encode("utf-8")
+for e in os.listdir("/proc"):
+    if not e.isdigit():
+        continue
+    try:
+        if svc in open(f"/proc/{e}/environ", "rb").read().split(b"\0"):
+            sys.exit(1)
+    except OSError:
+        continue
+' "$trunc_svc" || fail "$trunc_svc left orphaned process after web $trunc_action"
+		rm -f "$sb/state/web-run/$trunc_svc.stopped"
+	done
+
+	# Partial/type-invalid/out-of-range identity fields in .meta fall back cleanly to live .supervisor.json
+	for trunc_case_idx in 1 2 3 4; do
+		trunc_svc="bad-id-fallback-${trunc_case_idx}"
+		port_rb=$(alloc_free_port)
+		rc=0
+		out=$(PATH="$shim_fail_webtsv:$shim_eperm_stop:$PATH" PROJ_WEB_START_WAIT_MS=2000 \
+			run_proj "$sb" web start "$trunc_svc" "$port_rb" -- sleep 60 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "$trunc_svc launch should fail on simulated web.tsv write failure"
+		trunc_meta="$sb/state/web-run/$trunc_svc.meta"
+		trunc_sup="$sb/state/web-run/$trunc_svc.supervisor.json"
+		rb_child_pid=""
+		for _ in $(seq 1 40); do
+			[ -f "$trunc_sup" ] && rb_child_pid=$(jq -r '.child_pid // empty' "$trunc_sup" 2>/dev/null || true) && [ -n "${rb_child_pid:-}" ] && break
+			sleep 0.05
+		done
+		[ -f "$trunc_sup" ] && [ -n "${rb_child_pid:-}" ] || fail "$trunc_svc missing live .supervisor.json fixture"
+		rb_pid=$(jq -r '.pid' "$trunc_meta")
+		kill -0 "$rb_pid" 2>/dev/null || fail "$trunc_svc supervisor $rb_pid must be alive before mutating .meta"
+		kill -0 "$rb_child_pid" 2>/dev/null || fail "$trunc_svc child $rb_child_pid must be alive before mutating .meta"
+		case "$trunc_case_idx" in
+			1)
+				# Non-numeric starttime
+				"$REAL_PYTHON3" -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["starttime"] = "not-ticks"
+open(p, "w").write(json.dumps(d) + "\n")
+' "$trunc_meta"
+				out=$(run_proj "$sb" web rm "$trunc_svc" --yes 2>&1) ;;
+			2)
+				# Type-invalid string pid
+				"$REAL_PYTHON3" -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["pid"] = str(d["pid"])
+open(p, "w").write(json.dumps(d) + "\n")
+' "$trunc_meta"
+				out=$(run_proj "$sb" web stop "$trunc_svc" 2>&1) ;;
+			3)
+				# Out-of-range int32 pid (2147483648)
+				"$REAL_PYTHON3" -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["pid"] = 2147483648
+open(p, "w").write(json.dumps(d) + "\n")
+' "$trunc_meta"
+				out=$(run_proj "$sb" web rm "$trunc_svc" --yes 2>&1) ;;
+			4)
+				# Huge integer pid (10**20)
+				"$REAL_PYTHON3" -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["pid"] = 100000000000000000000
+open(p, "w").write(json.dumps(d) + "\n")
+' "$trunc_meta"
+				out=$(run_proj "$sb" web stop "$trunc_svc" 2>&1) ;;
+		esac
+		assert_not_contains "$out" "OverflowError" "$trunc_svc must never raise OverflowError"
+		assert_not_contains "$out" "Traceback" "$trunc_svc must never emit a Python traceback"
+		_wait_pid_gone "$rb_pid" || fail "$trunc_svc must stop live supervisor $rb_pid via .supervisor.json fallback"
+		_wait_pid_gone "$rb_child_pid" || fail "$trunc_svc must stop live child $rb_child_pid via .supervisor.json fallback"
+		[ ! -e "$trunc_meta" ] && [ ! -e "$trunc_sup" ] || fail "$trunc_svc must clean runtime files after confirmed fallback stop"
+		rm -f "$sb/state/web-run/$trunc_svc.stopped"
+	done
+
+	# Fail-closed preservation when .meta has missing/corrupt/out-of-range identity fields AND .supervisor.json is absent, corrupt, or non-live
+	fc_port=$(alloc_free_port)
+	printf 'fc-meta-svc\t%s\tsleep 60\n' "$fc_port" >> "$sb/state/web.tsv"
+	fc_meta="$sb/state/web-run/fc-meta-svc.meta"
+	fc_sup="$sb/state/web-run/fc-meta-svc.supervisor.json"
+
+	for fc_payload in \
+		'{"name":"fc-meta-svc"}' \
+		'{"name":"fc-meta-svc","pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":"99999","pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":true,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":2147483648,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":100000000000000000000,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":0,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":2147483648,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":NaN,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":"not-numeric","instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":12345,"instance_id":"id1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":"123","instance_id":"","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":"123","instance_id":"id 1","state_dir":"'"$fc_canon"'"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"/nonexistent/other"}' \
+		'{"name":"fc-meta-svc","pid":99999,"pgid":10,"starttime":"123","instance_id":"id1","state_dir":"'"$fc_canon"'","supervised":"yes"}'; do
+		printf '%s\n' "$fc_payload" > "$fc_meta"
+		chmod 600 "$fc_meta"
+		rm -f "$fc_sup"
+		fc_before=$(cat "$fc_meta")
+
+		status_json=$(run_proj "$sb" web status fc-meta-svc --json 2>"$sb/fc-status.err")
+		assert_not_contains "$(cat "$sb/fc-status.err")" "OverflowError" "web status must never emit OverflowError: $fc_payload"
+		assert_not_contains "$(cat "$sb/fc-status.err")" "Traceback" "web status must never emit Traceback: $fc_payload"
+		printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "invalid .meta payload must report unverifiable: $fc_payload"
+
+		rc=0
+		out=$(run_proj "$sb" web stop fc-meta-svc 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web stop must fail closed on invalid .meta without .supervisor.json: $fc_payload"
+		assert_contains "$out" "unverifiable stop, rc=3" "web stop invalid .meta must report rc=3"
+		assert_not_contains "$out" "OverflowError" "web stop must never emit OverflowError: $fc_payload"
+		assert_not_contains "$out" "Traceback" "web stop must never emit Traceback: $fc_payload"
+		assert_eq "$(cat "$fc_meta")" "$fc_before" "web stop invalid .meta must preserve .meta intact"
+
+		rc=0
+		out=$(run_proj "$sb" web rm fc-meta-svc --yes 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web rm must fail closed on invalid .meta without .supervisor.json: $fc_payload"
+		assert_contains "$out" "preserving metadata and registration" "web rm invalid .meta must preserve metadata and registration"
+		assert_not_contains "$out" "OverflowError" "web rm must never emit OverflowError: $fc_payload"
+		assert_not_contains "$out" "Traceback" "web rm must never emit Traceback: $fc_payload"
+		assert_eq "$(cat "$fc_meta")" "$fc_before" "web rm invalid .meta must preserve .meta intact"
+		grep -q '^fc-meta-svc	' "$sb/state/web.tsv" || fail "web rm invalid .meta must preserve web.tsv row"
+	done
+
+	# Out-of-range supervisor_pid in .supervisor.json fails closed cleanly (with truncated .meta and with absent .meta)
+	for fc_sup_pid in 2147483648 100000000000000000000; do
+		printf '{"version":1,"name":"fc-meta-svc","instance_id":"sup-range-inst","supervisor_pid":%s,"state":"running"}\n' "$fc_sup_pid" > "$fc_sup"
+		chmod 600 "$fc_sup"
+		fc_sup_before=$(cat "$fc_sup")
+
+		for trunc_case_idx in with_meta without_meta; do
+			if [ "$trunc_case_idx" = "with_meta" ]; then
+				printf '{"name":"fc-meta-svc"}\n' > "$fc_meta"
+				chmod 600 "$fc_meta"
+				fc_before=$(cat "$fc_meta")
+			else
+				rm -f "$fc_meta"
+			fi
+			status_json=$(run_proj "$sb" web status fc-meta-svc --json 2>"$sb/fc-status.err")
+			assert_not_contains "$(cat "$sb/fc-status.err")" "OverflowError" "sup out-of-range status must not emit OverflowError ($fc_sup_pid)"
+			assert_not_contains "$(cat "$sb/fc-status.err")" "Traceback" "sup out-of-range status must not emit Traceback ($fc_sup_pid)"
+			printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "out-of-range supervisor_pid ($fc_sup_pid) must report unverifiable"
+
+			rc=0
+			out=$(run_proj "$sb" web stop fc-meta-svc 2>&1) || rc=$?
+			[ "$rc" -ne 0 ] || fail "web stop must fail closed on out-of-range supervisor_pid $fc_sup_pid"
+			assert_contains "$out" "unverifiable stop, rc=3" "web stop out-of-range supervisor_pid must report rc=3"
+			assert_not_contains "$out" "OverflowError" "web stop out-of-range supervisor_pid must not raise OverflowError"
+			assert_not_contains "$out" "Traceback" "web stop out-of-range supervisor_pid must not emit Traceback"
+			assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web stop must preserve out-of-range .supervisor.json"
+
+			rc=0
+			out=$(run_proj "$sb" web rm fc-meta-svc --yes 2>&1) || rc=$?
+			[ "$rc" -ne 0 ] || fail "web rm must fail closed on out-of-range supervisor_pid $fc_sup_pid"
+			assert_contains "$out" "unverifiable stop, rc=3" "web rm out-of-range supervisor_pid must report rc=3"
+			assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web rm must preserve out-of-range .supervisor.json"
+			if [ "$trunc_case_idx" = "with_meta" ]; then
+				assert_eq "$(cat "$fc_meta")" "$fc_before" "web rm must preserve truncated .meta"
+			fi
+			grep -q '^fc-meta-svc	' "$sb/state/web.tsv" || fail "web rm out-of-range supervisor_pid must preserve web.tsv row"
+		done
+	done
+	rm -f "$sb/fc-status.err"
+
+	# Truncated .meta + corrupt/incomplete .supervisor.json fails closed preserving both files
+	printf '{"name":"fc-meta-svc"}\n' > "$fc_meta"
+	printf '{"name":"fc-meta-svc","supervisor_pid":"bad"}\n' > "$fc_sup"
+	chmod 600 "$fc_meta" "$fc_sup"
+	fc_before=$(cat "$fc_meta")
+	fc_sup_before=$(cat "$fc_sup")
+	rc=0
+	out=$(run_proj "$sb" web stop fc-meta-svc 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web stop must fail closed when both .meta and .supervisor.json are unusable"
+	assert_contains "$out" "unverifiable stop, rc=3" "web stop unreadable pair must report rc=3"
+	assert_eq "$(cat "$fc_meta")" "$fc_before" "web stop unusable pair must preserve .meta"
+	assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web stop unusable pair must preserve .supervisor.json"
+
+	rc=0
+	out=$(run_proj "$sb" web rm fc-meta-svc --yes 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web rm must fail closed when both .meta and .supervisor.json are unusable"
+	assert_eq "$(cat "$fc_meta")" "$fc_before" "web rm unusable pair must preserve .meta"
+	assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web rm unusable pair must preserve .supervisor.json"
+	grep -q '^fc-meta-svc	' "$sb/state/web.tsv" || fail "web rm unusable pair must preserve web.tsv row"
+
+	# Truncated .meta + valid .supervisor.json pointing to non-live process still fails closed (no confirmed termination)
+	printf '{"version":1,"name":"fc-meta-svc","instance_id":"non-live-inst-0001","supervisor_pid":999999,"state":"running"}\n' > "$fc_sup"
+	chmod 600 "$fc_sup"
+	fc_sup_before=$(cat "$fc_sup")
+	status_json=$(run_proj "$sb" web status fc-meta-svc --json 2>/dev/null)
+	printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "truncated .meta with dead .supervisor.json must report unverifiable"
+	rc=0
+	out=$(run_proj "$sb" web rm fc-meta-svc --yes 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web rm must fail closed when truncated .meta has no confirmed live process termination via .supervisor.json"
+	assert_contains "$out" "unverifiable stop, rc=3" "web rm truncated .meta with dead .supervisor.json must report rc=3"
+	assert_eq "$(cat "$fc_meta")" "$fc_before" "web rm must preserve truncated .meta when termination is not confirmed"
+	assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web rm must preserve .supervisor.json when termination is not confirmed"
+
+	# Autostart on unverifiable truncated .meta fails hard (exit 1) and preserves both files
+	rc=0
+	run_proj "$sb" web autostart >/dev/null 2>&1 || rc=$?
+	assert_eq "$rc" "1" "web autostart must exit 1 on unverifiable truncated .meta"
+	assert_eq "$(cat "$fc_meta")" "$fc_before" "web autostart must preserve truncated .meta"
+	assert_eq "$(cat "$fc_sup")" "$fc_sup_before" "web autostart must preserve .supervisor.json"
+
+	# Clean up synthetic fail-closed fixture before remaining checks
+	rm -f "$fc_meta" "$fc_sup"
+	awk -F'\t' '$1 != "fc-meta-svc"' "$sb/state/web.tsv" > "$sb/state/web.tsv.tmp"
+	mv "$sb/state/web.tsv.tmp" "$sb/state/web.tsv"
+
+	# Contradictory live identity: valid .meta (instance A with live A descendant) + live replacement supervisor B in .supervisor.json
+	local contra_port contra_meta contra_sup contra_meta_before contra_sup_before a_desc_pid b_sup_pid b_child_pid
+	contra_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start contra-svc "$contra_port" -- sleep 60 >/dev/null
+	contra_meta="$sb/state/web-run/contra-svc.meta"
+	contra_sup="$sb/state/web-run/contra-svc.supervisor.json"
+	b_child_pid=""
+	for _ in $(seq 1 40); do
+		[ -f "$contra_sup" ] && b_child_pid=$(jq -r '.child_pid // empty' "$contra_sup" 2>/dev/null || true) && [ -n "${b_child_pid:-}" ] && break
+		sleep 0.05
+	done
+	[ -f "$contra_sup" ] && [ -n "${b_child_pid:-}" ] || fail "contra-svc missing live .supervisor.json fixture"
+	b_sup_pid=$(jq -r '.pid' "$contra_meta")
+	kill -0 "$b_sup_pid" 2>/dev/null || fail "contra-svc B supervisor $b_sup_pid must be alive"
+	kill -0 "$b_child_pid" 2>/dev/null || fail "contra-svc B child $b_child_pid must be alive"
+
+	env \
+		PROJ_WEB_MANAGED=1 \
+		PROJ_WEB_NAME="contra-svc" \
+		PROJ_WEB_SERVICE="contra-svc" \
+		PROJ_WEB_INSTANCE_ID="inst-a-contradict" \
+		PROJ_WEB_STATE_DIR="$fc_canon" \
+		sleep 60 &
+	a_desc_pid=$!
+	for _ in $(seq 1 25); do
+		if grep -q -a 'PROJ_WEB_INSTANCE_ID=inst-a-contradict' "/proc/$a_desc_pid/environ" 2>/dev/null; then
+			break
+		fi
+		sleep 0.02
+	done
+	kill -0 "$a_desc_pid" 2>/dev/null || fail "contra-svc A descendant $a_desc_pid must be alive"
+
+	printf '{"version":1,"name":"contra-svc","port":%s,"command":"sleep 60","pid":999998,"pgid":999998,"starttime":"12345","instance_id":"inst-a-contradict","state_dir":"%s","supervised":true}\n' \
+		"$contra_port" "$fc_canon" > "$contra_meta"
+	chmod 600 "$contra_meta"
+	contra_meta_before=$(cat "$contra_meta")
+	contra_sup_before=$(cat "$contra_sup")
+
+	status_json=$(run_proj "$sb" web status contra-svc --json 2>/dev/null)
+	printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "contradictory live A+B must report unverifiable"
+
+	rc=0
+	out=$(run_proj "$sb" web stop contra-svc 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web stop must fail closed on contradictory live A descendant + live B supervisor"
+	assert_contains "$out" "unverifiable stop, rc=3" "web stop contradictory A+B must report rc=3"
+	assert_eq "$(cat "$contra_meta")" "$contra_meta_before" "web stop contradictory A+B must preserve .meta"
+	assert_eq "$(cat "$contra_sup")" "$contra_sup_before" "web stop contradictory A+B must preserve .supervisor.json"
+	grep -q '^contra-svc	' "$sb/state/web.tsv" || fail "web stop contradictory A+B must preserve web.tsv row"
+	kill -0 "$a_desc_pid" 2>/dev/null || fail "web stop contradictory A+B must leave A descendant alive when failing closed"
+	kill -0 "$b_sup_pid" 2>/dev/null || fail "web stop contradictory A+B must leave B supervisor alive"
+	kill -0 "$b_child_pid" 2>/dev/null || fail "web stop contradictory A+B must leave B child alive"
+
+	rc=0
+	out=$(run_proj "$sb" web rm contra-svc --yes 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web rm must fail closed on contradictory live A descendant + live B supervisor"
+	assert_contains "$out" "unverifiable stop, rc=3" "web rm contradictory A+B must report rc=3"
+	assert_eq "$(cat "$contra_meta")" "$contra_meta_before" "web rm contradictory A+B must preserve .meta"
+	assert_eq "$(cat "$contra_sup")" "$contra_sup_before" "web rm contradictory A+B must preserve .supervisor.json"
+	grep -q '^contra-svc	' "$sb/state/web.tsv" || fail "web rm contradictory A+B must preserve web.tsv row"
+	kill -0 "$a_desc_pid" 2>/dev/null || fail "web rm contradictory A+B must leave A descendant alive when failing closed"
+	kill -0 "$b_sup_pid" 2>/dev/null || fail "web rm contradictory A+B must leave B supervisor alive"
+	kill -0 "$b_child_pid" 2>/dev/null || fail "web rm contradictory A+B must leave B child alive"
+
+	# Once A descendant exits, stale dead A .meta + live replacement B .supervisor.json recovers cleanly via web rm
+	kill -KILL "$a_desc_pid" 2>/dev/null || true
+	wait "$a_desc_pid" 2>/dev/null || true
+	run_proj "$sb" web rm contra-svc --yes
+	_wait_pid_gone "$b_sup_pid" || fail "contra-svc web rm after A exit must stop B supervisor $b_sup_pid"
+	_wait_pid_gone "$b_child_pid" || fail "contra-svc web rm after A exit must stop B child $b_child_pid"
+	[ ! -e "$contra_meta" ] && [ ! -e "$contra_sup" ] && [ ! -e "$sb/state/web-run/contra-svc.stopped" ] || fail "contra-svc web rm must clean runtime files"
+	! grep -q '^contra-svc	' "$sb/state/web.tsv" || fail "contra-svc web rm must drop web.tsv row"
+
+	# Same-instance_id primary /proc/<pid>/stat mismatch while .supervisor.json points to live supervisor
+	local sm_port sm_meta sm_sup sm_pid sm_child_pid sm_orig_meta sm_tamper_kind sm_before sm_sup_before
+	sm_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start stat-mis-svc "$sm_port" -- sleep 60 >/dev/null
+	sm_meta="$sb/state/web-run/stat-mis-svc.meta"
+	sm_sup="$sb/state/web-run/stat-mis-svc.supervisor.json"
+	sm_child_pid=""
+	for _ in $(seq 1 40); do
+		[ -f "$sm_sup" ] && sm_child_pid=$(jq -r '.child_pid // empty' "$sm_sup" 2>/dev/null || true) && [ -n "${sm_child_pid:-}" ] && break
+		sleep 0.05
+	done
+	[ -f "$sm_sup" ] && [ -n "${sm_child_pid:-}" ] || fail "stat-mis-svc missing live .supervisor.json fixture"
+	sm_pid=$(jq -r '.pid' "$sm_meta")
+	kill -0 "$sm_pid" 2>/dev/null || fail "stat-mis-svc supervisor $sm_pid must be alive"
+	kill -0 "$sm_child_pid" 2>/dev/null || fail "stat-mis-svc child $sm_child_pid must be alive"
+	sm_orig_meta=$(cat "$sm_meta")
+	sm_sup_before=$(cat "$sm_sup")
+
+	for sm_tamper_kind in starttime pgid; do
+		printf '%s\n' "$sm_orig_meta" > "$sm_meta"
+		chmod 600 "$sm_meta"
+		"$REAL_PYTHON3" -c '
+import json, sys
+p, kind = sys.argv[1], sys.argv[2]
+d = json.load(open(p))
+if kind == "starttime":
+    d["starttime"] = str(d["starttime"]) + "99"
+else:
+    d["pgid"] = int(d["pgid"]) + 12345
+open(p, "w").write(json.dumps(d) + "\n")
+' "$sm_meta" "$sm_tamper_kind"
+		sm_before=$(cat "$sm_meta")
+
+		status_json=$(run_proj "$sb" web status stat-mis-svc --json 2>/dev/null)
+		printf '%s' "$status_json" | jq -e '.status == "unverifiable" and .pid == "0"' >/dev/null || fail "same-instance $sm_tamper_kind mismatch with live .supervisor.json must report unverifiable (not stopped)"
+
+		rc=0
+		out=$(run_proj "$sb" web stop stat-mis-svc 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web stop must fail closed on same-instance $sm_tamper_kind mismatch with live .supervisor.json"
+		assert_contains "$out" "unverifiable stop, rc=3" "web stop same-instance $sm_tamper_kind mismatch must report rc=3"
+		assert_eq "$(cat "$sm_meta")" "$sm_before" "web stop same-instance $sm_tamper_kind mismatch must preserve .meta"
+		assert_eq "$(cat "$sm_sup")" "$sm_sup_before" "web stop same-instance $sm_tamper_kind mismatch must preserve .supervisor.json"
+		grep -q '^stat-mis-svc	' "$sb/state/web.tsv" || fail "web stop same-instance $sm_tamper_kind mismatch must preserve web.tsv row"
+		kill -0 "$sm_pid" 2>/dev/null || fail "web stop same-instance $sm_tamper_kind mismatch must leave supervisor alive"
+		kill -0 "$sm_child_pid" 2>/dev/null || fail "web stop same-instance $sm_tamper_kind mismatch must leave child alive"
+
+		rc=0
+		out=$(run_proj "$sb" web rm stat-mis-svc --yes 2>&1) || rc=$?
+		[ "$rc" -ne 0 ] || fail "web rm must fail closed on same-instance $sm_tamper_kind mismatch with live .supervisor.json"
+		assert_contains "$out" "unverifiable stop, rc=3" "web rm same-instance $sm_tamper_kind mismatch must report rc=3"
+		assert_eq "$(cat "$sm_meta")" "$sm_before" "web rm same-instance $sm_tamper_kind mismatch must preserve .meta"
+		assert_eq "$(cat "$sm_sup")" "$sm_sup_before" "web rm same-instance $sm_tamper_kind mismatch must preserve .supervisor.json"
+		grep -q '^stat-mis-svc	' "$sb/state/web.tsv" || fail "web rm same-instance $sm_tamper_kind mismatch must preserve web.tsv row"
+		kill -0 "$sm_pid" 2>/dev/null || fail "web rm same-instance $sm_tamper_kind mismatch must leave supervisor alive"
+		kill -0 "$sm_child_pid" 2>/dev/null || fail "web rm same-instance $sm_tamper_kind mismatch must leave child alive"
+	done
+
+	# Restoring valid .meta allows clean teardown via web rm
+	printf '%s\n' "$sm_orig_meta" > "$sm_meta"
+	chmod 600 "$sm_meta"
+	run_proj "$sb" web rm stat-mis-svc --yes
+	_wait_pid_gone "$sm_pid" || fail "stat-mis-svc web rm after restore must stop supervisor $sm_pid"
+	_wait_pid_gone "$sm_child_pid" || fail "stat-mis-svc web rm after restore must stop child $sm_child_pid"
+	[ ! -e "$sm_meta" ] && [ ! -e "$sm_sup" ] && [ ! -e "$sb/state/web-run/stat-mis-svc.stopped" ] || fail "stat-mis-svc web rm must clean runtime files"
+	! grep -q '^stat-mis-svc	' "$sb/state/web.tsv" || fail "stat-mis-svc web rm must drop web.tsv row"
 
 	for svc_name in reg-ok-start reg-ok-ens; do
 		port_rb=$(alloc_free_port)
