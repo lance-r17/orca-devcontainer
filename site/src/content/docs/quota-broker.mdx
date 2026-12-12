@@ -162,18 +162,18 @@ QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 
 Docker reads `.devcontainer/.env` via `--env-file` (`.devcontainer/devcontainer.json`) **only when creating or rebuilding** the container (after which `.devcontainer/post-start.sh` invokes `proj web autostart` and `quota setup` so `_web_launch_daemon` in `tools/proj/lib.sh` propagates those variables into `quota-mcp`). By contrast, **restarting or reopening an existing container** retains the environment captured when the container was created, so edits to `.devcontainer/.env` do **not** take effect until you rebuild or recreate the container.
 
-To apply and persist changes inside an **existing** container session without rebuilding, run `quota setup` with inline env vars (which validates and writes `0600` `$QUOTA_STATE/http.env` and atomically reloads `quota-mcp` so settings survive restarts and stripped `post-start.sh` / bot environments; `proj web restart quota-mcp` alone inherits only the invoking shell's environment unless persisted in `http.env` or `.devcontainer/.env`):
+To apply and persist changes inside an **existing** container session without rebuilding, run `quota setup` with inline env vars (which validates and writes `0600` `$QUOTA_STATE/http.env` and reloads `quota-mcp` when active — while preserving an intentional `.stopped` state via `--respect-stopped`, leaving `quota_meta.http_env_reload_pending` queued until `quota-mcp` is explicitly started or restarted; `proj web restart quota-mcp` alone inherits only the invoking shell's environment unless persisted in `http.env` or `.devcontainer/.env`):
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
 quota setup --json
 
-# Fast (<2s, read-only) verification including Check B (quota_allowed_host HTTP 200)
+# Fast (<2s) verification — inspect checks.quota_allowed_host.status === "pass" (ok: true allows skip)
 proj web doctor --json
 ```
 
-To remove the persisted `http.env` fallback and reload `quota-mcp`:
+To remove only the persisted `http.env` fallback and reload `quota-mcp` (note: this is **not** a guaranteed auth rollback — a direct `proj web restart quota-mcp` still honors any non-empty `QUOTA_HTTP_TOKEN` / `QUOTA_ALLOWED_HOSTS` present in the invoking shell or container environment, and a future `quota setup` run with those non-empty environment variables set will recreate `$QUOTA_STATE/http.env`; to disable HTTP auth completely, also unset/remove those variables from `.devcontainer/.env` and rebuild/recreate the container):
 
 ```bash
 rm -f "${QUOTA_STATE:-$HOME/.config/quota}/http.env" && proj web restart quota-mcp

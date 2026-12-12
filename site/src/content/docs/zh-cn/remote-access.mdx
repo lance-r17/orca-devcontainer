@@ -35,7 +35,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 <CliReferenceTable locale="zh-cn" group="remotePreview" />
 
-同样地，在手机上打开 `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。由于用户态 `tailscaled` 会将 Tailnet TCP 直接转发至 `127.0.0.1:6771`，因此应让 `:6771` [Quota Broker](../quota-broker/) 保持回环托管绑定在 `127.0.0.1:6771`（无需改为 `0.0.0.0:6771`，除非在非 Tailscale 局域网方案中先停止 `quota-mcp`），只需在 `.devcontainer/.env` 中配置 `QUOTA_HTTP_TOKEN`（`>= 16` 字符）与 `QUOTA_ALLOWED_HOSTS` —— Docker **仅在创建或重建容器时**通过 `--env-file` 在 `post-start.sh` 之前读取 `.devcontainer/.env`，而**重启或重新打开现有容器时**会沿用创建时的环境变量（修改 `.devcontainer/.env` 需重建或重新创建容器方可持久化）；如需在现有容器中不重建即刻生效并持久化，请执行 `QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 quota setup`（自动写入 `0600` 权限的 `$QUOTA_STATE/http.env` 并原子重载 `quota-mcp`，或仅执行行内 `proj web restart quota-mcp` 作临时覆盖；未配置密钥时回环绑定会对非回环 `Host` 头 fail-closed 返回 `403`）。启用鉴权后，`GET /` 为浏览器提供 **Token Sign-In** 表单（`POST /auth/login`）或接受 `Authorization: Bearer` 换取 8h `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`）并支持页眉 `SIGN OUT`（`POST /auth/logout`），而 `/api/state` 校验该 Cookie 或 `Authorization: Bearer`（未认证返回 `401` JSON）。请注意 `QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验而**不构成网络隔离** —— 请通过私有 Tailscale ACL 限制 `:6771` 访问（严禁 Tailscale Funnel 或暴露公网），并在任何经由 `127.0.0.1` 转发的反向代理自行拦截或鉴权 `POST /statusline/claude`。
+同样地，在手机上打开 `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` 即可直接检索已入库的 Knowledge Vault 规范笔记。由于用户态 `tailscaled` 会将 Tailnet TCP 直接转发至 `127.0.0.1:6771`，因此应让 `:6771` [Quota Broker](../quota-broker/) 保持回环托管绑定在 `127.0.0.1:6771`（无需改为 `0.0.0.0:6771`，除非在非 Tailscale 局域网方案中先停止 `quota-mcp`），只需在 `.devcontainer/.env` 中配置 `QUOTA_HTTP_TOKEN`（`>= 16` 字符）与 `QUOTA_ALLOWED_HOSTS` —— Docker **仅在创建或重建容器时**通过 `--env-file` 在 `post-start.sh` 之前读取 `.devcontainer/.env`，而**重启或重新打开现有容器时**会沿用创建时的环境变量（修改 `.devcontainer/.env` 需重建或重新创建容器方可持久化）；如需在现有容器中不重建即刻生效并持久化，请执行 `QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 quota setup`（会校验并写入 `0600` 权限的 `$QUOTA_STATE/http.env` 并在服务活跃时重载 `quota-mcp`，若服务处于 `.stopped` 意图停止状态则通过 `--respect-stopped` 保留停止并保持 `http_env_reload_pending` 挂起直至启动或重启；仅执行行内 `proj web restart quota-mcp` 则仅在当前会话生效而不持久化；未配置密钥时回环绑定会对非回环 `Host` 头 fail-closed 返回 `403`）。启用鉴权后，`GET /` 为浏览器提供 **Token Sign-In** 表单（`POST /auth/login`）或接受 `Authorization: Bearer` 换取 8h `HttpOnly`、`SameSite=Strict` 的 `quota_session` Cookie（HTTPS 下附加 `; Secure`）并支持页眉 `SIGN OUT`（`POST /auth/logout`），而 `/api/state` 校验该 Cookie 或 `Authorization: Bearer`（未认证返回 `401` JSON）。请注意 `QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验而**不构成网络隔离** —— 请通过私有 Tailscale ACL 限制 `:6771` 访问（严禁 Tailscale Funnel 或暴露公网），并在任何经由 `127.0.0.1` 转发的反向代理自行拦截或鉴权 `POST /statusline/claude`。
 
 ## 使用限制与注意事项
 
@@ -48,11 +48,11 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 ### 部署与重启后快速冒烟检查（`proj web doctor`）
 
-启动、重启或更新 `http.env` / `.devcontainer/.env` 后，运行 `proj web doctor --json`（`<2s`，只读）即可一次验证三项运行时不变式：
+启动、重启或更新 `http.env` / `.devcontainer/.env` 后，请运行 `proj web doctor --json`（`<2s`）并显式核对每个检查项的 `status`（`pass` 与 `skip`）——退出码 `0`（`ok: true`）仅表示无任何检查返回 `fail`，因为 Check B 与 Check C 返回 `skip` 时 `ok` 仍为 `true`：
 
-- **受管服务监督状态**（`services`）：确认 `kb-mcp`（`:6770`）与 `quota-mcp`（`:6771`）均运行于 `web-supervisor.py` 下、持有自身 TCP 监听套接字，且 `/health` 返回 HTTP `200`（未标记 `.stopped` 时）。
-- **Tailnet MagicDNS `Host` 白名单回归探测**（`quota_allowed_host`）：当 `$QUOTA_STATE/http.env` 同时配置 `QUOTA_HTTP_TOKEN` 与 `QUOTA_ALLOWED_HOSTS` 时，携带首个配置主机头（`orca-devcontainer.YOUR_TAILNET.ts.net:6771`）探测回环 `:6771/health` 并断言 HTTP `200`（在不回显主机名或令牌的前提下捕获 `403 Forbidden host` 回归）。
-- **`:6770/mcp` 写入隔离围栏**（`kb_mcp_write_fence`）：确认未鉴权 `POST /mcp` `tools/list` 返回 HTTP `200` 且暴露写入工具数为 `0`。
+- **受管服务监督状态**（`checks.services`）：确认活跃的（非 `.stopped`）`kb-mcp`（`:6770`）与 `quota-mcp`（`:6771`）均运行于 `web-supervisor.py` 下、持有自身 TCP 监听套接字且 `/health` 返回 HTTP `200`（注意探测 `quota-mcp` `/health` 会打开 `quota.sqlite`，若账本未初始化可能触发建表或迁移）。
+- **Tailnet MagicDNS `Host` 白名单回归探测**（`checks.quota_allowed_host`）：**仅读取**持久化 `$QUOTA_STATE/http.env`（不读取 `.devcontainer/.env` 或运行中守护进程的环境），且在因服务失败而跳过前**先行校验** `$QUOTA_STATE` 与 `http.env` 文件安全性及格式——因此即使 Check A 失败，不安全权限、符号链接或非法配置仍会使 Check B 失败。当文件合法且同时配置 `QUOTA_HTTP_TOKEN` 与 `QUOTA_ALLOWED_HOSTS` 且 `quota-mcp` 通过 Check A 时，携带首个配置主机头（`orca-devcontainer.YOUR_TAILNET.ts.net:6771`）探测回环 `:6771/health` 并断言 HTTP `200`（`status: "pass"`；`http.env` 缺失/不全或 `quota-mcp` 停止/缺失时返回 `status: "skip"`）。
+- **`:6770/mcp` 写入隔离围栏**（`checks.kb_mcp_write_fence`）：发送单次未鉴权 `POST /mcp` `tools/list` 探针，确认返回 HTTP `200` 且暴露写入工具数为 `0`（`status: "pass"`；`kb-mcp` 缺失、`.stopped` 或未运行时返回 `status: "skip"`；不校验已鉴权工具集）。
 
 ```bash
 proj web doctor --json

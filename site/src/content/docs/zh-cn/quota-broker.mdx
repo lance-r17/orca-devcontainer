@@ -162,18 +162,18 @@ QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 
 Docker **仅在创建或重建容器时**通过 `--env-file`（`.devcontainer/devcontainer.json`）读取 `.devcontainer/.env`（随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon` 在 `tools/proj/lib.sh` 中将环境变量透传给 `quota-mcp`）。相比之下，**重启或重新打开现有容器时**会沿用容器创建时捕获的环境，因此修改 `.devcontainer/.env` 后**不会**立即生效，直到重建或重新创建容器为止。
 
-若希望在**当前现有容器会话中**不重建容器即刻生效并持久化，请携带行内环境变量执行 `quota setup`（校验并写入 `0600` 权限的 `$QUOTA_STATE/http.env` 后原子重载 `quota-mcp`，使其在后续重启和精简环境下的 `post-start.sh` 中继续生效；仅运行 `proj web restart quota-mcp` 时只继承当前 Shell 环境，除非同步落盘至 `http.env` 或 `.devcontainer/.env`）：
+若希望在**当前现有容器会话中**不重建容器即刻生效并持久化，请携带行内环境变量执行 `quota setup`（校验并写入 `0600` 权限的 `$QUOTA_STATE/http.env`，并在服务活跃时重载 `quota-mcp`——若 `quota-mcp` 处于 `.stopped` 意图停止状态，则通过 `--respect-stopped` 保持停止并将 `quota_meta.http_env_reload_pending` 保留至显式启动或重启；仅运行 `proj web restart quota-mcp` 时只继承当前 Shell 环境，除非同步落盘至 `http.env` 或 `.devcontainer/.env`）：
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
 quota setup --json
 
-# 运行快速（<2s）只读冒烟校验（含 Check B：quota_allowed_host 返回 HTTP 200）
+# 运行快速（<2s）冒烟校验——请确认 checks.quota_allowed_host.status === "pass"（ok: true 允许 skip）
 proj web doctor --json
 ```
 
-如需移除已持久化的 `http.env` 回退配置并重载 `quota-mcp`：
+如需仅移除已持久化的 `http.env` 回退文件并重启 `quota-mcp`（请注意：这**并非**可靠的鉴权回退——直接执行 `proj web restart quota-mcp` 仍会读取当前 Shell 或容器环境中非空的 `QUOTA_HTTP_TOKEN` / `QUOTA_ALLOWED_HOSTS`，且后续携带这些非空环境变量运行 `quota setup` 会重新生成 `$QUOTA_STATE/http.env`；如需彻底关闭 HTTP 鉴权，必须同时取消这些环境变量并从 `.devcontainer/.env` 移除后重建/重新创建容器）：
 
 ```bash
 rm -f "${QUOTA_STATE:-$HOME/.config/quota}/http.env" && proj web restart quota-mcp

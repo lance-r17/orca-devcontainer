@@ -109,14 +109,14 @@ KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest
 
 - **单属主监督与会话退出免疫**：运行于 `tools/proj/web-supervisor.py` 之后（两次 `fork` 脱离、`setsid`、非组长 `setpgid(0, 0)`、关闭继承锁与 PTY 描述符、忽略 `SIGHUP`、剥离会话/IPC 环境变量，并校验属主为当前用户的 `0600` 日志 `~/.config/proj/web-logs/kb-mcp.log`），异常退出按 `1s..30s` 有界指数退避重启（稳定运行满 `60s` 重置），全程通过内核 `pidfd` 发送信号。
 - **意图停止状态追踪（`--respect-stopped`）**：执行 `proj web stop kb-mcp` 会写入 `$PROJ_WEB_RUN/kb-mcp.stopped`，`proj web autostart` 与 `kb setup`（`--respect-stopped`）在跨启动或端口/命令变更时均会保留该停止状态，直到显式运行 `proj web restart kb-mcp` 或 `proj web rm kb-mcp --yes`（注意 `kb setup --skip-web` 仅对当次执行有效，不会阻断后续 `.devcontainer/post-start.sh` 拉起）。
-- **监听归属与健康校验**：拒绝劫持未托管端口占用（`port-conflict` 退出 `2`），并通过 `proj web status kb-mcp --json`、限定于 `child_pid` 进程树的 `/proc/net/tcp`+`tcp6` 套接字 inode 归属校验以及 `GET http://127.0.0.1:PORT/health`（HTTP `200` 且 `{ ok: true }`）确认就绪。
+- **监听归属与健康校验**：内层 `proj web ensure` 遇未托管端口占用时拒绝劫持并返回 `port-conflict`（退出码 `2`），而 `kb setup` 会捕获该错误并抛出异常，使外层 `kb` CLI 退出码为 `1`。在启动/运行时，通过 `proj web status kb-mcp --json`、限定于 `child_pid` 进程树的 `/proc/net/tcp`+`tcp6` 套接字 inode 归属校验以及 `GET http://127.0.0.1:PORT/health`（HTTP `200` 且 `{ ok: true }`）确认就绪。
 
 ### HTTP 端点（`kb serve`）
 
 <KbSpecTable locale="zh-cn" kind="endpoints" />
 
 <Aside type="caution" title="HTTP 草稿隔离与 canWrite 写入保护（由 proj web doctor 巡检）">
-当 `KB_MCP_TOKEN` 未设置或 `POST /mcp` 请求头（`crypto.timingSafeEqual` 比对 `Authorization: Bearer`）校验失败时，全部 `4` 个 `canWrite` 受控工具（`kb_save_draft`、`kb_promote`、`kb_delete_draft`、`kb_ingest_youtube`）均从 `tools/list` 隐藏，直接调用将返回 JSON-RPC `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。当提供有效 `Bearer KB_MCP_TOKEN` 调用 `kb_ingest_youtube` 时，响应中的 `relatedKbMatches` 会返回匹配的本地知识库记录——包含暂存草稿的标题与摘要（`includeDrafts: true`）。`proj web doctor [--json]`（及 `.devcontainer/post-start.sh` 第 `09` 步）会通过 Check C（`kb_mcp_write_fence`）发送未鉴权只读 `POST /mcp` `tools/list` 请求，确认返回 HTTP `200` 且 `exposed_write_tools: []`。
+当 `KB_MCP_TOKEN` 未设置或 `POST /mcp` 请求头（`crypto.timingSafeEqual` 比对 `Authorization: Bearer`）校验失败时，全部 `4` 个 `canWrite` 受控工具（`kb_save_draft`、`kb_promote`、`kb_delete_draft`、`kb_ingest_youtube`）均从 `tools/list` 隐藏，直接调用将返回 JSON-RPC `-32001`；同时 `draft:*` 草稿笔记严禁通过未鉴权 HTTP MCP 或 Web 阅读器接口读取。当提供有效 `Bearer KB_MCP_TOKEN` 调用 `kb_ingest_youtube` 时，响应中的 `relatedKbMatches` 会返回匹配的本地知识库记录——包含暂存草稿的标题与摘要（`includeDrafts: true`）。`proj web doctor [--json]`（及 `.devcontainer/post-start.sh` 第 `09` 步）会在启动或按需运行时通过单次未鉴权 `POST /mcp` `tools/list` 探针（Check C，`kb_mcp_write_fence`）校验未鉴权写入围栏，确认返回 HTTP `200` 且 `exposed_write_tools: []`（不校验已鉴权工具集）。
 </Aside>
 
 ### MCP 工具与资源列表（共 8 个工具）

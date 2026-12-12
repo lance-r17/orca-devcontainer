@@ -224,8 +224,8 @@ export const PORTS: readonly PortSpec[] = [
     logPath: '~/.config/proj/web-logs/kb-mcp.log',
     protocol: 'Streamable HTTP POST /mcp + Web Reader GET /',
     summary: {
-      en: 'Managed by proj web ensure kb-mcp 6770 --respect-stopped behind web-supervisor.py (teardown-immune + .stopped tracking, matching quota-mcp). Read-only HTTP MCP (4 read tools) & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks all 8 tools including write & YouTube ingestion tools, verified continuously by proj web doctor Check C (kb_mcp_write_fence).',
-      'zh-cn': '由 proj web ensure kb-mcp 6770 --respect-stopped 交由 web-supervisor.py 监督托管（具备会话退出免疫与 .stopped 意图持久化，与 quota-mcp 一致）。默认提供只读 HTTP MCP（4 个只读工具）与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后解锁全部 8 个工具（含写入与 YouTube 视频摄取），并由 proj web doctor Check C（kb_mcp_write_fence）持续校验只读隔离。',
+      en: 'Managed by proj web ensure kb-mcp 6770 --respect-stopped behind web-supervisor.py (teardown-immune + .stopped tracking, matching quota-mcp). Read-only HTTP MCP (4 read tools) & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks all 8 tools including write & YouTube ingestion tools, with unauthenticated write-fence isolation checked via one-shot POST /mcp tools/list probes in proj web doctor Check C (kb_mcp_write_fence) at startup or on demand (does not verify authenticated tool sets).',
+      'zh-cn': '由 proj web ensure kb-mcp 6770 --respect-stopped 交由 web-supervisor.py 监督托管（具备会话退出免疫与 .stopped 意图持久化，与 quota-mcp 一致）。默认提供只读 HTTP MCP（4 个只读工具）与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后解锁全部 8 个工具（含写入与 YouTube 视频摄取），启动或按需运行 proj web doctor Check C（kb_mcp_write_fence）时以单次未鉴权 POST /mcp tools/list 探针校验只读写入围栏（不校验已鉴权工具集）。',
     },
   },
   {
@@ -638,8 +638,8 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
     scriptOrCommand: 'bash tools/proj/proj web doctor',
     logOrState: '~/.config/proj/web.tsv, :6770, :6771',
     description: {
-      en: 'Final read-only runtime smoke gate (<2s, zero mutations): verifies active (non-.stopped) supervised Managed services own their TCP listeners and return HTTP 200 on /health, probes quota-mcp allowed-host Host header when $QUOTA_STATE/http.env sets both QUOTA_HTTP_TOKEN and QUOTA_ALLOWED_HOSTS, and asserts unauthenticated :6770/mcp hides all 4 write tools — turning any unresolved autostart port-conflict into a non-zero post-start.sh exit.',
-      'zh-cn': '最终只读运行时冒烟门禁（<2s、零状态修改）：校验所有未标记 .stopped 的受管服务由 web-supervisor.py 监督、拥有 TCP 监听套接字且 /health 返回 HTTP 200；当 $QUOTA_STATE/http.env 同时配置 QUOTA_HTTP_TOKEN 与 QUOTA_ALLOWED_HOSTS 时校验 quota-mcp 允许主机头；并校验未鉴权 :6770/mcp 隐藏全部 4 个写入工具——将 autostart 遗留的未解决端口冲突转为 post-start.sh 非零退出码。',
+      en: 'Final read-only runtime smoke gate (<2s; mutates no $PROJ_STATE, supervisor registry/process state, or KB notes — though probing quota-mcp /health opens quota.sqlite, which can initialize or migrate an uninitialized ledger): verifies active (non-.stopped) supervised Managed services own their TCP listeners and return HTTP 200 on /health, reads and validates persisted $QUOTA_STATE/http.env before skipping on a failed service to probe quota-mcp allowed-host Host header when configured, and runs a one-shot unauthenticated POST /mcp tools/list write-fence probe on :6770 — exiting 0 when no check fails (skip/stopped permitted; inspect per-check status) and turning any unresolved autostart port-conflict into a non-zero post-start.sh exit.',
+      'zh-cn': '最终只读运行时冒烟门禁（<2s；不修改 $PROJ_STATE、监督注册表/进程状态或知识库笔记——注意探测 quota-mcp /health 会打开 quota.sqlite，若账本尚未初始化则会创建或迁移表结构）：校验所有未标记 .stopped 的受管服务由 web-supervisor.py 监督、拥有 TCP 监听套接字且 /health 返回 HTTP 200；在因 Check A 失败跳过前先读取并校验持久化 $QUOTA_STATE/http.env（配置完整时探测 quota-mcp 允许主机头）；并向 :6770 发送单次未鉴权 POST /mcp tools/list 探针校验写入围栏——无 fail 即退出 0（允许 skip/stopped，请逐项检查 status），并将 autostart 遗留的未解决端口冲突转为 post-start.sh 非零退出码。',
     },
   },
 ];
@@ -795,8 +795,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj web status [SERVICE_NAME] [--json]',
       description: {
-        en: 'Inspect all registered services or one SERVICE_NAME (--json adds supervised, stopped_intentionally, starttime, child_pid, child_starttime, restarts, supervisor_state, last_exit_code, last_exit_signal).',
-        'zh-cn': '查看全部或单个 SERVICE_NAME 的受管服务状态（单服务 --json 额外返回 supervised、stopped_intentionally、starttime、child_pid、child_starttime、restarts、supervisor_state、last_exit_code 与 last_exit_signal）。',
+        en: 'Inspect all registered services or one SERVICE_NAME (only single-service proj web status SERVICE_NAME --json includes supervised, stopped_intentionally, starttime, child_pid, child_starttime, restarts, supervisor_state, last_exit_code, and last_exit_signal).',
+        'zh-cn': '查看全部或单个 SERVICE_NAME 的受管服务状态（仅单服务 proj web status SERVICE_NAME --json 额外返回 supervised、stopped_intentionally、starttime、child_pid、child_starttime、restarts、supervisor_state、last_exit_code 与 last_exit_signal）。',
       },
     },
     {
@@ -844,8 +844,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj web doctor [--json]',
       description: {
-        en: 'Read-only runtime smoke probes (<2s shared wall-clock deadline, zero LLM calls or $PROJ_STATE mutations): checks supervisor/child identity, listener ownership & GET /health HTTP 200 (Check A), quota-mcp allowed-host Host header when http.env configures auth + hosts (Check B), and unauthenticated :6770/mcp write-tool exclusion (Check C); exits 0 ok, 1 fail, 2 bad flag.',
-        'zh-cn': '只读运行时冒烟巡检（共享 <2s 墙钟截止时间、零上游 LLM 调用且零 $PROJ_STATE 写入）：检查受管服务身份、监听归属与 /health HTTP 200（Check A）、http.env 启用鉴权与主机白名单时的 quota-mcp 允许主机头（Check B）及未鉴权 :6770/mcp 写入工具隔离（Check C）；退出码 0 正常，1 失败，2 参数错误。',
+        en: 'Runtime smoke probes (<2s shared wall-clock deadline, zero LLM calls, zero $PROJ_STATE/supervisor/KB mutations; quota-mcp /health opens quota.sqlite which can initialize/migrate an uninitialized store): checks supervisor/child identity, listener ownership & GET /health HTTP 200 (Check A), validates persisted $QUOTA_STATE/http.env before skipping on Check A failure and probes quota-mcp Host header when configured (Check B), and runs a one-shot unauthenticated :6770/mcp tools/list write-fence probe (Check C); exits 0 when no check fails (skip/stopped allowed; inspect per-check status), 1 on fail, 2 on bad flag.',
+        'zh-cn': '运行时冒烟巡检（共享 <2s 墙钟截止时间，零上游 LLM 调用且不修改 $PROJ_STATE/监督状态/KB；注意 quota-mcp /health 会打开 quota.sqlite，若未初始化可能建表/迁移）：检查受管服务身份、监听归属与 /health HTTP 200（Check A），在因 Check A 失败跳过前先校验持久化 $QUOTA_STATE/http.env 并在配置完整时探测 quota-mcp 主机头（Check B），以及单次未鉴权 :6770/mcp tools/list 写入围栏探测（Check C）；无 fail 即退出 0（允许 skip/stopped，需检查各项 status），失败退出 1，参数错误退出 2。',
       },
     },
   ],
@@ -1136,8 +1136,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj web doctor --json',
       description: {
-        en: 'Fast (<2s) read-only smoke check verifying supervised Managed services (:6770, :6771), Tailnet MagicDNS Host-header acceptance on :6771 when http.env sets auth + hosts, and unauthenticated :6770/mcp write-tool isolation.',
-        'zh-cn': '快速（<2s）只读运行时冒烟检查：校验受管服务（:6770、:6771）监督与健康状态、http.env 启用鉴权时 :6771 对 Tailnet MagicDNS Host 头的放行情况以及 :6770/mcp 未鉴权只读隔离。',
+        en: 'Fast (<2s) runtime smoke check inspecting supervised Managed services (:6770, :6771), persisted $QUOTA_STATE/http.env Host-header acceptance on :6771, and one-shot unauthenticated :6770/mcp write-fence isolation. Exit 0 (ok: true) permits skip checks; inspect each check status (pass vs skip).',
+        'zh-cn': '快速（<2s）运行时冒烟检查：校验受管服务（:6770、:6771）监督与健康状态、持久化 $QUOTA_STATE/http.env 对 :6771 Tailnet MagicDNS Host 头的放行情况，以及单次未鉴权 :6770/mcp 写入隔离探测。退出码 0（ok: true）允许存在 skip 项，请逐项核对 status（pass 与 skip）。',
       },
     },
     {

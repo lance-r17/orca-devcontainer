@@ -273,6 +273,7 @@ function checkDist() {
         'proj web ensure',
         '--respect-stopped',
         'http.env',
+        'http_env_reload_pending',
         'web-supervisor.py',
         'proj web doctor',
       ]) {
@@ -322,6 +323,9 @@ function checkDist() {
         'web-supervisor.py',
         'quota_allowed_host',
         'kb_mcp_write_fence',
+        'openQuotaStore()',
+        'skip',
+        'pass',
         'proj pr-audit',
         '--require-pr-body',
         'rollback_plan',
@@ -335,7 +339,16 @@ function checkDist() {
     }
 
     if (route === '/architecture/' || route === '/zh-cn/architecture/') {
-      for (const requiredToken of ['proj web doctor', 'proj pr-audit', 'HIGH', 'MEDIUM', 'LOW']) {
+      for (const requiredToken of [
+        'proj web doctor',
+        'proj pr-audit',
+        'tools/quota/bin/claude-statusline-hook.sh',
+        'Dockerfile.*',
+        'quota.sqlite',
+        'HIGH',
+        'MEDIUM',
+        'LOW',
+      ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Architecture / PR Risk token "${requiredToken}"`);
         }
@@ -346,13 +359,20 @@ function checkDist() {
       for (const requiredToken of [
         'proj web doctor',
         'http.env',
+        'http_env_reload_pending',
         'quota_allowed_host',
         'kb_mcp_write_fence',
+        'skip',
+        'pass',
       ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Remote Access / Web Doctor token "${requiredToken}"`);
         }
       }
+    }
+
+    if (/verified continuously by proj web doctor|Dockerfile\*/.test(html)) {
+      errors.push(`Stale Round-1 audit phrase found in rendered HTML on ${route}`);
     }
 
     const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
@@ -1172,6 +1192,9 @@ function checkMarkdownAndLlms() {
       'proj web doctor',
       'proj pr-audit',
       'Blast Radius & Rollback Plan',
+      'tools/quota/bin/claude-statusline-hook.sh',
+      'Dockerfile.*',
+      'quota.sqlite',
       'HIGH',
       'MEDIUM',
       'LOW',
@@ -1186,6 +1209,9 @@ function checkMarkdownAndLlms() {
       'web-supervisor.py',
       'quota_allowed_host',
       'kb_mcp_write_fence',
+      'openQuotaStore()',
+      'skip',
+      'pass',
       'proj pr-audit',
       '--require-pr-body',
       'Blast Radius & Rollback Plan',
@@ -1249,6 +1275,7 @@ function checkMarkdownAndLlms() {
       'proj web ensure',
       '--respect-stopped',
       'http.env',
+      'http_env_reload_pending',
       'web-supervisor.py',
       'proj web doctor',
       'quota_status',
@@ -1281,8 +1308,11 @@ function checkMarkdownAndLlms() {
       'proj web qr',
       'proj web doctor',
       'http.env',
+      'http_env_reload_pending',
       'quota_allowed_host',
       'kb_mcp_write_fence',
+      'skip',
+      'pass',
       '> [!NOTE]',
       '> [!CAUTION]',
     ],
@@ -1345,6 +1375,9 @@ function checkMarkdownAndLlms() {
       }
       if (/\bv8\.3\b/i.test(md)) {
         errors.push(`${relMd} contains stale v8.3 reference`);
+      }
+      if (/verified continuously by proj web doctor|Dockerfile\*/.test(md)) {
+        errors.push(`${relMd} contains stale Round-1 audit phrase`);
       }
 
       for (const chrome of FORBIDDEN_UI_CHROME) {
