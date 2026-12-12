@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import CategoriesTable from '../../../components/specs/CategoriesTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态、后台 Web 服务、运行时冒烟巡检（`proj web doctor`）及 PR 爆炸半径预审（`proj pr-audit`）的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`SKILL`、`SERVICE_NAME`、`PORT`、`DIR`、`REF`、`PR_BODY_FILE`、`FIRST_ALLOWED_HOST`、`YOUR_HOST_ADDRESS`、`USERNAME`）替换为真实值。
+`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态、后台 Web 服务、运行时冒烟巡检（`proj web doctor`）及集成 `Oxlint` 反冗余门禁的 PR 爆炸半径预审（`proj pr-audit`）的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`GIT_URL`、`SKILL`、`SERVICE_NAME`、`PORT`、`DIR`、`REF`、`PR_BODY_FILE`、`FIRST_ALLOWED_HOST`、`YOUR_HOST_ADDRESS`、`USERNAME`）替换为真实值。
 
 ## 6 个项目分类目录
 
@@ -25,14 +25,44 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 ## Agent 技能源与清单生命周期
 
-`proj` 在 `~/.config/proj/sources.tsv` 中维护技能源（默认预置 `mattpocock` 与 `pstack`），将源仓库缓存于 `~/.cache/proj/sources/`，并在 `~/.config/proj/installed.tsv` 中记录每次安装对应的目录与最后修改该技能的 Git 提交 SHA。
+`proj` 在 `~/.config/proj/sources.tsv` 中维护技能源（全新初始化时自动预置 `mattpocock`、`pstack` 与 `humanlayer`：`https://github.com/humanlayer/skills.git`），将源仓库缓存于 `~/.cache/proj/sources/`，并在 `~/.config/proj/installed.tsv` 中记录每次安装对应的目录与最后修改该技能的 Git 提交 SHA。
 
 | 核心概念 | 路径 / 取值 | 语义说明 |
 | :--- | :--- | :--- |
 | **User 作用域** | `~/.agents/skills/SKILL` | 全局可见，容器内所有编码 Agent 均可调用。 |
 | **Project 作用域** | `PROJECT_DIR/.agents/skills/SKILL` | 随 `$PROJ_ROOT` 下的特定项目仓库一同存放。 |
-| **推荐预设集（Preset）** | `~/.config/proj/presets/SOURCE.txt` | 首次初始化按源生成，永不覆盖，可自由增删技能名称。 |
+| **推荐预设集（Preset）** | `~/.config/proj/presets/SOURCE.txt` | 仅在缺失时按源初始化一次，永不覆盖，可自由增删技能名称。 |
 | **未追踪技能（Untracked）** | 存在于磁盘但不在 `installed.tsv` | 由 `proj skill doctor` 识别（例如 Orca 内置自更新存根技能）。 |
+
+### 内置精选技能源、首次初始化与默认预设
+
+| 技能源 | Git 仓库地址 | 预设文件与默认包含技能 |
+| :--- | :--- | :--- |
+| `mattpocock` | `https://github.com/mattpocock/skills.git` | `~/.config/proj/presets/mattpocock.txt`（`setup-matt-pocock-skills`、`ask-matt`、`grill-me`、`grill-with-docs`、`improve-codebase-architecture`、`tdd`）。 |
+| `pstack` | `https://github.com/backnotprop/pstack.git` | `~/.config/proj/presets/pstack.txt`（`figure-it-out`、`interrogate`、`how`、`why`、`unslop`、`bro`、`arena`、`sharpen`、`reflect`、`teach`）。 |
+| `humanlayer` | `https://github.com/humanlayer/skills.git` | `~/.config/proj/presets/humanlayer.txt` 预置 5 个高频日常技能（`show-me`、`rpi`、`visual-pr`、`improve-claude-md`、`narrow-react-prop-types`）；工作流脚手架技能 `design-control-loop` 与 `build-iterated-agentic-loop` 保留为按需通过 `proj skill install humanlayer SKILL` 显式安装。 |
+
+- **`proj_init()` 初始化精确语义**：仅当 `~/.config/proj/sources.tsv`（`$PROJ_SOURCES_FILE`）不存在或为空文件时，`proj_init()` 才会原子写入全部三个精选技能源（`mattpocock`、`pstack`、`humanlayer`）。若已有非空的自定义 `sources.tsv`，`proj_init()` **绝不会**覆写现有配置，也不会强行注入 `pstack` 或 `humanlayer`（仅在缺失 `mattpocock` 行时为兼容旧环境追加该行）。既有容器需通过 `proj skill source-add humanlayer https://github.com/humanlayer/skills.git` 显式添加 `humanlayer`。同理，`~/.config/proj/presets/SOURCE.txt` 仅在不存在时生成，永不覆写用户改动。
+- **嵌套插件目录发现与 Frontmatter 回退解析**：`proj skill list SOURCE` 与 `proj skill install SOURCE SKILL` 会递归扫描诸如 `plugins/PLUGIN/skills/SKILL/SKILL.md` 的嵌套目录（跳过 `.git` 与符号链接，并将 `skills` 父目录归一化为 `root` 分类）。查找技能时优先匹配目录名，未命中则经统一 `_skill_scan_frontmatter` 解析器按 YAML frontmatter `name:` 精确回退匹配（完整支持无引号、双引号及单引号 YAML 标量与行内 `#` 注释）。
+
+### 无头注册技能源与批量安装预设
+
+- **`proj skill source-add SOURCE GIT_URL`**：校验 `SOURCE` 标识符（仅允许 `[A-Za-z0-9._-]+` 且无控制字符），并以 `--reject-userinfo` 模式校验 `GIT_URL`（允许无凭据的 `http(s)://`、无密码 `ssh://` / `git@host:path`、`file://` 或绝对本地路径 `/...`，强制拒绝内嵌 userinfo/凭据、令牌特征、`..` 路径穿越、`?` 查询串、`#` 片段与不支持的协议）。若第一列已存在同名源则直接报错退出 `1`（绝不静默覆盖），参数数量或格式错误返回 `2`。添加后需执行 `proj skill sync SOURCE` 拉取缓存。
+- **`proj skill install-preset SOURCE [--scope user|project] [--project CATEGORY/REPO_NAME]`**：读取 `$PROJ_STATE/presets/SOURCE.txt` 中的所有非空非 `#` 注释行（严格校检该文件及 `sources.tsv` 均为受限路径内的常规无符号链接文本文件），并逐一非交互调用 `skill_install`。默认安装至 `--scope user`；指定 `--scope project` 时必须传入 `--project CATEGORY/REPO_NAME`（在 `--scope user` 下传入 `--project` 会报错退出 `1`）。重复执行可幂等刷新已安装技能（若覆盖来自其他源的同名技能会在 stderr 输出警告）；若源或预设缺失/为空或任一技能安装失败则退出 `1`，非法参数退出 `2`。
+
+```bash
+# 已自定义过 sources.tsv 的存量容器：无头注册 humanlayer 源并同步
+proj skill source-add humanlayer https://github.com/humanlayer/skills.git
+proj skill sync humanlayer
+
+# 批量安装 5 个日常默认预设技能（默认 user 作用域，或指定项目作用域）
+proj skill install-preset humanlayer
+proj skill install-preset humanlayer --scope project --project CATEGORY/REPO_NAME
+
+# 按需单独安装默认预设之外的工作流脚手架技能
+proj skill install humanlayer design-control-loop
+proj skill install humanlayer build-iterated-agentic-loop
+```
 
 <CliReferenceTable locale="zh-cn" group="projSkill" />
 
@@ -82,15 +112,15 @@ proj web status kb-mcp --json
 
 ## PR 爆炸半径风险分级与提交前自检（`proj pr-audit`）
 
-`proj pr-audit`（`tools/proj/pr-audit.py`）将分支变更 diff 确定性划分至 `LOW | MEDIUM | HIGH` 爆炸半径等级，并执行合入前人工回滚方案、开源公共安全扫描与 CLI/`SKILL.md` 参数一致性自检。
+`proj pr-audit`（`tools/proj/pr-audit.py`）将分支变更 diff 确定性划分至 `LOW | MEDIUM | HIGH` 爆炸半径等级，并执行合入前人工回滚方案、开源公共安全扫描、CLI/`SKILL.md` 参数一致性与独立 `Oxlint` 静态反冗余检查。
 
 <CliReferenceTable locale="zh-cn" group="projPrAudit" />
 
 ### 参数默认值与 JSON 输出契约
 
-- **默认参数**：`--repo .`，`--base` 依次解析 `origin/main` 与 `main`（通过 `git merge-base BASE HEAD` 确定基线点并回退至 `BASE`），`--head HEAD`。同时支持 `--flag VALUE` 与 `--flag=VALUE` 传参（`-h`/`--help` 打印用法）。
-- **退出码**：`ok: true` 时退出 `0`；`rollback_plan`、`public_safety` 或 `skill_parity` 任一项为 `fail` 时退出 `1`；非法参数、Git 解析失败或 `--pr-body` 为符号链接/非常规/超限（`> 256 KiB`）文件时退出 `2`。
-- **`--json` 结构**：输出 `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity } }`，其中 `files[]` 来自 `git -c core.quotePath=false diff -z --numstat`，记录 `{ path, added, deleted, binary, old_path? }`。
+- **默认参数**：`--repo .`，`--base` 依次解析 `origin/main` 与 `main`（通过 `git merge-base BASE HEAD` 确定基线点并回退至 `BASE`），`--head HEAD`。同时支持 `--flag VALUE` 与 `--flag=VALUE` 传参（`-h`/`--help` 打印用法与 `## Structural Sketch` 规范建议）。
+- **退出码**：`ok: true` 时退出 `0`；`rollback_plan`、`public_safety`、`skill_parity` 或 `oxlint` 任一项为 `fail` 时退出 `1`；非法参数、Git 解析失败或 `--pr-body` 为符号链接/非常规/超限（`> 256 KiB`）文件时退出 `2`。
+- **`--json` 结构**：输出 `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity, oxlint } }`，其中 `files[]` 来自 `git -c core.quotePath=false diff -z --numstat`，记录 `{ path, added, deleted, binary, old_path? }`。
 
 ### 确定性爆炸半径风险分级（`LOW | MEDIUM | HIGH`）
 
@@ -98,18 +128,22 @@ proj web status kb-mcp --json
 
 | 风险等级 | 确定性判定规则（`classify_risk()`） | 回滚要求与审查范围 |
 | :--- | :--- | :--- |
-| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制文件，且**全部**变更路径均为纯文档/测试：`*.md`；`docs/`（排除 `.sh`、`.py`、`.mjs`、`.js`、`.ts`）；`site/` 下的 `.md`、`.mdx`、`.css`、`.svg`、`.png`；`test.{sh,mjs,js,py}`、`*.test.{mjs,js,ts}`、`*_test.py`、`test_*.py`，或位于 `tests/` / `__tests__/` 目录下。 | `rollback_plan` 为可选（未提供时记为 `skip`）。适用常规文档/测试校验。 |
-| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制资源，或修改了非文档/测试代码文件（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 内的 `.ts`/`.mjs` 脚本）。 | `rollback_plan` 为可选（未提供时记为 `skip`）。需通过对应模块单测与预审检查。 |
-| **`HIGH`** | 命中**任一**条件即触发：`.devcontainer/*`、`.github/workflows/*`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、文件名 `http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/*`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求**在 `--pr-body PR_BODY_FILE` 中包含非空的 `## Blast Radius & Rollback Plan` 章节（传入 `--require-pr-body` 可在未提供 `--pr-body` 时直接 fail）。 |
+| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制文件，且**全部**变更路径均为纯文档/测试：`*.md`；`docs/`（排除 `.sh`、`.py`、`.mjs`、`.js`、`.ts`）；`site/` 下的 `.md`、`.mdx`、`.css`、`.svg`、`.png`；`test.{sh,mjs,js,py}`、`*.test.{mjs,js,ts}`、`*_test.py`、`test_*.py`，或位于 `tests/` / `__tests__/` 目录下。 | `rollback_plan` 为可选（未提供时记为 `skip`）。适用常规文档/测试校验与 `public_safety` / `skill_parity` / `oxlint` 检查。 |
+| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制资源，或修改了非文档/测试代码文件（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 内的 `.ts`/`.mjs` 脚本）。 | `rollback_plan` 为可选（未提供时记为 `skip`）。建议在 PR 正文中附带不超过 25 行的 `## Structural Sketch`（非阻断建议），并通过对应模块单测与 `oxlint` 检查。 |
+| **`HIGH`** | 命中**任一**条件即触发：`.devcontainer/*`、`.github/workflows/*`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、文件名 `http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/*`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求**在 `--pr-body PR_BODY_FILE` 中包含非空的 `## Blast Radius & Rollback Plan` 章节（传入 `--require-pr-body` 可在未提供 `--pr-body` 时直接 fail）；同时建议附带不超过 25 行的 `## Structural Sketch`（非阻断建议）。 |
 
-### 三项提交前自检（`rollback_plan`、`public_safety`、`skill_parity`）
+### 四项提交前自检（`rollback_plan`、`public_safety`、`skill_parity`、`oxlint`）
 
-1. **`rollback_plan`**：读取 `--pr-body PR_BODY_FILE`（`O_NOFOLLOW`、`<= 256 KiB`）。当风险等级为 `HIGH` 时，校验是否存在 `## Blast Radius & Rollback Plan` 章节且包含有效正文（忽略 HTML 注释、`---` 分割线与空标题）；在 CI 或交付脚本中传入 `--require-pr-body`，可在省略 `--pr-body` 时 fail 而不是 `skip`。
+1. **`rollback_plan`**：读取 `--pr-body PR_BODY_FILE`（`O_NOFOLLOW`、`<= 256 KiB`）。当风险等级为 `HIGH` 时，校验是否存在 `## Blast Radius & Rollback Plan` 章节且包含有效正文（忽略 HTML 注释、`---` 分割线与空标题）；在 CI 或交付脚本中传入 `--require-pr-body`，可在省略 `--pr-body` 时 fail 而不是 `skip`。针对 `MEDIUM` 与 `HIGH` PR，`proj pr-audit --help` 与 `proj-cli/SKILL.md` 建议在 PR 正文附上不超过 25 行的 `## Structural Sketch`（概括调用树、模块树或 diff 形态）——该项属于**建议性规范（advisory）**，不会在 `tools/proj/pr-audit.py` 中造成阻断失败。
 2. **`public_safety`**：扫描 `git diff -U0 --no-color` 中的新增行（精确追踪 `@@` Hunk 行号并反转义 Git C 风格引用路径）及 `--pr-body`，覆盖 7 类敏感泄露规则且绝不打印原始密钥值：`private_knowledge_repo`、`url_embedded_credentials`（内嵌 `user:password` 凭据的 URL）、`tailscale_hostname`（非占位 `*.ts.net`）、`orca_pairing_link`（真实配对链接）、`private_key_material`、`api_or_auth_token`（厂商令牌前缀、真实 `Authorization: Bearer` 头及硬编码密钥赋值）与 `personal_absolute_path`（`/Users/USERNAME/` 与 `C:\Users\USERNAME\`）。注意该项属于确定性预审辅助，不能替代人工隐私审查。
 3. **`skill_parity`**：直接从 `--head` 提交历史读取常规 Git Blob（`git ls-tree` + `git cat-file`，绝不读取工作区），验证 `proj`（`tools/proj/proj` 实现 → `cli_usage()` → `tools/proj/proj-cli/SKILL.md`）、`quota`（`tools/quota/bin/quota.mjs` `USAGE` → `tools/quota/skills/quota-broker/SKILL.md`）与 `kb ingest-youtube`（`tools/kb/bin/kb.mjs` → `tools/kb/skills/researcher/SKILL.md`）的子命令与 `--flag` 标志完全同步。
+4. **`oxlint`**：严格从 `--head` 提交历史发现 `tools/kb/` 与 `tools/quota/` 下的常规 `.mjs` Blob（`git ls-tree -r -z`，单文件 `<= 4 MiB`；拒绝符号链接、非 Blob 对象及可执行 linter 配置文件如 `oxlint.config.{mjs,js,cjs,ts}`、`eslint.config.{mjs,js,cjs,ts}`、`.eslintrc.{mjs,js,cjs}`）。在查找 `PATH` 上的 `oxlint` 之前，先严格校验 `--head` 中的 `.oxlintrc.json`（`<= 64 KiB`、禁止 NUL 字节、禁止重复 JSON 键与 JSONC、最大嵌套深度 `32`、仅放行白名单顶层/override 键及 15 个内置插件、递归禁用 `jsPlugins`/`js_plugins`/`extends` 并剥离 `$schema`），配置非法时即使未安装 `oxlint` 也会以 `status: "fail"` 及 `reason: "unsafe_oxlint_config"` fail-closed 退出 `1`。当环境存在 `oxlint`（镜像固定安装 `oxlint@1.97.0` 于 `/usr/local/bin/oxlint`）且存在 `.mjs` 目标时，将其落盘至临时目录并执行 `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json`（`60s` 超时），任一错误或告警均导致 `pr-audit` 失败（记录 `exit_code` 与最多 `50` 条 `diagnostics[]`）；若 `PATH` 中缺失 `oxlint`，则记为非致命 `status: "skip"` 与 `reason: "skipped_missing_binary"`（无目标文件时记为 `no_mjs_targets`）。输出字段为 `{ status, reason?, exit_code?, config?, targets, target_count, diagnostic_count, diagnostics, detail }`。
 
 ```bash
-# 评估当前分支变更风险并执行 public_safety 与 skill_parity 预审
+# 独立运行 Oxlint 反冗余检查（tools/kb/ 与 tools/quota/）
+oxlint -c .oxlintrc.json --disable-nested-config --deny-warnings tools/kb tools/quota
+
+# 评估当前分支变更风险并执行 public_safety、skill_parity 与 oxlint 预审
 proj pr-audit --base origin/main --head HEAD --json
 
 # 配合 PR 正文文件强制校检 HIGH 风险回滚计划章节

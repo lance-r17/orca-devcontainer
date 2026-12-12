@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import CategoriesTable from '../../components/specs/CategoriesTable.astro';
 import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
 
-`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, background web daemons, runtime smoke verification (`proj web doctor`), and PR blast-radius pre-audits (`proj pr-audit`). Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `SKILL`, `SERVICE_NAME`, `PORT`, `DIR`, `REF`, `PR_BODY_FILE`, `FIRST_ALLOWED_HOST`, `YOUR_HOST_ADDRESS`, `USERNAME`) with your real values.
+`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, background web daemons, runtime smoke verification (`proj web doctor`), and PR blast-radius + `Oxlint` anti-slop pre-audits (`proj pr-audit`). Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `GIT_URL`, `SKILL`, `SERVICE_NAME`, `PORT`, `DIR`, `REF`, `PR_BODY_FILE`, `FIRST_ALLOWED_HOST`, `YOUR_HOST_ADDRESS`, `USERNAME`) with your real values.
 
 ## Project Categories
 
@@ -25,14 +25,44 @@ Cloned repositories live under `/workspaces/projects/CATEGORY/REPO_NAME` (config
 
 ## Agent Skills Lifecycle
 
-`proj` tracks skill sources in `~/.config/proj/sources.tsv` (pre-seeded with `mattpocock` and `pstack`), caches source repos under `~/.cache/proj/sources/`, and records every install in `~/.config/proj/installed.tsv` alongside the last Git commit SHA touching that skill directory.
+`proj` tracks skill sources in `~/.config/proj/sources.tsv` (pre-seeded on fresh initialization with `mattpocock`, `pstack`, and `humanlayer` at `https://github.com/humanlayer/skills.git`), caches source repos under `~/.cache/proj/sources/`, and records every install in `~/.config/proj/installed.tsv` alongside the last Git commit SHA touching that skill directory.
 
 | Concept | Path / Value | Semantics |
 | :--- | :--- | :--- |
 | **User scope** | `~/.agents/skills/SKILL` | Available to all coding agents across the container. |
 | **Project scope** | `PROJECT_DIR/.agents/skills/SKILL` | Travels inside a specific repository under `$PROJ_ROOT`. |
-| **Presets** | `~/.config/proj/presets/SOURCE.txt` | Seeded once per source, never overwritten; stores recommended starter skills. |
+| **Presets** | `~/.config/proj/presets/SOURCE.txt` | Seeded once per source when absent, never overwritten; stores recommended starter skills. |
 | **Untracked skills** | Absent from `installed.tsv` | Flagged by `proj skill doctor`, e.g. Orca-bundled stubs or repo-local skills. |
+
+### Curated Sources, Fresh-Init Seeding & Presets
+
+| Source | Git URL | Preset File & Starter Skills |
+| :--- | :--- | :--- |
+| `mattpocock` | `https://github.com/mattpocock/skills.git` | `~/.config/proj/presets/mattpocock.txt` (`setup-matt-pocock-skills`, `ask-matt`, `grill-me`, `grill-with-docs`, `improve-codebase-architecture`, `tdd`). |
+| `pstack` | `https://github.com/backnotprop/pstack.git` | `~/.config/proj/presets/pstack.txt` (`figure-it-out`, `interrogate`, `how`, `why`, `unslop`, `bro`, `arena`, `sharpen`, `reflect`, `teach`). |
+| `humanlayer` | `https://github.com/humanlayer/skills.git` | `~/.config/proj/presets/humanlayer.txt` seeds 5 daily skills (`show-me`, `rpi`, `visual-pr`, `improve-claude-md`, `narrow-react-prop-types`). Workflow scaffolding skills `design-control-loop` and `build-iterated-agentic-loop` remain opt-in via `proj skill install humanlayer SKILL`. |
+
+- **Exact `proj_init()` seeding semantics**: When `~/.config/proj/sources.tsv` (`$PROJ_SOURCES_FILE`) does not exist or is empty, `proj_init()` atomically writes all three curated starter sources (`mattpocock`, `pstack`, `humanlayer`). When a non-empty customized `sources.tsv` already exists, `proj_init()` **never** overwrites your rows and does not inject `pstack` or `humanlayer` (it only appends `mattpocock` if a `mattpocock` entry is missing for legacy compatibility). Existing containers can register `humanlayer` explicitly with `proj skill source-add humanlayer https://github.com/humanlayer/skills.git`. Similarly, `~/.config/proj/presets/SOURCE.txt` files are seeded once only when missing and are never overwritten.
+- **Nested plugin discovery & frontmatter fallback**: `proj skill list SOURCE` and `proj skill install SOURCE SKILL` recursively discover nested layouts such as `plugins/PLUGIN/skills/SKILL/SKILL.md` (skipping `.git` and symlinks, and normalizing a `skills` parent directory to category `root`). Skill resolution checks directory basename first and falls back to exact YAML frontmatter `name:` matching via the shared `_skill_scan_frontmatter` parser (supporting plain, double-quoted, and single-quoted YAML scalars with inline `#` comments).
+
+### Headless Source Registration & Preset Installation
+
+- **`proj skill source-add SOURCE GIT_URL`**: Validates `SOURCE` (`[A-Za-z0-9._-]+`, no control characters) and validates `GIT_URL` with `--reject-userinfo` (accepting clean `http(s)://`, passwordless `ssh://` / `git@host:path`, `file://`, or absolute local `/...` paths, while rejecting embedded userinfo/credentials, token patterns, `..` traversal, `?` query strings, `#` fragments, and unsupported schemes). Refuses duplicate column-1 entries (`source already exists: SOURCE`, exit `1`) without overwriting `sources.tsv`, and exits `2` on missing/extra arguments. Run `proj skill sync SOURCE` afterward to clone the cache.
+- **`proj skill install-preset SOURCE [--scope user|project] [--project CATEGORY/REPO_NAME]`**: Reads non-empty, non-`#` comment lines from `$PROJ_STATE/presets/SOURCE.txt` (enforcing regular symlink-free files inside `$PROJ_STATE/presets` and valid `sources.tsv` membership) and runs `skill_install` non-interactively for every listed skill. Defaults to `--scope user`; `--scope project` requires `--project CATEGORY/REPO_NAME` (`--project` with `--scope user` fails with `--project requires --scope project`). Re-running refreshes already-installed skills idempotently (warning to stderr if overwriting a skill installed from another source) and exits `1` if the source/preset is missing or empty or if any skill install fails (`2` on invalid flags).
+
+```bash
+# Existing containers with a customized sources.tsv: register humanlayer headlessly
+proj skill source-add humanlayer https://github.com/humanlayer/skills.git
+proj skill sync humanlayer
+
+# Install the 5-skill daily preset (user scope by default, or scoped to one project)
+proj skill install-preset humanlayer
+proj skill install-preset humanlayer --scope project --project CATEGORY/REPO_NAME
+
+# Opt in individually to workflow scaffolding skills omitted from the daily preset
+proj skill install humanlayer design-control-loop
+proj skill install humanlayer build-iterated-agentic-loop
+```
 
 <CliReferenceTable locale="en" group="projSkill" />
 
@@ -82,15 +112,15 @@ proj web status kb-mcp --json
 
 ## PR Blast-Radius Risk Tiers & Pre-Audit (`proj pr-audit`)
 
-`proj pr-audit` (`tools/proj/pr-audit.py`) classifies a branch diff into deterministic blast-radius tiers (`LOW | MEDIUM | HIGH`) and executes pre-handoff rollback, public-safety, and CLI/`SKILL.md` parity checks.
+`proj pr-audit` (`tools/proj/pr-audit.py`) classifies a branch diff into deterministic blast-radius tiers (`LOW | MEDIUM | HIGH`) and executes pre-handoff rollback, public-safety, CLI/`SKILL.md` parity, and standalone `Oxlint` static anti-slop checks.
 
 <CliReferenceTable locale="en" group="projPrAudit" />
 
 ### Flags, Defaults & JSON Output Contract
 
-- **Defaults**: `--repo .`, `--base` resolves the first valid commit among `origin/main` and `main` (diffing from `git merge-base BASE HEAD`, falling back to `BASE`), and `--head HEAD`. Accepts both `--flag VALUE` and `--flag=VALUE` forms (`-h`/`--help` prints usage).
-- **Exit codes**: `0` when `ok: true`, `1` when any check (`rollback_plan`, `public_safety`, `skill_parity`) returns `fail`, and `2` on invalid flags, Git resolution errors, or symlinked/non-regular/oversized (`> 256 KiB`) `--pr-body` files.
-- **`--json` schema**: `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity } }`, where `files[]` lists `{ path, added, deleted, binary, old_path? }` from `git -c core.quotePath=false diff -z --numstat`.
+- **Defaults**: `--repo .`, `--base` resolves the first valid commit among `origin/main` and `main` (diffing from `git merge-base BASE HEAD`, falling back to `BASE`), and `--head HEAD`. Accepts both `--flag VALUE` and `--flag=VALUE` forms (`-h`/`--help` prints usage and `## Structural Sketch` guidance).
+- **Exit codes**: `0` when `ok: true`, `1` when any check (`rollback_plan`, `public_safety`, `skill_parity`, `oxlint`) returns `fail`, and `2` on invalid flags, Git resolution errors, or symlinked/non-regular/oversized (`> 256 KiB`) `--pr-body` files.
+- **`--json` schema**: `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity, oxlint } }`, where `files[]` lists `{ path, added, deleted, binary, old_path? }` from `git -c core.quotePath=false diff -z --numstat`.
 
 ### Deterministic Blast-Radius Risk Tiers (`LOW | MEDIUM | HIGH`)
 
@@ -98,18 +128,22 @@ Every touched file (`path`, plus `old_path` for renames) and total `changed_line
 
 | Tier | Deterministic Classification Rule (`classify_risk()`) | Rollback Gate & Review Scope |
 | :--- | :--- | :--- |
-| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary assets, and **all** touched paths are docs/tests-only: `*.md`; `docs/` (excluding `.sh`, `.py`, `.mjs`, `.js`, `.ts`); `site/` ending in `.md`, `.mdx`, `.css`, `.svg`, `.png`; `test.{sh,mjs,js,py}`; `*.test.{mjs,js,ts}`; `*_test.py`; `test_*.py`; or paths under `tests/` / `__tests__/`. | `rollback_plan` is optional (`skip` if omitted). Standard docs/test verification applies. |
-| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, when either `changed_lines > 150`, a binary asset is included, or non-doc/test code files change (e.g., `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `rollback_plan` is optional (`skip` if omitted). Scoped module tests + pre-audit checks apply. |
-| **`HIGH`** | Triggers on **any** match: `.devcontainer/*`, `.github/workflows/*`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), basenames `http.mjs`, `http-env.mjs`, or `youtube.mjs`, `tools/quota/lib/adapters/*`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body PR_BODY_FILE` (use `--require-pr-body` to fail when `--pr-body` is omitted). |
+| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary assets, and **all** touched paths are docs/tests-only: `*.md`; `docs/` (excluding `.sh`, `.py`, `.mjs`, `.js`, `.ts`); `site/` ending in `.md`, `.mdx`, `.css`, `.svg`, `.png`; `test.{sh,mjs,js,py}`; `*.test.{mjs,js,ts}`; `*_test.py`; `test_*.py`; or paths under `tests/` / `__tests__/`. | `rollback_plan` is optional (`skip` if omitted). Standard docs/test verification + `public_safety` / `skill_parity` / `oxlint` checks apply. |
+| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, when either `changed_lines > 150`, a binary asset is included, or non-doc/test code files change (e.g., `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `rollback_plan` is optional (`skip` if omitted). Advisory: include a concise `<= 25`-line `## Structural Sketch` in the PR body alongside scoped module tests and `oxlint`. |
+| **`HIGH`** | Triggers on **any** match: `.devcontainer/*`, `.github/workflows/*`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), basenames `http.mjs`, `http-env.mjs`, or `youtube.mjs`, `tools/quota/lib/adapters/*`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body PR_BODY_FILE` (use `--require-pr-body` to fail when `--pr-body` is omitted). Advisory: also include a concise `<= 25`-line `## Structural Sketch`. |
 
-### Pre-Audit Checks (`rollback_plan`, `public_safety`, `skill_parity`)
+### Pre-Audit Checks (`rollback_plan`, `public_safety`, `skill_parity`, `oxlint`)
 
-1. **`rollback_plan`**: Evaluates `--pr-body PR_BODY_FILE` (`O_NOFOLLOW`, `<= 256 KiB`). When `risk_tier` is `HIGH`, requires a non-empty `## Blast Radius & Rollback Plan` heading whose body contains real content (ignoring HTML comments, `---` dividers, and blank subheadings); pass `--require-pr-body` in CI or final handoff scripts so omitting `--pr-body` fails rather than returning `skip`.
+1. **`rollback_plan`**: Evaluates `--pr-body PR_BODY_FILE` (`O_NOFOLLOW`, `<= 256 KiB`). When `risk_tier` is `HIGH`, requires a non-empty `## Blast Radius & Rollback Plan` heading whose body contains real content (ignoring HTML comments, `---` dividers, and blank subheadings); pass `--require-pr-body` in CI or final handoff scripts so omitting `--pr-body` fails rather than returning `skip`. For `MEDIUM` and `HIGH` PR bodies, `proj pr-audit --help` and `proj-cli/SKILL.md` recommend adding a concise `<= 25`-line `## Structural Sketch` summarizing the call-tree, module tree, or diff shape — this `## Structural Sketch` guidance is **advisory** and is not a blocking check in `tools/proj/pr-audit.py`.
 2. **`public_safety`**: Scans added diff lines (`git diff -U0 --no-color`, tracking `@@` hunk line numbers and unquoting C-escaped Git pathnames) plus `--pr-body` across 7 leak rules without printing raw secret values: `private_knowledge_repo`, `url_embedded_credentials` (embedded `user:password` credentials), `tailscale_hostname` (non-placeholder `*.ts.net`), `orca_pairing_link` (concrete pairing URLs), `private_key_material`, `api_or_auth_token` (provider token prefixes, concrete `Authorization: Bearer` headers, and hardcoded secret env assignments), and `personal_absolute_path` (`/Users/USERNAME/` and `C:\Users\USERNAME\`). This is a deterministic pre-audit aid, not a complete privacy gate replacing manual review.
 3. **`skill_parity`**: Reads regular Git blobs strictly from the resolved `--head` commit OID (`git ls-tree` + `git cat-file`, never the working tree) and verifies subcommand + `--flag` parity across `proj` (`tools/proj/proj` impl → `cli_usage()` → `tools/proj/proj-cli/SKILL.md`), `quota` (`tools/quota/bin/quota.mjs` `USAGE` → `tools/quota/skills/quota-broker/SKILL.md`), and `kb ingest-youtube` (`tools/kb/bin/kb.mjs` → `tools/kb/skills/researcher/SKILL.md`).
+4. **`oxlint`**: Inspects regular `.mjs` blobs under `tools/kb/` and `tools/quota/` strictly from `--head` (`git ls-tree -r -z`, `<= 4 MiB` per file; refuses symlinks, non-blobs, and executable linter configs such as `oxlint.config.{mjs,js,cjs,ts}`, `eslint.config.{mjs,js,cjs,ts}`, or `.eslintrc.{mjs,js,cjs}`). Before checking `PATH`, strictly validates `--head`'s `.oxlintrc.json` (`<= 64 KiB`, no NUL bytes, no duplicate JSON keys/JSONC, max nesting depth `32`, allowlisted top-level/override keys and built-in plugins, recursively forbidding `jsPlugins`/`js_plugins`/`extends`, stripping `$schema`), failing closed with `status: "fail"` and `reason: "unsafe_oxlint_config"` on invalid configs even when `oxlint` is absent. When `oxlint` (`oxlint@1.97.0` at `/usr/local/bin/oxlint`) is available and `.mjs` targets exist, materializes blobs into a temp directory and runs `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json` (`60s` timeout), failing `pr-audit` on any lint error or warning (`exit_code`, up to `50` formatted `diagnostics[]`); when `oxlint` is absent from `PATH`, records non-fatal `status: "skip"`, `reason: "skipped_missing_binary"` (or `no_mjs_targets` if no `.mjs` files exist). Returns `{ status, reason?, exit_code?, config?, targets, target_count, diagnostic_count, diagnostics, detail }`.
 
 ```bash
-# Classify current branch diff and run public_safety + skill_parity checks
+# Run standalone Oxlint anti-slop check across tools/kb/ and tools/quota/
+oxlint -c .oxlintrc.json --disable-nested-config --deny-warnings tools/kb tools/quota
+
+# Classify current branch diff and run public_safety, skill_parity, and oxlint checks
 proj pr-audit --base origin/main --head HEAD --json
 
 # Enforce HIGH-risk rollback section check with an explicit PR body file

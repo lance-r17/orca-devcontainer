@@ -52,13 +52,32 @@ Keeping `orca-pi-home` and `orca-server-data` as dedicated child volumes protect
 
 ## PR Blast-Radius Risk Tiers & Pre-Audit Workflow
 
-Every branch targeting `main` can be evaluated locally before handoff via `proj pr-audit` (`tools/proj/pr-audit.py`), which classifies blast-radius risk deterministically from `git merge-base` and enforces rollback, public-safety, and `SKILL.md` flag parity gates:
+Every branch targeting `main` can be evaluated locally before handoff via `proj pr-audit` (`tools/proj/pr-audit.py`), which classifies blast-radius risk deterministically from `git merge-base` and enforces rollback, public-safety, `SKILL.md` flag parity, and standalone `Oxlint` anti-slop gates:
 
 | Risk Tier | Deterministic Criteria (`tools/proj/pr-audit.py`) | Required Pre-Merge Gates |
 | :--- | :--- | :--- |
-| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary files, and docs/tests-only paths (`*.md`, non-code `docs/`, `site/` `.md`/`.mdx`/`.css`/`.svg`/`.png`, or `test.*` / `tests/` / `__tests__/`). | `public_safety` scan + `skill_parity` check (`rollback_plan` optional). |
-| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, with `changed_lines > 150`, binary assets, or non-doc/test code files (such as `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `public_safety` scan + `skill_parity` check (`rollback_plan` optional). |
-| **`HIGH`** | Touches `.devcontainer/`, `.github/workflows/`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), `http.mjs` / `http-env.mjs` / `youtube.mjs`, `tools/quota/lib/adapters/`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body` (`--require-pr-body`) + `public_safety` + `skill_parity`. |
+| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary files, and docs/tests-only paths (`*.md`, non-code `docs/`, `site/` `.md`/`.mdx`/`.css`/`.svg`/`.png`, or `test.*` / `tests/` / `__tests__/`). | `public_safety` + `skill_parity` + `oxlint` (`rollback_plan` optional). |
+| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, with `changed_lines > 150`, binary assets, or non-doc/test code files (such as `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `public_safety` + `skill_parity` + `oxlint` (`rollback_plan` optional; advisory `<= 25`-line `## Structural Sketch`). |
+| **`HIGH`** | Touches `.devcontainer/`, `.github/workflows/`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), `http.mjs` / `http-env.mjs` / `youtube.mjs`, `tools/quota/lib/adapters/`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body` (`--require-pr-body`) + `public_safety` + `skill_parity` + `oxlint` (advisory `<= 25`-line `## Structural Sketch`). |
+
+### Standalone Oxlint Anti-Slop Gate & PR Structural Sketches
+
+`.devcontainer/Dockerfile` pins `ARG OXLINT_VERSION=1.97.0`, installs `oxlint@1.97.0` globally via `npm install -g --no-audit --no-fund`, and symlinks `/usr/local/bin/oxlint` so minimal-PATH non-interactive shells resolve it directly. Both `tools/kb/` and `tools/quota/` remain zero-dependency Node ESM packages with **zero** `package.json` or runtime `node_modules` directories.
+
+| `.oxlintrc.json` Setting | Exact Value / Policy | Scope & Behavior |
+| :--- | :--- | :--- |
+| **`env` & `categories`** | `node: true`, `es2024: true`; `categories.correctness: "error"` | Enables ES2024 + Node globals and elevates Oxlint correctness rules to hard errors. |
+| **Explicit `rules` (`"error"`)** | `no-empty`, `no-useless-catch`, `no-unreachable`, `no-unreachable-loop`, `no-unused-vars` (`^_` for `argsIgnorePattern` / `varsIgnorePattern` / `caughtErrorsIgnorePattern`), `no-debugger`, `no-eval`, `no-implied-eval`, `oxc/no-accumulating-spread` | Blocks empty blocks, pass-through catches, dead code/loops, unused bindings, `eval`, and quadratic spread accumulation. |
+| **`ignorePatterns` & Target Scope** | Ignores `site/**`, `docs/**`, `.devcontainer/**`, `node_modules/**`; targets `tools/kb` and `tools/quota` `.mjs` files | Keeps Astro docs and container scripts out of scope while enforcing clean AST lint across `tools/kb` and `tools/quota`. |
+
+```bash
+# Run standalone Oxlint check locally over tools/kb/ and tools/quota/
+oxlint -c .oxlintrc.json --disable-nested-config --deny-warnings tools/kb tools/quota
+```
+
+`proj pr-audit` integrates `oxlint` without reading working-tree state: it materializes regular `.mjs` blobs under `tools/kb/` and `tools/quota/` directly from `--head`, validates `--head`'s declarative `.oxlintrc.json` **before** checking `PATH` (`<= 64 KiB`, zero duplicate keys or `jsPlugins`/`js_plugins`/`extends`, failing closed as `unsafe_oxlint_config`), and runs `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json`. When `oxlint` is absent on `PATH` (for example in an un-rebuilt container), `pr-audit` records a non-fatal `skip` (`skipped_missing_binary`) rather than blocking.
+
+For `MEDIUM` and `HIGH` pull requests, `proj pr-audit --help` and `proj-cli/SKILL.md` recommend including a concise `<= 25`-line `## Structural Sketch` (call-tree, module tree, or diff shape) in the PR body. Unlike the blocking `HIGH`-risk `## Blast Radius & Rollback Plan` check, `## Structural Sketch` is **advisory** guidance and is not programmatically enforced by `tools/proj/pr-audit.py`.
 
 See [`proj` CLI](../proj-cli/) for full `proj web doctor` and `proj pr-audit` flags, exit codes, and JSON output fields.
 

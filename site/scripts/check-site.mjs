@@ -331,9 +331,26 @@ function checkDist() {
         'rollback_plan',
         'public_safety',
         'skill_parity',
+        'humanlayer',
+        'https://github.com/humanlayer/skills.git',
+        'show-me',
+        'rpi',
+        'visual-pr',
+        'improve-claude-md',
+        'narrow-react-prop-types',
+        'design-control-loop',
+        'build-iterated-agentic-loop',
+        'proj skill source-add',
+        'proj skill install-preset',
+        'oxlint',
+        '.oxlintrc.json',
+        'skipped_missing_binary',
+        'unsafe_oxlint_config',
+        '--disable-nested-config',
+        'Structural Sketch',
       ]) {
         if (!html.includes(requiredToken)) {
-          errors.push(`Rendered HTML on ${route} missing required Web Doctor / PR Audit token "${requiredToken}"`);
+          errors.push(`Rendered HTML on ${route} missing required Web Doctor / Skill Source / PR Audit token "${requiredToken}"`);
         }
       }
     }
@@ -348,9 +365,18 @@ function checkDist() {
         'HIGH',
         'MEDIUM',
         'LOW',
+        'oxlint@1.97.0',
+        '.oxlintrc.json',
+        'oxc/no-accumulating-spread',
+        '--disable-nested-config',
+        'skipped_missing_binary',
+        'unsafe_oxlint_config',
+        'Structural Sketch',
+        'tools/kb',
+        'tools/quota',
       ]) {
         if (!html.includes(requiredToken)) {
-          errors.push(`Rendered HTML on ${route} missing required Architecture / PR Risk token "${requiredToken}"`);
+          errors.push(`Rendered HTML on ${route} missing required Architecture / Oxlint / PR Risk token "${requiredToken}"`);
         }
       }
     }
@@ -1198,6 +1224,15 @@ function checkMarkdownAndLlms() {
       'HIGH',
       'MEDIUM',
       'LOW',
+      'oxlint@1.97.0',
+      '.oxlintrc.json',
+      'oxc/no-accumulating-spread',
+      '--disable-nested-config',
+      'skipped_missing_binary',
+      'unsafe_oxlint_config',
+      'Structural Sketch',
+      'tools/kb',
+      'tools/quota',
       '> [!TIP]',
     ],
     '/proj-cli/': [
@@ -1217,6 +1252,23 @@ function checkMarkdownAndLlms() {
       'Blast Radius & Rollback Plan',
       'public_safety',
       'skill_parity',
+      'humanlayer',
+      'https://github.com/humanlayer/skills.git',
+      'show-me',
+      'rpi',
+      'visual-pr',
+      'improve-claude-md',
+      'narrow-react-prop-types',
+      'design-control-loop',
+      'build-iterated-agentic-loop',
+      'proj skill source-add',
+      'proj skill install-preset',
+      'oxlint',
+      '.oxlintrc.json',
+      'skipped_missing_binary',
+      'unsafe_oxlint_config',
+      '--disable-nested-config',
+      'Structural Sketch',
       'proj server status',
       'proj web stop SERVICE_NAME \\| proj web restart SERVICE_NAME',
       '> [!NOTE]',

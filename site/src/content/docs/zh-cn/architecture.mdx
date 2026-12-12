@@ -54,13 +54,32 @@ Docker 在挂载容器卷时会按先父目录后子目录的顺序依次挂载�
 
 ## PR 爆炸半径风险分级与提交前自检工作流
 
-面向 `main` 分支的改动在提交 PR 前均可通过 `proj pr-audit`（`tools/proj/pr-audit.py`）基于 `git merge-base` 进行确定性风险定级，并同步校验回滚方案、开源安全规范与 `SKILL.md` 参数一致性：
+面向 `main` 分支的改动在提交 PR 前均可通过 `proj pr-audit`（`tools/proj/pr-audit.py`）基于 `git merge-base` 进行确定性风险定级，并同步校验回滚方案、开源安全规范、`SKILL.md` 参数一致性与独立 `Oxlint` 反冗余门禁：
 
 | 风险等级 | 确定性判定规则（`tools/proj/pr-audit.py`） | 合入前强制校验门禁 |
 | :--- | :--- | :--- |
-| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制资源，且仅修改文档/测试（`*.md`、非脚本 `docs/`、`site/` 的 `.md`/`.mdx`/`.css`/`.svg`/`.png`，或 `test.*` / `tests/` / `__tests__/`）。 | `public_safety` 扫描 + `skill_parity` 一致性校验（`rollback_plan` 可选）。 |
-| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制文件，或修改非文档/测试代码（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 的 `.ts`/`.mjs` 脚本）。 | `public_safety` 扫描 + `skill_parity` 一致性校验（`rollback_plan` 可选）。 |
-| **`HIGH`** | 修改 `.devcontainer/`、`.github/workflows/`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、`http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求** `--pr-body` 包含非空的 `## Blast Radius & Rollback Plan` 章节（配合 `--require-pr-body`）+ `public_safety` + `skill_parity`。 |
+| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制资源，且仅修改文档/测试（`*.md`、非脚本 `docs/`、`site/` 的 `.md`/`.mdx`/`.css`/`.svg`/`.png`，或 `test.*` / `tests/` / `__tests__/`）。 | `public_safety` + `skill_parity` + `oxlint`（`rollback_plan` 可选）。 |
+| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制文件，或修改非文档/测试代码（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 的 `.ts`/`.mjs` 脚本）。 | `public_safety` + `skill_parity` + `oxlint`（`rollback_plan` 可选；建议附带不超过 25 行的 `## Structural Sketch`）。 |
+| **`HIGH`** | 修改 `.devcontainer/`、`.github/workflows/`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、`http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求** `--pr-body` 包含非空的 `## Blast Radius & Rollback Plan` 章节（配合 `--require-pr-body`）+ `public_safety` + `skill_parity` + `oxlint`（建议附带不超过 25 行的 `## Structural Sketch`）。 |
+
+### 独立 Oxlint 反冗余静态门禁与 PR 结构草图
+
+`.devcontainer/Dockerfile` 固定版本 `ARG OXLINT_VERSION=1.97.0`，通过 `npm install -g --no-audit --no-fund` 全局安装 `oxlint@1.97.0` 并软链至 `/usr/local/bin/oxlint`，保证最小 `PATH` 的非交互式 Shell 也可直接调用。`tools/kb/` 与 `tools/quota/` 仍保持零 `package.json` 与零运行时 `node_modules` 依赖。
+
+| `.oxlintrc.json` 配置项 | 精确取值 / 策略 | 适用范围与校验行为 |
+| :--- | :--- | :--- |
+| **`env` 与 `categories`** | `node: true`、`es2024: true`；`categories.correctness: "error"` | 启用 ES2024 与 Node 运行时全局符号，并将正确性规则集设为硬错误。 |
+| **显式启用规则（`"error"`）** | `no-empty`、`no-useless-catch`、`no-unreachable`、`no-unreachable-loop`、`no-unused-vars`（`argsIgnorePattern` / `varsIgnorePattern` / `caughtErrorsIgnorePattern` 均为 `^_`）、`no-debugger`、`no-eval`、`no-implied-eval`、`oxc/no-accumulating-spread` | 拦截空代码块、无效直传 `catch`、不可达代码/循环、未使用变量、`eval` 及累积展开反模式。 |
+| **`ignorePatterns` 与目标范围** | 忽略 `site/**`、`docs/**`、`.devcontainer/**`、`node_modules/**`；扫描 `tools/kb` 与 `tools/quota` 下的 `.mjs` 文件 | 排除文档站点与容器脚本，专一保障 `tools/kb` 与 `tools/quota` 零外部依赖代码质量。 |
+
+```bash
+# 本地独立运行 Oxlint 检查（tools/kb/ 与 tools/quota/）
+oxlint -c .oxlintrc.json --disable-nested-config --deny-warnings tools/kb tools/quota
+```
+
+`proj pr-audit` 在不读取工作区的前提下集成 `oxlint`：直接从 `--head` 提取 `tools/kb/` 与 `tools/quota/` 下的常规 `.mjs` Blob，在查找 `PATH` 之前优先校验 `--head` 的声明式 `.oxlintrc.json`（`<= 64 KiB`、禁止重复键与 `jsPlugins`/`js_plugins`/`extends`，不合规直接以 `unsafe_oxlint_config` fail-closed 失败），再执行 `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json`。若当前未重建容器且 `PATH` 缺少 `oxlint`，则记录非致命 `skip`（`skipped_missing_binary`）而不阻断其余预审。
+
+针对 `MEDIUM` 与 `HIGH` 风险 PR，`proj pr-audit --help` 与 `proj-cli/SKILL.md` 建议在 PR 正文添加不超过 25 行的 `## Structural Sketch`（概括调用树、模块树或 diff 形态）。与阻塞性的 `HIGH` 风险 `## Blast Radius & Rollback Plan` 门禁不同，`## Structural Sketch` 属于**建议性规范（advisory）**，`tools/proj/pr-audit.py` 不会因其缺失而报错失败。
 
 完整命令参数、退出码与 JSON 字段说明请参阅 [`proj` CLI 手册](../proj-cli/)。
 
