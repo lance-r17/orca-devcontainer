@@ -1354,7 +1354,12 @@ print(sup_pid)
 _WEB_META_VALIDATION_PY='
 import errno, json, os, stat, sys
 
-def load_json_regular_file(path, label, expected_uid):
+MAX_NATIVE_PID = 2147483647
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+def load_json_regular_file(path, label, expected_uid, fatal_on_unsafe=True):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = None
     try:
@@ -1362,15 +1367,19 @@ def load_json_regular_file(path, label, expected_uid):
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             return False, None
-        sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
-        sys.exit(2)
+        if fatal_on_unsafe:
+            sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
+            sys.exit(2)
+        return True, None
     try:
         mst = os.fstat(fd)
         if not stat.S_ISREG(mst.st_mode) or mst.st_uid != expected_uid:
             os.close(fd)
             fd = None
-            sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
-            sys.exit(2)
+            if fatal_on_unsafe:
+                sys.stderr.write(f"refusing unsafe web {label} file: {path}\n")
+                sys.exit(2)
+            return True, None
         if mst.st_size > 65536:
             os.close(fd)
             fd = None
@@ -1380,7 +1389,7 @@ def load_json_regular_file(path, label, expected_uid):
             raw = fh.read(65537)
         if len(raw) > 65536:
             return True, None
-        return True, json.loads(raw.decode("utf-8"))
+        return True, json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except Exception:
         if fd is not None:
             try:
@@ -1389,8 +1398,8 @@ def load_json_regular_file(path, label, expected_uid):
                 pass
         return True, None
 
-def is_valid_int_ge(val, min_val):
-    return isinstance(val, int) and not isinstance(val, bool) and val >= min_val
+def is_valid_int_range(val, min_val, max_val=MAX_NATIVE_PID):
+    return isinstance(val, int) and not isinstance(val, bool) and min_val <= val <= max_val
 
 def is_valid_ticks(val):
     return isinstance(val, str) and len(val) > 0 and val.isascii() and val.isdigit()
@@ -1399,8 +1408,7 @@ def is_valid_nonempty_token(val):
     return (
         isinstance(val, str)
         and len(val) > 0
-        and val.strip() == val
-        and all(ord(c) >= 32 and ord(c) != 127 for c in val)
+        and all(33 <= ord(c) <= 126 for c in val)
     )
 
 def is_valid_state_dir(val, canon_state):
@@ -1422,8 +1430,8 @@ def parse_primary_meta(meta_obj, expected_name, canon_state):
     raw_inst = meta_obj.get("instance_id")
     raw_state_dir = meta_obj.get("state_dir")
     if not (
-        is_valid_int_ge(raw_pid, 2)
-        and is_valid_int_ge(raw_pgid, 1)
+        is_valid_int_range(raw_pid, 2, MAX_NATIVE_PID)
+        and is_valid_int_range(raw_pgid, 1, MAX_NATIVE_PID)
         and is_valid_ticks(raw_start)
         and is_valid_nonempty_token(raw_inst)
         and is_valid_state_dir(raw_state_dir, canon_state)
@@ -1444,7 +1452,7 @@ def parse_supervisor_state(sup_obj, expected_name):
         return None
     raw_inst = sup_obj.get("instance_id")
     raw_sup_pid = sup_obj.get("supervisor_pid")
-    if not (is_valid_nonempty_token(raw_inst) and is_valid_int_ge(raw_sup_pid, 2)):
+    if not (is_valid_nonempty_token(raw_inst) and is_valid_int_range(raw_sup_pid, 2, MAX_NATIVE_PID)):
         return None
     return {
         "instance_id": raw_inst,
@@ -1514,42 +1522,34 @@ except UnverifiableError as exc:
 meta_exists, meta = load_json_regular_file(meta_path, "metadata", my_uid)
 primary = parse_primary_meta(meta, name, canon_state) if meta_exists else None
 
-sup_exists = False
-sup = None
-sup_parsed = None
-used_sup_fallback = False
+sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
+sup_parsed = parse_supervisor_state(sup, name) if sup_exists else None
 
-if primary is not None:
-    recorded_pid = primary["recorded_pid"]
-    meta_pgid = primary["meta_pgid"]
-    meta_start = primary["meta_start"]
-    instance_id = primary["instance_id"]
-    is_supervised = primary["is_supervised"]
-    sup_signal_pid = recorded_pid if is_supervised else None
-else:
-    sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
-    if sup_exists:
-        sup_parsed = parse_supervisor_state(sup, name)
-    if sup_parsed is not None:
-        used_sup_fallback = True
-        recorded_pid = None
-        meta_pgid = None
-        meta_start = ""
-        instance_id = sup_parsed["instance_id"]
-        is_supervised = True
-        sup_signal_pid = sup_parsed["sup_signal_pid"]
-    elif not meta_exists and not sup_exists:
-        print("stopped\t0\t\t0")
-        sys.exit(0)
+if not meta_exists and not sup_exists:
+    print("stopped\t0\t\t0")
+    sys.exit(0)
+if sup_exists and sup_parsed is None:
+    if meta_exists and primary is None:
+        sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched metadata and supervisor state); preserving metadata\n")
     else:
-        if meta_exists and sup_exists:
-            sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched metadata and supervisor state); preserving metadata\n")
-        elif meta_exists:
-            sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched metadata); preserving metadata\n")
-        else:
-            sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched supervisor state); preserving metadata\n")
-        print("unverifiable\t0\t\t0")
-        sys.exit(0)
+        sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched supervisor state); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
+if primary is None and sup_parsed is None:
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched metadata); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
+if (
+    primary is not None
+    and sup_parsed is not None
+    and sup_parsed["instance_id"] == primary["instance_id"]
+    and sup_parsed["sup_signal_pid"] != primary["recorded_pid"]
+):
+    p_pid = primary["recorded_pid"]
+    s_pid = sup_parsed["sup_signal_pid"]
+    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (contradictory primary PID {p_pid} and supervisor PID {s_pid} for instance); preserving metadata\n")
+    print("unverifiable\t0\t\t0")
+    sys.exit(0)
 
 def fdinfo_pid(pfd):
     try:
@@ -1592,7 +1592,7 @@ def read_proc_stat(pid):
     starttime = fields[19]
     return (state, pgid, starttime)
 
-def env_matches(pid, require_primary_stat=False, live_pgid=None):
+def env_matches(pid, target_instance_id, require_primary_stat=False, live_pgid=None, target_meta_pgid=None):
     if not require_primary_stat:
         try:
             est = os.stat(f"/proc/{pid}/environ")
@@ -1600,7 +1600,7 @@ def env_matches(pid, require_primary_stat=False, live_pgid=None):
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 return False
             raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
-        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+        if est.st_uid != my_uid and (target_meta_pgid is None or live_pgid != target_meta_pgid):
             return False
     try:
         with open(f"/proc/{pid}/environ", "rb") as fh:
@@ -1615,19 +1615,21 @@ def env_matches(pid, require_primary_stat=False, live_pgid=None):
             k, v = entry.split(b"=", 1)
             env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
     return (
-        bool(instance_id)
+        bool(target_instance_id)
         and env.get("PROJ_WEB_MANAGED") == "1"
         and env.get("PROJ_WEB_NAME") == name
         and env.get("PROJ_WEB_SERVICE") == name
-        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
+        and env.get("PROJ_WEB_INSTANCE_ID") == target_instance_id
         and env.get("PROJ_WEB_STATE_DIR") == canon_state
     )
 
-def open_verified_pidfd(pid, require_primary_stat=False):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+def open_verified_pidfd(pid, target_instance_id, require_primary_stat=False, target_meta_pgid=None, target_meta_start=""):
+    if not is_valid_int_range(pid, 2, MAX_NATIVE_PID) or pid == os.getpid():
         return None
     try:
         pfd = os.pidfd_open(pid, 0)
+    except OverflowError as exc:
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc}")
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return None
@@ -1642,13 +1644,19 @@ def open_verified_pidfd(pid, require_primary_stat=False):
             return None
         _, live_pgid, live_start = st
         if require_primary_stat:
-            if not meta_start or live_start != meta_start:
+            if not target_meta_start or live_start != target_meta_start:
                 os.close(pfd)
                 return None
-            if meta_pgid is None or live_pgid != meta_pgid:
+            if target_meta_pgid is None or live_pgid != target_meta_pgid:
                 os.close(pfd)
                 return None
-        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
+        if not env_matches(
+            pid,
+            target_instance_id,
+            require_primary_stat=require_primary_stat,
+            live_pgid=live_pgid,
+            target_meta_pgid=target_meta_pgid,
+        ) or fdinfo_pid(pfd) != pid:
             os.close(pfd)
             return None
         return pfd
@@ -1656,8 +1664,8 @@ def open_verified_pidfd(pid, require_primary_stat=False):
         os.close(pfd)
         raise
 
-def scan_descendants(target_handles):
-    if not instance_id:
+def scan_descendants(target_handles, target_instance_id, target_meta_pgid=None, exclude_pid=None):
+    if not target_instance_id:
         return
     try:
         proc_entries = os.listdir("/proc")
@@ -1667,9 +1675,9 @@ def scan_descendants(target_handles):
         if not entry.isdigit():
             continue
         p = int(entry)
-        if p <= 1 or p == os.getpid() or p in target_handles:
+        if not is_valid_int_range(p, 2, MAX_NATIVE_PID) or p == os.getpid() or p in target_handles:
             continue
-        if recorded_pid is not None and p == recorded_pid:
+        if exclude_pid is not None and p == exclude_pid:
             continue
         try:
             pst = os.stat(f"/proc/{p}")
@@ -1679,69 +1687,147 @@ def scan_descendants(target_handles):
             raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
         if pst.st_uid != my_uid:
             continue
-        pfd = open_verified_pidfd(p, require_primary_stat=False)
+        pfd = open_verified_pidfd(
+            p,
+            target_instance_id,
+            require_primary_stat=False,
+            target_meta_pgid=target_meta_pgid,
+        )
         if pfd is not None:
             target_handles[p] = pfd
 
-handles = {}
-try:
-    if recorded_pid is not None:
-        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
-        if pfd is not None:
-            handles[recorded_pid] = pfd
-    scan_descendants(handles)
+primary_handles = {}
+sup_handles = {}
+probe_pfd = None
+active_handles = primary_handles
+used_sup_fallback = False
+active_sup_signal_pid = None
 
-    if not handles and primary is not None:
-        sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
-        if sup_exists:
-            sup_parsed = parse_supervisor_state(sup, name)
-            if sup_parsed is None:
-                sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (unreadable, incomplete, or mismatched supervisor state); preserving metadata\n")
-                print("unverifiable\t0\t\t0")
-                sys.exit(0)
-            if sup_parsed["instance_id"] != instance_id:
-                recorded_pid = None
-                meta_pgid = None
-                meta_start = ""
-                instance_id = sup_parsed["instance_id"]
-                is_supervised = True
-                sup_signal_pid = sup_parsed["sup_signal_pid"]
-                used_sup_fallback = True
-                scan_descendants(handles)
+try:
+    if primary is not None:
+        pfd = open_verified_pidfd(
+            primary["recorded_pid"],
+            primary["instance_id"],
+            require_primary_stat=True,
+            target_meta_pgid=primary["meta_pgid"],
+            target_meta_start=primary["meta_start"],
+        )
+        if pfd is not None:
+            primary_handles[primary["recorded_pid"]] = pfd
+        scan_descendants(
+            primary_handles,
+            primary["instance_id"],
+            target_meta_pgid=primary["meta_pgid"],
+            exclude_pid=primary["recorded_pid"],
+        )
+        active_handles = primary_handles
+        active_sup_signal_pid = primary["recorded_pid"] if primary["is_supervised"] else None
+
+        if sup_parsed is not None:
+            if sup_parsed["instance_id"] == primary["instance_id"]:
+                if sup_parsed["sup_signal_pid"] not in primary_handles:
+                    probe_pfd = open_verified_pidfd(
+                        sup_parsed["sup_signal_pid"],
+                        sup_parsed["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (contradictory primary metadata /proc/<pid>/stat mismatch and live supervisor state); preserving metadata\n")
+                        print("unverifiable\t0\t\t0")
+                        sys.exit(0)
+            else:
+                scan_descendants(
+                    sup_handles,
+                    sup_parsed["instance_id"],
+                    target_meta_pgid=None,
+                    exclude_pid=None,
+                )
+                if primary_handles and sup_handles:
+                    sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (contradictory live processes across metadata and supervisor state); preserving metadata\n")
+                    print("unverifiable\t0\t\t0")
+                    sys.exit(0)
+                if not primary_handles and sup_handles:
+                    probe_pfd = open_verified_pidfd(
+                        primary["recorded_pid"],
+                        primary["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (contradictory primary PID still live alongside replacement supervisor state); preserving metadata\n")
+                        print("unverifiable\t0\t\t0")
+                        sys.exit(0)
+                    active_handles = sup_handles
+                    used_sup_fallback = True
+                    active_sup_signal_pid = sup_parsed["sup_signal_pid"]
+                elif not primary_handles and not sup_handles:
+                    probe_pfd = open_verified_pidfd(
+                        primary["recorded_pid"],
+                        primary["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: unable to verify service \x27{name}\x27 (contradictory primary metadata /proc/<pid>/stat mismatch alongside supervisor state); preserving metadata\n")
+                        print("unverifiable\t0\t\t0")
+                        sys.exit(0)
+    else:
+        scan_descendants(
+            sup_handles,
+            sup_parsed["instance_id"],
+            target_meta_pgid=None,
+            exclude_pid=None,
+        )
+        active_handles = sup_handles
+        used_sup_fallback = True
+        active_sup_signal_pid = sup_parsed["sup_signal_pid"]
 except UnverifiableError as exc:
     sys.stderr.write(f"error: unable to verify service \x27{name}\x27 ({exc}); preserving metadata\n")
     print("unverifiable\t0\t\t0")
     sys.exit(0)
 finally:
-    for pfd in handles.values():
+    if probe_pfd is not None:
+        try:
+            os.close(probe_pfd)
+        except OSError:
+            pass
+    for pfd in list(primary_handles.values()):
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+    for pfd in list(sup_handles.values()):
         try:
             os.close(pfd)
         except OSError:
             pass
 
-if handles:
-    verified_pids = list(handles.keys())
+if active_handles:
+    verified_pids = list(active_handles.keys())
     pids_csv = ",".join(str(p) for p in verified_pids)
-    if primary is not None and not used_sup_fallback and recorded_pid is not None and recorded_pid in handles:
-        if is_supervised:
-            sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
-            sup_parsed = parse_supervisor_state(sup, name) if sup_exists else None
+    if primary is not None and not used_sup_fallback and primary["recorded_pid"] in active_handles:
+        p_pid = primary["recorded_pid"]
+        if primary["is_supervised"]:
             rep_state = "running"
             if (
                 sup_parsed is not None
-                and sup_parsed["instance_id"] == instance_id
-                and sup_parsed["sup_signal_pid"] == recorded_pid
+                and sup_parsed["instance_id"] == primary["instance_id"]
+                and sup_parsed["sup_signal_pid"] == p_pid
             ):
                 sstate = sup_parsed["state"]
                 if sstate == "backoff":
                     rep_state = "restarting"
                 elif sstate == "stopping":
                     rep_state = "stopping"
-            print(f"{rep_state}\t{recorded_pid}\t{pids_csv}\t0")
+            print(f"{rep_state}\t{p_pid}\t{pids_csv}\t0")
         else:
-            print(f"legacy\t{recorded_pid}\t{pids_csv}\t0")
+            print(f"legacy\t{p_pid}\t{pids_csv}\t0")
     else:
-        display_pid = sup_signal_pid if (sup_signal_pid is not None and sup_signal_pid in handles) else verified_pids[0]
+        display_pid = active_sup_signal_pid if (active_sup_signal_pid is not None and active_sup_signal_pid in active_handles) else verified_pids[0]
         print(f"unsupervised\t{display_pid}\t{pids_csv}\t0")
 else:
     if meta_exists and primary is None:
@@ -1830,38 +1916,30 @@ except UnverifiableError as exc:
 meta_exists, meta = load_json_regular_file(meta_path, "metadata", my_uid)
 primary = parse_primary_meta(meta, name, canon_state) if meta_exists else None
 
-sup_exists = False
-sup = None
-sup_parsed = None
+sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
+sup_parsed = parse_supervisor_state(sup, name) if sup_exists else None
 
-if primary is not None:
-    recorded_pid = primary["recorded_pid"]
-    meta_pgid = primary["meta_pgid"]
-    meta_start = primary["meta_start"]
-    instance_id = primary["instance_id"]
-    is_supervised = primary["is_supervised"]
-    sup_signal_pid = recorded_pid if is_supervised else None
-else:
-    sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
-    if sup_exists:
-        sup_parsed = parse_supervisor_state(sup, name)
-    if sup_parsed is not None:
-        recorded_pid = None
-        meta_pgid = None
-        meta_start = ""
-        instance_id = sup_parsed["instance_id"]
-        is_supervised = True
-        sup_signal_pid = sup_parsed["sup_signal_pid"]
-    elif not meta_exists and not sup_exists:
-        sys.exit(10)
+if not meta_exists and not sup_exists:
+    sys.exit(10)
+if sup_exists and sup_parsed is None:
+    if meta_exists and primary is None:
+        sys.stderr.write(f"error: unreadable, incomplete, or mismatched metadata and supervisor state for service \x27{name}\x27; preserving metadata\n")
     else:
-        if meta_exists and sup_exists:
-            sys.stderr.write(f"error: unreadable, incomplete, or mismatched metadata and supervisor state for service \x27{name}\x27; preserving metadata\n")
-        elif meta_exists:
-            sys.stderr.write(f"error: unreadable, incomplete, or mismatched metadata for service \x27{name}\x27; preserving metadata\n")
-        else:
-            sys.stderr.write(f"error: unreadable, incomplete, or mismatched supervisor state for service \x27{name}\x27; preserving metadata\n")
-        sys.exit(3)
+        sys.stderr.write(f"error: unreadable, incomplete, or mismatched supervisor state for service \x27{name}\x27; preserving metadata\n")
+    sys.exit(3)
+if primary is None and sup_parsed is None:
+    sys.stderr.write(f"error: unreadable, incomplete, or mismatched metadata for service \x27{name}\x27; preserving metadata\n")
+    sys.exit(3)
+if (
+    primary is not None
+    and sup_parsed is not None
+    and sup_parsed["instance_id"] == primary["instance_id"]
+    and sup_parsed["sup_signal_pid"] != primary["recorded_pid"]
+):
+    p_pid = primary["recorded_pid"]
+    s_pid = sup_parsed["sup_signal_pid"]
+    sys.stderr.write(f"error: contradictory primary PID {p_pid} and supervisor PID {s_pid} for service \x27{name}\x27; preserving metadata\n")
+    sys.exit(3)
 
 def fdinfo_pid(pfd):
     try:
@@ -1903,7 +1981,7 @@ def read_proc_stat(pid):
         raise UnverifiableError(f"invalid pgid in /proc/{pid}/stat")
     return (state, pgid, fields[19])
 
-def env_matches(pid, require_primary_stat=False, live_pgid=None):
+def env_matches(pid, target_instance_id, require_primary_stat=False, live_pgid=None, target_meta_pgid=None):
     if not require_primary_stat:
         try:
             est = os.stat(f"/proc/{pid}/environ")
@@ -1911,7 +1989,7 @@ def env_matches(pid, require_primary_stat=False, live_pgid=None):
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 return False
             raise UnverifiableError(f"unable to stat /proc/{pid}/environ: {exc.strerror or exc}")
-        if est.st_uid != my_uid and (meta_pgid is None or live_pgid != meta_pgid):
+        if est.st_uid != my_uid and (target_meta_pgid is None or live_pgid != target_meta_pgid):
             return False
     try:
         with open(f"/proc/{pid}/environ", "rb") as fh:
@@ -1926,19 +2004,21 @@ def env_matches(pid, require_primary_stat=False, live_pgid=None):
             k, v = entry.split(b"=", 1)
             env[k.decode("utf-8", errors="surrogateescape")] = v.decode("utf-8", errors="surrogateescape")
     return (
-        bool(instance_id)
+        bool(target_instance_id)
         and env.get("PROJ_WEB_MANAGED") == "1"
         and env.get("PROJ_WEB_NAME") == name
         and env.get("PROJ_WEB_SERVICE") == name
-        and env.get("PROJ_WEB_INSTANCE_ID") == instance_id
+        and env.get("PROJ_WEB_INSTANCE_ID") == target_instance_id
         and env.get("PROJ_WEB_STATE_DIR") == canon_state
     )
 
-def open_verified_pidfd(pid, require_primary_stat=False):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():
+def open_verified_pidfd(pid, target_instance_id, require_primary_stat=False, target_meta_pgid=None, target_meta_start=""):
+    if not is_valid_int_range(pid, 2, MAX_NATIVE_PID) or pid == os.getpid():
         return None
     try:
         pfd = os.pidfd_open(pid, 0)
+    except OverflowError as exc:
+        raise UnverifiableError(f"pidfd_open({pid}) failed: {exc}")
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return None
@@ -1953,13 +2033,19 @@ def open_verified_pidfd(pid, require_primary_stat=False):
             return None
         _, live_pgid, live_start = st
         if require_primary_stat:
-            if not meta_start or live_start != meta_start:
+            if not target_meta_start or live_start != target_meta_start:
                 os.close(pfd)
                 return None
-            if meta_pgid is None or live_pgid != meta_pgid:
+            if target_meta_pgid is None or live_pgid != target_meta_pgid:
                 os.close(pfd)
                 return None
-        if not env_matches(pid, require_primary_stat=require_primary_stat, live_pgid=live_pgid) or fdinfo_pid(pfd) != pid:
+        if not env_matches(
+            pid,
+            target_instance_id,
+            require_primary_stat=require_primary_stat,
+            live_pgid=live_pgid,
+            target_meta_pgid=target_meta_pgid,
+        ) or fdinfo_pid(pfd) != pid:
             os.close(pfd)
             return None
         return pfd
@@ -1967,9 +2053,9 @@ def open_verified_pidfd(pid, require_primary_stat=False):
         os.close(pfd)
         raise
 
-def collect_descendants(handles):
+def collect_descendants(target_handles, target_instance_id, target_meta_pgid=None, exclude_pid=None):
     added = []
-    if not instance_id:
+    if not target_instance_id:
         return added
     try:
         proc_entries = os.listdir("/proc")
@@ -1979,9 +2065,9 @@ def collect_descendants(handles):
         if not entry.isdigit():
             continue
         p = int(entry)
-        if p <= 1 or p == os.getpid() or p in handles:
+        if not is_valid_int_range(p, 2, MAX_NATIVE_PID) or p == os.getpid() or p in target_handles:
             continue
-        if recorded_pid is not None and p == recorded_pid:
+        if exclude_pid is not None and p == exclude_pid:
             continue
         try:
             pst = os.stat(f"/proc/{p}")
@@ -1991,9 +2077,14 @@ def collect_descendants(handles):
             raise UnverifiableError(f"unable to stat /proc/{p}: {exc.strerror or exc}")
         if pst.st_uid != my_uid:
             continue
-        pfd = open_verified_pidfd(p, require_primary_stat=False)
+        pfd = open_verified_pidfd(
+            p,
+            target_instance_id,
+            require_primary_stat=False,
+            target_meta_pgid=target_meta_pgid,
+        )
         if pfd is not None:
-            handles[p] = pfd
+            target_handles[p] = pfd
             added.append(p)
     return added
 
@@ -2001,6 +2092,8 @@ def send_sig_fd(pfd, sig):
     try:
         signal.pidfd_send_signal(pfd, sig)
         return True
+    except OverflowError as exc:
+        raise UnverifiableError(f"pidfd_send_signal({sig}) failed: {exc}")
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return False
@@ -2025,79 +2118,173 @@ def wait_handles(handles, timeout_sec):
         for pid, pfd in list(handles.items()):
             try:
                 signal.pidfd_send_signal(pfd, 0)
+            except OverflowError as exc:
+                raise UnverifiableError(f"pidfd_send_signal(0) failed: {exc}")
             except OSError as exc:
                 if exc.errno == errno.ESRCH:
                     os.close(handles.pop(pid))
                 else:
                     raise UnverifiableError(f"pidfd_send_signal(0) failed: {exc.strerror or exc}")
 
-handles = {}
+primary_handles = {}
+sup_handles = {}
+probe_pfd = None
+active_handles = primary_handles
+active_instance_id = ""
+active_meta_pgid = None
+active_exclude_pid = None
+active_is_supervised = False
+active_sup_signal_pid = None
+
 try:
-    if recorded_pid is not None:
-        pfd = open_verified_pidfd(recorded_pid, require_primary_stat=True)
+    if primary is not None:
+        pfd = open_verified_pidfd(
+            primary["recorded_pid"],
+            primary["instance_id"],
+            require_primary_stat=True,
+            target_meta_pgid=primary["meta_pgid"],
+            target_meta_start=primary["meta_start"],
+        )
         if pfd is not None:
-            handles[recorded_pid] = pfd
-    collect_descendants(handles)
-    if not handles and primary is not None:
-        sup_exists, sup = load_json_regular_file(sup_state_path, "supervisor state", my_uid)
-        if sup_exists:
-            sup_parsed = parse_supervisor_state(sup, name)
-            if sup_parsed is None:
-                sys.stderr.write(f"error: unreadable, incomplete, or mismatched supervisor state for service \x27{name}\x27; preserving metadata\n")
-                sys.exit(3)
-            if sup_parsed["instance_id"] != instance_id:
-                recorded_pid = None
-                meta_pgid = None
-                meta_start = ""
-                instance_id = sup_parsed["instance_id"]
-                is_supervised = True
-                sup_signal_pid = sup_parsed["sup_signal_pid"]
-                collect_descendants(handles)
-    if not handles:
+            primary_handles[primary["recorded_pid"]] = pfd
+        collect_descendants(
+            primary_handles,
+            primary["instance_id"],
+            target_meta_pgid=primary["meta_pgid"],
+            exclude_pid=primary["recorded_pid"],
+        )
+        active_handles = primary_handles
+        active_instance_id = primary["instance_id"]
+        active_meta_pgid = primary["meta_pgid"]
+        active_exclude_pid = primary["recorded_pid"]
+        active_is_supervised = primary["is_supervised"]
+        active_sup_signal_pid = primary["recorded_pid"] if primary["is_supervised"] else None
+
+        if sup_parsed is not None:
+            if sup_parsed["instance_id"] == primary["instance_id"]:
+                if sup_parsed["sup_signal_pid"] not in primary_handles:
+                    probe_pfd = open_verified_pidfd(
+                        sup_parsed["sup_signal_pid"],
+                        sup_parsed["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: contradictory primary metadata (/proc/<pid>/stat mismatch) and live supervisor state for service \x27{name}\x27; preserving metadata\n")
+                        sys.exit(3)
+            else:
+                collect_descendants(
+                    sup_handles,
+                    sup_parsed["instance_id"],
+                    target_meta_pgid=None,
+                    exclude_pid=None,
+                )
+                if primary_handles and sup_handles:
+                    sys.stderr.write(f"error: contradictory live processes across metadata and supervisor state for service \x27{name}\x27; preserving metadata\n")
+                    sys.exit(3)
+                if not primary_handles and sup_handles:
+                    probe_pfd = open_verified_pidfd(
+                        primary["recorded_pid"],
+                        primary["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: contradictory primary PID still live alongside replacement supervisor state for service \x27{name}\x27; preserving metadata\n")
+                        sys.exit(3)
+                    active_handles = sup_handles
+                    active_instance_id = sup_parsed["instance_id"]
+                    active_meta_pgid = None
+                    active_exclude_pid = None
+                    active_is_supervised = True
+                    active_sup_signal_pid = sup_parsed["sup_signal_pid"]
+                elif not primary_handles and not sup_handles:
+                    probe_pfd = open_verified_pidfd(
+                        primary["recorded_pid"],
+                        primary["instance_id"],
+                        require_primary_stat=False,
+                    )
+                    if probe_pfd is not None:
+                        os.close(probe_pfd)
+                        probe_pfd = None
+                        sys.stderr.write(f"error: contradictory primary metadata (/proc/<pid>/stat mismatch) alongside supervisor state for service \x27{name}\x27; preserving metadata\n")
+                        sys.exit(3)
+    else:
+        collect_descendants(
+            sup_handles,
+            sup_parsed["instance_id"],
+            target_meta_pgid=None,
+            exclude_pid=None,
+        )
+        active_handles = sup_handles
+        active_instance_id = sup_parsed["instance_id"]
+        active_meta_pgid = None
+        active_exclude_pid = None
+        active_is_supervised = True
+        active_sup_signal_pid = sup_parsed["sup_signal_pid"]
+
+    if not active_handles:
         if meta_exists and primary is None:
             sys.stderr.write(f"error: incomplete or mismatched metadata for service \x27{name}\x27 and no live process verified via supervisor state; preserving metadata\n")
             sys.exit(3)
         sys.exit(10)
 
-    if is_supervised and sup_signal_pid is not None and sup_signal_pid in handles:
-        if not send_sig_fd(handles[sup_signal_pid], signal.SIGTERM):
-            os.close(handles.pop(sup_signal_pid))
-        wait_handles(handles, 4.5)
-        if handles:
-            for pid, pfd in list(handles.items()):
+    if active_is_supervised and active_sup_signal_pid is not None and active_sup_signal_pid in active_handles:
+        if not send_sig_fd(active_handles[active_sup_signal_pid], signal.SIGTERM):
+            os.close(active_handles.pop(active_sup_signal_pid))
+        wait_handles(active_handles, 4.5)
+        if active_handles:
+            for pid, pfd in list(active_handles.items()):
                 if not send_sig_fd(pfd, signal.SIGTERM):
-                    os.close(handles.pop(pid))
-            wait_handles(handles, 0.5)
+                    os.close(active_handles.pop(pid))
+            wait_handles(active_handles, 0.5)
     else:
-        for pid, pfd in list(handles.items()):
+        for pid, pfd in list(active_handles.items()):
             if not send_sig_fd(pfd, signal.SIGTERM):
-                os.close(handles.pop(pid))
+                os.close(active_handles.pop(pid))
 
-        wait_handles(handles, 5.0)
+        wait_handles(active_handles, 5.0)
 
-    if handles:
-        newly_found = collect_descendants(handles)
+    if active_handles:
+        newly_found = collect_descendants(
+            active_handles,
+            active_instance_id,
+            target_meta_pgid=active_meta_pgid,
+            exclude_pid=active_exclude_pid,
+        )
         for p in newly_found:
-            if not send_sig_fd(handles[p], signal.SIGTERM):
-                os.close(handles.pop(p))
+            if not send_sig_fd(active_handles[p], signal.SIGTERM):
+                os.close(active_handles.pop(p))
         if newly_found:
-            wait_handles(handles, 0.5)
+            wait_handles(active_handles, 0.5)
 
-    for pid, pfd in list(handles.items()):
+    for pid, pfd in list(active_handles.items()):
         if not send_sig_fd(pfd, signal.SIGKILL):
-            os.close(handles.pop(pid))
+            os.close(active_handles.pop(pid))
 
-    if handles:
-        wait_handles(handles, 1.0)
-    if handles:
-        rem_csv = ",".join(str(p) for p in sorted(handles.keys()))
+    if active_handles:
+        wait_handles(active_handles, 1.0)
+    if active_handles:
+        rem_csv = ",".join(str(p) for p in sorted(active_handles.keys()))
         sys.stderr.write(f"error: unable to confirm termination of service \x27{name}\x27 (remaining pids: {rem_csv}); preserving metadata\n")
         sys.exit(1)
 except UnverifiableError as exc:
     sys.stderr.write(f"error: unable to verify or signal service \x27{name}\x27 ({exc}); preserving metadata\n")
     sys.exit(3)
 finally:
-    for pfd in list(handles.values()):
+    if probe_pfd is not None:
+        try:
+            os.close(probe_pfd)
+        except OSError:
+            pass
+    for pfd in list(primary_handles.values()):
+        try:
+            os.close(pfd)
+        except OSError:
+            pass
+    for pfd in list(sup_handles.values()):
         try:
             os.close(pfd)
         except OSError:
@@ -2118,35 +2305,15 @@ state_dir, run_dir, name, port_str, sup_pid_str, wait_ms_str = sys.argv[1:7]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
 target_port = int(port_str)
 sup_pid = int(sup_pid_str)
+if not is_valid_int_range(sup_pid, 2, MAX_NATIVE_PID):
+    sys.exit(1)
 wait_ms = int(wait_ms_str)
 my_uid = os.geteuid()
 
 meta_path = os.path.join(os.path.abspath(run_dir), f"{name}.meta")
 sup_path = os.path.join(os.path.abspath(run_dir), f"{name}.supervisor.json")
 
-def read_json_safe(path):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = None
-    try:
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != my_uid or st.st_size > 65536:
-            os.close(fd)
-            fd = None
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = None
-            data = json.load(fh)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        return None
-
-meta = read_json_safe(meta_path)
+_, meta = load_json_regular_file(meta_path, "metadata", my_uid, fatal_on_unsafe=False)
 primary = parse_primary_meta(meta, name, canon_state)
 if primary is None or primary["recorded_pid"] != sup_pid or not primary["is_supervised"]:
     sys.exit(1)
@@ -2280,12 +2447,18 @@ while True:
     sup_st = read_stat_tuple(sup_pid)
     if sup_st is None or sup_st[1] != meta_pgid or sup_st[2] != meta_start:
         sys.exit(1)
-    sup_json = read_json_safe(sup_path)
+    _, sup_raw = load_json_regular_file(sup_path, "supervisor state", my_uid, fatal_on_unsafe=False)
+    sup_parsed = parse_supervisor_state(sup_raw, name)
     inodes = listening_socket_inodes(target_port)
     if inodes:
         child_pids = service_child_pids()
         if any_pid_owns_inode(child_pids, inodes):
-            if sup_json is not None and sup_json.get("instance_id") == instance_id and sup_json.get("state") == "running":
+            if (
+                sup_parsed is not None
+                and sup_parsed["instance_id"] == instance_id
+                and sup_parsed["sup_signal_pid"] == sup_pid
+                and sup_parsed["state"] == "running"
+            ):
                 sys.exit(0)
     rem = deadline - time.monotonic()
     if rem <= 0:
@@ -2374,35 +2547,13 @@ web_status_json() { # <name> → single JSON object
 	local row name port status pid cmd
 	row=$(web_status "${1:-}") || return 1
 	IFS=$'\t' read -r name port status pid cmd <<< "$row"
-	python3 -c '
-import errno, json, os, stat, sys
+	python3 -c "${_WEB_META_VALIDATION_PY}"'
 
 run_dir, name, port, status, pid_str, cmd = sys.argv[1:7]
+my_uid = os.geteuid()
 meta_path = os.path.join(run_dir, f"{name}.meta")
 sup_path = os.path.join(run_dir, f"{name}.supervisor.json")
 stopped_path = os.path.join(run_dir, f"{name}.stopped")
-
-def read_json_safe(path):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = None
-    try:
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size > 65536:
-            os.close(fd)
-            fd = None
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = None
-            data = json.load(fh)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        return None
 
 def is_regular_safe(path):
     try:
@@ -2425,8 +2576,11 @@ def read_proc_ppid(pid):
     except (OSError, ValueError):
         return None
 
-meta = read_json_safe(meta_path)
-sup = read_json_safe(sup_path)
+_, meta_raw = load_json_regular_file(meta_path, "metadata", my_uid, fatal_on_unsafe=False)
+meta = meta_raw if isinstance(meta_raw, dict) else None
+_, sup_raw = load_json_regular_file(sup_path, "supervisor state", my_uid, fatal_on_unsafe=False)
+sup = sup_raw if isinstance(sup_raw, dict) else None
+sup_parsed = parse_supervisor_state(sup, name)
 stopped_intentionally = is_regular_safe(stopped_path)
 
 supervised = False
@@ -2443,7 +2597,7 @@ launcher_used = None
 
 if meta and meta.get("name") == name and status in ("running", "restarting", "stopping", "legacy"):
     raw_st = meta.get("starttime")
-    if isinstance(raw_st, str) and raw_st.isascii() and raw_st.isdigit():
+    if is_valid_ticks(raw_st):
         starttime = raw_st
     raw_lu = meta.get("launcher_used")
     if isinstance(raw_lu, bool):
@@ -2455,35 +2609,31 @@ if status in ("running", "restarting", "stopping") and meta and meta.get("name")
         pid_int = int(pid_str)
     except ValueError:
         pid_int = None
-    if pid_int and pid_int > 1:
+    if not is_valid_int_range(pid_int, 2, MAX_NATIVE_PID):
+        pid_int = None
+    if pid_int is not None:
         supervisor_ppid = read_proc_ppid(pid_int)
         if supervisor_ppid is not None:
             detached_to_pid1 = (supervisor_ppid == 1)
-    if sup and sup.get("name") == name:
+    if sup_parsed is not None:
         meta_inst = meta.get("instance_id")
-        sup_inst = sup.get("instance_id")
-        sup_pid_val = sup.get("supervisor_pid")
         if (
-            isinstance(meta_inst, str)
-            and meta_inst
-            and isinstance(sup_inst, str)
-            and meta_inst == sup_inst
-            and pid_int
-            and isinstance(sup_pid_val, int)
-            and not isinstance(sup_pid_val, bool)
-            and sup_pid_val == pid_int
+            is_valid_nonempty_token(meta_inst)
+            and sup_parsed["instance_id"] == meta_inst
+            and pid_int is not None
+            and sup_parsed["sup_signal_pid"] == pid_int
         ):
             cpid = sup.get("child_pid")
-            if isinstance(cpid, int) and not isinstance(cpid, bool) and cpid > 1:
+            if is_valid_int_range(cpid, 2, MAX_NATIVE_PID):
                 child_pid = str(cpid)
             cst = sup.get("child_starttime")
-            if isinstance(cst, str) and cst:
+            if is_valid_ticks(cst):
                 child_starttime = cst
             rst = sup.get("restarts")
             if isinstance(rst, int) and not isinstance(rst, bool) and rst >= 0:
                 restarts = rst
-            sstate = sup.get("state")
-            if isinstance(sstate, str) and sstate:
+            sstate = sup_parsed["state"]
+            if sstate:
                 supervisor_state = sstate
             lec = sup.get("last_exit_code")
             if isinstance(lec, int) and not isinstance(lec, bool):
