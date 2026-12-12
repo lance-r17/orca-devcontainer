@@ -3,13 +3,14 @@ import { getLocaleFromPathname, stripBase, withBase } from '../../utils/paths';
 
 const PAGE_TITLE_ID = '_top';
 
-const { entry } = Astro.locals.starlightRoute;
+const { entry, hasSidebar } = Astro.locals.starlightRoute;
 const locale = getLocaleFromPathname(Astro.url.pathname);
 const isZh = locale === 'zh-cn';
 const cleanSlug = entry.id.replace(/^zh-cn\/?/, '').replace(/\/index$/, '');
 const isLanding = cleanSlug === '' || cleanSlug === 'index';
 const is404 = cleanSlug === '404';
 const showMarkdownActions = !isLanding && !is404 && entry.data.template !== 'splash';
+const showSidebarToggle = Boolean(hasSidebar) && !isLanding && !is404 && entry.data.template !== 'splash';
 
 const relRoute = stripBase(Astro.url.pathname);
 const docRoute = relRoute.endsWith('/') ? relRoute : `${relRoute}/`;
@@ -37,6 +38,9 @@ const labels = isZh
 			rawAria: '原文 — 查看本页原始 Markdown 文件',
 			statusCopied: '已复制本页 Markdown 到剪贴板',
 			statusError: '获取或复制本页 Markdown 失败',
+			openSidebar: '目录',
+			openSidebarAria: '目录 — 展开左侧导航栏',
+			openSidebarTitle: '展开导航栏 (⌘\\ / Ctrl+\\ / [)',
 		}
 	: {
 			copy: 'COPY MD',
@@ -47,17 +51,50 @@ const labels = isZh
 			rawAria: 'RAW — open raw Markdown file',
 			statusCopied: 'Copied page Markdown to clipboard',
 			statusError: 'Failed to fetch or copy page Markdown',
+			openSidebar: 'INDEX',
+			openSidebarAria: 'INDEX — expand navigation sidebar',
+			openSidebarTitle: 'Show sidebar (⌘\\ / Ctrl+\\ / [)',
 		};
 ---
 
 {!isLanding && (
 	<div class="vm-page-header">
-		{(meta || showMarkdownActions) && (
+		{(meta || showSidebarToggle || showMarkdownActions) && (
 			<div class="vm-page-index">
-				{meta && (
-					<span class="vm-page-meta" aria-hidden="true">
-						<span class="vm-page-numeral">{meta.code}</span>
-						<span class="vm-page-code">{isZh ? meta['zh-cn'] : meta.en}</span>
+				{(meta || showSidebarToggle) && (
+					<span class="vm-page-meta">
+						{showSidebarToggle && (
+							<button
+								type="button"
+								class="vm-sidebar-pill vm-sidebar-open-pill"
+								data-vm-sidebar-open
+								aria-expanded="false"
+								aria-controls="starlight__sidebar"
+								aria-label={labels.openSidebarAria}
+								title={labels.openSidebarTitle}
+								data-pagefind-ignore
+							>
+								<svg
+									viewBox="0 0 16 16"
+									width="11"
+									height="11"
+									fill="none"
+									stroke="currentColor"
+									stroke-width="1.5"
+									aria-hidden="true"
+								>
+									<rect x="2" y="2.5" width="12" height="11" rx="1.2" />
+									<line x1="6" y1="2.5" x2="6" y2="13.5" />
+								</svg>
+								<span>{labels.openSidebar}</span>
+							</button>
+						)}
+						{meta && (
+							<>
+								<span class="vm-page-numeral" aria-hidden="true">{meta.code}</span>
+								<span class="vm-page-code" aria-hidden="true">{isZh ? meta['zh-cn'] : meta.en}</span>
+							</>
+						)}
 					</span>
 				)}
 				{showMarkdownActions && (
@@ -261,7 +298,7 @@ const labels = isZh
 
 	.vm-page-meta {
 		display: inline-flex;
-		align-items: baseline;
+		align-items: center;
 		gap: 0.75rem;
 		min-width: 0;
 		flex: 1 1 auto;

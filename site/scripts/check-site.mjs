@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as parseHtml } from 'ultrahtml';
+import { ELEMENT_NODE, TEXT_NODE, parse as parseHtml } from 'ultrahtml';
 import { querySelector, querySelectorAll } from 'ultrahtml/selector';
 import { convertHtmlToMarkdown, decodeHtmlEntities } from '../src/integrations/markdown-export.mjs';
 
@@ -12,7 +12,7 @@ const STALE_BOT_PATTERN_ORDER_RE =
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(SCRIPT_DIR, '..');
 const REPO_ROOT = path.resolve(SITE_DIR, '..');
-const DIST_DIR = path.join(SITE_DIR, 'dist');
+const DIST_DIR = process.env.SITE_DIST_DIR ? path.resolve(process.env.SITE_DIST_DIR) : path.join(SITE_DIR, 'dist');
 
 const EXPECTED_SUBROUTES = [
   '/',
@@ -1594,6 +1594,9 @@ function checkMarkdownAndLlms() {
     'vm-page-index',
     'vm-page-numeral',
     'vm-md-actions',
+    'vm-sidebar-c-bar',
+    'vm-sidebar-open-pill',
+    'INDEX // 07',
   ];
   const FORBIDDEN_JSX_TAGS = [
     '<CliReferenceTable',
@@ -2017,11 +2020,15 @@ function checkMarkdownPreservation() {
   <body>
     <main>
       <div class="vm-page-header">
-        <div class="vm-page-index"><span class="vm-page-numeral">01</span><span class="vm-page-code">FIXTURE</span></div>
+        <div class="vm-page-index"><span class="vm-page-meta"><button type="button" class="vm-sidebar-pill vm-sidebar-open-pill" data-vm-sidebar-open><span>INDEX</span></button><span class="vm-page-numeral">01</span><span class="vm-page-code">FIXTURE</span></span></div>
         <h1 class="vm-page-title">Preservation Fixture &amp; Checks</h1>
         <p class="vm-page-subtitle">Subtitle &amp; summary</p>
       </div>
       <div class="sl-markdown-content">
+        <div class="vm-sidebar-c-bar"><span class="vm-sidebar-c-label">INDEX // 07</span><button type="button" class="vm-sidebar-pill vm-sidebar-close-pill" data-vm-sidebar-close><span>HIDE</span></button></div>
+        <span data-vm-sidebar-close>收起</span>
+        <span class="vm-sidebar-open-pill"><span>INDEX</span></span>
+        <span data-vm-sidebar-open>目录</span>
         <div class="sl-heading-wrapper level-h2">
           <h2 id="sec">Heading &amp; <code>Anchor</code></h2>
           <a class="sl-anchor-link" href="#sec"><span class="sr-only">Section titled “Heading &amp; Anchor”</span></a>
@@ -2073,6 +2080,12 @@ function checkMarkdownPreservation() {
     ['Plain pre preserves plaintext label + intentional extra trailing blank line', md.includes('```plaintext\nfirst\n\n```')],
     ['GFM table escapes inner pipes in code and prose', md.includes('| `a \\| b` | left \\| right |')],
     ['Expressive Code UI chrome stripped', !md.includes('Terminal window') && !md.includes('Copy to clipboard')],
+    [
+      'Sidebar toggle chrome stripped',
+      !['INDEX // 07', 'HIDE', '收起', 'INDEX', '目录', 'vm-sidebar-c-bar', 'vm-sidebar-open-pill'].some((tok) =>
+        md.includes(tok),
+      ),
+    ],
   ];
 
   const failures = assertions.filter(([, ok]) => !ok).map(([name]) => name);
@@ -2083,6 +2096,210 @@ function checkMarkdownPreservation() {
   return assertions.length;
 }
 
+function extractAstText(node) {
+  if (!node) return '';
+  if (node.type === TEXT_NODE) return decodeHtmlEntities(node.value);
+  if (node.type !== ELEMENT_NODE) return '';
+  return (node.children || []).map(extractAstText).join('');
+}
+
+function getAstClassList(node) {
+  const cls = node?.attributes?.class || '';
+  return String(cls).trim().split(/\s+/).filter(Boolean);
+}
+
+function checkSidebarCollapseChrome() {
+  const NON_DOC_ROUTES = new Set(['/', '/zh-cn/', '/404.html', '/zh-cn/404/']);
+  const errors = [];
+  const allHtmlFiles = walkFiles(DIST_DIR).filter((f) => f.endsWith('.html'));
+  const routeToHtmlFile = new Map(allHtmlFiles.map((f) => [distFileToSiteRelRoute(f), f]));
+  const docRoutes = [...routeToHtmlFile.keys()].filter((r) => !NON_DOC_ROUTES.has(r)).sort();
+
+  for (const route of docRoutes) {
+    const htmlFile = routeToHtmlFile.get(route);
+    const rawHtml = fs.readFileSync(htmlFile, 'utf8');
+    const headMatch = rawHtml.match(/<head\b[^>]*>[\s\S]*?<\/head>/i);
+    const headHtml = headMatch ? headMatch[0] : '';
+    if (!headHtml.includes('vm-sidebar-collapsed') || !headHtml.includes('vmSidebarCollapsed')) {
+      errors.push(`Doc page ${route} <head> missing zero-FOUC vm-sidebar-collapsed inline script`);
+    }
+
+    const html = stripScriptAndStyle(rawHtml);
+    const ast = parseHtml(html);
+    const isZh = route.startsWith('/zh-cn/');
+    const expectedCloseLabel = isZh ? '收起' : 'HIDE';
+    const expectedOpenLabel = isZh ? '目录' : 'INDEX';
+
+    const sidebar = querySelector(ast, '#starlight__sidebar');
+    if (!sidebar) {
+      errors.push(`Doc page ${route} AST missing #starlight__sidebar`);
+    } else {
+      const cBar = querySelector(sidebar, '.vm-sidebar-c-bar');
+      if (!cBar) {
+        errors.push(`Doc page ${route} AST missing .vm-sidebar-c-bar inside #starlight__sidebar`);
+      } else {
+        const labelEl = querySelector(cBar, '.vm-sidebar-c-label');
+        const labelText = labelEl ? extractAstText(labelEl).replace(/\s+/g, ' ').trim() : '';
+        if (labelText !== 'INDEX // 07') {
+          errors.push(`Doc page ${route} .vm-sidebar-c-label expected "INDEX // 07", got "${labelText}"`);
+        }
+
+        const closeBtn = querySelector(cBar, 'button[data-vm-sidebar-close]');
+        if (!closeBtn) {
+          errors.push(`Doc page ${route} AST missing button[data-vm-sidebar-close] inside .vm-sidebar-c-bar`);
+        } else {
+          const attrs = closeBtn.attributes || {};
+          const classes = getAstClassList(closeBtn);
+          if (attrs.type !== 'button') {
+            errors.push(`Doc page ${route} [data-vm-sidebar-close] expected type="button", got "${attrs.type || ''}"`);
+          }
+          if (!classes.includes('vm-sidebar-pill') || !classes.includes('vm-sidebar-close-pill')) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-close] missing vm-sidebar-pill/vm-sidebar-close-pill classes`);
+          }
+          if (attrs['aria-expanded'] !== 'true') {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-close] expected aria-expanded="true", got "${attrs['aria-expanded'] || ''}"`,
+            );
+          }
+          if (attrs['aria-controls'] !== 'starlight__sidebar') {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-close] expected aria-controls="starlight__sidebar", got "${attrs['aria-controls'] || ''}"`,
+            );
+          }
+          if (!Object.hasOwn(attrs, 'data-pagefind-ignore')) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-close] missing data-pagefind-ignore`);
+          }
+          const svgEl = querySelector(closeBtn, 'svg');
+          const pathEl = svgEl ? querySelector(svgEl, 'path') : null;
+          if (
+            !svgEl ||
+            svgEl.attributes?.viewBox !== '0 0 16 16' ||
+            svgEl.attributes?.width !== '11' ||
+            svgEl.attributes?.height !== '11' ||
+            pathEl?.attributes?.d !== 'M10.5 3.5L6 8l4.5 4.5M4 3.5v9'
+          ) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-close] SVG does not match expected 11x11 collapse-left glyph`);
+          }
+          const spanEl = querySelector(closeBtn, 'span');
+          const btnText = spanEl ? extractAstText(spanEl).replace(/\s+/g, ' ').trim() : '';
+          if (btnText !== expectedCloseLabel) {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-close] label expected "${expectedCloseLabel}", got "${btnText}"`,
+            );
+          }
+        }
+      }
+    }
+
+    const pageIndex = querySelector(ast, '.vm-page-index');
+    if (!pageIndex) {
+      errors.push(`Doc page ${route} AST missing .vm-page-index`);
+    } else {
+      const nestedDivs = querySelectorAll(pageIndex, 'div').filter((node) => node !== pageIndex);
+      if (nestedDivs.length > 0) {
+        errors.push(`Doc page ${route} .vm-page-index must contain zero nested <div> elements (found ${nestedDivs.length})`);
+      }
+
+      const pageMeta = querySelector(pageIndex, '.vm-page-meta');
+      if (!pageMeta) {
+        errors.push(`Doc page ${route} AST missing .vm-page-meta inside .vm-page-index`);
+      } else {
+        if (pageMeta.attributes?.['aria-hidden'] === 'true') {
+          errors.push(`Doc page ${route} .vm-page-meta must not set aria-hidden="true" around interactive open pill`);
+        }
+
+        const openBtn = querySelector(pageMeta, 'button.vm-sidebar-open-pill[data-vm-sidebar-open]');
+        if (!openBtn) {
+          errors.push(`Doc page ${route} AST missing button.vm-sidebar-open-pill[data-vm-sidebar-open] inside .vm-page-meta`);
+        } else {
+          const attrs = openBtn.attributes || {};
+          const classes = getAstClassList(openBtn);
+          if (attrs.type !== 'button') {
+            errors.push(`Doc page ${route} [data-vm-sidebar-open] expected type="button", got "${attrs.type || ''}"`);
+          }
+          if (!classes.includes('vm-sidebar-pill') || !classes.includes('vm-sidebar-open-pill')) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-open] missing vm-sidebar-pill/vm-sidebar-open-pill classes`);
+          }
+          if (attrs['aria-expanded'] !== 'false') {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-open] expected aria-expanded="false", got "${attrs['aria-expanded'] || ''}"`,
+            );
+          }
+          if (attrs['aria-controls'] !== 'starlight__sidebar') {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-open] expected aria-controls="starlight__sidebar", got "${attrs['aria-controls'] || ''}"`,
+            );
+          }
+          if (!Object.hasOwn(attrs, 'data-pagefind-ignore')) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-open] missing data-pagefind-ignore`);
+          }
+          const svgEl = querySelector(openBtn, 'svg');
+          const rectEl = svgEl ? querySelector(svgEl, 'rect') : null;
+          const lineEl = svgEl ? querySelector(svgEl, 'line') : null;
+          if (
+            !svgEl ||
+            svgEl.attributes?.viewBox !== '0 0 16 16' ||
+            svgEl.attributes?.width !== '11' ||
+            svgEl.attributes?.height !== '11' ||
+            !rectEl ||
+            !lineEl
+          ) {
+            errors.push(`Doc page ${route} [data-vm-sidebar-open] SVG does not match expected 11x11 PanelLeft glyph`);
+          }
+          const spanEl = querySelector(openBtn, 'span');
+          const btnText = spanEl ? extractAstText(spanEl).replace(/\s+/g, ' ').trim() : '';
+          if (btnText !== expectedOpenLabel) {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-open] label expected "${expectedOpenLabel}", got "${btnText}"`,
+            );
+          }
+        }
+
+        const numeralEl = querySelector(pageMeta, '.vm-page-numeral');
+        if (!numeralEl) {
+          errors.push(`Doc page ${route} AST missing .vm-page-numeral inside .vm-page-meta`);
+        } else if (openBtn) {
+          const elemChildren = (pageMeta.children || []).filter((c) => c.type === ELEMENT_NODE);
+          const openIdx = elemChildren.indexOf(openBtn);
+          const numeralIdx = elemChildren.indexOf(numeralEl);
+          if (openIdx === -1 || numeralIdx === -1 || openIdx >= numeralIdx) {
+            errors.push(
+              `Doc page ${route} [data-vm-sidebar-open] must appear immediately before .vm-page-numeral inside .vm-page-meta`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  let nonDocChecked = 0;
+  for (const nonDocRoute of NON_DOC_ROUTES) {
+    const htmlFile = routeToHtmlFile.get(nonDocRoute);
+    if (!htmlFile) continue;
+    nonDocChecked++;
+    const html = stripScriptAndStyle(fs.readFileSync(htmlFile, 'utf8'));
+    const ast = parseHtml(html);
+    const leaked = querySelectorAll(
+      ast,
+      '.vm-sidebar-c-bar, .vm-sidebar-open-pill, [data-vm-sidebar-close], [data-vm-sidebar-open]',
+    );
+    if (leaked.length > 0) {
+      errors.push(`Non-doc page ${nonDocRoute} AST must NOT contain sidebar collapse controls (found ${leaked.length})`);
+    }
+    for (const forbidden of ['vm-sidebar-c-bar', 'vm-sidebar-open-pill', 'data-vm-sidebar-close', 'data-vm-sidebar-open']) {
+      if (html.includes(forbidden)) {
+        errors.push(`Non-doc page ${nonDocRoute} HTML must NOT render ${forbidden}`);
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Sidebar collapse chrome verification failed (${errors.length} issue(s)):\n- ${errors.join('\n- ')}`);
+  }
+
+  return { docChecked: docRoutes.length, nonDocChecked };
+}
+
 if (!NO_BUILD) {
   console.log(`==> Running Astro build (SITE_URL=${SITE_URL}, BASE_PATH=${BASE_PATH})`);
   runBuild();
@@ -2091,6 +2308,11 @@ if (!NO_BUILD) {
 const distStats = checkDist();
 console.log(
   `==> Dist check passed: ${distStats.routesCount} routes, ${distStats.htmlCount} HTML pages, ${distStats.cssCount} CSS assets (BASE_PATH=${BASE_PATH})`,
+);
+
+const sidebarStats = checkSidebarCollapseChrome();
+console.log(
+  `==> Design C sidebar collapse check passed (${sidebarStats.docChecked} doc routes verified, ${sidebarStats.nonDocChecked} non-doc routes clean, BASE_PATH=${BASE_PATH})`,
 );
 
 const brandLayerCount = checkBrandMarkAndFavicon();

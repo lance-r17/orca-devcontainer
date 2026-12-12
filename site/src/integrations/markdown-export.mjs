@@ -58,10 +58,15 @@ const SKIP_CLASSES = new Set([
   'sr-only',
   'sl-anchor-link',
   'vm-page-index',
+  'vm-sidebar-c-bar',
+  'vm-sidebar-open-pill',
+  'vm-sidebar-close-pill',
   'copy',
   'pagination-links',
   'right-sidebar-container',
 ]);
+
+const SKIP_ATTRS = ['data-vm-sidebar-close', 'data-vm-sidebar-open'];
 
 const ASIDE_TYPE_MAP = {
   'starlight-aside--note': 'NOTE',
@@ -167,6 +172,7 @@ function hasClass(node, className) {
 function shouldSkipNode(node) {
   if (!node || node.type !== ELEMENT_NODE) return false;
   if (SKIP_TAGS.has(node.name)) return true;
+  if (node.attributes && SKIP_ATTRS.some((attr) => Object.hasOwn(node.attributes, attr))) return true;
   return getClassList(node).some((c) => SKIP_CLASSES.has(c));
 }
 
