@@ -1,0 +1,109 @@
+---
+import {
+  ANTIPATTERNS,
+  BOT_TOPOLOGIES,
+  EXECUTION_PRIMITIVES,
+  GUARDRAILS,
+} from '../../data/bot-playbook';
+import type { SiteLocale } from '../../utils/paths';
+
+interface Props {
+  locale: SiteLocale;
+  kind: 'primitives' | 'topologies' | 'guardrails' | 'antipatterns';
+}
+
+const { locale, kind } = Astro.props;
+const isZh = locale === 'zh-cn';
+---
+
+<div class="vm-spec-wrap">
+  {kind === 'primitives' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? '执行原语' : 'Primitive'}</th>
+          <th>{isZh ? '生命周期与落点' : 'Lifecycle & Scope'}</th>
+          <th>{isZh ? '适用任务' : 'Use For'}</th>
+          <th>{isZh ? '上下文与卫生规则' : 'Context & Hygiene Rule'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {EXECUTION_PRIMITIVES.map((row) => (
+          <tr>
+            <td><strong>{isZh ? row.name['zh-cn'] : row.name.en}</strong></td>
+            <td><code>{row.lifecycle}</code></td>
+            <td>{isZh ? row.useFor['zh-cn'] : row.useFor.en}</td>
+            <td>{isZh ? row.hygieneRule['zh-cn'] : row.hygieneRule.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : kind === 'topologies' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? '模式' : 'Pattern'}</th>
+          <th>{isZh ? '拓扑名称' : 'Name'}</th>
+          <th>{isZh ? '常驻 Bot' : 'Bots'}</th>
+          <th>{isZh ? '所有权轨道' : 'Ownership Track'}</th>
+          <th>{isZh ? '跳数 / PR' : 'Hops / PR'}</th>
+          <th>{isZh ? '最佳匹配场景' : 'Best Fit'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {BOT_TOPOLOGIES.map((row) => (
+          <tr>
+            <td><code>{row.id}</code></td>
+            <td>{isZh ? row.canonicalName['zh-cn'] : row.canonicalName.en}</td>
+            <td><code>{row.botsCount}</code></td>
+            <td><code>{row.ownership}</code></td>
+            <td><code>{row.hops}</code></td>
+            <td>{isZh ? row.whenToUse['zh-cn'] : row.whenToUse.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : kind === 'guardrails' ? (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>{isZh ? '编号' : 'ID'}</th>
+          <th>{isZh ? '非谈判护栏项' : 'Guardrail'}</th>
+          <th>{isZh ? '工程化执行细则' : 'Enforcement Mechanism'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {GUARDRAILS.map((row) => (
+          <tr>
+            <td><code>{row.id}</code></td>
+            <td><strong>{isZh ? row.title['zh-cn'] : row.title.en}</strong></td>
+            <td>{isZh ? row.enforcement['zh-cn'] : row.enforcement.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : (
+    <table class="vm-spec-table">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>{isZh ? '常见反模式' : 'Anti-Pattern'}</th>
+          <th>{isZh ? '失效症状' : 'Failure Mode'}</th>
+          <th>{isZh ? '根本成因' : 'Root Cause'}</th>
+          <th>{isZh ? '结构化对策' : 'Structural Countermeasure'}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {ANTIPATTERNS.map((row) => (
+          <tr>
+            <td><code>{row.index}</code></td>
+            <td><strong>{isZh ? row.pattern['zh-cn'] : row.pattern.en}</strong></td>
+            <td>{isZh ? row.failureMode['zh-cn'] : row.failureMode.en}</td>
+            <td>{isZh ? row.rootCause['zh-cn'] : row.rootCause.en}</td>
+            <td>{isZh ? row.countermeasure['zh-cn'] : row.countermeasure.en}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )}
+</div>

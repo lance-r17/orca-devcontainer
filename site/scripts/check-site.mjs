@@ -14,6 +14,7 @@ const EXPECTED_SUBROUTES = [
   '/quickstart/',
   '/architecture/',
   '/proj-cli/',
+  '/bot-playbook/',
   '/kb-vault/',
   '/quota-broker/',
   '/remote-access/',
@@ -342,6 +343,15 @@ function checkDist() {
         'build-iterated-agentic-loop',
         'proj skill source-add',
         'proj skill install-preset',
+        'proj bot-team list',
+        'proj bot-team render',
+        'orca-bot-playbook',
+        '--allow-same-engine',
+        'renameat2',
+        'RENAME_NOREPLACE',
+        '.env-bot-managed',
+        '.repo-managed',
+        'proj bot-sync',
         'oxlint',
         '.oxlintrc.json',
         'skipped_missing_binary',
@@ -356,6 +366,34 @@ function checkDist() {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Web Doctor / Skill Source / PR Audit token "${requiredToken}"`);
         }
+      }
+    }
+
+    if (route === '/bot-playbook/' || route === '/zh-cn/bot-playbook/') {
+      for (const requiredToken of [
+        'orca-bot-playbook',
+        'Expected Pain',
+        'proj bot-team list',
+        'proj bot-team render',
+        'proj bot-sync apply',
+        'skipped_precheck',
+        '--once --by',
+        'G1',
+        'G10',
+        'NO_REPLY',
+        '.env-bot-managed',
+        '.repo-managed',
+        'renameat2',
+        'RENAME_NOREPLACE',
+        'vm-bot-explorer',
+      ]) {
+        if (!html.includes(requiredToken)) {
+          errors.push(`Rendered HTML on ${route} missing required Bot Playbook token "${requiredToken}"`);
+        }
+      }
+      const plainCheck = html.replace(/<[^>]+>/g, ' ');
+      if (/[\u{1F000}-\u{1FAFF}]|\p{Emoji_Presentation}|\p{Emoji}\uFE0F/u.test(plainCheck)) {
+        errors.push(`Rendered HTML on ${route} contains disallowed emoji glyph`);
       }
     }
 
@@ -1324,6 +1362,15 @@ function checkMarkdownAndLlms() {
       'build-iterated-agentic-loop',
       'proj skill source-add',
       'proj skill install-preset',
+      'proj bot-team list',
+      'proj bot-team render',
+      'orca-bot-playbook',
+      '--allow-same-engine',
+      'renameat2',
+      'RENAME_NOREPLACE',
+      '.env-bot-managed',
+      '.repo-managed',
+      'proj bot-sync',
       'oxlint',
       '.oxlintrc.json',
       'skipped_missing_binary',
@@ -1338,6 +1385,21 @@ function checkMarkdownAndLlms() {
       'proj web stop SERVICE_NAME \\| proj web restart SERVICE_NAME',
       '> [!NOTE]',
       '> [!TIP]',
+    ],
+    '/bot-playbook/': [
+      'orca-bot-playbook',
+      'Expected Pain',
+      'proj bot-team list',
+      'proj bot-team render',
+      'proj bot-sync apply',
+      'skipped_precheck',
+      '--once --by',
+      'G1',
+      'G10',
+      'NO_REPLY',
+      '.env-bot-managed',
+      '.repo-managed',
+      '> [!CAUTION]',
     ],
     '/kb-vault/': [
       'notes/DOMAIN/SLUG.md',
@@ -1457,6 +1519,8 @@ function checkMarkdownAndLlms() {
     '<ToolchainTable',
     '<CategoriesTable',
     '<VolumeTopologyDiagram',
+    '<BotTopologyExplorer',
+    '<BotPlaybookTables',
     '<Aside',
   ];
 
@@ -1592,9 +1656,15 @@ function checkMarkdownAndLlms() {
     const expectedQuotaSidebarHref = isZh
       ? `${BASE_PREFIX}/zh-cn/quota-broker/`
       : `${BASE_PREFIX}/quota-broker/`;
+    const expectedPlaybookSidebarHref = isZh
+      ? `${BASE_PREFIX}/zh-cn/bot-playbook/`
+      : `${BASE_PREFIX}/bot-playbook/`;
 
     if (!html.includes(`href="${expectedQuotaSidebarHref}"`)) {
       errors.push(`Doc page ${route} HTML missing Quota Broker sidebar link href="${expectedQuotaSidebarHref}"`);
+    }
+    if (!html.includes(`href="${expectedPlaybookSidebarHref}"`)) {
+      errors.push(`Doc page ${route} HTML missing Bot Playbook sidebar link href="${expectedPlaybookSidebarHref}"`);
     }
 
     if (!html.includes('data-vm-md-actions')) {

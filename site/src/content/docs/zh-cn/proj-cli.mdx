@@ -150,10 +150,37 @@ proj pr-audit --base origin/main --head HEAD --json
 proj pr-audit --repo . --base origin/main --head HEAD --pr-body /tmp/pr-body.md --require-pr-body --json
 ```
 
+## Bot 团队脚手架与章程同步
+
+`proj bot-team`（`tools/proj/proj` + `tools/proj/lib.sh`）用于查看 5 种通用 Orca Bot 拓扑模式（`a` 至 `e`），并确定性渲染 **Bot 小队产物包**（包含 `SOUL.md` 章程、`bots.tsv` 或仓库托管的 `docs/factory/bots/BOT_ID/` 元数据，以及 `0755` 可执行脚本 `offer-bots.sh`、`labels.sh` 和 `0-Token` `--precheck` 轮询脚本 `automations.sh`）。完整星座拓扑图、`Expected Pain` 定容原则、`G1`–`G10` 护栏与 9 大反模式请参阅 [Orca Bot 编排实战指南](../bot-playbook/)。
+
+<CliReferenceTable locale="zh-cn" group="projBotTeam" />
+
+- **`proj bot-team` 精确标志与退出码契约**：
+  - `proj bot-team list [--json]` 仅支持 `--json`、`-h`/`--help` 与 `--`，且完全不读写 `$PROJ_STATE`（成功或帮助退出 `0`，未知标志或多余位置参数退出 `2`）。
+  - `proj bot-team render` 同时支持 `--flag VALUE` 与 `--flag=VALUE` 传参（`--pattern`、`--repo`、`--out`、`--builder-agent`、`--auditor-agent`、`--fence-a`、`--fence-b`）及布尔标志 `--allow-same-engine`、`--dry-run`、`--json`。默认值：`--builder-agent antigravity`、`--auditor-agent pi`、`--fence-a src/,tools/`、`--fence-b site/,docs/`。
+  - **退出码 `2`（命令行语法 / 必填项 / 模式标识符校验）**：缺少或未知 `bot-team` 子动词、未知标志、多余位置参数、缺少或空选项取值、缺少 `--pattern` / `--repo` / `--out`，或 `--pattern` 不为小写 `a`..`e`。
+  - **退出码 `1`（运行时与安全校验失败）**：非法 Agent ID（`^[A-Za-z0-9][A-Za-z0-9._-]*$`）、非法围栏路径（空段、`/` 或 `\` 开头、控制字符或 `..` 穿越）、跨引擎模式 `b` 或 `c` 未传 `--allow-same-engine` 却使用相同构建与审计引擎、非法 `--repo`（末尾带 `.git`、空白/控制字符、令牌特征、本地 `CATEGORY/REPO_NAME` 克隆的 `origin` 非 `github.com`、显式端口、HTTPS 凭据、非 `git` SSH 用户名或软链路径）、已存在或含符号链接的 `--out`（即使传入 `--dry-run` 也通过 `dir_fd` + `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 强制校验），或 `renameat2(RENAME_NOREPLACE)` 原子发布失败。
+- **双轨章程所有权边界（`Environment bot` 与 `Repo-managed bot`）**：环境级模式（`a`、`b`、`d`、`e`）输出 `bots.tsv` + `bots/BOT_ID/SOUL.md`（`<!-- env-bot-managed -->`），配合 `proj bot-sync apply OUT_DIR --adopt --dry-run --json` 安全同步（注意未加 `--dry-run` 执行 `proj bot-sync --adopt` 时，会在实时目录与备份目录两侧写入 `.env-bot-managed`）。模式 `c` 输出 `docs/factory/bots/BOT_ID/SOUL.md`（`<!-- repo-managed -->` + `repo_managed: true`）与 `.repo-managed`（`proj-bot-owner: repo`），即便传入 `--adopt`，`proj bot-sync` 也会始终 fail-closed 拒绝覆盖。
+
+```bash
+# 以 JSON 查看 5 种通用跨仓拓扑定义
+proj bot-team list --json
+
+# 模式 B 干跑预检与正式渲染输出
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --dry-run --json
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --json
+
+# 预览并应用环境级 Bot 章程（不触碰仓库托管 Bot）
+proj bot-sync apply /tmp/team-b --adopt --dry-run --json
+```
+
 ## Orca 服务端与自更新命令
 
 <CliReferenceTable locale="zh-cn" group="projServer" />
 
+`proj self install-skill` 为纯文本维护命令（不支持 `--json`），会将**全部两个**内置技能（`tools/proj/proj-cli/` → `~/.agents/skills/proj-cli` 与含 `references/` 的 `tools/proj/skills/orca-bot-playbook/` → `~/.agents/skills/orca-bot-playbook`）按 `source=self`、`scope=user` 安装到 `~/.config/proj/installed.tsv`，并拒绝任何符号链接目标目录；当两项技能处于未追踪状态时，`proj skill doctor` 同样会执行基于仓库来源的过期检测。`proj self update` 执行 `git pull --ff-only` 后自动同步刷新两项内置技能。
+
 此外，`proj quota SUBCOMMAND ...` 可直接透传调用 `tools/quota/quota`，详见 [Quota Broker 与 `:6771` MCP 参考](../quota-broker/)。
 
-继续阅读 [`kb` 知识库与双传输 MCP](../kb-vault/)，深入了解 SQLite FTS5 全文检索与 `:6770` 端口服务。
+继续阅读 [`kb` 知识库与双传输 MCP](../kb-vault/) 深入了解 `:6770` 知识库服务，或前往 [Orca Bot 编排实战指南](../bot-playbook/) 查看完整多 Bot 编排规范。

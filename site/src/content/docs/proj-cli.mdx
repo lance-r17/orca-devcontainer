@@ -150,10 +150,37 @@ proj pr-audit --base origin/main --head HEAD --json
 proj pr-audit --repo . --base origin/main --head HEAD --pr-body /tmp/pr-body.md --require-pr-body --json
 ```
 
+## Bot Team Scaffolding & Charter Sync
+
+`proj bot-team` (`tools/proj/proj` + `tools/proj/lib.sh`) inspects the 5 canonical universal Orca Bot topologies (`a` through `e`) and renders deterministic **Bot team bundles** (`SOUL.md` charters, `bots.tsv` or repo-managed `docs/factory/bots/BOT_ID/` provenance, plus executable `0755` scripts `offer-bots.sh`, `labels.sh`, and `0-token` `--precheck` `automations.sh`). See the [Orca Bots Playbook & Topologies](../bot-playbook/) guide for visual constellations, `Expected Pain` sizing, `G1`–`G10` guardrails, and the 9 anti-patterns matrix.
+
+<CliReferenceTable locale="en" group="projBotTeam" />
+
+- **Exact flag & exit contract (`proj bot-team`)**:
+  - `proj bot-team list [--json]` parses `--json`, `-h`/`--help`, and `--` without creating or mutating `$PROJ_STATE` (exits `0` on success/help, `2` on unknown flags or unexpected arguments).
+  - `proj bot-team render` accepts both `--flag VALUE` and `--flag=VALUE` forms (`--pattern`, `--repo`, `--out`, `--builder-agent`, `--auditor-agent`, `--fence-a`, `--fence-b`) plus `--allow-same-engine`, `--dry-run`, and `--json`. Defaults are `--builder-agent antigravity`, `--auditor-agent pi`, `--fence-a src/,tools/`, and `--fence-b site/,docs/`.
+  - **Exit `2` (CLI syntax / required options / pattern token)**: missing or unknown `bot-team` verb, unknown flag, extra positional operand, missing or empty option value, missing `--pattern` / `--repo` / `--out`, or `--pattern` outside lowercase `a`..`e`.
+  - **Exit `1` (validation / safety / publish failure)**: invalid agent ID (`^[A-Za-z0-9][A-Za-z0-9._-]*$`), invalid fence path (empty segment, leading `/`/`\`, control chars, or `..`), same `--builder-agent` and `--auditor-agent` on cross-engine patterns `b` or `c` without `--allow-same-engine`, malformed `--repo` (`.git` suffix, whitespace/control chars, token patterns, non-`github.com` `origin` on local `CATEGORY/REPO_NAME` clones, explicit ports, HTTPS credentials, non-`git` SSH user, or symlinked repo paths), existing or symlinked `--out` (enforced even under `--dry-run` via `dir_fd` + `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`), or `renameat2(RENAME_NOREPLACE)` atomic publish failure.
+- **Dual-track charter ownership (`Environment bot` vs `Repo-managed bot`)**: Environment topologies (`a`, `b`, `d`, `e`) emit `bots.tsv` + `bots/BOT_ID/SOUL.md` (`<!-- env-bot-managed -->`), ready for `proj bot-sync apply OUT_DIR --adopt --dry-run --json` (note that running `proj bot-sync --adopt` without `--dry-run` stamps `.env-bot-managed` on both live and backup directories). Pattern `c` emits `docs/factory/bots/BOT_ID/SOUL.md` (`<!-- repo-managed -->` + `repo_managed: true`) and `.repo-managed` (`proj-bot-owner: repo`), which `proj bot-sync` always refuses fail-closed even when `--adopt` is passed.
+
+```bash
+# Inspect the 5 canonical universal topologies as JSON
+proj bot-team list --json
+
+# Dry-run preview and deterministic render for Pattern B
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --dry-run --json
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --json
+
+# Preview and apply Environment bot charters without touching Repo-managed bots
+proj bot-sync apply /tmp/team-b --adopt --dry-run --json
+```
+
 ## Orca Server & Self Commands
 
 <CliReferenceTable locale="en" group="projServer" />
 
+`proj self install-skill` is a plain-text maintenance command (no `--json`) that installs **both** built-in skills (`tools/proj/proj-cli/` → `~/.agents/skills/proj-cli` and `tools/proj/skills/orca-bot-playbook/` including `references/` → `~/.agents/skills/orca-bot-playbook`) under `source=self` and `scope=user` in `~/.config/proj/installed.tsv`, refusing symlinked destination directories. Both built-in skills also participate in origin-aware `proj skill doctor` staleness detection when untracked. `proj self update` runs `git pull --ff-only` and refreshes both built-in skills automatically.
+
 `proj quota SUBCOMMAND ...` also delegates directly to `tools/quota/quota` — see [Quota Broker & `:6771` MCP](../quota-broker/) for `quota` CLI, P75 routing, and `:6771` daemon details.
 
-Continue to [`kb` Knowledge Vault](../kb-vault/) to explore the FTS5 index, dual MCP server, and `kb-mcp` web daemon registered on `:6770`.
+Continue to [`kb` Knowledge Vault](../kb-vault/) to explore the FTS5 index, dual MCP server, and `kb-mcp` web daemon registered on `:6770`, or review [Orca Bots Playbook & Topologies](../bot-playbook/).

@@ -123,6 +123,11 @@ export default defineConfig({
               slug: 'proj-cli',
             },
             {
+              label: 'Orca Bots Playbook',
+              translations: { 'zh-CN': 'Orca Bot 编排实战指南' },
+              slug: 'bot-playbook',
+            },
+            {
               label: 'kb Vault & Dual MCP',
               translations: { 'zh-CN': 'kb 知识库与双传输 MCP' },
               slug: 'kb-vault',
@@ -150,7 +155,15 @@ export default defineConfig({
     markdownExportIntegration({
       siteTitle: SITE_TITLE,
       siteDescription: SITE_DESCRIPTION,
-      routeOrder: ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/quota-broker/', '/remote-access/'],
+      routeOrder: [
+        '/quickstart/',
+        '/architecture/',
+        '/proj-cli/',
+        '/bot-playbook/',
+        '/kb-vault/',
+        '/quota-broker/',
+        '/remote-access/',
+      ],
     }),
   ],
 });

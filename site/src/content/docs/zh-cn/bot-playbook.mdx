@@ -1,0 +1,133 @@
+---
+title: Orca Bot 编排实战指南与拓扑参考
+description: 涵盖 3 类执行原语、Expected Pain 规模评估、5 种通用跨仓拓扑（a–e）、4 步 HITL 上线流程、10 条软件工厂非谈判护栏（G1–G10）与 9 大反模式。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import BotTopologyExplorer from '../../../components/BotTopologyExplorer.astro';
+import BotPlaybookTables from '../../../components/specs/BotPlaybookTables.astro';
+
+内置技能 `orca-bot-playbook`（位于 `tools/proj/skills/orca-bot-playbook/`，通过 `proj self install-skill` 与 `proj-cli` 一同安装至 `~/.agents/skills/`）以及确定性脚手架命令 `proj bot-team` 共同规范了如何设计、定容、上线与审校 **环境级 Bot**（Environment bot）与 **仓库托管 Bot**（Repo-managed bot），在控制上下文污染的同时消除空转配额浪费。执行命令前，请将大写占位符（`YOUR_GITHUB_USER`、`YOUR_REPO`、`BOT_ID`、`AGENT_ID`、`OUT_DIR`、`ISO_RESET_TIMESTAMP`）替换为实际取值。
+
+## 三类执行原语与 Expected Pain 规模评估
+
+当更轻量的 Orca 原语已足够胜任时，切勿急于创建常驻 Orca Bot：
+
+<BotPlaybookTables locale="zh-cn" kind="primitives" />
+
+### 拆分第 N+1 个 Bot 前的 `Expected Pain` 校准
+
+每新增一个常驻 Bot 都会增加跨角色通信跳数、唤醒延迟与审校复杂度。提议拆分 Bot `N+1` 前，请先验证 `Expected Pain = P(change) × pain(change)` 至少命中以下一项结构性驱动力：
+
+1. **跨引擎对抗独立性（`G1`）**：将构建引擎（默认 `antigravity`）与审计引擎（默认 `pi` 或 `codex`）物理分离在只读 `--detach` 工作树中，消除同源确认偏误。
+2. **权限与目录围栏（`G8`）**：将核心运行时/工具目录（`--fence-a`，如 `src/,tools/`）与站点/文档面（`--fence-b`，如 `site/,docs/`）或只读巡检清晰隔离。
+3. **独立调度或外部连接器生命周期（`G6`）**：把低频巡检任务或不可信 Slack / Linear / GitHub 线程分诊与高负载编码流水线解耦。
+4. **多专业高耦合交付（`G2`）**：仅当单一 `SOUL.md` 同时混入领域建模、UI 原型、后端联调与双轴审计并突破 `~40%` 有效上下文上限时才按职责拆分。
+
+<Aside type="caution" title="切勿对低痛点仓库过度拆分">
+如果单个常驻专家 Bot 通过 `new-child` 工作树修改代码、配合只读子代理检索，就能稳稳留在 `40%` 上下文以内，请直接选择 **模式 `a`**（`0` 跨 Bot 跳数）。每 PR 需经历 `6–10` 次通信的多角模式 `c` 仅适用于高耦合多层次产品开发。
+</Aside>
+
+## 五种通用跨仓拓扑模式（`Pattern A`–`E`）
+
+通过下方交互式场景选择器或拓扑标签页查看 Style C 星座图，也可随时执行 `proj bot-team list [--json]` 获取规范清单：
+
+<BotTopologyExplorer locale="zh-cn" />
+
+### 五种拓扑规范对照表（`proj bot-team list`）
+
+<BotPlaybookTables locale="zh-cn" kind="topologies" />
+
+### 双轨所有权边界（`Environment bot` 与 `Repo-managed bot`）
+
+`proj bot-team render` 严格隔离宿主机环境级章程与仓库受控章程（`G8`）：
+
+| 维度 | 环境轨道（`a`、`b`、`d`、`e`） | 仓库托管轨道（`c`） |
+| :--- | :--- | :--- |
+| **脚手架输出目录** | `OUT_DIR/bots.tsv` + `OUT_DIR/bots/BOT_ID/SOUL.md` | `OUT_DIR/docs/factory/bots/BOT_ID/SOUL.md` + `.repo-managed` |
+| **归属标记** | `<!-- env-bot-managed -->` / `.env-bot-managed` | `<!-- repo-managed -->`、`repo_managed: true`、`.repo-managed`（`proj-bot-owner: repo`） |
+| **同步应用方式** | `proj bot-sync apply OUT_DIR --adopt --dry-run --json` | 随目标仓库 PR 提交至 `docs/factory/bots/`，Fast-Forward 合入 `main` 后生效 |
+| **`proj bot-sync` 行为** | 仅同步 `SOUL.md` 与 `skills/` | 即便传入 `--adopt` 也严格 fail-closed 拒绝（`repo-managed-marker` / `repo-managed-soul`） |
+
+## 四步零摩擦上线工作流
+
+### 第一步 — 一行指令自动诊断（`orca-bot-playbook`）
+
+渲染任何 Bot 小队前，先盘点本地仓库边界与已认证 Provider 的 **配额池**（Quota pool）：
+
+```bash
+# 查看已克隆仓库、分类、远端以及实时配额池状态
+proj project list --json
+proj quota status --json
+```
+
+若 `proj quota status --json` 显示当前仅认证了单一 LLM Provider，必须在推荐跨引擎模式 `b` 或模式 `c` 前主动向仓库所有者发出提示（默认强制 `--builder-agent` != `--auditor-agent`，除非显式传 `--allow-same-engine`）。
+
+在 Orca 对话中直接粘贴下方引导词，即可驱动内置 `orca-bot-playbook` 技能自动完成诊断与预演：
+
+```text
+请使用 orca-bot-playbook 技能，通过 proj project list --json 与 proj quota status --json 诊断 YOUR_GITHUB_USER/YOUR_REPO，基于 Expected Pain 推荐合适拓扑（a-e），发起原生 orca bot create --offer 确认卡片，并在写入任何文件前先运行 proj bot-team render --dry-run --json 预览产物清单。
+```
+
+### 第二步 — 原生 `orca bot create --offer` 人工确认卡片
+
+所有新增常驻 Bot 必须通过 `orca bot create --offer` 在会话中弹出原生 `[Create bot]` 卡片等待人工确认（脚手架生成的 `OUT_DIR/offer-bots.sh` 即包含对应的可审阅命令）：
+
+```bash
+"${ORCA_CLI_COMMAND:-orca-ide}" bot create --offer \
+  --name "BOT_ID" \
+  --agent "AGENT_ID" \
+  --purpose "为 YOUR_GITHUB_USER/YOUR_REPO 承担的单句职责与严格目录边界" \
+  --watches "监听 YOUR_GITHUB_USER/YOUR_REPO 上未阻塞的 agent:queued + route:ROUTE_NAME Issue" \
+  --does "严格在 FENCE_PATHS 范围内通过 new-child 工作树修改并执行 mktemp -d 测试" \
+  --reports "向审计者与驱动 Bot Item 回传冻结 PR HEAD 与验证摘要"
+```
+
+### 第三步 — `proj bot-team render` 与双轨章程同步
+
+`proj bot-team render` 要求 `--out` 指向尚不存在的全新目录（经 `dir_fd` + `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` 逐级防软链穿越校验，并通过 `renameat2(RENAME_NOREPLACE)` 原子发布）。请先执行 `--dry-run --json` 预检，再按对应所有权轨道注入：
+
+```bash
+# 1. 干跑预检（若 --out 已存在或路径含符号链接则以非零退出码拒绝）
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --dry-run --json
+
+# 2. 生成确定性小队产物包（SOUL.md + offer-bots.sh + labels.sh + automations.sh）
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --json
+
+# 3. 环境轨道（a、b、d、e）：先 --dry-run 预览认领差异，再正式应用
+# 注意：未传 --dry-run 时使用 --adopt 会在目标与备份两侧同时写入 .env-bot-managed
+proj bot-sync apply /tmp/team-b --adopt --dry-run --json
+proj bot-sync apply /tmp/team-b --adopt --json
+```
+
+对于 **模式 `c`（`repo-managed`）**，请将 `OUT_DIR/docs/factory/bots/BOT_ID/`（内含带 `<!-- repo-managed -->` / `repo_managed: true` 的 `SOUL.md` 与 `.repo-managed`）随 PR 提交到目标仓库；`proj bot-sync` 始终 fail-closed 拒绝覆盖或认领仓库托管 Bot。
+
+### 第四步 — 队列标签与 `0-Token` `*/5 --precheck` 自动化
+
+人工审阅 `OUT_DIR/labels.sh` 与 `OUT_DIR/automations.sh` 无误后按需执行：
+
+1. **标准队列与门控标签（`labels.sh`）**：初始化 `agent:queued`、`agent:in-flight`、`agent:needs-owner` 与路由标签 `route:*`（`route:specialist`、`route:fence-a`、`route:fence-b`、`route:factory`、`route:maintenance`、`route:triage`），模式 `c` 额外创建 `gate:spec-signoff` 与 `gate:merge-signoff`。
+2. **`0-Token` Shell `--precheck`（`automations.sh`）**：每个 `*/5` 轮询规则均挂载运行于 `$PROJ_STATE/bot-team-locks/` 下 `0700` `flock` 锁保护的 Shell `--precheck`：
+   - 调用 `quota recommend --size ... --role ... --allow-degrade --json`，仅当 `.action` 命中严格白名单（`"proceed"`、`"downgrade"` 或 `"overflow_api"`）时放行（遇到 `"defer"`、非法 JSON 或非零退出立即 fail-closed），
+   - 通过 `gh api --hostname github.com graphql --paginate` 检查 `agent:in-flight == 0` 并锁定编号最小的未阻塞 `agent:queued` Issue（排除 `agent:needs-owner` 与存在未关闭 `blockedBy` 阻塞的条目），
+   - 经 GitHub REST CAS 摘除 `agent:queued` 并打上 `agent:in-flight`，发布单调认领评论（`<!-- bot-team-claim ... -->`）并二次校验全仓唯一 `agent:in-flight == 1`（若多主机并发撞车则自动回滚标签）。队列空闲时直接记为 `skipped_precheck`，**消耗 `0` LLM Token**。
+
+当跨引擎审计配额池遇到 HTTP `429` 或触发 `usage_limited` 耗尽锁存时，严禁回退到同引擎自我审计（`G7`）。请从 `proj quota status --json` 读取重置 ISO 时间戳并注册单次恢复唤醒：
+
+```bash
+"${ORCA_CLI_COMMAND:-orca-ide}" automations create \
+  --name "Post-reset audit wakeup" \
+  --bot "AUDITOR_BOT_ID" \
+  --once --by "ISO_RESET_TIMESTAMP" \
+  --prompt "Resume pending cross-engine audit after quota reset."
+```
+
+## 十项软件工厂不可妥协护栏（`G1`–`G10`）
+
+<BotPlaybookTables locale="zh-cn" kind="guardrails" />
+
+## 九大反模式与结构化对策
+
+<BotPlaybookTables locale="zh-cn" kind="antipatterns" />
+
+更多命令行参数契约与退出码细节，请继续查阅 [`proj` CLI 与 Web 守护管理参考](../proj-cli/)；关于 `quota recommend` 余量门控与耗尽锁存机制，详见 [Quota Broker 与 `:6771` MCP 参考](../quota-broker/)。

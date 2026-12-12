@@ -471,6 +471,10 @@ function renderBlockNode(node, ctx) {
   if (hasClass(node, 'vm-topology-figure')) {
     return renderTopologyFigure(node, ctx);
   }
+  if (hasClass(node, 'vm-bot-explorer')) {
+    const summary = decodeHtmlEntities(node.attributes?.['data-md-summary'] || '').trim();
+    return summary || '';
+  }
   if (hasClass(node, 'sl-heading-wrapper')) {
     return renderBlockNodes(node.children || [], ctx).join('\n\n');
   }
@@ -653,7 +657,7 @@ export default function markdownExportIntegration(options = {}) {
   const {
     siteTitle = 'ORCA DEVCONTAINER',
     siteDescription = '',
-    routeOrder = ['/quickstart/', '/architecture/', '/proj-cli/', '/kb-vault/', '/quota-broker/', '/remote-access/'],
+    routeOrder = ['/quickstart/', '/architecture/', '/proj-cli/', '/bot-playbook/', '/kb-vault/', '/quota-broker/', '/remote-access/'],
   } = options;
 
   let resolvedSiteUrl = (process.env.SITE_URL || DEFAULT_SITE_URL).replace(/\/+$/, '');
