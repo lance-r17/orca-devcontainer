@@ -1142,13 +1142,7 @@ try:
         write_meta_atomic(pgid, starttime)
         meta_written = True
 
-        go_payload = (json.dumps({"action": "go"}) + "\n").encode("utf-8")
-        go_sent = launcher_sock.sendmsg(
-            [go_payload],
-            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [web_lock_fd]))],
-        )
-        if go_sent < len(go_payload):
-            launcher_sock.sendall(go_payload[go_sent:])
+        launcher_sock.sendall((json.dumps({"action": "go"}) + "\n").encode("utf-8"))
         go_resp = read_json_line(launcher_sock, sock_buf)
         if not isinstance(go_resp, dict) or go_resp.get("ok") is not True or go_resp.get("phase") != "started":
             err_code = go_resp.get("error_code") if isinstance(go_resp, dict) else "unknown"

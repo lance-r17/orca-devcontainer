@@ -387,7 +387,7 @@ function shellSingleQuote(value) {
 
 function shellSafeArg(value) {
   const str = String(value);
-  return /^[A-Za-z0-9._\/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
+  return /^[A-Za-z0-9._/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
 }
 
 function canonicalPath(targetPath) {
@@ -928,14 +928,10 @@ function configureProjWeb(
     prevStatus = null;
   }
 
-  const canonicalDefaultStateDir = canonicalPath(
-    defaultQuotaStateDir({ HOME: resolvedHome })
+  const canonicalResolvedStateDir = canonicalPath(
+    stateDir || defaultQuotaStateDir({ HOME: resolvedHome })
   );
-  const canonicalResolvedStateDir = stateDir ? canonicalPath(stateDir) : canonicalDefaultStateDir;
-  const stateDirArgs =
-    canonicalResolvedStateDir !== canonicalDefaultStateDir
-      ? ["--state-dir", shellSafeArg(canonicalResolvedStateDir)]
-      : [];
+  const stateDirArgs = ["--state-dir", shellSafeArg(canonicalResolvedStateDir)];
 
   const ensureArgs = [
     "web",

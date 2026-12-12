@@ -5440,11 +5440,11 @@ HEALTH_SVC_R1
 	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "unsafe_launcher_meta"' >/dev/null || fail "expected unsafe_launcher_meta on 0644 meta: $out"
 	chmod 0600 "$sb/state/web-run/.launcher/launcher.meta"
 
-	# Blocking 4 & Non-blocking 1: web.lock SCM_RIGHTS ownership, committed .meta before go, and monotonic phase deadline
-	"$REAL_PYTHON3" - "$sb" <<'TEST_B4_NB1'
-import array, fcntl, json, os, socket, sys, time
+	# Blocking 4 & Non-blocking 1: read-only /proc/self/fdinfo LOCK_EX verification, full-transaction FD retention, committed .meta before go, and monotonic phase deadline
+	"$REAL_PYTHON3" - "$sb" "$PROJ_BIN" <<'TEST_B4_NB1'
+import array, fcntl, json, os, socket, subprocess, sys, tempfile, time
 
-sb = sys.argv[1]
+sb, proj_bin = sys.argv[1:3]
 ldir = os.path.join(sb, "state", "web-run", ".launcher")
 run_dir = os.path.join(sb, "state", "web-run")
 canon_state = os.path.realpath(os.path.join(sb, "state"))
@@ -5488,7 +5488,46 @@ try:
     finally:
         s.close()
 
-    # (b) Another FD holds web.lock; peer sends a fresh un-owning FD -> web_lock_owner_mismatch
+    # (a2) Passing an UNLOCKED web.lock FD via SCM_RIGHTS -> rejected read-only (daemon never locks supplied FD)
+    unlocked_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        s = connect_sock()
+        try:
+            payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+            s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [unlocked_fd]))])
+            r = read_line(s)
+            assert r["ok"] is False and r["error_code"] == "web_lock_not_held", r
+            assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on unlocked SCM_RIGHTS FD"
+            assert subprocess.run(["flock", "-n", lock_path, "true"]).returncode == 0, "daemon must NOT lock supplied unlocked FD"
+        finally:
+            s.close()
+    finally:
+        os.close(unlocked_fd)
+
+    # (b) Passing a shared-locked (LOCK_SH) web.lock FD -> rejected (web_lock_not_exclusive) and NOT upgraded to LOCK_EX
+    sh_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    fcntl.flock(sh_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    try:
+        s = connect_sock()
+        try:
+            payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+            s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [sh_fd]))])
+            r = read_line(s)
+            assert r["ok"] is False and r["error_code"] == "web_lock_not_exclusive", r
+            assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on LOCK_SH FD"
+            probe_sh = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(probe_sh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(probe_sh, fcntl.LOCK_UN)
+            finally:
+                os.close(probe_sh)
+        finally:
+            s.close()
+    finally:
+        fcntl.flock(sh_fd, fcntl.LOCK_UN)
+        os.close(sh_fd)
+
+    # (c) Another FD holds web.lock LOCK_EX; rogue peer sends an unlocked web.lock FD -> web_lock_owner_mismatch
     holder_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
     fcntl.flock(holder_fd, fcntl.LOCK_EX)
     bogus_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -5507,7 +5546,7 @@ try:
         fcntl.flock(holder_fd, fcntl.LOCK_UN)
         os.close(holder_fd)
 
-    # (c) Client holds web.lock via SCM_RIGHTS, sends go WITHOUT committing <name>.meta -> meta_not_committed + dead supervisor
+    # (d) Valid LOCK_EX FD: client sends go WITHOUT committing <name>.meta -> meta_not_committed + dead supervisor
     owner_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
     fcntl.flock(owner_fd, fcntl.LOCK_EX)
     try:
@@ -5518,8 +5557,7 @@ try:
             ready = read_line(s)
             assert ready["ok"] is True and ready["phase"] == "ready", ready
             sup_pid = int(ready["pid"])
-            go_payload = b'{"action":"go"}\n'
-            s.sendmsg([go_payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            s.sendall(b'{"action":"go"}\n')
             go_res = read_line(s)
             assert go_res["ok"] is False and go_res["error_code"] == "meta_not_committed" and go_res["confirmed_dead"] is True, go_res
             assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on meta_not_committed"
@@ -5527,7 +5565,7 @@ try:
         finally:
             s.close()
 
-        # (d) Client drops web.lock before go -> web_lock_not_held + confirmed_dead
+        # (e) Valid LOCK_EX FD: client calls flock(LOCK_UN) before go -> web_lock_not_held + confirmed_dead
         s = connect_sock()
         try:
             payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
@@ -5536,8 +5574,7 @@ try:
             assert ready["ok"] is True and ready["phase"] == "ready", ready
             sup_pid2 = int(ready["pid"])
             fcntl.flock(owner_fd, fcntl.LOCK_UN)
-            go_payload = b'{"action":"go"}\n'
-            s.sendmsg([go_payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            s.sendall(b'{"action":"go"}\n')
             go_res = read_line(s)
             assert go_res["ok"] is False and go_res["error_code"] == "web_lock_not_held" and go_res["confirmed_dead"] is True, go_res
             assert not os.path.exists(f"/proc/{sup_pid2}"), f"aborted supervisor {sup_pid2} leaked after unlock"
@@ -5550,7 +5587,69 @@ try:
             pass
         os.close(owner_fd)
 
-    # (e) Non-blocking 1: Slow-drip incomplete JSON hits monotonic 5s phase deadline (request_timeout)
+    # (f) Full-transaction retention: client closes its own web.lock FD immediately after ready;
+    #     kernel lock MUST remain held by daemon until commit finishes and daemon finally closes held_lock_fd!
+    ret_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(ret_fd, fcntl.LOCK_EX)
+    meta_path = os.path.join(run_dir, "b4-retain.meta")
+    s = connect_sock()
+    try:
+        payload = (json.dumps({"action": "launch", "name": "b4-retain", "port": 19992, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+        s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [ret_fd]))])
+        ready = read_line(s)
+        assert ready["ok"] is True and ready["phase"] == "ready", ready
+
+        # Client closes its own descriptor mid-transaction; daemon's retained FD still keeps web.lock LOCK_EX!
+        os.close(ret_fd)
+        ret_fd = None
+        assert subprocess.run(["flock", "-n", lock_path, "true"]).returncode != 0, "web.lock must stay held by daemon across ready->go"
+
+        mfd, tmp_m = tempfile.mkstemp(prefix=".b4-retain.meta.tmp.", dir=run_dir)
+        os.fchmod(mfd, 0o600)
+        with os.fdopen(mfd, "w", encoding="utf-8") as fh:
+            json.dump({
+                "version": 1,
+                "name": "b4-retain",
+                "port": 19992,
+                "command": "sleep 30",
+                "cwd": sb,
+                "pid": int(ready["pid"]),
+                "pgid": int(ready["pgid"]),
+                "starttime": str(ready["starttime"]),
+                "instance_id": str(ready["instance_id"]),
+                "state_dir": canon_state,
+                "started_at": int(time.time()),
+                "supervised": True,
+                "launcher_used": True,
+            }, fh)
+        os.replace(tmp_m, meta_path)
+
+        s.sendall(b'{"action":"go"}\n')
+        go_ok = read_line(s)
+        assert go_ok["ok"] is True and go_ok["phase"] == "started", go_ok
+    finally:
+        if ret_fd is not None:
+            try:
+                fcntl.flock(ret_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(ret_fd)
+        s.close()
+
+    released = False
+    for _ in range(40):
+        if subprocess.run(["flock", "-n", lock_path, "true"]).returncode == 0:
+            released = True
+            break
+        time.sleep(0.02)
+    assert released, "daemon must release retained web.lock FD right after finishing launch transaction"
+    subprocess.run([proj_bin, "web", "rm", "b4-retain", "--yes"], env={
+        "PATH": os.environ["PATH"], "HOME": f"{sb}/home", "PROJ_STATE": f"{sb}/state",
+        "PROJ_WEB_RUN": run_dir, "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+        "PROJ_WEB_LOCK": lock_path, "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    }, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # (g) Non-blocking 1: Slow-drip incomplete JSON hits monotonic 5s phase deadline (request_timeout)
     s = connect_sock(timeout=10.0)
     try:
         t0 = time.monotonic()
@@ -5808,6 +5907,172 @@ try {
 TEST_DELEGATED_MCP
 
 	run_proj "$sb_del" web launcher stop --json >/dev/null
+
+	# Blocking 2 reverse-case: launcher runs with WRONG non-default KB_ROOT/KB_STATE/QUOTA_STATE in its env,
+	# while quota setup & kb setup run with default/unset state vars (resolving $HOME/.config/{quota,kb}).
+	local sb_rev p_kb_rev p_q_rev
+	sb_rev=$(make_sandbox)
+	p_kb_rev=$(alloc_free_port)
+	p_q_rev=$(alloc_free_port)
+	mkdir -p "$sb_rev/isolated-bin" "$sb_rev/sys-bin" "$sb_rev/expected-kb-vault" "$sb_rev/wrong-kb-vault" "$sb_rev/wrong-kb-state" "$sb_rev/wrong-quota-state"
+	chmod 0700 "$sb_rev/wrong-kb-state" "$sb_rev/wrong-quota-state"
+	ln -s "$real_node" "$sb_rev/isolated-bin/node"
+	ln -s "$REAL_PYTHON3" "$sb_rev/isolated-bin/python3"
+
+	env -i \
+		PATH="$sb_rev/isolated-bin:/usr/bin:/bin" \
+		HOME="$sb_rev/home" \
+		KB_ROOT="$sb_rev/wrong-kb-vault" \
+		KB_STATE="$sb_rev/wrong-kb-state" \
+		QUOTA_STATE="$sb_rev/wrong-quota-state" \
+		PROJ_ROOT="$sb_rev/projects" \
+		PROJ_STATE="$sb_rev/state" \
+		PROJ_CACHE="$sb_rev/cache" \
+		PROJ_SOURCES_FILE="$sb_rev/state/sources.tsv" \
+		PROJ_MANIFEST="$sb_rev/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_rev/state/web.tsv" \
+		PROJ_WEB_LOGS="$sb_rev/state/web-logs" \
+		PROJ_WEB_RUN="$sb_rev/state/web-run" \
+		PROJ_WEB_LOCK="$sb_rev/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
+		GIT_TERMINAL_PROMPT=0 \
+		"$PROJ_BIN" web launcher start --allow-non-pid1 --json >/dev/null
+
+	local kb_rev_tok="kb_rev_token_${PROJ_TEST_RUN_ID}_gamma"
+	local q_rev_tok="quota_rev_token_${PROJ_TEST_RUN_ID}_delta"
+	"$real_node" --input-type=module - "$sb_rev" "$kb_dir" "$quota_dir" "$p_kb_rev" "$p_q_rev" "$kb_rev_tok" "$q_rev_tok" "$PROJ_TEST_RUN_ID" <<'TEST_REVERSE_DEFAULT_PATHS'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const [sb, kbDir, quotaDir, pKbStr, pQStr, kbTok, qTok, runId] = process.argv.slice(2);
+const pKb = Number(pKbStr);
+const pQ = Number(pQStr);
+const projBin = path.resolve(kbDir, "..", "proj", "proj");
+const kbSetup = (await import(path.join(kbDir, "lib", "setup.mjs"))).runSetup;
+const quotaSetup = (await import(path.join(quotaDir, "lib", "setup.mjs"))).runSetup;
+const kbStore = await import(path.join(kbDir, "lib", "store.mjs"));
+
+const expectedVault = `${sb}/expected-kb-vault`;
+kbStore.initVault(expectedVault);
+kbStore.saveDraft(expectedVault, {
+  slug: "reverse-default-note",
+  title: "Reverse Default State Note",
+  domain: "infra",
+  summary: "Proves delegated kb-mcp ignores launcher decoy KB_ROOT and KB_STATE.",
+  sources: ["https://example.com/reverse"],
+  body: "Verified reverse default path resolution.",
+});
+kbStore.promoteDraft(expectedVault, { slug: "reverse-default-note" });
+
+const callerBaseEnv = {
+  PATH: `${sb}/isolated-bin:/usr/bin:/bin`,
+  HOME: `${sb}/home`,
+  CODEX_HOME: `${sb}/home/.codex`,
+  CLAUDE_CONFIG_DIR: `${sb}/home/.claude`,
+  PI_CODING_AGENT_DIR: `${sb}/home/.pi/agent`,
+  GH_CONFIG_DIR: `${sb}/home/.config/gh`,
+  PROJ_ROOT: `${sb}/projects`,
+  PROJ_STATE: `${sb}/state`,
+  PROJ_CACHE: `${sb}/cache`,
+  PROJ_SOURCES_FILE: `${sb}/state/sources.tsv`,
+  PROJ_MANIFEST: `${sb}/state/installed.tsv`,
+  PROJ_WEB_REGISTRY: `${sb}/state/web.tsv`,
+  PROJ_WEB_LOGS: `${sb}/state/web-logs`,
+  PROJ_WEB_RUN: `${sb}/state/web-run`,
+  PROJ_WEB_LOCK: `${sb}/state/web.lock`,
+  PROJ_WEB_START_WAIT_MS: "5000",
+  PROJ_TEST_RUN_ID: runId,
+  GIT_TERMINAL_PROMPT: "0",
+};
+
+const defaultQuotaState = path.join(fs.realpathSync(`${sb}/home`), ".config", "quota");
+const defaultKbState = path.join(fs.realpathSync(`${sb}/home`), ".config", "kb");
+
+try {
+  // 1) quota setup with QUOTA_STATE unset (built-in default $HOME/.config/quota) while launcher has wrong QUOTA_STATE
+  const qRes = quotaSetup({
+    skipWeb: false,
+    port: pQ,
+    homeDir: `${sb}/home`,
+    sysBin: `${sb}/sys-bin/quota`,
+    toolDir: quotaDir,
+    env: { ...callerBaseEnv, QUOTA_HTTP_TOKEN: qTok },
+  });
+  assert.ok(["started", "running", "reloaded"].includes(qRes.web.status));
+  const stQ = JSON.parse(
+    execFileSync(projBin, ["web", "status", "quota-mcp", "--json"], { env: callerBaseEnv, encoding: "utf8" })
+  );
+  assert.equal(stQ.status, "running");
+  assert.equal(stQ.launcher_used, true);
+  assert.equal(stQ.command.includes(`--state-dir ${defaultQuotaState}`), true);
+  assert.equal(fs.existsSync(path.join(`${sb}/wrong-quota-state`, "http.env")), false);
+
+  const qUnauth = await fetch(`http://127.0.0.1:${pQ}/api/state`);
+  assert.equal(qUnauth.status, 401);
+  const qAuth = await fetch(`http://127.0.0.1:${pQ}/api/state`, {
+    headers: { Authorization: `Bearer ${qTok}` },
+  });
+  assert.equal(qAuth.status, 200);
+
+  // 2) kb setup with KB_STATE & XDG_CONFIG_HOME unset while launcher has wrong KB_ROOT & KB_STATE
+  const kbRes = kbSetup({
+    kbRoot: expectedVault,
+    skipWeb: false,
+    port: pKb,
+    homeDir: `${sb}/home`,
+    sysBin: `${sb}/sys-bin/kb`,
+    toolDir: kbDir,
+    env: { ...callerBaseEnv, KB_MCP_TOKEN: kbTok },
+  });
+  assert.equal(kbRes.web.ready, true);
+  const stKb = JSON.parse(
+    execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { env: callerBaseEnv, encoding: "utf8" })
+  );
+  assert.equal(stKb.status, "running");
+  assert.equal(stKb.launcher_used, true);
+  assert.equal(stKb.command.includes(`--root ${fs.realpathSync(expectedVault)}`), true);
+  assert.equal(stKb.command.includes(`--state-dir ${defaultKbState}`), true);
+  assert.equal(fs.existsSync(path.join(`${sb}/wrong-kb-state`, "http.env")), false);
+
+  const searchRes = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "kb_search", arguments: { query: "Reverse Default State Note" } },
+    }),
+  }).then((r) => r.json());
+  assert.match(searchRes.result.content[0].text, /reverse-default-note/);
+
+  const unauthTools = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  }).then((r) => r.json());
+  assert.equal(unauthTools.result.tools.some((t) => t.name === "kb_save_draft"), false);
+
+  const authTools = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${kbTok}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+  }).then((r) => r.json());
+  for (const wt of ["kb_save_draft", "kb_promote", "kb_delete_draft", "kb_ingest_youtube"]) {
+    assert.equal(authTools.result.tools.some((t) => t.name === wt), true, `Missing ${wt} with Bearer auth`);
+  }
+} finally {
+  for (const svc of ["kb-mcp", "quota-mcp"]) {
+    try {
+      execFileSync(projBin, ["web", "rm", svc, "--yes"], { env: callerBaseEnv, stdio: "ignore" });
+    } catch {}
+  }
+}
+TEST_REVERSE_DEFAULT_PATHS
+
+	run_proj "$sb_rev" web launcher stop --json >/dev/null
 	run_proj "$sb" web rm launcher --yes >/dev/null
 	run_proj "$sb" web launcher stop --json >/dev/null
 }

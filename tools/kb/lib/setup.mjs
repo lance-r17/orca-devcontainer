@@ -34,7 +34,7 @@ function shellSingleQuote(value) {
 
 function shellSafeArg(value) {
   const str = String(value);
-  return /^[A-Za-z0-9._\/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
+  return /^[A-Za-z0-9._/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
 }
 
 function canonicalPath(targetPath) {
@@ -599,21 +599,13 @@ function configureProjWeb(
     prevStatus = null;
   }
 
-  const canonicalDefaultVault = canonicalPath("/workspaces/projects/personal/knowledge");
   const canonicalResolvedVault = canonicalPath(kbRoot);
-  const rootArgs =
-    canonicalResolvedVault !== canonicalDefaultVault
-      ? ["--root", shellSafeArg(canonicalResolvedVault)]
-      : [];
+  const rootArgs = ["--root", shellSafeArg(canonicalResolvedVault)];
 
-  const canonicalDefaultStateDir = canonicalPath(path.join(homeDir, ".config", "kb"));
-  const canonicalResolvedStateDir = stateDir
-    ? canonicalPath(stateDir)
-    : canonicalDefaultStateDir;
-  const stateDirArgs =
-    canonicalResolvedStateDir !== canonicalDefaultStateDir
-      ? ["--state-dir", shellSafeArg(canonicalResolvedStateDir)]
-      : [];
+  const canonicalResolvedStateDir = canonicalPath(
+    stateDir || defaultKbStateDir(env, homeDir)
+  );
+  const stateDirArgs = ["--state-dir", shellSafeArg(canonicalResolvedStateDir)];
 
   const serveArgs = [
     kbCmd,

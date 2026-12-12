@@ -983,37 +983,79 @@ def open_web_lock_nofollow(canon_state, abs_web_lock):
         close_fd_quiet(cur_fd)
 
 
-def verify_web_lock_ownership(peer_fds, canon_state, abs_web_lock):
-    """Prove the connected peer holds the active exclusive flock on PROJ_WEB_LOCK via SCM_RIGHTS OFD proof."""
-    canon_fd, cst = open_web_lock_nofollow(canon_state, abs_web_lock)
-    if canon_fd is None or cst is None:
+def inspect_fdinfo_flock(fd, expected_dev, expected_ino):
+    """Read /proc/self/fdinfo/<fd> strictly read-only for an active FLOCK ADVISORY lock on (expected_dev, expected_ino)."""
+    exp_maj = os.major(expected_dev)
+    exp_min = os.minor(expected_dev)
+    saw_read = False
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.startswith("lock:"):
+                    continue
+                parts = line.split(":", 1)[1].strip().split()
+                if len(parts) < 6 or parts[1] != "FLOCK" or parts[2] != "ADVISORY":
+                    continue
+                dev_ino = parts[5].split(":")
+                if len(dev_ino) != 3:
+                    continue
+                try:
+                    maj = int(dev_ino[0], 16)
+                    min_ = int(dev_ino[1], 16)
+                    ino = int(dev_ino[2], 10)
+                except ValueError:
+                    continue
+                if maj != exp_maj or min_ != exp_min or ino != expected_ino:
+                    continue
+                if parts[3] == "WRITE":
+                    return "WRITE"
+                if parts[3] == "READ":
+                    saw_read = True
+    except OSError:
+        return None
+    return "READ" if saw_read else None
+
+
+def verify_held_web_lock_fd(supplied_fd, canon_state, abs_web_lock):
+    """Prove read-only that supplied_fd is an already-held LOCK_EX OFD for PROJ_WEB_LOCK without calling flock() on it."""
+    probe_fd, cst = open_web_lock_nofollow(canon_state, abs_web_lock)
+    if probe_fd is None or cst is None:
         raise LauncherError("web_lock_not_held", "web.lock does not exist")
+    exclusive_held_somewhere = False
     try:
         try:
-            fcntl.flock(canon_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             try:
-                fcntl.flock(canon_fd, fcntl.LOCK_UN)
+                fcntl.flock(probe_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            raise LauncherError("web_lock_not_held", "web.lock is not currently held")
+            exclusive_held_somewhere = False
         except BlockingIOError:
-            pass
-
-        if not peer_fds or len(peer_fds) != 1:
-            raise LauncherError("web_lock_owner_mismatch", "missing SCM_RIGHTS web.lock descriptor")
-        peer_fd = peer_fds[0]
-        try:
-            pst = os.fstat(peer_fd)
-        except OSError as exc:
-            raise LauncherError("web_lock_owner_mismatch", "invalid peer web.lock descriptor") from exc
-        if not stat.S_ISREG(pst.st_mode) or (pst.st_dev, pst.st_ino) != (cst.st_dev, cst.st_ino):
-            raise LauncherError("web_lock_owner_mismatch", "peer descriptor does not match web.lock inode")
-        try:
-            fcntl.flock(peer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LauncherError("web_lock_owner_mismatch", "peer descriptor does not own web.lock flock") from exc
+            exclusive_held_somewhere = True
     finally:
-        close_fd_quiet(canon_fd)
+        close_fd_quiet(probe_fd)
+
+    if supplied_fd is None:
+        if exclusive_held_somewhere:
+            raise LauncherError("web_lock_owner_mismatch", "missing SCM_RIGHTS web.lock descriptor")
+        raise LauncherError("web_lock_not_held", "web.lock is not currently held")
+
+    try:
+        pst = os.fstat(supplied_fd)
+    except OSError as exc:
+        raise LauncherError("web_lock_owner_mismatch", "invalid peer web.lock descriptor") from exc
+    if not stat.S_ISREG(pst.st_mode) or (pst.st_dev, pst.st_ino) != (cst.st_dev, cst.st_ino):
+        raise LauncherError("web_lock_owner_mismatch", "peer descriptor does not match web.lock inode")
+
+    flock_mode = inspect_fdinfo_flock(supplied_fd, cst.st_dev, cst.st_ino)
+    if flock_mode == "READ":
+        raise LauncherError("web_lock_not_exclusive", "peer web.lock descriptor holds shared LOCK_SH")
+    if flock_mode != "WRITE":
+        if exclusive_held_somewhere:
+            raise LauncherError("web_lock_owner_mismatch", "peer descriptor does not own exclusive web.lock flock")
+        raise LauncherError("web_lock_not_held", "peer web.lock descriptor is unlocked")
+    if not exclusive_held_somewhere:
+        raise LauncherError("web_lock_not_held", "web.lock exclusive lock check failed")
 
 
 def validate_committed_meta(run_fd, name, port, sup_pid, sup_pgid, sup_starttime, instance_id, canon_state):
@@ -1120,45 +1162,49 @@ def handle_launch_request(conn, reader, req, peer_fds, canon_state, abs_logs, ab
         send_json_line(conn, {"ok": False, "error_code": exc.code})
         return
 
-    try:
-        verify_web_lock_ownership(peer_fds, canon_state, abs_web_lock)
-    except LauncherError as exc:
-        log_launcher_event("launch_failed", name=name, code=exc.code)
-        send_json_line(conn, {"ok": False, "error_code": exc.code})
-        return
-    finally:
+    if len(peer_fds) > 1:
         while peer_fds:
             close_fd_quiet(peer_fds.pop())
-
-    supervisor_script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web-supervisor.py")
-    if not os.path.isfile(supervisor_script) or os.path.islink(supervisor_script):
-        log_launcher_event("launch_failed", name=name, code="missing_supervisor")
-        send_json_line(conn, {"ok": False, "error_code": "missing_supervisor"})
+        log_launcher_event("launch_failed", name=name, code="web_lock_owner_mismatch")
+        send_json_line(conn, {"ok": False, "error_code": "web_lock_owner_mismatch"})
         return
 
-    my_uid = os.geteuid()
-    try:
-        verify_contained_subdir(canon_state, abs_logs, "PROJ_WEB_LOGS")
-        verify_contained_subdir(canon_state, abs_run, "PROJ_WEB_RUN")
-        if not os.path.lexists(abs_logs):
-            os.makedirs(abs_logs, mode=0o700, exist_ok=True)
-        logs_fd, _ = open_dir_nofollow(abs_logs, "PROJ_WEB_LOGS")
-        run_fd, _ = open_dir_nofollow(abs_run, "PROJ_WEB_RUN")
-        if logs_fd is None or run_fd is None:
-            close_fd_quiet(logs_fd)
-            close_fd_quiet(run_fd)
-            log_launcher_event("launch_failed", name=name, code="unsafe_runtime_dir")
-            send_json_line(conn, {"ok": False, "error_code": "unsafe_runtime_dir"})
-            return
-    except LauncherError as exc:
-        log_launcher_event("launch_failed", name=name, code=exc.code)
-        send_json_line(conn, {"ok": False, "error_code": exc.code})
-        return
-
+    held_lock_fd = peer_fds.pop(0) if peer_fds else None
+    logs_fd = None
+    run_fd = None
     log_fd = None
     cfg_r = cfg_w = ready_r = ready_w = go_r = go_w = None
     sup_pfd = None
     try:
+        try:
+            verify_held_web_lock_fd(held_lock_fd, canon_state, abs_web_lock)
+        except LauncherError as exc:
+            log_launcher_event("launch_failed", name=name, code=exc.code)
+            send_json_line(conn, {"ok": False, "error_code": exc.code})
+            return
+
+        supervisor_script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "web-supervisor.py")
+        if not os.path.isfile(supervisor_script) or os.path.islink(supervisor_script):
+            log_launcher_event("launch_failed", name=name, code="missing_supervisor")
+            send_json_line(conn, {"ok": False, "error_code": "missing_supervisor"})
+            return
+
+        my_uid = os.geteuid()
+        try:
+            verify_contained_subdir(canon_state, abs_logs, "PROJ_WEB_LOGS")
+            verify_contained_subdir(canon_state, abs_run, "PROJ_WEB_RUN")
+            if not os.path.lexists(abs_logs):
+                os.makedirs(abs_logs, mode=0o700, exist_ok=True)
+            logs_fd, _ = open_dir_nofollow(abs_logs, "PROJ_WEB_LOGS")
+            run_fd, _ = open_dir_nofollow(abs_run, "PROJ_WEB_RUN")
+            if logs_fd is None or run_fd is None:
+                log_launcher_event("launch_failed", name=name, code="unsafe_runtime_dir")
+                send_json_line(conn, {"ok": False, "error_code": "unsafe_runtime_dir"})
+                return
+        except LauncherError as exc:
+            log_launcher_event("launch_failed", name=name, code=exc.code)
+            send_json_line(conn, {"ok": False, "error_code": exc.code})
+            return
         for fname in (f"{name}.meta", f"{name}.supervisor.json", f"{name}.stopped"):
             try:
                 fst = os.lstat(fname, dir_fd=run_fd)
@@ -1298,10 +1344,11 @@ def handle_launch_request(conn, reader, req, peer_fds, canon_state, abs_logs, ab
         )
 
         go_msg = None
-        go_peer_fds = []
         go_err_code = "launch_aborted"
         try:
-            go_msg, go_peer_fds = reader.recv_json(timeout=PHASE_TIMEOUT_SEC, capture_fds=True)
+            go_msg, extra_fds = reader.recv_json(timeout=PHASE_TIMEOUT_SEC, capture_fds=False)
+            for efd in extra_fds:
+                close_fd_quiet(efd)
         except LauncherError as exc:
             go_msg = None
             go_err_code = exc.code
@@ -1311,13 +1358,10 @@ def handle_launch_request(conn, reader, req, peer_fds, canon_state, abs_logs, ab
         if isinstance(go_msg, dict) and go_msg.get("action") == "go":
             lock_ok = False
             try:
-                verify_web_lock_ownership(go_peer_fds, canon_state, abs_web_lock)
+                verify_held_web_lock_fd(held_lock_fd, canon_state, abs_web_lock)
                 lock_ok = True
             except LauncherError as exc:
                 go_err_code = exc.code
-            finally:
-                while go_peer_fds:
-                    close_fd_quiet(go_peer_fds.pop())
 
             if not lock_ok:
                 close_fd_quiet(go_w); go_w = None
@@ -1370,8 +1414,6 @@ def handle_launch_request(conn, reader, req, peer_fds, canon_state, abs_logs, ab
             send_json_line(conn, {"ok": True, "phase": "started", "pid": sup_pid, "ppid": sup_ppid})
             log_launcher_event("launched", name=name, port=port, pid=sup_pid, ppid=sup_ppid)
         else:
-            while go_peer_fds:
-                close_fd_quiet(go_peer_fds.pop())
             close_fd_quiet(go_w); go_w = None
             confirmed_dead = terminate_supervisor_pidfd(sup_pfd)
             log_launcher_event("launch_aborted", name=name, code=go_err_code, confirmed_dead=confirmed_dead)
@@ -1411,6 +1453,7 @@ def handle_launch_request(conn, reader, req, peer_fds, canon_state, abs_logs, ab
         close_fd_quiet(run_fd)
         for fd in (log_fd, cfg_r, cfg_w, ready_r, ready_w, go_r, go_w):
             close_fd_quiet(fd)
+        close_fd_quiet(held_lock_fd)
 
 
 def run_daemon_main(lock_fd, run_fd, launcher_dir_fd, ready_fd, mid_pid, allow_non_pid1):

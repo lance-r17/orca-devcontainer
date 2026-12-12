@@ -12899,7 +12899,14 @@ await runCli(["serve", "--port", ${JSON.stringify(String(fatalPort))}, "--host",
           execFileSync(repoProj, ["web", "registered", "--json"], { env, encoding: "utf8" })
         );
         const qDef = regDef.find((e) => e.name === "quota-mcp");
-        assert.equal(qDef.command.includes("--state-dir"), false);
+        assert.match(
+          qDef.command,
+          new RegExp(
+            `--port ${defaultPort} --host 127\\.0\\.0\\.1 --state-dir ${fs
+              .realpathSync(defaultStateDir)
+              .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
+          )
+        );
       } finally {
         try {
           execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], { env, stdio: "ignore" });

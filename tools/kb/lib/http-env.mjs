@@ -680,6 +680,21 @@ function readVerifiedRegularFile(dirHandle, filename, label) {
   }
 }
 
+function fsyncDirBestEffort(dirFd) {
+  try {
+    fs.fsyncSync(dirFd);
+  } catch (err) {
+    if (
+      err?.code !== "EINVAL" &&
+      err?.code !== "EROFS" &&
+      err?.code !== "EBADF" &&
+      err?.code !== "EPERM"
+    ) {
+      throw err;
+    }
+  }
+}
+
 function writeAtomicAnchoredFile(dirHandle, filename, content, label) {
   const anchoredTarget = `${dirHandle.anchorDir}/${filename}`;
   try {
@@ -706,9 +721,11 @@ function writeAtomicAnchoredFile(dirHandle, filename, content, label) {
     fd = fs.openSync(anchoredTmp, flags, 0o600);
     fs.writeFileSync(fd, content, "utf8");
     fs.fchmodSync(fd, 0o600);
+    fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
     fs.renameSync(anchoredTmp, anchoredTarget);
+    fsyncDirBestEffort(dirHandle.dirFd);
   } catch (err) {
     if (fd !== null) {
       try {
@@ -857,6 +874,7 @@ export function clearKbReloadPending(stateDir) {
       throw usageError(`Refusing unsafe or symlinked ${RELOAD_PENDING_FILENAME}`);
     }
     fs.unlinkSync(anchoredTarget);
+    fsyncDirBestEffort(dirHandle.dirFd);
     return true;
   } finally {
     try {

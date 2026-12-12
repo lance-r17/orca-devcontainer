@@ -47,9 +47,11 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   in `post-start.sh` before `proj web autostart`, holding an exclusive lifetime
   `flock` (`${PROJ_STATE}/web-run/.launcher/launcher.lock` inside exact `0700`
   `${PROJ_STATE}/web-run/.launcher/`, keeping service name `launcher` unreserved),
-  authenticating same-UID peers via `SO_PEERCRED` and `SCM_RIGHTS` `web.lock`
-  ownership proof over exact `0600` `.launcher/launcher.sock`, verifying committed
-  `0600` `<name>.meta` before `go`, never setting `PR_SET_CHILD_SUBREAPER`, and
+  authenticating same-UID peers via `SO_PEERCRED`, verifying read-only via
+  `/proc/self/fdinfo` (`FLOCK ADVISORY WRITE`, without calling `flock()`) and
+  retaining an `SCM_RIGHTS` `web.lock` FD across the full launch transaction
+  over exact `0600` `.launcher/launcher.sock`, verifying committed `0600`
+  `<name>.meta` before `go`, never setting `PR_SET_CHILD_SUBREAPER`, and
   delegating `web-supervisor.py` spawns outside `orca-provider-exec` subreaper
   subtrees so double-forked supervisors reparent directly to PID 1 (`docker-init`).
 - **Discovered listener** — an active TCP listening socket reported by

@@ -4192,6 +4192,28 @@ async function run() {
           });
           assert.equal(rReconciled.web.status, "restarted");
           assert.equal(hasKbReloadPending(tmpKbState), false);
+
+          // 5) Always registers explicit --root and --state-dir even when KB_STATE / XDG_CONFIG_HOME are unset
+          const defaultStateEnv = { ...process.env };
+          delete defaultStateEnv.KB_STATE;
+          delete defaultStateEnv.XDG_CONFIG_HOME;
+          defaultStateEnv.KB_MCP_TOKEN = tokenA;
+          const rDefaultState = runSetup({
+            kbRoot: vaultDir,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: defaultStateEnv,
+          });
+          assert.equal(rDefaultState.web.ready, true);
+          const regRows = execFileSync(projBin, ["web", "registered", "--json"], {
+            encoding: "utf8",
+          });
+          const parsedReg = JSON.parse(regRows).find((e) => e.name === "kb-mcp");
+          const expectedDefaultKbState = path.join(fs.realpathSync(tmpHome), ".config", "kb");
+          assert.equal(parsedReg.command.includes(`--root ${fs.realpathSync(vaultDir)}`), true);
+          assert.equal(parsedReg.command.includes(`--state-dir ${expectedDefaultKbState}`), true);
         } finally {
           try {
             execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
