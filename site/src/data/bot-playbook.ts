@@ -1,7 +1,7 @@
 import type { BilingualText } from './architecture';
 
 export type BotPatternId = 'a' | 'b' | 'c' | 'd' | 'e';
-export type CanonicalPatternKey = 'C' | 'B' | 'A' | 'D' | 'E';
+export type CanonicalPatternKey = 'A' | 'B' | 'C' | 'D' | 'E';
 
 export interface BotTopologySpec {
   id: BotPatternId;
@@ -117,7 +117,7 @@ export interface CanonicalTopologySpec {
   edges: readonly CanonicalEdge[];
 }
 
-export const CANONICAL_PATTERN_ORDER: readonly CanonicalPatternKey[] = ['C', 'B', 'A', 'D', 'E'];
+export const CANONICAL_PATTERN_ORDER: readonly CanonicalPatternKey[] = ['A', 'B', 'C', 'D', 'E'];
 
 export const CANONICAL_DEFAULT_SELECTED: Record<CanonicalPatternKey, string> = {
   C: 'hub',

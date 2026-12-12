@@ -39,8 +39,8 @@ const initialSpotlightHtml = renderSpotlightHtml(initialTopo, locale, initialSel
 const initialLegendHtml = renderLegendHtml(locale);
 
 const mdSummary = isZh
-  ? '> 交互式 Style C 星座拓扑浏览器（模式 C、B、A、D、E）：页面交互视图支持切换 5 种组队星轨、点击节点详情与 3 维度场景选型；下方参考表提供完整结构化对照。'
-  : '> Interactive Style C Orbital Constellation Explorer (Patterns C, B, A, D, E): switch among all 5 orbital constellations, click nodes to inspect contracts, and size scenarios across 3 dimensions; the reference table below provides the full GFM specification.';
+  ? '> 交互式 Style C 星座拓扑浏览器（模式 A、B、C、D、E）：页面交互视图支持切换 5 种组队星轨、点击节点详情与 3 维度场景选型；下方参考表提供完整结构化对照。'
+  : '> Interactive Style C Orbital Constellation Explorer (Patterns A, B, C, D, E): switch among all 5 orbital constellations, click nodes to inspect contracts, and size scenarios across 3 dimensions; the reference table below provides the full GFM specification.';
 ---
 
 <section
@@ -52,7 +52,7 @@ const mdSummary = isZh
   data-md-summary={mdSummary}
   aria-label={isZh ? 'Orca Bot 星座拓扑浏览器' : 'Orca Bot Orbital Constellation Explorer'}
 >
-  {/* 1. 5-Pattern Orbital Picker (C, B, A, D, E order) */}
+  {/* 1. 5-Pattern Orbital Picker (A, B, C, D, E order) */}
   <div
     class="sc-picker"
     data-sc-picker
@@ -243,18 +243,30 @@ const mdSummary = isZh
         }
       };
 
+      const prefersReducedMotion = () =>
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      const scrollPickerToKey = (key: CanonicalPatternKey, instant = false) => {
+        if (!pickerEl || pickerEl.scrollWidth <= pickerEl.clientWidth) return;
+        const activeBtn = pickerEl.querySelector<HTMLButtonElement>(`[data-t="${key}"]`);
+        if (!activeBtn) return;
+        const pickerRect = pickerEl.getBoundingClientRect();
+        const btnRect = activeBtn.getBoundingClientRect();
+        const btnLeftInContent = btnRect.left - pickerRect.left + pickerEl.scrollLeft;
+        const maxScroll = Math.max(0, pickerEl.scrollWidth - pickerEl.clientWidth);
+        const targetLeft = Math.max(
+          0,
+          Math.min(maxScroll, Math.round(btnLeftInContent + btnRect.width / 2 - pickerEl.clientWidth / 2)),
+        );
+        const behavior: ScrollBehavior = instant || prefersReducedMotion() ? 'auto' : 'smooth';
+        pickerEl.scrollTo({ left: targetLeft, behavior });
+      };
+
       const bindPickerTabs = () => {
         if (!pickerEl) return;
         const btns = [...pickerEl.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-        const activateTab = (key: CanonicalPatternKey, focusAfter: boolean) => {
-          if (!CANONICAL_TOPOLOGIES[key]) return;
-          activeTopo = key;
-          renderPicker();
-          renderStage();
-          if (focusAfter) {
-            pickerEl.querySelector<HTMLButtonElement>(`[data-t="${key}"]`)?.focus();
-          }
-        };
 
         for (let idx = 0; idx < btns.length; idx++) {
           const btn = btns[idx];
@@ -278,7 +290,11 @@ const mdSummary = isZh
 
       const renderPicker = () => {
         if (!pickerEl) return;
+        const prevScrollLeft = pickerEl.scrollLeft;
         pickerEl.innerHTML = renderPickerHtml(locale, activeTopo, recommendedKey, idPrefix);
+        if (pickerEl.scrollLeft !== prevScrollLeft) {
+          pickerEl.scrollLeft = prevScrollLeft;
+        }
         bindPickerTabs();
       };
 
@@ -305,6 +321,17 @@ const mdSummary = isZh
         }
       };
 
+      const activateTab = (key: CanonicalPatternKey, focusTab: boolean) => {
+        if (!CANONICAL_TOPOLOGIES[key]) return;
+        activeTopo = key;
+        renderPicker();
+        renderStage();
+        if (focusTab) {
+          pickerEl?.querySelector<HTMLButtonElement>(`[data-t="${key}"]`)?.focus({ preventScroll: true });
+        }
+        scrollPickerToKey(key, false);
+      };
+
       const renderRecommendation = (syncStage: boolean) => {
         const rec = pickRecommendedKey(selState);
         recommendedKey = rec.key;
@@ -321,6 +348,7 @@ const mdSummary = isZh
         renderPicker();
         if (syncStage) {
           renderStage();
+          scrollPickerToKey(activeTopo, false);
         }
       };
 
@@ -365,6 +393,7 @@ const mdSummary = isZh
       // Bind initial SSR nodes & picker tabs without tearing down initial SSR DOM unnecessarily
       bindPickerTabs();
       bindStageNodes();
+      scrollPickerToKey(activeTopo, true);
     }
   }
 
@@ -402,7 +431,7 @@ const mdSummary = isZh
     box-sizing: border-box;
   }
 
-  /* 5-Pattern Picker Cards (C, B, A, D, E) */
+  /* 5-Pattern Picker Cards (A, B, C, D, E) */
   .vm-bot-explorer .sc-picker {
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));

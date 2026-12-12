@@ -406,6 +406,30 @@ function checkDist() {
           errors.push(`Rendered HTML on ${route} missing required Bot Playbook token "${requiredToken}"`);
         }
       }
+      const pickerKeys = ['A', 'B', 'C', 'D', 'E'];
+      const pickerPositions = pickerKeys.map((k) => html.indexOf(`data-t="${k}"`));
+      const [posA, posB, posC, posD, posE] = pickerPositions;
+      if (pickerPositions.some((pos) => pos === -1)) {
+        const missing = pickerKeys.filter((_, idx) => pickerPositions[idx] === -1);
+        errors.push(
+          `Rendered HTML on ${route} missing BotTopologyExplorer picker tab(s): ${missing.map((k) => `data-t="${k}"`).join(', ')}`,
+        );
+      } else if (!(posA < posB && posB < posC && posC < posD && posD < posE)) {
+        errors.push(
+          `Rendered HTML on ${route} BotTopologyExplorer picker tabs not in A -> B -> C -> D -> E order (positions: A=${posA}, B=${posB}, C=${posC}, D=${posD}, E=${posE})`,
+        );
+      }
+      const tabCMatch = html.match(/<button\b[^>]*\bdata-t="C"[^>]*>/i);
+      if (!html.includes('data-active-pattern="C"') || !tabCMatch || !/\baria-selected="true"/i.test(tabCMatch[0])) {
+        errors.push(`Rendered HTML on ${route} must keep Pattern C pre-selected as the default active tab`);
+      }
+      const expectedOrderSummary = route === '/zh-cn/bot-playbook/' ? '模式 A、B、C、D、E' : 'Patterns A, B, C, D, E';
+      if (!html.includes(expectedOrderSummary)) {
+        errors.push(`Rendered HTML on ${route} missing sequential pattern summary "${expectedOrderSummary}"`);
+      }
+      if (/Patterns C,\s*B,\s*A,\s*D,\s*E|模式 C、B、A、D、E/.test(html)) {
+        errors.push(`Rendered HTML on ${route} contains stale C, B, A, D, E pattern order reference`);
+      }
       const plainCheck = html.replace(/<[^>]+>/g, ' ');
       if (/[\u{1F000}-\u{1FAFF}]|\p{Emoji_Presentation}|\p{Emoji}\uFE0F/u.test(plainCheck)) {
         errors.push(`Rendered HTML on ${route} contains disallowed emoji glyph`);
@@ -1666,6 +1690,12 @@ function checkMarkdownAndLlms() {
       for (const required of EXPECTED_SUBROUTE_SNIPPETS[subroute] || []) {
         if (!md.includes(required)) {
           errors.push(`${relMd} missing expected expanded snippet "${required}"`);
+        }
+      }
+
+      if (route === '/bot-playbook/' || route === '/zh-cn/bot-playbook/') {
+        if (/Patterns C,\s*B,\s*A,\s*D,\s*E|模式 C、B、A、D、E/.test(md)) {
+          errors.push(`${relMd} contains stale C, B, A, D, E pattern order reference`);
         }
       }
 
