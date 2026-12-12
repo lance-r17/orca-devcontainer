@@ -8649,6 +8649,7 @@ env.update({
 def run_in_pty(bash_snippet):
     m, s = pty.openpty()
     proc = None
+    pgid = None
     try:
         fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         def set_ctty():
@@ -8657,6 +8658,7 @@ def run_in_pty(bash_snippet):
             ["bash", "-euo", "pipefail", "-c", bash_snippet, "_", proj_dir, spin_def],
             stdin=s, stdout=s, stderr=s, env=env, start_new_session=True, preexec_fn=set_ctty, close_fds=True,
         )
+        pgid = proc.pid
         os.close(s)
         s = -1
         chunks = []
@@ -8682,11 +8684,12 @@ def run_in_pty(bash_snippet):
             os.close(m)
         except OSError:
             pass
-        if proc is not None and proc.poll() is None:
+        if pgid is not None:
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
                 pass
+        if proc is not None:
             try:
                 proc.wait(timeout=5)
             except (subprocess.TimeoutExpired, ChildProcessError):
@@ -8905,6 +8908,123 @@ PY
 	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync humanlayer" "Upgrade installed must sync humanlayer via spin_do"
 }
 
+test_frontmatter_trailing_tabs_and_horizontal_ws() {
+	local sb bare_mp bare_tab work_dir tab_cache out json_out doctor_json
+	sb=$(make_sandbox)
+	mkdir -p "$sb/state/presets" "$sb/cache/sources" "$sb/projects" "$sb/home"
+
+	bare_mp=$(make_bare_repo "$sb" "mattpocock" "skills/mp-ok/SKILL.md" $'---\nname: mp-ok\ndescription: MP ok\n---\nmp ok')
+	bare_tab=$(make_bare_repo "$sb" "tabsrc" "README.md" "tabsrc seed")
+
+	work_dir=$(mktemp -d "$sb/tab-work-XXXXXX")
+	git clone --quiet "$bare_tab" "$work_dir"
+	"$REAL_PYTHON3" - "$work_dir/plugins/dev/skills" <<'PY'
+import os, sys
+
+base = sys.argv[1]
+files = {
+    # Positive cases: trailing tabs on opening/closing fences and outside scalar
+    "old-folder": "---\t\nname: preferred-alias\n---\t\npreferred body\n",
+    "dots-folder": "---\t\nname: dots-alias\n...\t\ndots body\n",
+    "tab-lead-dir": "---\nname:\tlead-tab-alias\n---\nlead tab body\n",
+    "tab-trail-dir": "---\nname: trail-tab-alias\t\n---\ntrail tab body\n",
+    "tab-comment-dir": "---\nname: tab-comment-alias\t# tab\tcomment\n---\ntab comment body\n",
+    "tab-dq-comment-dir": "---\nname: \"quoted-tab-comment\"\t# comment\n---\nquoted tab comment body\n",
+    "tab-sq-comment-dir": "---\nname: 'squoted-tab-comment'\t# comment\n---\nsquoted tab comment body\n",
+    # Negative cases: raw tabs inside scalars or invalid trailing syntax
+    "bad-dq-raw-tab": "---\nname: \"victim\tinjected\"\n---\nbad dq raw tab\n",
+    "bad-sq-raw-tab": "---\nname: 'victim\tinjected'\n---\nbad sq raw tab\n",
+    "bad-plain-raw-tab": "---\nname: victim\tinjected\n---\nbad plain raw tab\n",
+    "bad-dq-nospace-hash": "---\nname: \"alias\"#nospace\n---\nbad dq nospace\n",
+    "bad-sq-nospace-hash": "---\nname: 'alias'#nospace\n---\nbad sq nospace\n",
+}
+for folder, content in files.items():
+    d = os.path.join(base, folder)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "wb") as fh:
+        fh.write(content.encode("utf-8"))
+PY
+	git -C "$work_dir" add -A
+	git -C "$work_dir" commit -m "add trailing-tab fence and horizontal ws fixtures" >/dev/null 2>&1
+	git -C "$work_dir" push origin main >/dev/null 2>&1
+	rm -rf "$work_dir"
+
+	printf 'mattpocock\tfile://%s\ntabsrc\tfile://%s\n' "$bare_mp" "$bare_tab" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync tabsrc >/dev/null
+	tab_cache="$sb/cache/sources/tabsrc"
+
+	local -A pos_cases=(
+		["old-folder"]="preferred-alias"
+		["dots-folder"]="dots-alias"
+		["tab-lead-dir"]="lead-tab-alias"
+		["tab-trail-dir"]="trail-tab-alias"
+		["tab-comment-dir"]="tab-comment-alias"
+		["tab-dq-comment-dir"]="quoted-tab-comment"
+		["tab-sq-comment-dir"]="squoted-tab-comment"
+	)
+	local folder alias got_name got_find
+	for folder in "${!pos_cases[@]}"; do
+		alias="${pos_cases[$folder]}"
+		got_name=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$tab_cache/plugins/dev/skills/$folder") || fail "_skill_scan_frontmatter name failed for positive case $folder"
+		assert_eq "$got_name" "$alias" "_skill_scan_frontmatter name mismatch for $folder"
+		got_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$tab_cache" "$alias")
+		assert_eq "$got_find" "$tab_cache/plugins/dev/skills/$folder" "_skill_scan_frontmatter find mismatch for $alias"
+	done
+
+	out=$(run_proj "$sb" skill list tabsrc)
+	json_out=$(run_proj "$sb" skill list tabsrc --json)
+	printf '%s' "$json_out" | jq -e '
+		length == 7 and
+		any(.[]; .skill == "preferred-alias") and
+		any(.[]; .skill == "dots-alias") and
+		any(.[]; .skill == "lead-tab-alias") and
+		any(.[]; .skill == "trail-tab-alias") and
+		any(.[]; .skill == "tab-comment-alias") and
+		any(.[]; .skill == "quoted-tab-comment") and
+		any(.[]; .skill == "squoted-tab-comment")
+	' >/dev/null || fail "proj skill list tabsrc --json did not return exact 7 positive aliases: $json_out"
+
+	for folder in "${!pos_cases[@]}"; do
+		alias="${pos_cases[$folder]}"
+		assert_not_contains "$out" $'\t'"$folder"$'\t' "skill list must expose declared alias rather than raw folder $folder"
+		run_proj "$sb" skill install tabsrc "$alias" --scope user >/dev/null
+		[ -f "$sb/home/.agents/skills/$alias/SKILL.md" ] || fail "proj skill install did not install under declared alias $alias"
+		[ ! -e "$sb/home/.agents/skills/$folder" ] || fail "proj skill install unexpectedly fell back to raw folder $folder"
+	done
+
+	doctor_json=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$doctor_json" | jq -e 'length == 0' >/dev/null || fail "skill doctor should be clean after trailing-tab installs: $doctor_json"
+
+	local bad_folder bad_rc bad_out bad_name bad_find
+	for bad_folder in bad-dq-raw-tab bad-sq-raw-tab bad-plain-raw-tab bad-dq-nospace-hash bad-sq-nospace-hash; do
+		bad_rc=0
+		bad_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$tab_cache/plugins/dev/skills/$bad_folder") || bad_rc=$?
+		[ "$bad_rc" -ne 0 ] || fail "_skill_scan_frontmatter name unexpectedly accepted $bad_folder (out=$bad_out)"
+		assert_eq "$bad_out" "" "_skill_scan_frontmatter name must emit empty stdout on $bad_folder"
+		assert_not_contains "$out" "$bad_folder" "skill list must omit rejected negative fixture $bad_folder"
+		if run_proj "$sb" skill install tabsrc "$bad_folder" --scope user >/dev/null 2>&1; then
+			fail "proj skill install must fail closed for raw-folder fallback on $bad_folder"
+		fi
+	done
+
+	for bad_name in victim alias; do
+		bad_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$tab_cache" "$bad_name")
+		assert_eq "$bad_find" "" "_skill_scan_frontmatter find must not match malformed target '$bad_name'"
+		assert_not_contains "$out" $'\t'"$bad_name"$'\t' "skill list must not emit truncated name '$bad_name'"
+		if run_proj "$sb" skill install tabsrc "$bad_name" --scope user >/dev/null 2>&1; then
+			fail "proj skill install must fail closed for malformed target '$bad_name'"
+		fi
+	done
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -8959,5 +9079,6 @@ run_test "proj bot-team precheck enforces strict quota allowlist, flock single-f
 run_test "proj bot-team render --dry-run performs zero write/create syscalls and never invokes ldconfig or gcc" test_bot_team_dry_run_zero_writes_strace
 run_test "TUI spin_do sources lib.sh without export -f, runs skill_sync/proj_fetch_all/web_restart/external cmds, and propagates errors" test_tui_spin_do_sources_lib_and_propagates_errors
 run_test "TUI screen_skills_browse passes fzf column-3 frontmatter skill_override with basename fallback and clean upgrade" test_tui_skills_browse_fzf_frontmatter_skill_override
+run_test "frontmatter parser accepts trailing tabs on fences and outside name scalars while rejecting raw tabs inside names" test_frontmatter_trailing_tabs_and_horizontal_ws
 
 printf 'All tools/proj tests passed.\n'

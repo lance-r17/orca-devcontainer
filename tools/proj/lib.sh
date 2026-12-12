@@ -3468,10 +3468,13 @@ def is_safe_name(val):
 def has_unsafe_control_or_sep(val):
     return any(ord(c) < 0x20 or ord(c) == 0x7F or c in UNICODE_LINE_SEPS for c in val)
 
+def has_unsafe_non_tab_control_or_sep(val):
+    return any((ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F or c in UNICODE_LINE_SEPS for c in val)
+
 def parse_yaml_name_scalar(raw_name):
-    if has_unsafe_control_or_sep(raw_name):
+    if has_unsafe_non_tab_control_or_sep(raw_name):
         return False, ""
-    s = raw_name.strip(" ")
+    s = raw_name.lstrip(" \t")
     if not s or s.startswith("#"):
         return False, ""
     if s[0] == "\"":
@@ -3503,11 +3506,13 @@ def parse_yaml_name_scalar(raw_name):
                     return False, ""
             elif ch == "\"":
                 tail = s[i + 1 :]
-                if not tail or (tail[0] == " " and (not tail.lstrip(" ") or tail.lstrip(" ").startswith("#"))):
+                if not tail or (tail[0] in (" ", "\t") and (not tail.lstrip(" \t") or tail.lstrip(" \t").startswith("#"))):
                     val = "".join(buf)
                     return is_safe_name(val), val
                 return False, ""
             else:
+                if has_unsafe_control_or_sep(ch):
+                    return False, ""
                 buf.append(ch)
                 i += 1
         return False, ""
@@ -3523,16 +3528,18 @@ def parse_yaml_name_scalar(raw_name):
                     i += 2
                     continue
                 tail = s[i + 1 :]
-                if not tail or (tail[0] == " " and (not tail.lstrip(" ") or tail.lstrip(" ").startswith("#"))):
+                if not tail or (tail[0] in (" ", "\t") and (not tail.lstrip(" \t") or tail.lstrip(" \t").startswith("#"))):
                     val = "".join(buf)
                     return is_safe_name(val), val
+                return False, ""
+            if has_unsafe_control_or_sep(ch):
                 return False, ""
             buf.append(ch)
             i += 1
         return False, ""
     if s[0] in ("|", ">", "&", "*", "!", "%", "@", "`", "[", "]", "{", "}", ",", "?", ":"):
         return False, ""
-    val = re.sub(r" +#.*$", "", s).rstrip(" ")
+    val = re.sub(r"[ \t]+#.*\Z", "", s).rstrip(" \t")
     return is_safe_name(val), val
 
 def parse_yaml_scalar(raw):
@@ -3624,7 +3631,7 @@ def parse_frontmatter(path):
     if not lines:
         return True, False, False, "", ""
     first = lines[0].lstrip("\ufeff")
-    if has_unsafe_control_or_sep(first) or first.rstrip(" ") != "---":
+    if has_unsafe_non_tab_control_or_sep(first) or first.rstrip(" \t") != "---":
         return True, False, False, "", ""
     saw_name = False
     name_valid = False
@@ -3633,16 +3640,16 @@ def parse_frontmatter(path):
     in_desc_block = False
     in_name_field = False
     for line in lines[1:]:
-        if not has_unsafe_control_or_sep(line) and line.rstrip(" ") in ("---", "..."):
+        if not has_unsafe_non_tab_control_or_sep(line) and line.rstrip(" \t") in ("---", "..."):
             break
         if in_name_field:
             if line == "" or line.strip(" \t") == "":
                 continue
-            if line.startswith("#") and not has_unsafe_control_or_sep(line.replace("\t", " ")):
+            if line.startswith("#") and not has_unsafe_non_tab_control_or_sep(line):
                 continue
             if line.startswith((" ", "\t")):
                 stripped_indent = line.lstrip(" \t")
-                if stripped_indent.startswith("#") and not has_unsafe_control_or_sep(stripped_indent.replace("\t", " ")):
+                if stripped_indent.startswith("#") and not has_unsafe_non_tab_control_or_sep(stripped_indent):
                     continue
                 name_valid = False
                 name = ""
