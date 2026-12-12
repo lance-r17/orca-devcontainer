@@ -3440,12 +3440,100 @@ import os, re, sys
 mode, root_dir, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 abs_root = os.path.abspath(root_dir)
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+UNICODE_LINE_SEPS = frozenset(("\x85", "\u2028", "\u2029"))
+HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+YAML_DOUBLE_ESC = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\x09",
+    "n": "\x0a",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\x0d",
+    "e": "\x1b",
+    " ": " ",
+    "\"": "\"",
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
 
 def is_safe_name(val):
     return bool(val and SAFE_NAME_RE.match(val))
 
-def has_unsafe_tsv_chars(val):
-    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in val)
+def has_unsafe_control_or_sep(val):
+    return any(ord(c) < 0x20 or ord(c) == 0x7F or c in UNICODE_LINE_SEPS for c in val)
+
+def parse_yaml_name_scalar(raw_name):
+    if has_unsafe_control_or_sep(raw_name):
+        return False, ""
+    s = raw_name.strip(" ")
+    if not s or s.startswith("#"):
+        return False, ""
+    if s[0] == "\"":
+        buf = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    return False, ""
+                nxt = s[i + 1]
+                if nxt in YAML_DOUBLE_ESC:
+                    buf.append(YAML_DOUBLE_ESC[nxt])
+                    i += 2
+                elif nxt in ("x", "u", "U"):
+                    width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                    if i + 2 + width > n:
+                        return False, ""
+                    hex_part = s[i + 2 : i + 2 + width]
+                    if not all(c in HEX_CHARS for c in hex_part):
+                        return False, ""
+                    cp = int(hex_part, 16)
+                    if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                        return False, ""
+                    buf.append(chr(cp))
+                    i += 2 + width
+                else:
+                    return False, ""
+            elif ch == "\"":
+                tail = s[i + 1 :]
+                if not tail or (tail[0] == " " and (not tail.lstrip(" ") or tail.lstrip(" ").startswith("#"))):
+                    val = "".join(buf)
+                    return is_safe_name(val), val
+                return False, ""
+            else:
+                buf.append(ch)
+                i += 1
+        return False, ""
+    if s[0] == "\x27":
+        buf = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\x27":
+                if i + 1 < n and s[i + 1] == "\x27":
+                    buf.append("\x27")
+                    i += 2
+                    continue
+                tail = s[i + 1 :]
+                if not tail or (tail[0] == " " and (not tail.lstrip(" ") or tail.lstrip(" ").startswith("#"))):
+                    val = "".join(buf)
+                    return is_safe_name(val), val
+                return False, ""
+            buf.append(ch)
+            i += 1
+        return False, ""
+    if s[0] in ("|", ">", "&", "*", "!", "%", "@", "`", "[", "]", "{", "}", ",", "?", ":"):
+        return False, ""
+    val = re.sub(r" +#.*$", "", s).rstrip(" ")
+    return is_safe_name(val), val
 
 def parse_yaml_scalar(raw):
     s = raw.strip()
@@ -3463,8 +3551,11 @@ def parse_yaml_scalar(raw):
             "r": "\r",
             "t": "\t",
             "0": "\x00",
+            "a": "\x07",
             "b": "\b",
+            "v": "\x0b",
             "f": "\f",
+            "e": "\x1b",
             " ": " ",
         }
         while i < n:
@@ -3523,25 +3614,40 @@ def parse_yaml_scalar(raw):
 def parse_frontmatter(path):
     try:
         if os.path.islink(path) or not os.path.isfile(path):
-            return False, "", ""
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return False, False, False, "", ""
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
             text = fh.read(65536)
     except OSError:
-        return False, "", ""
-    lines = text.splitlines()
+        return False, False, False, "", ""
+    raw_lines = text.split("\n")
+    lines = [ln[:-1] if ln.endswith("\r") else ln for ln in raw_lines]
     if not lines:
-        return False, "", ""
-    first = lines[0].lstrip("\ufeff").rstrip(" \t")
-    if first != "---":
-        return False, "", ""
+        return True, False, False, "", ""
+    first = lines[0].lstrip("\ufeff")
+    if has_unsafe_control_or_sep(first) or first.rstrip(" ") != "---":
+        return True, False, False, "", ""
     saw_name = False
+    name_valid = False
     name = ""
     desc = ""
     in_desc_block = False
+    in_name_field = False
     for line in lines[1:]:
-        marker = line.rstrip(" \t")
-        if marker in ("---", "..."):
+        if not has_unsafe_control_or_sep(line) and line.rstrip(" ") in ("---", "..."):
             break
+        if in_name_field:
+            if line == "" or line.strip(" \t") == "":
+                continue
+            if line.startswith("#") and not has_unsafe_control_or_sep(line.replace("\t", " ")):
+                continue
+            if line.startswith((" ", "\t")):
+                stripped_indent = line.lstrip(" \t")
+                if stripped_indent.startswith("#") and not has_unsafe_control_or_sep(stripped_indent.replace("\t", " ")):
+                    continue
+                name_valid = False
+                name = ""
+                continue
+            in_name_field = False
         if in_desc_block:
             if line[:1] in (" ", "\t"):
                 cand = line.strip()
@@ -3550,9 +3656,17 @@ def parse_frontmatter(path):
                     in_desc_block = False
                 continue
             in_desc_block = False
-        if not saw_name and line.startswith("name:"):
-            saw_name = True
-            name = parse_yaml_scalar(line[5:])
+        m_name = re.match(r"^name[ \t]*:", line)
+        if m_name:
+            in_desc_block = False
+            if saw_name:
+                name_valid = False
+                name = ""
+                in_name_field = True
+            else:
+                saw_name = True
+                name_valid, name = parse_yaml_name_scalar(line[m_name.end():])
+                in_name_field = True
         elif not desc and line.startswith("description:"):
             raw_d = line[12:].strip()
             if re.match(r"^[>|][+-]?(?:[ \t]+#.*)?$", raw_d):
@@ -3561,16 +3675,18 @@ def parse_frontmatter(path):
                 if raw_d.startswith((">-", "|-", ">", "|")):
                     raw_d = raw_d.lstrip(">|-").strip()
                 desc = parse_yaml_scalar(raw_d)
-    clean_desc = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in desc)
-    return saw_name, name, clean_desc
+    clean_desc = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F or c in UNICODE_LINE_SEPS) else c for c in desc)
+    return True, saw_name, name_valid, name, clean_desc
 
 if mode == "name":
     f = os.path.join(abs_root, "SKILL.md")
-    if has_unsafe_tsv_chars(abs_root) or has_unsafe_tsv_chars(f) or os.path.islink(f) or not os.path.isfile(f):
+    if has_unsafe_control_or_sep(abs_root) or has_unsafe_control_or_sep(f) or os.path.islink(f) or not os.path.isfile(f):
         sys.exit(1)
-    saw_name, sname, _ = parse_frontmatter(f)
+    ok_read, saw_name, name_valid, sname, _ = parse_frontmatter(f)
+    if not ok_read:
+        sys.exit(1)
     if saw_name:
-        if not is_safe_name(sname):
+        if not (name_valid and is_safe_name(sname)):
             sys.exit(1)
     else:
         sname = os.path.basename(abs_root)
@@ -3584,14 +3700,14 @@ if mode == "find":
         sys.exit(0)
     for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        if has_unsafe_tsv_chars(dirpath):
+        if has_unsafe_control_or_sep(dirpath):
             continue
         if "SKILL.md" in filenames:
             f = os.path.join(dirpath, "SKILL.md")
-            if os.path.islink(f) or has_unsafe_tsv_chars(f):
+            if os.path.islink(f) or has_unsafe_control_or_sep(f):
                 continue
-            saw_name, sname, _ = parse_frontmatter(f)
-            if saw_name and is_safe_name(sname) and sname == arg:
+            ok_read, saw_name, name_valid, sname, _ = parse_frontmatter(f)
+            if ok_read and saw_name and name_valid and is_safe_name(sname) and sname == arg:
                 print(dirpath)
                 sys.exit(0)
     sys.exit(0)
@@ -3616,7 +3732,7 @@ if mode == "list":
                 skill_files.append(f)
     skill_files.sort()
     for f in skill_files:
-        if has_unsafe_tsv_chars(f):
+        if has_unsafe_control_or_sep(f):
             continue
         skilldir = os.path.dirname(f)
         parent = os.path.dirname(skilldir)
@@ -3626,11 +3742,13 @@ if mode == "list":
             cat = os.path.basename(parent)
             if cat == "skills":
                 cat = "root"
-        if not cat or has_unsafe_tsv_chars(cat):
+        if not cat or has_unsafe_control_or_sep(cat):
             continue
-        saw_name, sname, desc = parse_frontmatter(f)
+        ok_read, saw_name, name_valid, sname, desc = parse_frontmatter(f)
+        if not ok_read:
+            continue
         if saw_name:
-            if not is_safe_name(sname):
+            if not (name_valid and is_safe_name(sname)):
                 continue
         else:
             sname = os.path.basename(skilldir)

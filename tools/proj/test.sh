@@ -8618,7 +8618,7 @@ EOF
 		real_bare=$(make_bare_repo "$real_sb" "mattpocock" "skills/pty-skill/SKILL.md" $'---\nname: pty-skill\ndescription: PTY smoke\n---\npty ok')
 		printf 'mattpocock\tfile://%s\n' "$real_bare" > "$real_sb/state/sources.tsv"
 		"$REAL_PYTHON3" - "$PROJ_DIR" "$spin_def" "$real_sb" "$TEST_GITCONFIG" "$PROJ_TEST_RUN_ID" <<'PY'
-import fcntl, os, pty, select, struct, subprocess, sys, termios
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios
 
 proj_dir, spin_def, sb, gitconfig, run_id = sys.argv[1:6]
 env = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
@@ -8648,30 +8648,49 @@ env.update({
 
 def run_in_pty(bash_snippet):
     m, s = pty.openpty()
-    fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    def preexec():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    proc = subprocess.Popen(
-        ["bash", "-euo", "pipefail", "-c", bash_snippet, "_", proj_dir, spin_def],
-        stdin=s, stdout=s, stderr=s, env=env, preexec_fn=preexec, close_fds=True,
-    )
-    os.close(s)
-    chunks = []
-    while True:
-        r, _, _ = select.select([m], [], [], 10.0)
-        if not r:
-            proc.kill()
-            raise AssertionError("real-gum PTY smoke timed out")
+    proc = None
+    try:
+        fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        def set_ctty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        proc = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", bash_snippet, "_", proj_dir, spin_def],
+            stdin=s, stdout=s, stderr=s, env=env, start_new_session=True, preexec_fn=set_ctty, close_fds=True,
+        )
+        os.close(s)
+        s = -1
+        chunks = []
+        while True:
+            r, _, _ = select.select([m], [], [], 10.0)
+            if not r:
+                raise AssertionError("real-gum PTY smoke timed out")
+            try:
+                data = os.read(m, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return proc.wait(timeout=5), b"".join(chunks).decode("utf-8", "replace")
+    finally:
+        if s >= 0:
+            try:
+                os.close(s)
+            except OSError:
+                pass
         try:
-            data = os.read(m, 4096)
+            os.close(m)
         except OSError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-    os.close(m)
-    return proc.wait(timeout=5), b"".join(chunks).decode("utf-8", "replace")
+            pass
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                pass
 
 rc_ok, out_ok = run_in_pty('PROJ_DIR="$1"; source "$PROJ_DIR/lib.sh"; eval "$2"; spin_do "-Syncing mattpocock..." skill_sync mattpocock')
 assert rc_ok == 0, f"real gum spin skill_sync failed (rc={rc_ok}): {out_ok!r}"
@@ -8696,14 +8715,33 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-tab-name/SKILL.md" $'---\nname: "tdd\\tignored"\ndescription: Malicious tab alias\n---\nevil tab body' "add evil tab alias"
 	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-nl-name/SKILL.md" $'---\nname: "tdd\\n/fake/SKILL.md\\troot\\ttdd\\t \\tspoof"\ndescription: Malicious newline alias\n---\nevil nl body' "add evil nl alias"
 	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-trav-name/SKILL.md" $'---\nname: "../escape"\ndescription: Malicious traversal alias\n---\nevil traversal body' "add evil trav alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-vtab-esc/SKILL.md" $'---\nname: "tdd\\v"\ndescription: Escaped vertical tab alias\n---\nesc vtab body' "add evil escaped vtab alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-unk-esc/SKILL.md" $'---\nname: "tdd\\q"\ndescription: Unknown backslash escape alias\n---\nunk esc body' "add evil unknown esc alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-folded-imm/SKILL.md" $'---\nname: tdd\n  continued\ndescription: Folded immediate multiline name\n---\nfolded imm body' "add evil folded imm"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-folded-blank/SKILL.md" $'---\nname: tdd\n\n  continued\ndescription: Folded blank-line multiline name\n---\nfolded blank body' "add evil folded blank"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-dup-name/SKILL.md" $'---\nname: "tdd\\tignored"\nname: safe-second\ndescription: Duplicate name keys\n---\ndup name body' "add evil dup name"
 	local delim_work
 	delim_work=$(mktemp -d "$sb/delim-work-XXXXXX")
 	git clone --quiet "$bare_hl" "$delim_work"
 	mkdir -p "$delim_work/cat"$'\t'"tdd/evil-cat-tab" "$delim_work/cat"$'\n'"tdd/evil-cat-nl"
+	mkdir -p "$delim_work/plugins/dev/skills/evil-vtab-raw" "$delim_work/plugins/dev/skills/evil-cr-raw" "$delim_work/plugins/dev/skills/evil-ff-raw" "$delim_work/plugins/dev/skills/evil-ls-raw"
 	printf '%s\n' "---" "name: evil-cat-tab" "description: Tab category" "---" "evil cat tab" > "$delim_work/cat"$'\t'"tdd/evil-cat-tab/SKILL.md"
 	printf '%s\n' "---" "name: evil-cat-nl" "description: Newline category" "---" "evil cat nl" > "$delim_work/cat"$'\n'"tdd/evil-cat-nl/SKILL.md"
+	"$REAL_PYTHON3" - "$delim_work/plugins/dev/skills" <<'PY'
+import os, sys
+base = sys.argv[1]
+cases = {
+    "evil-vtab-raw": "---\nname: tdd\x0bignored\ndescription: Raw vtab\n---\nraw vtab body\n",
+    "evil-cr-raw": "---\nname: tdd\rignored\ndescription: Raw CR\n---\nraw cr body\n",
+    "evil-ff-raw": "---\nname: tdd\x0cignored\ndescription: Raw FF\n---\nraw ff body\n",
+    "evil-ls-raw": "---\nname: tdd\u2028ignored\ndescription: Raw LS\n---\nraw ls body\n",
+}
+for d, content in cases.items():
+    with open(os.path.join(base, d, "SKILL.md"), "wb") as fh:
+        fh.write(content.encode("utf-8"))
+PY
 	git -C "$delim_work" add -A
-	git -C "$delim_work" commit -m "add delimiter category dirs" >/dev/null 2>&1
+	git -C "$delim_work" commit -m "add delimiter category and raw control-char fixtures" >/dev/null 2>&1
 	git -C "$delim_work" push origin main >/dev/null 2>&1
 	rm -rf "$delim_work"
 
@@ -8713,19 +8751,16 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 	# Pre-install legitimate 'tdd' skill from mattpocock so we can prove adversarial rows never overwrite it
 	run_proj "$sb" skill sync mattpocock >/dev/null
 	run_proj "$sb" skill install mattpocock tdd --scope user >/dev/null
-	local tdd_before manifest_before
-	tdd_before=$(cat "$sb/home/.agents/skills/tdd/SKILL.md")
-	manifest_before=$(cat "$sb/state/installed.tsv")
+	cp -a "$sb/home/.agents/skills" "$sb/snap-skills-before"
+	cp -a "$sb/state/installed.tsv" "$sb/snap-manifest-before"
 
 	# Verify producer (skill_list_rows) filters out all malformed frontmatter aliases and delimiter paths/categories
 	run_proj "$sb" skill sync humanlayer >/dev/null
-	local raw_rows json_rows
+	local raw_rows json_rows bad_skill bad_out bad_rc
 	raw_rows=$(run_proj "$sb" skill list humanlayer)
-	assert_not_contains "$raw_rows" "evil-tab-name" "skill_list_rows must reject tab-containing YAML name"
-	assert_not_contains "$raw_rows" "evil-nl-name" "skill_list_rows must reject newline-containing YAML name"
-	assert_not_contains "$raw_rows" "evil-trav-name" "skill_list_rows must reject traversal YAML name"
-	assert_not_contains "$raw_rows" "evil-cat-tab" "skill_list_rows must reject tab-containing path/category"
-	assert_not_contains "$raw_rows" "evil-cat-nl" "skill_list_rows must reject newline-containing path/category"
+	for bad_skill in evil-tab-name evil-nl-name evil-trav-name evil-cat-tab evil-cat-nl evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name tddv tddq safe-second; do
+		assert_not_contains "$raw_rows" "$bad_skill" "skill_list_rows must reject malformed skill '$bad_skill'"
+	done
 	local row_line row_tabs
 	while IFS= read -r row_line; do
 		[ -n "$row_line" ] || continue
@@ -8739,14 +8774,62 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 		any(.[]; .skill == "raw-fallback")
 	' >/dev/null || fail "skill list --json should contain only the 2 valid skills: $json_rows"
 
-	# Verify consumer (screen_skills_browse) rejects forged/shifted/tabless/unsafe fzf selections
-	# and leaves pre-installed 'tdd' files and the Manifest completely unchanged
-	local evil_tab_md="$sb/cache/sources/humanlayer/plugins/dev/skills/evil-tab-name/SKILL.md"
-	local raw_fb_md="$sb/cache/sources/humanlayer/skills/raw-fallback/SKILL.md"
+	# Verify _skill_scan_frontmatter name & find modes plus CLI skill install reject all malformed forms
+	# while preserving positive CRLF frontmatter control ('folder-alias' -> 'aliased-skill')
+	local hl_cache="$sb/cache/sources/humanlayer"
+	local pos_name pos_find
+	pos_name=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$hl_cache/plugins/dev/skills/folder-alias") || fail "_skill_scan_frontmatter name failed on valid CRLF aliased skill"
+	assert_eq "$pos_name" "aliased-skill" "positive CRLF frontmatter name must resolve to aliased-skill"
+	pos_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$hl_cache" "aliased-skill")
+	assert_eq "$pos_find" "$hl_cache/plugins/dev/skills/folder-alias" "positive CRLF frontmatter find must resolve folder-alias"
+
+	for bad_skill in evil-tab-name evil-nl-name evil-trav-name evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name; do
+		bad_rc=0
+		bad_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$hl_cache/plugins/dev/skills/$bad_skill") || bad_rc=$?
+		[ "$bad_rc" -ne 0 ] || fail "_skill_scan_frontmatter name unexpectedly accepted $bad_skill (out=$bad_out)"
+		assert_eq "$bad_out" "" "_skill_scan_frontmatter name must emit no stdout on $bad_skill"
+	done
+
+	local find_target find_out
+	for find_target in tdd tddv tddq safe-second; do
+		find_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$hl_cache" "$find_target")
+		assert_eq "$find_out" "" "_skill_scan_frontmatter find must not match malformed target '$find_target'"
+	done
+
+	for bad_skill in tdd tddv tddq safe-second evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name; do
+		if run_proj "$sb" skill install humanlayer "$bad_skill" --scope user >/dev/null 2>&1; then
+			fail "CLI skill install must fail closed for '$bad_skill'"
+		fi
+	done
+
+	# Verify consumer (screen_skills_browse) rejects forged/shifted/tabless/unsafe/malformed fzf selections
+	# and leaves pre-installed 'tdd' files and the Manifest completely unchanged byte-for-byte
+	local evil_tab_md="$hl_cache/plugins/dev/skills/evil-tab-name/SKILL.md"
+	local evil_vtab_raw_md="$hl_cache/plugins/dev/skills/evil-vtab-raw/SKILL.md"
+	local evil_vtab_esc_md="$hl_cache/plugins/dev/skills/evil-vtab-esc/SKILL.md"
+	local evil_unk_esc_md="$hl_cache/plugins/dev/skills/evil-unk-esc/SKILL.md"
+	local evil_folded_imm_md="$hl_cache/plugins/dev/skills/evil-folded-imm/SKILL.md"
+	local evil_folded_blank_md="$hl_cache/plugins/dev/skills/evil-folded-blank/SKILL.md"
+	local evil_dup_md="$hl_cache/plugins/dev/skills/evil-dup-name/SKILL.md"
+	local raw_fb_md="$hl_cache/skills/raw-fallback/SKILL.md"
 	printf 'once-file' > "$sb/fzf-mode.txt"
 	{
 		printf '%s\troot\ttdd\tignored\t \tShifted 6-col row\n' "$evil_tab_md"
 		printf '%s\troot\ttdd\t \tForged alias pointing at malformed SKILL.md\n' "$evil_tab_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting raw vtab SKILL.md\n' "$evil_vtab_raw_md"
+		printf '%s\troot\ttddv\t \tForged alias targeting escaped vtab SKILL.md\n' "$evil_vtab_esc_md"
+		printf '%s\troot\ttddq\t \tForged alias targeting unknown esc SKILL.md\n' "$evil_unk_esc_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting folded immediate SKILL.md\n' "$evil_folded_imm_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting folded blank SKILL.md\n' "$evil_folded_blank_md"
+		printf '%s\troot\tsafe-second\t \tForged alias targeting dup name SKILL.md\n' "$evil_dup_md"
 		printf '%s\troot\ttdd\t \tForged alias targeting existing skill\n' "$raw_fb_md"
 		printf '%s\n' "$raw_fb_md"
 		printf '%s\troot\t../escape\t \tUnsafe name\n' "$raw_fb_md"
@@ -8762,10 +8845,13 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 	out=$(_run_proj_tui_mock "$sb" 2>"$sb/browse-forged.err") || fail "TUI screen_skills_browse should reject forged rows gracefully: $(cat "$sb/browse-forged.err")"
 	assert_contains "$out" "failed: malformed skill selection" "consumer must reject shifted and tabless rows"
 	assert_contains "$out" "failed: invalid skill metadata (tdd)" "consumer must reject malformed frontmatter metadata"
+	assert_contains "$out" "failed: invalid skill metadata (tddv)" "consumer must reject escaped vtab metadata"
+	assert_contains "$out" "failed: invalid skill metadata (tddq)" "consumer must reject unknown escape metadata"
+	assert_contains "$out" "failed: invalid skill metadata (safe-second)" "consumer must reject duplicate name metadata"
 	assert_contains "$out" "failed: skill name mismatch (tdd)" "consumer must reject forged col-3 identity mismatch"
 	assert_contains "$out" "failed: invalid skill name" "consumer must reject unsafe col-3 name"
-	assert_eq "$(cat "$sb/home/.agents/skills/tdd/SKILL.md")" "$tdd_before" "pre-installed tdd SKILL.md must remain untouched after forged fzf rows"
-	assert_eq "$(cat "$sb/state/installed.tsv")" "$manifest_before" "Manifest must remain untouched after forged fzf rows"
+	diff -r --no-dereference "$sb/snap-skills-before" "$sb/home/.agents/skills" >/dev/null || fail "installed skills directory changed after forged/malformed rows"
+	cmp -s "$sb/snap-manifest-before" "$sb/state/installed.tsv" || fail "Manifest changed byte-for-byte after forged/malformed rows"
 	[ ! -e "$sb/home/.agents/skills/raw-fallback" ] || fail "forged/tabless rows must not install raw-fallback"
 
 	# Verify legitimate aliased skill + valid 5-column empty-col-3 basename fallback still install cleanly
@@ -8784,6 +8870,8 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 	# Verify fzf received real TSV rows with frontmatter alias in column 3 and zero adversarial rows
 	assert_contains "$(cat "$sb/fzf-last-stdin.txt")" $'folder-alias/SKILL.md\troot\taliased-skill\t' "fzf must receive frontmatter alias in column 3"
 	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-tab-name" "fzf must not receive malformed tab-alias rows"
+	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-vtab-raw" "fzf must not receive raw vtab rows"
+	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-folded-imm" "fzf must not receive folded multiline name rows"
 
 	# Verify aliased skill installed under frontmatter name (NOT raw folder basename)
 	[ -f "$sb/home/.agents/skills/aliased-skill/SKILL.md" ] || fail "aliased-skill was not installed under frontmatter name override"
@@ -8793,7 +8881,7 @@ test_tui_skills_browse_fzf_frontmatter_skill_override() {
 	# Verify valid 5-column row with empty column 3 falls back to basename(skilldir)
 	[ -f "$sb/home/.agents/skills/raw-fallback/SKILL.md" ] || fail "empty column-3 row did not fall back to basename(skilldir)"
 	assert_contains "$out" "installed: raw-fallback (user)" "TUI output should report basename fallback name"
-	assert_eq "$(cat "$sb/home/.agents/skills/tdd/SKILL.md")" "$tdd_before" "pre-installed tdd must remain unchanged"
+	cmp -s "$sb/snap-skills-before/tdd/SKILL.md" "$sb/home/.agents/skills/tdd/SKILL.md" || fail "pre-installed tdd SKILL.md changed byte-for-byte"
 
 	installed_json=$(run_proj "$sb" skill installed --json)
 	printf '%s' "$installed_json" | jq -e '
