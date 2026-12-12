@@ -191,6 +191,14 @@ export const BASE_IMAGE_SPEC = {
       },
     },
     {
+      component: 'Oxlint anti-slop linter',
+      location: 'oxlint@1.97.0 (/usr/local/bin/oxlint)',
+      details: {
+        en: 'Pinned standalone AST linter (ARG OXLINT_VERSION=1.97.0) installed globally via npm and symlinked to /usr/local/bin/oxlint; checks tools/kb/ and tools/quota/ .mjs files via root .oxlintrc.json with zero repo runtime npm dependencies.',
+        'zh-cn': '固定版本独立 AST 静态检查器（ARG OXLINT_VERSION=1.97.0），通过 npm 全局安装并软链至 /usr/local/bin/oxlint；依据仓库根 .oxlintrc.json 检查 tools/kb/ 与 tools/quota/ 下的 .mjs 文件，保持零仓库运行时 npm 依赖。',
+      },
+    },
+    {
       component: 'Workspace CLIs',
       location: 'proj (/usr/local/bin/proj), kb (/usr/local/bin/kb), quota (/usr/local/bin/quota)',
       details: {
@@ -693,8 +701,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill sources [--json]',
       description: {
-        en: 'List configured skill source repositories from ~/.config/proj/sources.tsv.',
-        'zh-cn': '列出 ~/.config/proj/sources.tsv 中已配置的技能源仓库。',
+        en: 'List configured skill source repositories from ~/.config/proj/sources.tsv (fresh init seeds mattpocock, pstack, and humanlayer at https://github.com/humanlayer/skills.git).',
+        'zh-cn': '列出 ~/.config/proj/sources.tsv 中已配置的技能源仓库（空库首次初始化预置 mattpocock、pstack 与 humanlayer：https://github.com/humanlayer/skills.git）。',
       },
     },
     {
@@ -707,8 +715,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill list SOURCE [--json]',
       description: {
-        en: 'List skills in a synced source (path, category, skill, installed status, description).',
-        'zh-cn': '列出指定技能源中可用的技能路径、分类、名称、安装状态与简介。',
+        en: 'Recursively discover skills in a synced source (including nested plugins/PLUGIN/skills/SKILL/SKILL.md layouts) using unified YAML frontmatter parsing (path, category, skill, installed status, description).',
+        'zh-cn': '递归扫描已同步技能源（含 plugins/PLUGIN/skills/SKILL/SKILL.md 嵌套结构），通过统一 YAML frontmatter 解析输出路径、分类、名称、安装状态与简介。',
       },
     },
     {
@@ -721,8 +729,15 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill install SOURCE SKILL [--scope user|project] [--project CATEGORY/REPO_NAME]',
       description: {
-        en: 'Install a skill into ~/.agents/skills (user) or project .agents/skills and record its source commit SHA.',
-        'zh-cn': '安装技能至用户或项目目录，并在 manifest 中记录对应源目录的最近提交 SHA。',
+        en: 'Install a skill (resolving directory basename first, then YAML frontmatter name fallback) into ~/.agents/skills (user) or project .agents/skills and record its source commit SHA.',
+        'zh-cn': '按目录名优先、YAML frontmatter name 回退定位并安装技能至用户或项目目录，并在 manifest 中记录对应源目录的最近提交 SHA。',
+      },
+    },
+    {
+      command: 'proj skill install-preset SOURCE [--scope user|project] [--project CATEGORY/REPO_NAME]',
+      description: {
+        en: 'Plain-text headless command (does not support --json): non-interactively install every non-comment skill in ~/.config/proj/presets/SOURCE.txt via skill_install (defaults to --scope user; --scope project requires --project CATEGORY/REPO_NAME; exits 2 on unknown standalone flags such as standalone --json, missing option values, or wrong positional count; exits 1 on invalid option values such as --scope bogus or --scope --json, invalid/missing --project, unknown source, missing/empty/symlinked preset, or failed install).',
+        'zh-cn': '纯文本无头命令（不支持 --json）：非交互安装 ~/.config/proj/presets/SOURCE.txt 中的全部非注释预设技能（默认 --scope user；--scope project 需传 --project CATEGORY/REPO_NAME；未知独立标志如独立 --json、缺少选项取值或位置参数个数错误退出 2；无效选项取值如 --scope bogus 或 --scope --json、无效/缺失 --project、未知源、预设缺失/为空/软链或安装失败退出 1）。',
       },
     },
     {
@@ -742,8 +757,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill doctor [--json]',
       description: {
-        en: 'Report missing-files, untracked skills (including proj-cli and orca-bundled checks), and compat-link symlinks.',
-        'zh-cn': '巡检 missing-files、untracked（含 proj-cli 与 orca-bundled 校验）及 compat-link 软链。',
+        en: 'Report missing-files, untracked skills (including proj-cli and orca-bundled checks), compat-link symlinks, and category-skill-warning rows.',
+        'zh-cn': '巡检 missing-files、untracked（含 proj-cli 与 orca-bundled 校验）、compat-link 软链及 category-skill-warning 告警。',
       },
     },
     {
@@ -754,10 +769,17 @@ export const CLI_CONTRACTS = {
       },
     },
     {
+      command: 'proj skill source-add SOURCE GIT_URL',
+      description: {
+        en: 'Plain-text headless command (does not support --json): register a skill source in ~/.config/proj/sources.tsv after validating ^[A-Za-z0-9][A-Za-z0-9._-]*$ (starts with ASCII letter/digit), rejecting HTTP(S)/file userinfo and SSH passwords while allowing passwordless SSH usernames (e.g. ssh://git@example.org/demo.git), rejecting tokens/traversal/query/fragment, and refusing duplicates (checks argument count, not flag names: exits 2 on missing/extra args including appended --json; exits 1 on invalid operands including --json in an operand slot, malformed name, rejected URL, or duplicate source; run proj skill sync SOURCE afterward).',
+        'zh-cn': '纯文本无头命令（不支持 --json）：向 ~/.config/proj/sources.tsv 注册新技能源，校验名称符合 ^[A-Za-z0-9][A-Za-z0-9._-]*$（ASCII 字母或数字开头），拒绝 HTTP(S)/file userinfo 与 SSH 密码而允许无密码 SSH 用户名（如 ssh://git@example.org/demo.git），拒绝令牌/路径穿越/查询串/片段与重名覆盖（按参数数量而非标志名校验：缺参/多参含附加 --json 退出 2；无效位置参数含参数槽位中的 --json、非法名称、被拒 URL 或重名退出 1；随后执行 proj skill sync SOURCE）。',
+      },
+    },
+    {
       command: 'proj skill source-remove SOURCE --yes',
       description: {
-        en: 'Destructive: remove a source entry from sources.tsv and delete its cached clone (requires --yes).',
-        'zh-cn': '危险操作：从 sources.tsv 移除技能源并删除本地缓存仓库（必须传 --yes）。',
+        en: 'Destructive: verify exact column-1 membership in sources.tsv and canonical realpath containment under $PROJ_CACHE/sources/ before removing the row and cached clone (requires --yes).',
+        'zh-cn': '危险操作：校验 sources.tsv 第一列精确匹配与 $PROJ_CACHE/sources/ 规范路径 containment 后移除条目并删除本地缓存仓库（必须传 --yes）。',
       },
     },
   ],
@@ -853,8 +875,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj pr-audit [--repo DIR] [--base REF] [--head REF] [--pr-body PR_BODY_FILE] [--require-pr-body] [--json]',
       description: {
-        en: 'Classify deterministic LOW | MEDIUM | HIGH diff blast-radius risk from merge-base(base, head)..head and run pre-handoff rollback_plan, public_safety, and head-commit SKILL.md flag-parity checks (defaults: --repo ., --base origin/main|main, --head HEAD; exits 0 ok, 1 check failed, 2 CLI/Git/unsafe-path error).',
-        'zh-cn': '基于 merge-base(base, head)..head 确定性判定 LOW | MEDIUM | HIGH 爆炸半径风险等级，并执行提交前 rollback_plan、public_safety 与基于 --head 提交历史的 SKILL.md 参数一致性校验（默认：--repo .、--base origin/main|main、--head HEAD；退出码 0 通过，1 检查失败，2 参数/Git/非法路径错误）。',
+        en: 'Classify deterministic LOW | MEDIUM | HIGH diff blast-radius risk from merge-base(base, head)..head and run rollback_plan, public_safety, head-commit skill_parity, and standalone oxlint checks (validates --head .oxlintrc.json first, then checks PATH so skipped_missing_binary wins before target-emptiness/materialization while no_mjs_targets and 4 MiB per-blob materialization apply only when oxlint is present to run --disable-nested-config --deny-warnings over committed tools/kb/ and tools/quota/ .mjs blobs; advisory <= 25-line ## Structural Sketch guidance for MEDIUM/HIGH PRs; exits 0 ok, 1 check failed, 2 CLI/Git/unsafe-path error).',
+        'zh-cn': '基于 merge-base(base, head)..head 确定性判定 LOW | MEDIUM | HIGH 爆炸半径风险等级，并执行 rollback_plan、public_safety、基于 --head 的 skill_parity 与独立 oxlint 静态检查（先校验 --head .oxlintrc.json，再检查 PATH 使 skipped_missing_binary 优先于空目标判定与落盘；仅当 oxlint 存在时才适用 no_mjs_targets 并在落盘阶段强制 4 MiB 上限后以 --disable-nested-config --deny-warnings 扫描 tools/kb/ 与 tools/quota/ .mjs Blob；MEDIUM/HIGH PR 建议附带 <= 25 行 ## Structural Sketch；退出码 0 通过，1 检查失败，2 参数/Git/非法路径错误）。',
       },
     },
   ],
@@ -1754,8 +1776,8 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
       'zh-cn': 'proj CLI：受监督 Web 服务、Web Doctor 与 PR 风险分级',
     },
     summary: {
-      en: `Headless --json commands, ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), skill manifests, supervised web daemons with proj web doctor, and proj pr-audit risk tiers.`,
-      'zh-cn': `覆盖无头 --json 命令契约、${PROJ_CATEGORIES.length} 个项目分类目录、技能清单、含 proj web doctor 冒烟巡检的受监督 Web 服务，以及 proj pr-audit 风险分级。`,
+      en: `Headless CLI (--json where supported), ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), curated skill sources (mattpocock, pstack, humanlayer) with headless source-add / install-preset, supervised web daemons with proj web doctor, and proj pr-audit with Oxlint.`,
+      'zh-cn': `覆盖无头 CLI（支持子命令提供 --json）、${PROJ_CATEGORIES.length} 个项目分类目录、精选技能源（mattpocock、pstack、humanlayer）及无头注册/预设安装、含 proj web doctor 冒烟巡检的受监督 Web 服务，以及集成 Oxlint 的 proj pr-audit 风险分级。`,
     },
   },
   {
