@@ -2,8 +2,12 @@
 # Sequential postStartCommand runner for the devcontainer.
 # `proj web autostart` exit codes:
 #   0 = all registered services running or started
-#   2 = port-conflict only (warn and continue; do not fail container startup)
+#   2 = port-conflict only (warn and continue; do not fail autostart itself)
 #   * = hard registry, lock, verification, or launch error (continue remaining steps, exit non-zero)
+# Final `proj web doctor` step:
+#   Verifies active (non-`.stopped`) registered Managed services own their listeners and return
+#   HTTP 200 on `/health` (plus allowed-host and `/mcp` write-fence probes), turning any
+#   unresolved autostart port-conflict into a non-zero post-start exit after all setup steps run.
 set -euo pipefail
 
 DEVCONTAINER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,5 +39,6 @@ run_step "kb setup" 0 bash "$REPO_ROOT/tools/kb/kb" setup
 if [ -f "$REPO_ROOT/tools/quota/quota" ]; then
 	run_step "quota setup" 0 bash "$REPO_ROOT/tools/quota/quota" setup
 fi
+run_step "proj web doctor" 0 bash "$REPO_ROOT/tools/proj/proj" web doctor
 
 exit "$exit_rc"
