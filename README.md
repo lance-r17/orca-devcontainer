@@ -4,6 +4,7 @@ Persistent **Debian Trixie** devcontainer runtime bundling headless [Orca](https
 
 - **Documentation (English)**: https://lance-r17.github.io/orca-devcontainer/
 - **文档（简体中文）**: https://lance-r17.github.io/orca-devcontainer/zh-cn/
+- **Orca Bots Playbook**: [EN](https://lance-r17.github.io/orca-devcontainer/bot-playbook/) · [简体中文](https://lance-r17.github.io/orca-devcontainer/zh-cn/bot-playbook/) — 5 repo-agnostic bot topologies (`proj bot-team`), `orca-bot-playbook` skill, and `G1`–`G10` Software Factory guardrails.
 
 ## Quickstart
 

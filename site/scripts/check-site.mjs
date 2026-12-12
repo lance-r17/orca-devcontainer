@@ -14,6 +14,7 @@ const EXPECTED_SUBROUTES = [
   '/quickstart/',
   '/architecture/',
   '/proj-cli/',
+  '/bot-playbook/',
   '/kb-vault/',
   '/quota-broker/',
   '/remote-access/',
@@ -342,6 +343,15 @@ function checkDist() {
         'build-iterated-agentic-loop',
         'proj skill source-add',
         'proj skill install-preset',
+        'proj bot-team list',
+        'proj bot-team render',
+        'orca-bot-playbook',
+        '--allow-same-engine',
+        'renameat2',
+        'RENAME_NOREPLACE',
+        '.env-bot-managed',
+        '.repo-managed',
+        'proj bot-sync',
         'oxlint',
         '.oxlintrc.json',
         'skipped_missing_binary',
@@ -356,6 +366,49 @@ function checkDist() {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Web Doctor / Skill Source / PR Audit token "${requiredToken}"`);
         }
+      }
+    }
+
+    if (route === '/bot-playbook/' || route === '/zh-cn/bot-playbook/') {
+      for (const requiredToken of [
+        'orca-bot-playbook',
+        'Expected Pain',
+        'proj bot-team list',
+        'proj bot-team render',
+        'proj bot-sync apply',
+        'skipped_precheck',
+        '--once --by',
+        'G1',
+        'G10',
+        'NO_REPLY',
+        '.env-bot-managed',
+        '.repo-managed',
+        'renameat2',
+        'RENAME_NOREPLACE',
+        'vm-bot-explorer',
+        'viewBox="0 0 960 450"',
+        'sc-stage',
+        'sc-picker',
+        'sc-spotlight',
+        'sc-legend',
+        'sc-grid-3',
+        'DETACHED READ-ONLY AUDIT SECTOR',
+        'Shared Child Worktree',
+        'Blind Challenger',
+        'role="tablist"',
+        'role="tab"',
+        'role="tabpanel"',
+        'aria-controls=',
+        'aria-selected=',
+        'aria-labelledby=',
+      ]) {
+        if (!html.includes(requiredToken)) {
+          errors.push(`Rendered HTML on ${route} missing required Bot Playbook token "${requiredToken}"`);
+        }
+      }
+      const plainCheck = html.replace(/<[^>]+>/g, ' ');
+      if (/[\u{1F000}-\u{1FAFF}]|\p{Emoji_Presentation}|\p{Emoji}\uFE0F/u.test(plainCheck)) {
+        errors.push(`Rendered HTML on ${route} contains disallowed emoji glyph`);
       }
     }
 
@@ -997,13 +1050,15 @@ function checkShellSafeSourceSpecs() {
     }
   }
 
-  const archPath = path.join(SITE_DIR, 'src', 'data', 'architecture.ts');
-  const archText = fs.readFileSync(archPath, 'utf8');
-  for (const strMatch of archText.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\r\n])*)\1/g)) {
-    const val = strMatch[2];
-    const hits = val.match(ANGLE_PLACEHOLDER_RE);
-    if (hits && hits.length > 0) {
-      errors.push(`site/src/data/architecture.ts contains angle-bracket placeholder: ${hits.join(', ')}`);
+  for (const dataRel of ['architecture.ts', 'bot-playbook.ts']) {
+    const dataPath = path.join(SITE_DIR, 'src', 'data', dataRel);
+    const dataText = fs.readFileSync(dataPath, 'utf8');
+    for (const strMatch of dataText.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\r\n])*)\1/g)) {
+      const val = strMatch[2];
+      const hits = val.match(ANGLE_PLACEHOLDER_RE);
+      if (hits && hits.length > 0) {
+        errors.push(`site/src/data/${dataRel} contains angle-bracket placeholder: ${hits.join(', ')}`);
+      }
     }
   }
 
@@ -1013,16 +1068,19 @@ function checkShellSafeSourceSpecs() {
 }
 
 function checkArchitectureExportsConsumed() {
-  const archPath = path.join(SITE_DIR, 'src', 'data', 'architecture.ts');
-  const archText = fs.readFileSync(archPath, 'utf8');
-  const exportedConsts = [...archText.matchAll(/^export\s+const\s+([A-Z0-9_]+)\b/gm)].map((m) => m[1]);
-
-  if (exportedConsts.length === 0) {
-    throw new Error('No export const declarations found in site/src/data/architecture.ts');
-  }
+  const dataSpecs = ['architecture.ts', 'bot-playbook.ts'].map((rel) => {
+    const fullPath = path.join(SITE_DIR, 'src', 'data', rel);
+    const text = fs.readFileSync(fullPath, 'utf8');
+    const exports = [...text.matchAll(/^export\s+const\s+([A-Z0-9_]+)\b/gm)].map((m) => m[1]);
+    if (exports.length === 0) {
+      throw new Error(`No export const declarations found in site/src/data/${rel}`);
+    }
+    return { rel, exports };
+  });
 
   const consumerDirs = [
     path.join(SITE_DIR, 'src', 'components'),
+    path.join(SITE_DIR, 'src', 'lib'),
     path.join(SITE_DIR, 'src', 'pages'),
     path.join(SITE_DIR, 'src', 'content', 'docs'),
   ];
@@ -1032,14 +1090,18 @@ function checkArchitectureExportsConsumed() {
     .map((f) => fs.readFileSync(f, 'utf8'))
     .join('\n');
 
-  const unconsumed = exportedConsts.filter((name) => !new RegExp(`\\b${name}\\b`).test(combinedSource));
-  if (unconsumed.length > 0) {
-    throw new Error(
-      `Orphaned canonical exports in site/src/data/architecture.ts not consumed by components/pages/docs: ${unconsumed.join(', ')}`,
-    );
+  let totalConsumed = 0;
+  for (const spec of dataSpecs) {
+    const unconsumed = spec.exports.filter((name) => !new RegExp(`\\b${name}\\b`).test(combinedSource));
+    if (unconsumed.length > 0) {
+      throw new Error(
+        `Orphaned canonical exports in site/src/data/${spec.rel} not consumed by components/lib/pages/docs: ${unconsumed.join(', ')}`,
+      );
+    }
+    totalConsumed += spec.exports.length;
   }
 
-  return exportedConsts.length;
+  return totalConsumed;
 }
 
 function checkAntiAiSlop() {
@@ -1324,6 +1386,15 @@ function checkMarkdownAndLlms() {
       'build-iterated-agentic-loop',
       'proj skill source-add',
       'proj skill install-preset',
+      'proj bot-team list',
+      'proj bot-team render',
+      'orca-bot-playbook',
+      '--allow-same-engine',
+      'renameat2',
+      'RENAME_NOREPLACE',
+      '.env-bot-managed',
+      '.repo-managed',
+      'proj bot-sync',
       'oxlint',
       '.oxlintrc.json',
       'skipped_missing_binary',
@@ -1338,6 +1409,21 @@ function checkMarkdownAndLlms() {
       'proj web stop SERVICE_NAME \\| proj web restart SERVICE_NAME',
       '> [!NOTE]',
       '> [!TIP]',
+    ],
+    '/bot-playbook/': [
+      'orca-bot-playbook',
+      'Expected Pain',
+      'proj bot-team list',
+      'proj bot-team render',
+      'proj bot-sync apply',
+      'skipped_precheck',
+      '--once --by',
+      'G1',
+      'G10',
+      'NO_REPLY',
+      '.env-bot-managed',
+      '.repo-managed',
+      '> [!CAUTION]',
     ],
     '/kb-vault/': [
       'notes/DOMAIN/SLUG.md',
@@ -1457,6 +1543,8 @@ function checkMarkdownAndLlms() {
     '<ToolchainTable',
     '<CategoriesTable',
     '<VolumeTopologyDiagram',
+    '<BotTopologyExplorer',
+    '<BotPlaybookTables',
     '<Aside',
   ];
 
@@ -1561,11 +1649,15 @@ function checkMarkdownAndLlms() {
       }
 
       const mdNoFences = stripFencedCodeBlocks(md);
+      const mdNoCode = mdNoFences.replace(/(`+)([\s\S]*?)\1/g, '');
       if (/^import\s+.+\s+from\s+['"]/m.test(mdNoFences)) {
         errors.push(`${relMd} leaked raw MDX import statement`);
       }
       if (/<(?:div|table|thead|tbody|tr|th|td|aside|figure|svg|script|style|button|span)\b/i.test(mdNoFences)) {
         errors.push(`${relMd} leaked raw HTML block/chrome tag outside fenced code`);
+      }
+      if (/<!--/.test(mdNoCode)) {
+        errors.push(`${relMd} leaked unescaped HTML comment ("<!--") outside code spans/fences`);
       }
 
       tableCountTotal += validateGfmTables(mdNoFences, relMd, errors);
@@ -1592,9 +1684,15 @@ function checkMarkdownAndLlms() {
     const expectedQuotaSidebarHref = isZh
       ? `${BASE_PREFIX}/zh-cn/quota-broker/`
       : `${BASE_PREFIX}/quota-broker/`;
+    const expectedPlaybookSidebarHref = isZh
+      ? `${BASE_PREFIX}/zh-cn/bot-playbook/`
+      : `${BASE_PREFIX}/bot-playbook/`;
 
     if (!html.includes(`href="${expectedQuotaSidebarHref}"`)) {
       errors.push(`Doc page ${route} HTML missing Quota Broker sidebar link href="${expectedQuotaSidebarHref}"`);
+    }
+    if (!html.includes(`href="${expectedPlaybookSidebarHref}"`)) {
+      errors.push(`Doc page ${route} HTML missing Bot Playbook sidebar link href="${expectedPlaybookSidebarHref}"`);
     }
 
     if (!html.includes('data-vm-md-actions')) {

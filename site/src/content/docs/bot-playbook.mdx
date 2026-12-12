@@ -1,0 +1,133 @@
+---
+title: Orca Bots Playbook & Topologies
+description: Right-size persistent Orca Bots across 5 universal repo-agnostic topologies (a-e), Expected Pain sizing, 4-step HITL onboarding, 10 Software Factory guardrails (G1-G10), and 9 anti-patterns.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import BotTopologyExplorer from '../../components/BotTopologyExplorer.astro';
+import BotPlaybookTables from '../../components/specs/BotPlaybookTables.astro';
+
+The `orca-bot-playbook` skill (`tools/proj/skills/orca-bot-playbook/`, installed automatically alongside `proj-cli` into `~/.agents/skills/` via `proj self install-skill`) and the deterministic `proj bot-team` scaffolding CLI standardize how teams design, size, onboard, and audit **Environment bots** and **Repo-managed bots** without degrading context quality or burning idle quota. Substitute uppercase placeholders (`YOUR_GITHUB_USER`, `YOUR_REPO`, `OWNER_REPO_OR_CAT_NAME`, `BOT_ID`, `AUDITOR_BOT_ID`, `AGENT_ID`, `OUT_DIR`, `ROUTE_NAME`, `FENCE_PATHS`, `SERVER_NAME`, `ISO_RESET_TIMESTAMP`) with your concrete values before executing commands.
+
+## Execution Primitives & Expected Pain Sizing
+
+Never create a persistent Orca Bot when a lighter Orca primitive already solves the problem:
+
+<BotPlaybookTables locale="en" kind="primitives" />
+
+### `Expected Pain` Justification Before Splitting Another Bot
+
+Every persistent Bot adds mail hops, wakeup latency, and review surface area. Before proposing Bot `N+1`, verify that `Expected Pain = P(change) × pain(change)` justifies at least one structural driver:
+
+1. **Cross-Engine Adversarial Independence (`G1`)**: Separate the builder engine (default `antigravity`) from the auditor engine (default `pi` or `codex`) inside `--detach` worktrees so confirmatory self-check bias cannot hide subtle regressions.
+2. **Privilege & Directory Fence (`G8`)**: Isolate core runtime/tooling surfaces (`--fence-a`, e.g. `src/,tools/`) from web/docs surfaces (`--fence-b`, e.g. `site/,docs/`) or read-only checks.
+3. **Dedicated Schedule or External Connector Lifecycle (`G6`)**: Keep periodic drift sweeps or untrusted Slack/Linear/GitHub thread triage isolated from heavy coding pipelines.
+4. **Coupled Multi-Specialty Handoffs (`G2`)**: Split roles only when a single `SOUL.md` would mix domain modeling, UI prototyping, core systems wiring, and dual-axis auditing past `~40%` effective context.
+
+<Aside type="caution" title="Do not over-split low-pain repositories">
+If one persistent specialist delegating code edits to `new-child` workers and discovery to read-only subagents stays well under `40%` context, choose **Pattern `a`** (`0` cross-bot hops). Multi-role Pattern `c` (`6–10` hops per PR) is reserved for tightly coupled multi-layer product work.
+</Aside>
+
+## 5 Universal Repo-Agnostic Topologies (`Pattern A`–`E`)
+
+Explore each constellation interactively using the Scenario Selector or pattern tabs below, or inspect the canonical list anytime via `proj bot-team list [--json]`:
+
+<BotTopologyExplorer locale="en" />
+
+### Canonical Topology Reference (`proj bot-team list`)
+
+<BotPlaybookTables locale="en" kind="topologies" />
+
+### Dual-Track Ownership (`Environment bot` vs `Repo-managed bot`)
+
+`proj bot-team render` keeps machine-local charters strictly isolated from repository-governed squads (`G8`):
+
+| Attribute | Environment Track (`a`, `b`, `d`, `e`) | Repo-Managed Track (`c`) |
+| :--- | :--- | :--- |
+| **Bundle Output** | `OUT_DIR/bots.tsv` + `OUT_DIR/bots/BOT_ID/SOUL.md` | `OUT_DIR/docs/factory/bots/BOT_ID/SOUL.md` + `.repo-managed` |
+| **Provenance Marker** | `<!-- env-bot-managed -->` / `.env-bot-managed` | `<!-- repo-managed -->`, `repo_managed: true`, `.repo-managed` (`proj-bot-owner: repo`) |
+| **Hydration Path** | `proj bot-sync apply OUT_DIR --adopt --dry-run --json` | Committed via repo PR under `docs/factory/bots/`; applied after fast-forward merge to `main` |
+| **`proj bot-sync` Behavior** | Syncs `SOUL.md` and `skills/` only | Fail-closed refusal (`repo-managed-marker` / `repo-managed-soul`) even with `--adopt` |
+
+## 4-Step Zero-Friction Onboarding Flow
+
+### Step 1 — 1-Line Auto-Diagnosis (`orca-bot-playbook`)
+
+Inspect your workspace clones and authenticated provider **Quota pools** before rendering any squad:
+
+```bash
+# Discover cloned repositories, categories, remotes, and live quota pools
+proj project list --json
+proj quota status --json
+```
+
+If only a single LLM provider is authenticated in `proj quota status --json`, warn the repository owner clearly before recommending cross-engine Pattern `b` or Pattern `c` (`--builder-agent` != `--auditor-agent` is enforced by default unless `--allow-same-engine` is explicitly passed).
+
+Copy this starter prompt into an Orca chat session to run Step 1 automatically with the bundled `orca-bot-playbook` skill:
+
+```text
+Use the orca-bot-playbook skill to diagnose YOUR_GITHUB_USER/YOUR_REPO via proj project list --json and proj quota status --json, score Expected Pain to recommend one topology (Pattern a-e), propose native orca bot create --offer cards for confirmation, and preview a deterministic bundle with proj bot-team render --dry-run --json before writing anything.
+```
+
+### Step 2 — Native `orca bot create --offer` HITL Cards
+
+Propose every new persistent Bot in chat via `orca bot create --offer` so the human explicitly approves native `[Create bot]` confirmation cards (the generated `OUT_DIR/offer-bots.sh` script emits these exact reviewable commands):
+
+```bash
+"${ORCA_CLI_COMMAND:-orca-ide}" bot create --offer \
+  --name "BOT_ID" \
+  --agent "AGENT_ID" \
+  --purpose "One-sentence role and strict directory boundary for YOUR_GITHUB_USER/YOUR_REPO" \
+  --watches "Unblocked agent:queued + route:ROUTE_NAME issues on YOUR_GITHUB_USER/YOUR_REPO" \
+  --does "Edits strictly inside FENCE_PATHS in new-child worktrees with mktemp -d tests" \
+  --reports "Frozen PR HEAD and verification summary to auditor and driving Bot Item"
+```
+
+### Step 3 — `proj bot-team render` & Dual-Track Hydration
+
+`proj bot-team render` targets a fresh non-existent `--out` path (traversed safely via `dir_fd` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` and published atomically via `renameat2(RENAME_NOREPLACE)`). Preview with `--dry-run --json` first, then hydrate strictly along the matching ownership track:
+
+```bash
+# 1. Dry-run preview (exits non-zero if --out already exists or crosses a symlink)
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --dry-run --json
+
+# 2. Render deterministic bundle (charters + offer-bots.sh + labels.sh + automations.sh)
+proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --json
+
+# 3. Environment track (a, b, d, e): dry-run adoption preview before live sync
+# Note: running without --dry-run with --adopt stamps .env-bot-managed on both live and backup dirs
+proj bot-sync apply /tmp/team-b --adopt --dry-run --json
+proj bot-sync apply /tmp/team-b --adopt --json
+```
+
+For **Pattern `c` (`repo-managed`)**, commit `OUT_DIR/docs/factory/bots/BOT_ID/` (containing `SOUL.md` with `<!-- repo-managed -->` / `repo_managed: true` and `.repo-managed`) into the target repository via PR; `proj bot-sync` always refuses to overwrite or adopt **Repo-managed bots**.
+
+### Step 4 — Queue Labels & `0-Token` `*/5 --precheck` Automation
+
+Review `OUT_DIR/labels.sh` and `OUT_DIR/automations.sh` before executing them:
+
+1. **Standard Queue & Gate Labels (`labels.sh`)**: `agent:queued`, `agent:in-flight`, `agent:needs-owner`, `route:*` (`route:specialist`, `route:fence-a`, `route:fence-b`, `route:factory`, `route:maintenance`, `route:triage`), plus `gate:spec-signoff` and `gate:merge-signoff` on Pattern `c`.
+2. **`0-Token` Shell `--precheck` (`automations.sh`)**: Every `*/5` poller is gated by a shell `--precheck` serialized under a `0700` `flock` lock in `$PROJ_STATE/bot-team-locks/` that:
+   - Calls `quota recommend --size ... --role ... --allow-degrade --json` and passes only on the strict allowlist `"proceed"`, `"downgrade"`, or `"overflow_api"` (failing closed on `"defer"`, malformed output, or non-zero exit),
+   - Queries open issues via `gh api --hostname github.com graphql --paginate` ensuring `agent:in-flight == 0` and picking the lowest-numbered unblocked `agent:queued` issue (excluding `agent:needs-owner` and open `blockedBy`), and
+   - Atomically swaps `agent:queued` to `agent:in-flight` via GitHub REST CAS (`DELETE .../labels/agent%3Aqueued`), posts a monotonic election marker (`<!-- bot-team-claim ... -->`), and revalidates sole open `agent:in-flight` count `== 1` (rolling back on multi-host contention). Idle cycles exit `skipped_precheck` with **`0` LLM tokens spent**.
+
+When a cross-engine **Quota pool** hits `429` or `usage_limited`, never fall back to same-engine self-audit (`G7`). Read the pool's reset timestamp from `proj quota status --json` and schedule a one-shot post-reset wakeup:
+
+```bash
+"${ORCA_CLI_COMMAND:-orca-ide}" automations create \
+  --name "Post-reset audit wakeup" \
+  --bot "AUDITOR_BOT_ID" \
+  --once --by "ISO_RESET_TIMESTAMP" \
+  --prompt "Resume pending cross-engine audit after quota reset."
+```
+
+## 10 Software Factory Non-Negotiable Guardrails (`G1`–`G10`)
+
+<BotPlaybookTables locale="en" kind="guardrails" />
+
+## 9 Anti-Patterns & Structural Countermeasures
+
+<BotPlaybookTables locale="en" kind="antipatterns" />
+
+Continue to [`proj` CLI & Web Runner Reference](../proj-cli/) for full `proj bot-team`, `proj bot-sync`, `proj self install-skill`, and `proj pr-audit` flag contracts, or inspect [Quota Broker & `:6771` MCP](../quota-broker/) for `quota recommend` headroom gates and exhaustion latches.

@@ -538,10 +538,10 @@ export const POST_CREATE_STEPS: readonly LifecycleStep[] = [
   {
     order: '02',
     scriptOrCommand: 'bash .devcontainer/../tools/proj/proj self install-skill',
-    logOrState: '~/.agents/skills/proj-cli',
+    logOrState: '~/.agents/skills/proj-cli, ~/.agents/skills/orca-bot-playbook',
     description: {
-      en: 'Installs the self-hosted proj-cli skill into ~/.agents/skills and records its commit SHA in ~/.config/proj/installed.tsv.',
-      'zh-cn': '将内置 proj-cli 技能安装至 ~/.agents/skills 并登记到 ~/.config/proj/installed.tsv 清单。',
+      en: 'Installs built-in self skills (proj-cli and orca-bot-playbook) into ~/.agents/skills and records their commit SHAs in ~/.config/proj/installed.tsv.',
+      'zh-cn': '将内置自托管技能（proj-cli 与 orca-bot-playbook）安装至 ~/.agents/skills 并登记到 ~/.config/proj/installed.tsv 清单。',
     },
   },
   {
@@ -615,10 +615,10 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
   {
     order: '06',
     scriptOrCommand: 'bash tools/proj/proj self install-skill',
-    logOrState: '~/.agents/skills/proj-cli',
+    logOrState: '~/.agents/skills/proj-cli, ~/.agents/skills/orca-bot-playbook',
     description: {
-      en: 'Refreshes ~/.agents/skills/proj-cli from tools/proj/proj-cli/ on every container start.',
-      'zh-cn': '每次容器启动时刷新 ~/.agents/skills/proj-cli，使其与仓库内定义保持同步。',
+      en: 'Refreshes ~/.agents/skills/proj-cli (tools/proj/proj-cli/) and ~/.agents/skills/orca-bot-playbook (tools/proj/skills/orca-bot-playbook/) on every container start.',
+      'zh-cn': '每次容器启动时刷新 ~/.agents/skills/proj-cli 与 ~/.agents/skills/orca-bot-playbook，使其与仓库内定义保持同步。',
     },
   },
   {
@@ -757,8 +757,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill doctor [--json]',
       description: {
-        en: 'Report missing-files, untracked skills (including proj-cli and orca-bundled checks), compat-link symlinks, and category-skill-warning rows.',
-        'zh-cn': '巡检 missing-files、untracked（含 proj-cli 与 orca-bundled 校验）、compat-link 软链及 category-skill-warning 告警。',
+        en: 'Report missing-files, untracked skills (including origin-aware proj-cli, orca-bot-playbook, and orca-bundled checks), compat-link symlinks, and category-skill-warning rows.',
+        'zh-cn': '巡检 missing-files、untracked（含来源感知的 proj-cli、orca-bot-playbook 与 orca-bundled 校验）、compat-link 软链及 category-skill-warning 告警。',
       },
     },
     {
@@ -880,6 +880,29 @@ export const CLI_CONTRACTS = {
       },
     },
   ],
+  projBotTeam: [
+    {
+      command: 'proj bot-team list [--json]',
+      description: {
+        en: 'Inspect all 5 canonical universal topologies (a through e) with bot count, ownership track (environment vs repo-managed), hops per PR, and summary without touching $PROJ_STATE (exits 0 ok/help, 2 unknown flag or unexpected arg).',
+        'zh-cn': '只读查看全部 5 种通用拓扑模式（a 至 e）的 Bot 数量、所有权轨道（environment 与 repo-managed）、跳数与摘要，且不触碰 $PROJ_STATE（成功或帮助退出 0，未知标志或多余参数退出 2）。',
+      },
+    },
+    {
+      command: 'proj bot-team render --pattern a|b|c|d|e --repo OWNER_REPO_OR_CAT_NAME --out OUT_DIR [--builder-agent AGENT_ID] [--auditor-agent AGENT_ID] [--fence-a PATHS] [--fence-b PATHS] [--allow-same-engine] [--dry-run] [--json]',
+      description: {
+        en: 'Render a deterministic Bot team bundle (charters + offer-bots.sh + labels.sh + 0-token --precheck automations.sh) to a fresh non-existent OUT_DIR (checked via dir_fd + O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC and published atomically via renameat2 RENAME_NOREPLACE, rejecting existing paths even under --dry-run). Defaults: --builder-agent antigravity, --auditor-agent pi, --fence-a src/,tools/, --fence-b site/,docs/. Patterns b and c refuse identical builder/auditor engines unless --allow-same-engine is passed; local CATEGORY/REPO_NAME clones resolve github.com origins only. Exits 0 ok/help; exits 2 on missing/unknown verb, unknown flag, extra positional arg, missing/empty flag value, missing required --pattern/--repo/--out, or --pattern outside lowercase a..e; exits 1 on invalid ID/fence/repo/same-engine/symlink/existing --out/publish errors.',
+        'zh-cn': '向尚不存在的全新 OUT_DIR 渲染确定性 Bot 小队产物包（含章程、offer-bots.sh、labels.sh 与 0-Token --precheck automations.sh；经 dir_fd + O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC 校验并通过 renameat2 RENAME_NOREPLACE 原子发布，即便传入 --dry-run 也拒绝已存在目录）。默认值：--builder-agent antigravity、--auditor-agent pi、--fence-a src/,tools/、--fence-b site/,docs/。模式 b 与 c 默认拒绝同引擎，除非传 --allow-same-engine；本地 CATEGORY/REPO_NAME 克隆仅接受 github.com 远端。退出码：0 正常/帮助；2 缺少/未知子动词、未知标志、多余位置参数、空选项值、缺少必填项或 --pattern 非小写 a..e；1 非法 ID/围栏/仓库/同引擎冲突/软链/目标已存在或发布失败。',
+      },
+    },
+    {
+      command: 'proj bot-sync [apply|export] DIR [--bots CSV_BOTS] [--exclude CSV_GLOBS] [--mode apply|export] [--adopt] [--dry-run] [--json]',
+      description: {
+        en: 'Hydrate or back up SOUL.md and skills/ solely for declared Environment bots (.env-bot-managed, env-bot-managed SOUL comment marker, or bots.tsv); fail-closed refuses Repo-managed bots (Pattern c docs/factory/bots/ with .repo-managed and repo-managed SOUL comment marker) even with --adopt. Without --dry-run, --adopt stamps .env-bot-managed on both live and backup bot dirs.',
+        'zh-cn': '仅针对显式声明的环境级 Bot（.env-bot-managed、env-bot-managed 注释标记或 bots.tsv）双向同步 SOUL.md 与 skills/；即便传入 --adopt 也对仓库托管 Bot（模式 c docs/factory/bots/ 含 .repo-managed 与 repo-managed 注释标记）fail-closed 拒绝。未传 --dry-run 时，--adopt 会在实时与备份目录两侧写入 .env-bot-managed。',
+      },
+    },
+  ],
   projServer: [
     {
       command: 'proj server status [--json]',
@@ -905,15 +928,15 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj self install-skill',
       description: {
-        en: 'Install tools/proj/proj-cli into ~/.agents/skills/proj-cli.',
-        'zh-cn': '将仓库内 tools/proj/proj-cli 安装到 ~/.agents/skills/proj-cli。',
+        en: 'Install and refresh both built-in skills (tools/proj/proj-cli and tools/proj/skills/orca-bot-playbook including references/) into ~/.agents/skills/ under source=self, scope=user.',
+        'zh-cn': '将全部内置技能（tools/proj/proj-cli 与含 references/ 的 tools/proj/skills/orca-bot-playbook）以 source=self、scope=user 安装并刷新至 ~/.agents/skills/。',
       },
     },
     {
       command: 'proj self update',
       description: {
-        en: 'Fast-forward pull the devcontainer repo and refresh the proj-cli skill.',
-        'zh-cn': '执行 git pull --ff-only 更新 devcontainer 仓库并刷新技能。',
+        en: 'Fast-forward pull the devcontainer repo and refresh both built-in skills (proj-cli and orca-bot-playbook).',
+        'zh-cn': '执行 git pull --ff-only 更新 devcontainer 仓库并同步刷新全部内置技能（proj-cli 与 orca-bot-playbook）。',
       },
     },
   ],
@@ -1810,6 +1833,20 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
   },
   {
     numeral: '07',
+    slugLabel: 'BOT PLAYBOOK',
+    route: '/bot-playbook/',
+    meta: '5 TOPOLOGIES · G1-G10 · 0-TOKEN PRECHECK',
+    title: {
+      en: 'Orca Bots Playbook, Topologies & Software Factory Guardrails',
+      'zh-cn': 'Orca Bot 编排实战指南、五种通用拓扑与十大护栏',
+    },
+    summary: {
+      en: 'Expected Pain sizing, interactive Style C orbital constellations (a-e), 4-step HITL onboarding, dual-track charters, G1-G10 guardrails, and 9 anti-patterns.',
+      'zh-cn': 'Expected Pain 定容评估、交互式 Style C 星座拓扑图（a–e）、4 步 HITL 上线工作流、双轨所有权、G1–G10 护栏与 9 大反模式。',
+    },
+  },
+  {
+    numeral: '08',
     slugLabel: `TAILNET :${tailnetPort.port}`,
     route: '/remote-access/',
     meta: 'USERSPACE MESH · WIREGUARD + DERP',
