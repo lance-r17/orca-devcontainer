@@ -5578,7 +5578,9 @@ test_bot_team_list_and_render_patterns() {
 
 	# Pattern-specific details: b omits background cron for auditor, host-qualified github.com/<owner>/<repo>, d uses weekly + NO_REPLY, e uses orca bot reply + --on
 	assert_contains "$(cat "$sb/out-b/labels.sh")" "--repo github.com/example-org/sample-app" "labels.sh uses host-qualified github.com repo"
-	assert_contains "$(cat "$sb/out-b/automations.sh")" "-R github.com/example-org/sample-app" "automations.sh uses host-qualified github.com repo"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "--hostname github.com" "automations.sh pins gh api to --hostname github.com"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "repos/example-org/sample-app" "automations.sh targets repos/owner/repo"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "github.com/example-org/sample-app" "automations.sh includes host-qualified github.com repo"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "flock -x" "automations.sh uses flock single-flight"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "bot-team-locks" "automations.sh locks in state bot-team-locks"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-a" "Pattern b automations include builder-a"
@@ -5752,7 +5754,9 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-ssh-real" --json)
 	printf '%s' "$out" | jq -e '.repo == "example-org/demo-ssh-url" and .gh_repo == "github.com/example-org/demo-ssh-url" and .repo_source == "project_clone"' >/dev/null || fail "ssh://git@github.com resolution failed: $out"
 	assert_contains "$(cat "$sb/clone-ssh-real/labels.sh")" "--repo github.com/example-org/demo-ssh-url" "clone labels.sh passes host-qualified github.com repo"
-	assert_contains "$(cat "$sb/clone-ssh-real/automations.sh")" "-R github.com/example-org/demo-ssh-url" "clone automations.sh passes host-qualified github.com repo"
+	assert_contains "$(cat "$sb/clone-ssh-real/automations.sh")" "--hostname github.com" "clone automations.sh pins gh api to github.com"
+	assert_contains "$(cat "$sb/clone-ssh-real/automations.sh")" "repos/example-org/demo-ssh-url" "clone automations.sh targets repos/<owner>/<repo>"
+	assert_contains "$(cat "$sb/clone-ssh-real/automations.sh")" "github.com/example-org/demo-ssh-url" "clone automations.sh includes host-qualified github.com repo"
 
 	# Non-github.com hosts, explicit ports, non-HTTPS/SSH schemes, and non-git SSH users must fail closed
 	local bad_origin
@@ -5836,7 +5840,7 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 
 # ----------------------------------------------------------------------------
 test_bot_team_precheck_single_flight_and_quota_allowlist() {
-	local sb out_b out_d stub_orca mock_bin cap_dir state_file mut_log pre_b pre_d
+	local sb out_b out_d stub_orca mock_bin cap_dir state_file mut_log call_log pre_b pre_d
 	sb=$(make_sandbox)
 	out_b="$sb/team-b"
 	out_d="$sb/team-d"
@@ -5876,9 +5880,10 @@ EOF
 	/bin/sh -n "$pre_d"
 	bash -n "$pre_b"
 	bash -n "$pre_d"
-	assert_contains "$(cat "$pre_b")" "github.com/example-org/sample-app" "builder-a precheck targets github.com/owner/repo"
+	assert_contains "$(cat "$pre_b")" "--hostname github.com" "builder-a precheck pins gh api to --hostname github.com"
+	assert_contains "$(cat "$pre_b")" "repos/example-org/sample-app" "builder-a precheck targets repos/example-org/sample-app"
 
-	# 2. Build hermetic mock quota and stateful file-backed mock gh
+	# 2. Build hermetic mock quota and stateful file-backed mock gh supporting GraphQL + REST CAS + paginated comments
 	cat > "$mock_bin/quota" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -5890,107 +5895,294 @@ EOF
 
 	cat > "$mock_bin/gh" <<'EOF'
 #!/usr/bin/env python3
-import fcntl, json, os, sys, time
+import fcntl, json, os, re, sys, time, urllib.parse
 
 state_path = os.environ["MOCK_GH_STATE"]
 log_path = os.environ["MOCK_GH_LOG"]
-expected_repo = os.environ.get("MOCK_GH_EXPECTED_REPO", "github.com/example-org/sample-app")
-delay = float(os.environ.get("MOCK_GH_DELAY", "0"))
+call_log_path = os.environ.get("MOCK_GH_CALL_LOG", "")
+expected_owner = os.environ.get("MOCK_GH_EXPECTED_OWNER", "example-org")
+expected_repo = os.environ.get("MOCK_GH_EXPECTED_REPO", "sample-app")
+expected_slug = f"{expected_owner}/{expected_repo}"
+idempotent_delete = os.environ.get("MOCK_GH_IDEMPOTENT_DELETE", "0") == "1"
+paginate_comments = os.environ.get("MOCK_GH_PAGINATE_COMMENTS", "0") == "1"
+barrier_dir = os.environ.get("MOCK_GH_BARRIER_DIR", "")
+barrier_count = int(os.environ.get("MOCK_GH_BARRIER_COUNT", "0"))
+elec_barrier_dir = os.environ.get("MOCK_GH_ELECTION_BARRIER_DIR", "")
+elec_barrier_count = int(os.environ.get("MOCK_GH_ELECTION_BARRIER_COUNT", "0"))
 inject_num = os.environ.get("MOCK_GH_CONCURRENT_INJECT", "")
 inject_once_flag = os.environ.get("MOCK_GH_CONCURRENT_FLAG", "")
 
+def log_call(entry):
+    if call_log_path:
+        with open(call_log_path, "a", encoding="utf-8") as cfh:
+            cfh.write(entry + "\n")
+
+def log_mut(entry):
+    with open(log_path, "a", encoding="utf-8") as mfh:
+        mfh.write(entry + "\n")
+
+def wait_barrier(bdir, target_n):
+    if not bdir or target_n <= 1:
+        return
+    os.makedirs(bdir, exist_ok=True)
+    token_path = os.path.join(bdir, f"arrived.{os.getpid()}.{time.monotonic_ns()}")
+    with open(token_path, "w", encoding="utf-8") as bfh:
+        bfh.write("1\n")
+    deadline = time.monotonic() + 5.0
+    while len([n for n in os.listdir(bdir) if n.startswith("arrived.")]) < target_n:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"barrier timeout waiting for {target_n} in {bdir}")
+        time.sleep(0.01)
+
 args = sys.argv[1:]
-if len(args) < 2 or args[0] != "issue":
-    sys.stderr.write(f"unexpected gh call: {args}\n")
+if len(args) < 2 or args[0] != "api":
+    sys.stderr.write(f"unexpected gh command: {args}\n")
     sys.exit(2)
 
-sub = args[1]
-rest = args[2:]
-
-repo_arg = None
-labels_filter = []
-issue_num = None
-remove_label = None
-add_label = None
-
-i = 0
-while i < len(rest):
-    a = rest[i]
-    if a in ("-R", "--repo"):
-        repo_arg = rest[i + 1]
+hostname = None
+method = "GET"
+paginate = False
+fields = []
+jq_expr = None
+pos = []
+i = 1
+while i < len(args):
+    a = args[i]
+    if a == "--hostname":
+        hostname = args[i + 1]
         i += 2
-    elif a in ("--state", "--json"):
+    elif a in ("-X", "--method"):
+        method = args[i + 1].upper()
         i += 2
-    elif a == "--label":
-        labels_filter.append(rest[i + 1])
-        i += 2
-    elif a == "--remove-label":
-        remove_label = rest[i + 1]
-        i += 2
-    elif a == "--add-label":
-        add_label = rest[i + 1]
-        i += 2
-    elif not a.startswith("-") and issue_num is None:
-        issue_num = int(a)
+    elif a == "--paginate":
+        paginate = True
         i += 1
+    elif a in ("-f", "-F"):
+        fields.append(args[i + 1])
+        i += 2
+    elif a == "--jq":
+        jq_expr = args[i + 1]
+        i += 2
+    elif a.startswith("-"):
+        sys.stderr.write(f"unexpected gh api flag: {a}\n")
+        sys.exit(2)
     else:
+        pos.append(a)
         i += 1
 
-if repo_arg != expected_repo:
-    sys.stderr.write(f"repo mismatch: expected {expected_repo}, got {repo_arg}\n")
+if hostname != "github.com":
+    sys.stderr.write(f"missing or invalid --hostname: expected github.com, got {hostname!r}\n")
     sys.exit(1)
 
-if sub == "edit" and delay > 0:
-    time.sleep(delay)
+if not pos:
+    sys.stderr.write("missing gh api endpoint\n")
+    sys.exit(2)
+
+endpoint = pos[0]
+kv = {}
+kv_multi = {}
+for f_entry in fields:
+    if "=" not in f_entry:
+        continue
+    k, v = f_entry.split("=", 1)
+    kv[k] = v
+    kv_multi.setdefault(k, []).append(v)
 
 lock_path = state_path + ".lock"
-with open(lock_path, "a+", encoding="utf-8") as lfh:
-    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-    with open(state_path, "r", encoding="utf-8") as sfh:
-        issues = json.load(sfh)
-    if sub == "list":
-        matched = []
-        for it in issues:
-            if it.get("state") == "open" and all(lbl in it.get("labels", []) for lbl in labels_filter):
-                rec = dict(it)
-                rec["labels"] = [{"name": l} for l in it.get("labels", [])]
-                matched.append(rec)
-        sys.stdout.write(json.dumps(matched) + "\n")
-    elif sub == "edit":
-        found = False
-        for it in issues:
-            if it.get("number") == issue_num:
-                found = True
-                lbls = [l for l in it.get("labels", []) if l != remove_label]
-                if add_label and add_label not in lbls:
-                    lbls.append(add_label)
-                it["labels"] = lbls
-        if not found:
+
+def save_state(st):
+    tmp = state_path + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as tfh:
+        json.dump(st, tfh)
+    os.replace(tmp, state_path)
+
+if endpoint == "graphql":
+    log_call("graphql")
+    if kv.get("owner") != expected_owner or kv.get("repo") != expected_repo:
+        sys.stderr.write(f"graphql repo mismatch: {kv.get('owner')}/{kv.get('repo')}\n")
+        sys.exit(1)
+    route_lbl = kv.get("route", "")
+    if not route_lbl or "blockedBy" not in kv.get("query", "") or "databaseId" not in kv.get("query", ""):
+        sys.stderr.write(f"unexpected graphql query parameters: {kv}\n")
+        sys.exit(1)
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        nodes = []
+        for it in st.get("issues", []):
+            if it.get("state") == "open" and route_lbl in it.get("labels", []):
+                nodes.append({
+                    "number": it["number"],
+                    "labels": {"nodes": [{"name": l} for l in it.get("labels", [])]},
+                    "blockedBy": it.get("blockedBy", {"nodes": []}),
+                    "comments": {
+                        "pageInfo": {"hasPreviousPage": it.get("hasPreviousPage", False)},
+                        "nodes": [
+                            {"databaseId": c["id"], "body": c["body"]}
+                            for c in it.get("comments", [])
+                        ],
+                    },
+                })
+    wait_barrier(barrier_dir, barrier_count)
+    sys.stdout.write(json.dumps({
+        "data": {
+            "repository": {
+                "issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": nodes,
+                }
+            }
+        }
+    }) + "\n")
+    sys.exit(0)
+
+m_del = re.match(r"^repos/([^/]+/[^/]+)/issues/(\d+)/labels/([^?]+)$", endpoint)
+if method == "DELETE" and m_del:
+    slug, num_s, enc_lbl = m_del.group(1), m_del.group(2), m_del.group(3)
+    if slug != expected_slug:
+        sys.exit(1)
+    n = int(num_s)
+    lbl = urllib.parse.unquote(enc_lbl)
+    log_call(f"delete-label:{n}:{lbl}")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        target = next((it for it in st.get("issues", []) if it.get("number") == n), None)
+        if target is None:
             sys.exit(1)
-        if inject_num and inject_once_flag and not os.path.exists(inject_once_flag):
+        lbls = list(target.get("labels", []))
+        if lbl in lbls:
+            target["labels"] = [x for x in lbls if x != lbl]
+            save_state(st)
+            log_mut(f"delete-label:{n}:{lbl}:200")
+            sys.exit(0)
+        if idempotent_delete and lbl == "agent:queued":
+            log_mut(f"delete-label:{n}:{lbl}:200-idem")
+            sys.exit(0)
+        log_mut(f"delete-label:{n}:{lbl}:404")
+        sys.exit(1)
+
+m_add_lbl = re.match(r"^repos/([^/]+/[^/]+)/issues/(\d+)/labels$", endpoint)
+if method == "POST" and m_add_lbl:
+    slug, num_s = m_add_lbl.group(1), m_add_lbl.group(2)
+    if slug != expected_slug:
+        sys.exit(1)
+    n = int(num_s)
+    add_lbls = kv_multi.get("labels[]", [])
+    log_call(f"add-label:{n}:{','.join(add_lbls)}")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        target = next((it for it in st.get("issues", []) if it.get("number") == n), None)
+        if target is None:
+            sys.exit(1)
+        lbls = list(target.get("labels", []))
+        for lbl in add_lbls:
+            if lbl not in lbls:
+                lbls.append(lbl)
+        target["labels"] = lbls
+        if inject_num and "agent:in-flight" in add_lbls and inject_once_flag and not os.path.exists(inject_once_flag):
             inj = int(inject_num)
-            for it in issues:
+            for it in st.get("issues", []):
                 if it.get("number") == inj:
-                    it["labels"] = [l for l in it.get("labels", []) if l != "agent:queued"] + ["agent:in-flight"]
+                    it["labels"] = [x for x in it.get("labels", []) if x != "agent:queued"]
+                    if "agent:in-flight" not in it["labels"]:
+                        it["labels"].append("agent:in-flight")
             with open(inject_once_flag, "w", encoding="utf-8") as ffh:
                 ffh.write("1\n")
-        tmp_path = state_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as tfh:
-            json.dump(issues, tfh)
-        os.replace(tmp_path, state_path)
-        with open(log_path, "a", encoding="utf-8") as mfh:
-            mfh.write(f"edit:{issue_num}:-{remove_label}:+{add_label}\n")
+        save_state(st)
+        for lbl in add_lbls:
+            log_mut(f"add-label:{n}:{lbl}")
+    sys.exit(0)
+
+m_post_c = re.match(r"^repos/([^/]+/[^/]+)/issues/(\d+)/comments$", endpoint)
+if method == "POST" and m_post_c:
+    slug, num_s = m_post_c.group(1), m_post_c.group(2)
+    if slug != expected_slug:
+        sys.exit(1)
+    n = int(num_s)
+    body = kv.get("body", "")
+    log_call(f"post-comment:{n}")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        target = next((it for it in st.get("issues", []) if it.get("number") == n), None)
+        if target is None:
+            sys.exit(1)
+        existing_max = max((c.get("id", 0) for c in target.get("comments", [])), default=0)
+        cid = max(int(st.get("next_comment_id", 1)), existing_max + 1)
+        st["next_comment_id"] = cid + 1
+        target.setdefault("comments", []).append({"id": cid, "body": body})
+        save_state(st)
+        log_mut(f"post-comment:{n}:{cid}")
+    if jq_expr == ".id":
+        sys.stdout.write(f"{cid}\n")
     else:
-        sys.exit(2)
+        sys.stdout.write(json.dumps({"id": cid, "body": body}) + "\n")
+    sys.exit(0)
+
+m_get_c = re.match(r"^repos/([^/]+/[^/]+)/issues/(\d+)/comments(?:\?.*)?$", endpoint)
+if method == "GET" and m_get_c:
+    slug, num_s = m_get_c.group(1), m_get_c.group(2)
+    if slug != expected_slug or not paginate:
+        sys.exit(1)
+    n = int(num_s)
+    log_call(f"get-comments:{n}")
+    wait_barrier(elec_barrier_dir, elec_barrier_count)
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        target = next((it for it in st.get("issues", []) if it.get("number") == n), None)
+        if target is None:
+            sys.exit(1)
+        comments = list(target.get("comments", []))
+    if paginate_comments and len(comments) >= 2:
+        sys.stdout.write(json.dumps(comments[:1]) + "\n" + json.dumps(comments[1:]) + "\n")
+    else:
+        sys.stdout.write(json.dumps(comments) + "\n")
+    sys.exit(0)
+
+m_get_i = re.match(r"^repos/([^/]+/[^/]+)/issues\?(.+)$", endpoint)
+if method == "GET" and m_get_i:
+    slug, qs = m_get_i.group(1), m_get_i.group(2)
+    if slug != expected_slug or not paginate:
+        sys.exit(1)
+    params = urllib.parse.parse_qs(qs)
+    state_filter = params.get("state", [""])[0]
+    req_labels = [x for x in params.get("labels", [""])[0].split(",") if x]
+    log_call(f"get-issues:{state_filter}:{','.join(req_labels)}")
+    with open(lock_path, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        with open(state_path, "r", encoding="utf-8") as sfh:
+            st = json.load(sfh)
+        matched = []
+        for it in st.get("issues", []):
+            if it.get("state") == state_filter and all(lbl in it.get("labels", []) for lbl in req_labels):
+                matched.append({
+                    "number": it["number"],
+                    "labels": [{"name": l} for l in it.get("labels", [])],
+                })
+    sys.stdout.write(json.dumps(matched) + "\n")
+    sys.exit(0)
+
+sys.stderr.write(f"unhandled gh api call: method={method} endpoint={endpoint}\n")
+sys.exit(2)
 EOF
 	chmod +x "$mock_bin/gh"
 
 	state_file="$sb/gh-state.json"
 	mut_log="$sb/gh-mut.log"
+	call_log="$sb/gh-call.log"
 
-	# 3. Strict quota allowlist fails closed with zero GitHub mutations
-	printf '[{"number":8,"state":"open","labels":["route:fence-a","agent:queued"],"blockedBy":{"nodes":[]}}]\n' > "$state_file"
+	# 3. Strict quota allowlist fails closed with zero GitHub API calls or mutations
+	printf '{"next_comment_id":1,"issues":[{"number":8,"state":"open","labels":["route:fence-a","agent:queued"],"blockedBy":{"nodes":[]},"comments":[]}]}\n' > "$state_file"
 	: > "$mut_log"
+	: > "$call_log"
 
 	local rc=0 q_case q_json q_rc
 	for q_case in \
@@ -6004,7 +6196,7 @@ EOF
 		q_json="${q_case#*|}"
 		rc=0
 		env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
-			MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+			MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
 			MOCK_QUOTA_RC="$q_rc" MOCK_QUOTA_JSON="$q_json" \
 			/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
 		[ "$rc" -ne 0 ] || fail "builder-a precheck must fail closed on quota ($q_case)"
@@ -6015,6 +6207,7 @@ EOF
 		[ "$rc" -ne 0 ] || fail "drift-sentinel precheck must fail closed on quota ($q_case)"
 	done
 	assert_eq "$(wc -l < "$mut_log" | tr -d ' ')" "0" "quota failures must cause zero GitHub mutations"
+	assert_eq "$(wc -l < "$call_log" | tr -d ' ')" "0" "quota failures must cause zero GitHub API calls"
 
 	# Recognized quota allowlist actions succeed on weekly sentinel
 	local allowed_act
@@ -6024,25 +6217,28 @@ EOF
 			/bin/sh "$pre_d"
 	done
 
-	# 4. Two concurrent overlapping --precheck runs serialize under flock and claim lowest unblocked #8 once
+	# 4. Same-PROJ_STATE concurrent --precheck runs serialize under 0700 flock and claim #8 once
 	cat > "$state_file" <<'EOF'
-[
-  {"number": 3, "state": "open", "labels": ["route:fence-a", "agent:queued", "agent:needs-owner"], "blockedBy": {"nodes": []}},
-  {"number": 5, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "OPEN"}]}},
-  {"number": 10, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "CLOSED"}]}},
-  {"number": 8, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}}
-]
+{
+  "next_comment_id": 1,
+  "issues": [
+    {"number": 3, "state": "open", "labels": ["route:fence-a", "agent:queued", "agent:needs-owner"], "blockedBy": {"nodes": []}, "comments": []},
+    {"number": 5, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "OPEN"}]}, "comments": []},
+    {"number": 10, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "CLOSED"}]}, "comments": []},
+    {"number": 8, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}, "comments": []}
+  ]
+}
 EOF
 	: > "$mut_log"
 
 	local rc1=0 rc2=0 pid1 pid2
 	env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
-		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_DELAY="0.25" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
 		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
 		/bin/sh "$pre_b" >/dev/null 2>&1 &
 	pid1=$!
 	env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
-		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_DELAY="0.25" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
 		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
 		/bin/sh "$pre_b" >/dev/null 2>&1 &
 	pid2=$!
@@ -6053,26 +6249,149 @@ EOF
 		fail "expected exactly 1 concurrent precheck winner and 1 non-zero skip, got rc1=$rc1 rc2=$rc2"
 	fi
 
-	# Lock dir resides under $PROJ_STATE with 0700 mode (not /tmp)
 	[ -d "$sb/state/bot-team-locks" ] && [ ! -L "$sb/state/bot-team-locks" ] || fail "missing 0700 bot-team-locks dir under PROJ_STATE"
 	"$REAL_PYTHON3" -c 'import os, stat, sys; assert stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) == 0o700' "$sb/state/bot-team-locks" || fail "bot-team-locks must be mode 0700"
 
-	assert_eq "$(wc -l < "$mut_log" | tr -d ' ')" "1" "concurrent precheck runs must produce exactly 1 GitHub claim mutation"
-	assert_eq "$(cat "$mut_log")" "edit:8:-agent:queued:+agent:in-flight" "must claim lowest unblocked queued issue #8"
 	"$REAL_PYTHON3" -c '
 import json, sys
-issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))}
-assert "agent:in-flight" in issues[8] and "agent:queued" not in issues[8]
+st = json.load(open(sys.argv[1]))
+issues = {it["number"]: it for it in st["issues"]}
+assert "agent:in-flight" in issues[8]["labels"] and "agent:queued" not in issues[8]["labels"]
+assert len(issues[8]["comments"]) == 1 and "<!-- bot-team-claim route=route:fence-a issue=8 nonce=" in issues[8]["comments"][0]["body"]
 for other in (3, 5, 10):
-    assert "agent:in-flight" not in issues[other] and "agent:queued" in issues[other]
-' "$state_file" || fail "unexpected issue label state after concurrent claim: $(cat "$state_file")"
+    assert "agent:in-flight" not in issues[other]["labels"] and "agent:queued" in issues[other]["labels"]
+' "$state_file" || fail "unexpected issue state after same-PROJ_STATE contention: $(cat "$state_file")"
 
-	# 5. Cross-host contention during claim triggers live revalidation rollback of #12
+	# 5. Independent PROJ_STATE same-issue contention (atomic REST DELETE -> 404 aborts loser)
 	cat > "$state_file" <<'EOF'
-[
-  {"number": 12, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}},
-  {"number": 14, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}}
-]
+{
+  "next_comment_id": 10,
+  "issues": [
+    {"number": 8, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}, "comments": []}
+  ]
+}
+EOF
+	: > "$mut_log"
+	mkdir -p "$sb/barrier-ind-cas"
+	rc1=0; rc2=0
+	env PATH="$mock_bin:$PATH" HOME="$sb/home-ind-a" PROJ_STATE="$sb/state-ind-a" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_BARRIER_DIR="$sb/barrier-ind-cas" MOCK_GH_BARRIER_COUNT=2 \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid1=$!
+	env PATH="$mock_bin:$PATH" HOME="$sb/home-ind-b" PROJ_STATE="$sb/state-ind-b" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_BARRIER_DIR="$sb/barrier-ind-cas" MOCK_GH_BARRIER_COUNT=2 \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid2=$!
+	wait "$pid1" || rc1=$?
+	wait "$pid2" || rc2=$?
+
+	if ! { [ "$rc1" -eq 0 ] && [ "$rc2" -ne 0 ]; } && ! { [ "$rc2" -eq 0 ] && [ "$rc1" -ne 0 ]; }; then
+		fail "independent PROJ_STATE REST CAS contention must yield exactly 1 winner, got rc1=$rc1 rc2=$rc2"
+	fi
+	assert_contains "$(cat "$mut_log")" "delete-label:8:agent:queued:200" "REST CAS winner must delete agent:queued"
+	assert_contains "$(cat "$mut_log")" "delete-label:8:agent:queued:404" "REST CAS loser must hit 404 on agent:queued delete"
+	"$REAL_PYTHON3" -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+it = st["issues"][0]
+assert it["number"] == 8
+assert "agent:in-flight" in it["labels"] and "agent:queued" not in it["labels"]
+assert len(it["comments"]) == 1 and "<!-- bot-team-claim route=route:fence-a issue=8 nonce=" in it["comments"][0]["body"]
+' "$state_file" || fail "unexpected issue state after independent PROJ_STATE REST CAS contention: $(cat "$state_file")"
+
+	# 6. Independent PROJ_STATE same-issue contention (idempotent DELETE returns 200 to both -> claim-comment election decides)
+	cat > "$state_file" <<'EOF'
+{
+  "next_comment_id": 20,
+  "issues": [
+    {"number": 8, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}, "comments": []}
+  ]
+}
+EOF
+	: > "$mut_log"
+	mkdir -p "$sb/barrier-ind-idem" "$sb/barrier-elec-idem"
+	rc1=0; rc2=0
+	env PATH="$mock_bin:$PATH" HOME="$sb/home-idem-a" PROJ_STATE="$sb/state-idem-a" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_IDEMPOTENT_DELETE=1 \
+		MOCK_GH_BARRIER_DIR="$sb/barrier-ind-idem" MOCK_GH_BARRIER_COUNT=2 \
+		MOCK_GH_ELECTION_BARRIER_DIR="$sb/barrier-elec-idem" MOCK_GH_ELECTION_BARRIER_COUNT=2 \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid1=$!
+	env PATH="$mock_bin:$PATH" HOME="$sb/home-idem-b" PROJ_STATE="$sb/state-idem-b" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_IDEMPOTENT_DELETE=1 \
+		MOCK_GH_BARRIER_DIR="$sb/barrier-ind-idem" MOCK_GH_BARRIER_COUNT=2 \
+		MOCK_GH_ELECTION_BARRIER_DIR="$sb/barrier-elec-idem" MOCK_GH_ELECTION_BARRIER_COUNT=2 \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid2=$!
+	wait "$pid1" || rc1=$?
+	wait "$pid2" || rc2=$?
+
+	if ! { [ "$rc1" -eq 0 ] && [ "$rc2" -ne 0 ]; } && ! { [ "$rc2" -eq 0 ] && [ "$rc1" -ne 0 ]; }; then
+		fail "idempotent DELETE contention must still yield exactly 1 election winner, got rc1=$rc1 rc2=$rc2"
+	fi
+	if grep -q "delete-label:8:agent:in-flight" "$mut_log"; then
+		fail "election loser must NOT strip winner's agent:in-flight label: $(cat "$mut_log")"
+	fi
+	"$REAL_PYTHON3" -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+it = st["issues"][0]
+assert "agent:in-flight" in it["labels"] and "agent:queued" not in it["labels"]
+cids = [c["id"] for c in it["comments"]]
+assert len(cids) == 2 and cids[0] < cids[1]
+' "$state_file" || fail "unexpected issue state after idempotent DELETE election: $(cat "$state_file")"
+
+	# 7. Re-queued issue wave test (historical claim comment id=50 must NOT block fresh claim id=51 > 50, paginated REST comments)
+	cat > "$state_file" <<'EOF'
+{
+  "next_comment_id": 51,
+  "issues": [
+    {
+      "number": 8,
+      "state": "open",
+      "labels": ["route:fence-a", "agent:queued"],
+      "blockedBy": {"nodes": []},
+      "comments": [
+        {"id": 50, "body": "<!-- bot-team-claim route=route:fence-a issue=8 nonce=prevwave0001 -->"}
+      ]
+    }
+  ]
+}
+EOF
+	: > "$mut_log"
+	rc=0
+	env PATH="$mock_bin:$PATH" HOME="$sb/home-wave" PROJ_STATE="$sb/state-wave" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_PAGINATE_COMMENTS=1 \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"overflow_api"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
+	[ "$rc" -eq 0 ] || fail "re-queued wave with historical comment id=50 must succeed, got rc=$rc mut=$(cat "$mut_log")"
+	"$REAL_PYTHON3" -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+it = st["issues"][0]
+assert "agent:in-flight" in it["labels"] and "agent:queued" not in it["labels"]
+cids = [c["id"] for c in it["comments"]]
+assert cids == [50, 51], f"expected [50, 51], got {cids}"
+' "$state_file" || fail "re-queued wave state mismatch: $(cat "$state_file")"
+
+	# 8. Cross-issue contention during claim triggers live revalidation rollback of #12
+	cat > "$state_file" <<'EOF'
+{
+  "next_comment_id": 100,
+  "issues": [
+    {"number": 12, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}, "comments": []},
+    {"number": 14, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}, "comments": []}
+  ]
+}
 EOF
 	: > "$mut_log"
 	rm -f "$sb/concurrent-injected.flag"
@@ -6082,14 +6401,157 @@ EOF
 		MOCK_GH_CONCURRENT_INJECT=14 MOCK_GH_CONCURRENT_FLAG="$sb/concurrent-injected.flag" \
 		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"downgrade"}' \
 		/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
-	[ "$rc" -ne 0 ] || fail "cross-host contention revalidation must fail closed"
-	assert_contains "$(cat "$mut_log")" "edit:12:-agent:queued:+agent:in-flight" "must log initial claim attempt"
-	assert_contains "$(cat "$mut_log")" "edit:12:-agent:in-flight:+agent:queued" "must log rollback on contention"
+	[ "$rc" -ne 0 ] || fail "cross-issue contention revalidation must fail closed"
+	assert_contains "$(cat "$mut_log")" "add-label:12:agent:in-flight" "must log initial claim attempt on #12"
+	assert_contains "$(cat "$mut_log")" "delete-label:12:agent:in-flight:200" "must delete agent:in-flight during rollback"
+	assert_contains "$(cat "$mut_log")" "add-label:12:agent:queued" "must restore agent:queued during rollback"
 	"$REAL_PYTHON3" -c '
 import json, sys
-issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))}
+issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))["issues"]}
 assert "agent:queued" in issues[12] and "agent:in-flight" not in issues[12]
 ' "$state_file" || fail "issue #12 was not rolled back cleanly: $(cat "$state_file")"
+}
+
+# ----------------------------------------------------------------------------
+test_bot_team_dry_run_zero_writes_strace() {
+	local sb ro_tmp spy_bin spy_log trace_human trace_json strace_bin cmd util_p
+	sb=$(make_sandbox)
+	ro_tmp="$sb/ro-tmp"
+	spy_bin="$sb/spy-bin"
+	spy_log="$sb/gcc-spy.log"
+	trace_human="$sb/trace-human.log"
+	trace_json="$sb/trace-json.log"
+	mkdir -p "$ro_tmp" "$spy_bin"
+
+	for cmd in env bash sh python3 dirname readlink cat jq git; do
+		util_p=$(command -v "$cmd") || fail "required command missing: $cmd"
+		ln -s "$util_p" "$spy_bin/$cmd"
+	done
+
+	cat > "$spy_bin/gcc" <<'EOF'
+#!/usr/bin/env bash
+if [ -n "${SPY_GCC_LOG:-}" ]; then
+  printf 'gcc:%s\n' "$*" >> "$SPY_GCC_LOG" 2>/dev/null || true
+fi
+exit 99
+EOF
+	chmod +x "$spy_bin/gcc"
+
+	# Verify restricted PATH has zero ldconfig and resolves gcc to our spy
+	if PATH="$spy_bin" command -v ldconfig >/dev/null 2>&1; then
+		fail "restricted PATH unexpectedly exposed ldconfig"
+	fi
+	assert_eq "$(PATH="$spy_bin" command -v gcc)" "$spy_bin/gcc" "restricted PATH should resolve spy gcc"
+
+	strace_bin=$(command -v strace || true)
+	local use_strace=0
+	if [ -n "$strace_bin" ] && "$strace_bin" -f -e trace=openat true >/dev/null 2>&1; then
+		use_strace=1
+	fi
+	local setsid_prefix=()
+	if command -v setsid >/dev/null 2>&1; then
+		setsid_prefix=(setsid -w)
+	fi
+
+	chmod 0555 "$ro_tmp"
+	local rc_human=0 rc_json=0 out_human="" out_json=""
+	local run_env=(
+		env -i
+		PATH="$spy_bin"
+		HOME="$sb/home"
+		PROJ_ROOT="$sb/projects"
+		PROJ_STATE="$sb/state"
+		PROJ_CACHE="$sb/cache"
+		KB_ROOT="$sb/kb"
+		QUOTA_STATE="$sb/quota"
+		ORCA_BOTS_DIR="$sb/orca-bots"
+		GIT_TERMINAL_PROMPT=0
+		PYTHONDONTWRITEBYTECODE=1
+		TMPDIR="$ro_tmp"
+		SPY_GCC_LOG="$spy_log"
+	)
+
+	if [ "$use_strace" -eq 1 ]; then
+		out_human=$("${setsid_prefix[@]}" "$strace_bin" -f -e trace=creat,open,openat,openat2,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat -o "$trace_human" -- \
+			"${run_env[@]}" bash "$PROJ_BIN" bot-team render --pattern b --repo example-org/sample --out "$sb/dry-human-out" --dry-run </dev/null 2>"$sb/dry-human-err") || rc_human=$?
+		out_json=$("${setsid_prefix[@]}" "$strace_bin" -f -e trace=creat,open,openat,openat2,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat -o "$trace_json" -- \
+			"${run_env[@]}" bash "$PROJ_BIN" bot-team render --pattern b --repo example-org/sample --out "$sb/dry-json-out" --dry-run --json </dev/null 2>"$sb/dry-json-err") || rc_json=$?
+	else
+		out_human=$("${run_env[@]}" bash "$PROJ_BIN" bot-team render --pattern b --repo example-org/sample --out "$sb/dry-human-out" --dry-run </dev/null 2>"$sb/dry-human-err") || rc_human=$?
+		out_json=$("${run_env[@]}" bash "$PROJ_BIN" bot-team render --pattern b --repo example-org/sample --out "$sb/dry-json-out" --dry-run --json </dev/null 2>"$sb/dry-json-err") || rc_json=$?
+	fi
+	chmod 0700 "$ro_tmp"
+
+	[ "$rc_human" -eq 0 ] || fail "human --dry-run failed under ro TMPDIR / no ldconfig (rc=$rc_human)"
+	[ "$rc_json" -eq 0 ] || fail "json --dry-run failed under ro TMPDIR / no ldconfig (rc=$rc_json)"
+	assert_contains "$out_human" "[dry-run] bot-team render: pattern=b" "human dry-run output mismatch"
+	printf '%s' "$out_json" | jq -e '.dry_run == true and .written == false and .pattern == "b"' >/dev/null || fail "json dry-run output mismatch: $out_json"
+	[ ! -e "$sb/dry-human-out" ] || fail "human --dry-run created output dir"
+	[ ! -e "$sb/dry-json-out" ] || fail "json --dry-run created output dir"
+	[ ! -s "$spy_log" ] || fail "spy gcc was invoked during --dry-run: $(cat "$spy_log")"
+
+	if [ "$use_strace" -eq 1 ]; then
+		local tfile
+		for tfile in "$trace_human" "$trace_json"; do
+			[ -s "$tfile" ] || fail "strace log empty: $tfile"
+			"$REAL_PYTHON3" -c '
+import re, sys
+
+lines = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().splitlines()
+pending = {}
+records = []
+pid_prefix = re.compile(r"^(\d+)\s+(.*)$")
+unfinished_re = re.compile(r"^([a-zA-Z0-9_]+)\((.*) <unfinished \.\.\.>$")
+resumed_re = re.compile(r"^<\.\.\.\s*([a-zA-Z0-9_]+)\s+resumed>\s*(.*)$")
+complete_re = re.compile(r"^([a-zA-Z0-9_]+)\((.*)\)\s*=\s*(.+)$")
+
+for raw in lines:
+    raw = raw.strip()
+    if not raw or raw.startswith("--- ") or raw.startswith("+++ "):
+        continue
+    m_pid = pid_prefix.match(raw)
+    pid = m_pid.group(1) if m_pid else "0"
+    rest = m_pid.group(2) if m_pid else raw
+
+    m_un = unfinished_re.match(rest)
+    if m_un:
+        pending[(pid, m_un.group(1))] = m_un.group(2)
+        continue
+
+    m_res = resumed_re.match(rest)
+    if m_res:
+        sc = m_res.group(1)
+        prev = pending.pop((pid, sc), "")
+        rest = f"{sc}({prev} {m_res.group(2)}"
+
+    m_cmp = complete_re.match(rest)
+    if not m_cmp:
+        continue
+    records.append((m_cmp.group(1), m_cmp.group(2), m_cmp.group(3).strip()))
+
+assert len(records) > 0, "no completed syscalls parsed from strace output"
+
+write_syscalls = {"creat", "mkdir", "mkdirat", "rename", "renameat", "renameat2", "unlink", "unlinkat"}
+write_flags = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND", "O_TMPFILE")
+offenses = []
+
+for sc, args_s, ret_s in records:
+    failed = ret_s == "-1" or ret_s.startswith("-1 ")
+    if failed:
+        continue
+    if sc in write_syscalls:
+        offenses.append(f"{sc}({args_s}) = {ret_s}")
+    elif sc in ("open", "openat", "openat2") and any(fl in args_s for fl in write_flags):
+        m_path = re.search(r"\"([^\"]*)\"", args_s)
+        path = m_path.group(1) if m_path else ""
+        if path != "/dev/null":
+            offenses.append(f"{sc}({args_s}) = {ret_s}")
+
+if offenses:
+    raise SystemExit("unexpected write/create syscalls during --dry-run:\n" + "\n".join(offenses))
+' "$tfile" || fail "strace zero-write audit failed for $tfile"
+		done
+	fi
 }
 
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
@@ -6141,5 +6603,6 @@ run_test "proj self install-skill installs proj-cli and orca-bot-playbook idempo
 run_test "proj bot-team list and render emit valid a..e bundles, scripts, fences, and zero-write --dry-run" test_bot_team_list_and_render_patterns
 run_test "proj bot-team render enforces cross-engine, path/symlink, clone-origin, and bot-sync ownership fences" test_bot_team_guards_validation_and_bot_sync_compat
 run_test "proj bot-team precheck enforces strict quota allowlist, flock single-flight claim, and contention rollback" test_bot_team_precheck_single_flight_and_quota_allowlist
+run_test "proj bot-team render --dry-run performs zero write/create syscalls and never invokes ldconfig or gcc" test_bot_team_dry_run_zero_writes_strace
 
 printf 'All tools/proj tests passed.\n'
