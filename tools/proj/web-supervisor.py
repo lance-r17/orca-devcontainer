@@ -38,6 +38,7 @@ STRIPPED_SESSION_ENV_EXACT = frozenset((
     "SSH_TTY",
     "GPG_TTY",
     "_PROJ_WEB_LOCK_BASHPID",
+    "_PROJ_WEB_LOCK_FD",
 ))
 
 

@@ -66,6 +66,7 @@ Web services (registered daemons; issue #5):
   proj web logs <name>
   proj web rm <name> --yes
   proj web autostart                        replay registered services (postStart)
+  proj web launcher <status|start|stop> [--allow-non-pid1] [--json]  PID-1 launcher daemon
   proj web doctor [--json]                  read-only runtime smoke probes (<2s)
 
 Quota:
@@ -218,6 +219,37 @@ cli_web_doctor() {
 	fi
 }
 
+cli_web_launcher() {
+	local verb="" args=()
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			status|start|stop)
+				if [ -z "$verb" ]; then
+					verb="$1"; args+=("$1"); shift
+				else
+					echo "unexpected argument for web launcher: $1" >&2
+					return 2
+				fi ;;
+			--allow-non-pid1|--json)
+				args+=("$1"); shift ;;
+			-h|--help)
+				echo "usage: proj web launcher <status|start|stop> [--allow-non-pid1] [--json]"
+				return 0 ;;
+			-*)
+				echo "unknown flag for web launcher: $1" >&2
+				return 2 ;;
+			*)
+				echo "unknown subcommand for web launcher: $1" >&2
+				return 2 ;;
+		esac
+	done
+	if [ -z "$verb" ]; then
+		echo "usage: proj web launcher <status|start|stop> [--allow-non-pid1] [--json]" >&2
+		return 2
+	fi
+	web_launcher "${args[@]}"
+}
+
 cli_pr_audit() {
 	local args=()
 	while [ $# -gt 0 ]; do
@@ -284,6 +316,11 @@ cli_main() {
 			if [ "${2:-}" = "doctor" ]; then
 				shift 2
 				cli_web_doctor "$@"
+				return $?
+			fi
+			if [ "${2:-}" = "launcher" ]; then
+				shift 2
+				cli_web_launcher "$@"
 				return $?
 			fi ;;
 	esac
@@ -410,7 +447,10 @@ cli_main() {
 			else
 				local sname="$1"
 				if [ "${2:-}" = "--json" ]; then web_status_json "$sname"
-				else web_status "$sname"; fi
+				else
+					web_status "$sname" || return $?
+					_web_warn_if_subreaper_captured "$sname"
+				fi
 			fi ;;
 		"web start")
 			[ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj web start <name> <port> -- <command...>" >&2; return 2; }

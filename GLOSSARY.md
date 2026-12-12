@@ -35,12 +35,25 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   `${PROJ_STATE}/web.tsv` (`proj web start` or `proj web ensure`) running
   under `tools/proj/web-supervisor.py`, with distinct **supervisor identity**
   (`pid`, `pgid`, `/proc/<pid>/stat` start time, random `instance_id`, canonical
-  `$PROJ_STATE`, and `supervised: true` in `${PROJ_STATE}/web-run/<name>.meta`)
-  and **child identity** (`child_pid`, `child_starttime`, restart counters, and
-  `state` in `${PROJ_STATE}/web-run/<name>.supervisor.json`), verified via kernel
+  `$PROJ_STATE`, `launcher_used`, and `supervised: true` in
+  `${PROJ_STATE}/web-run/<name>.meta`) and **child identity** (`child_pid`,
+  `child_starttime`, restart counters, and `state` in
+  `${PROJ_STATE}/web-run/<name>.supervisor.json`), verified via kernel
   `pidfd` before signaling across explicit states (`running`, `restarting`,
   `stopping`, `legacy`, `unsupervised`, `stopped` with optional `.stopped`
   marker, `port-conflict`, `unverifiable`).
+- **Web launcher** — the single-instance PID-1-rooted Unix-domain-socket daemon
+  (`tools/proj/web-launcher.py`) started by `.devcontainer/start-proj-web-launcher.sh`
+  in `post-start.sh` before `proj web autostart`, holding an exclusive lifetime
+  `flock` (`${PROJ_STATE}/web-run/.launcher/launcher.lock` inside exact `0700`
+  `${PROJ_STATE}/web-run/.launcher/`, keeping service name `launcher` unreserved),
+  authenticating same-UID peers via `SO_PEERCRED`, verifying read-only via
+  `/proc/self/fdinfo` (`FLOCK ADVISORY WRITE`, without calling `flock()`) and
+  retaining an `SCM_RIGHTS` `web.lock` FD across the full launch transaction
+  over exact `0600` `.launcher/launcher.sock`, verifying committed `0600`
+  `<name>.meta` before `go`, never setting `PR_SET_CHILD_SUBREAPER`, and
+  delegating `web-supervisor.py` spawns outside `orca-provider-exec` subreaper
+  subtrees so double-forked supervisors reparent directly to PID 1 (`docker-init`).
 - **Discovered listener** — an active TCP listening socket reported by
   `proj web list` (live socket inspection via `ss`), independent of whether it
   was launched by `proj web`.

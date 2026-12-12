@@ -550,8 +550,9 @@ _web_with_lock() {
 			return 1
 		fi
 		_PROJ_WEB_LOCK_BASHPID="$BASHPID"
+		export _PROJ_WEB_LOCK_FD="$lock_fd"
 		"$fn" "$@" || rc=$?
-		unset _PROJ_WEB_LOCK_BASHPID
+		unset _PROJ_WEB_LOCK_FD _PROJ_WEB_LOCK_BASHPID
 		exec {lock_fd}>&-
 		return "$rc"
 	fi
@@ -749,7 +750,7 @@ _web_launch_daemon() {
 	_web_validate_command "$cmd" || return 1
 	mkdir -p "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" || return 1
 	python3 -c '
-import errno, fcntl, json, os, secrets, select, signal, stat, subprocess, sys, tempfile, time
+import array, errno, fcntl, json, os, secrets, select, signal, socket, stat, subprocess, sys, tempfile, time
 
 def preflight_pidfd():
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
@@ -803,63 +804,25 @@ if not os.path.isfile(supervisor_script) or os.path.islink(supervisor_script):
     sys.stderr.write(f"missing or unsafe web supervisor script: {supervisor_script}\n")
     sys.exit(1)
 
+my_uid = os.geteuid()
 for d in (abs_logs, abs_run):
     st = os.lstat(d)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"refusing unsafe web runtime directory: {d}\n")
         sys.exit(1)
+    if st.st_uid != my_uid or (st.st_mode & 0o022) != 0:
+        sys.stderr.write(f"refusing web runtime directory with unsafe owner/permissions: {d}\n")
+        sys.exit(1)
     if os.path.commonpath([canon_state, os.path.realpath(d)]) != canon_state:
         sys.stderr.write(f"web runtime directory outside PROJ_STATE: {d}\n")
         sys.exit(1)
 
-for p in (meta_path, sup_state_path, stopped_path):
+for p in (meta_path, sup_state_path, stopped_path, log_path):
     if os.path.lexists(p):
         pst = os.lstat(p)
-        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode) or pst.st_uid != my_uid:
             sys.stderr.write(f"refusing unsafe web runtime file: {p}\n")
             sys.exit(1)
-
-for p in (sup_state_path, stopped_path):
-    if os.path.lexists(p):
-        os.unlink(p)
-
-flags = (
-    os.O_WRONLY
-    | os.O_CREAT
-    | os.O_APPEND
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_NONBLOCK", 0)
-)
-try:
-    log_fd = os.open(log_path, flags, 0o600)
-except OSError as exc:
-    if exc.errno == errno.ELOOP:
-        sys.stderr.write(f"refusing symlinked web log file: {log_path}\n")
-    else:
-        sys.stderr.write(f"failed to open web log {log_path}: {exc.strerror or exc}\n")
-    sys.exit(1)
-
-my_uid = os.getuid()
-try:
-    lst = os.fstat(log_fd)
-    if not stat.S_ISREG(lst.st_mode):
-        sys.stderr.write(f"refusing non-regular web log file: {log_path}\n")
-        sys.exit(1)
-    if lst.st_uid != my_uid:
-        sys.stderr.write(f"refusing web log file not owned by uid {my_uid}: {log_path}\n")
-        sys.exit(1)
-    os.fchmod(log_fd, 0o600)
-    if hasattr(os, "O_NONBLOCK"):
-        log_fl = fcntl.fcntl(log_fd, fcntl.F_GETFL)
-        if log_fl & os.O_NONBLOCK:
-            fcntl.fcntl(log_fd, fcntl.F_SETFL, log_fl & ~os.O_NONBLOCK)
-except OSError as exc:
-    try:
-        os.close(log_fd)
-    except OSError:
-        pass
-    sys.stderr.write(f"failed to secure web log {log_path}: {exc.strerror or exc}\n")
-    sys.exit(1)
 
 def clamp_int_env(env_key, default_val, min_val, max_val):
     raw = os.environ.get(env_key, "").strip()
@@ -895,44 +858,8 @@ STRIPPED_SESSION_ENV_EXACT = frozenset((
     "SSH_TTY",
     "GPG_TTY",
     "_PROJ_WEB_LOCK_BASHPID",
+    "_PROJ_WEB_LOCK_FD",
 ))
-
-instance_id = secrets.token_hex(16)
-child_env = os.environ.copy()
-for k in list(child_env.keys()):
-    if k in STRIPPED_SESSION_ENV_EXACT or k.startswith(STRIPPED_SESSION_ENV_PREFIXES):
-        child_env.pop(k, None)
-child_env.update({
-    "PROJ_WEB_MANAGED": "1",
-    "PROJ_WEB_NAME": name,
-    "PROJ_WEB_SERVICE": name,
-    "PROJ_WEB_PORT": port_str,
-    "PROJ_WEB_INSTANCE_ID": instance_id,
-    "PROJ_WEB_STATE_DIR": canon_state,
-})
-
-launch_spec = json.dumps({
-    "name": name,
-    "port": int(port_str),
-    "command": cmd,
-    "cwd": os.getcwd(),
-    "state_dir": canon_state,
-    "logs_dir": abs_logs,
-    "run_dir": abs_run,
-    "instance_id": instance_id,
-    "backoff_initial_ms": backoff_initial_ms,
-    "backoff_max_ms": backoff_max_ms,
-    "stable_uptime_ms": stable_uptime_ms,
-    "stop_grace_ms": stop_grace_ms,
-}, separators=(",", ":")).encode("utf-8")
-
-cfg_r, cfg_w = os.pipe()
-ready_r, ready_w = os.pipe()
-go_r, go_w = os.pipe()
-proc = None
-sup_pid = None
-sup_pfd = None
-meta_written = False
 
 def close_fd_quiet(fd):
     if fd is not None:
@@ -940,6 +867,142 @@ def close_fd_quiet(fd):
             os.close(fd)
         except OSError:
             pass
+
+def fail_unsafe_launcher(msg):
+    sys.stderr.write(f"error: {msg}\n")
+    sys.exit(1)
+
+def open_launcher_socket_if_healthy():
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    opath_flag = getattr(os, "O_PATH", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        run_fd = os.open(abs_run, dir_flags)
+    except OSError as exc:
+        fail_unsafe_launcher(f"cannot safely open PROJ_WEB_RUN ({exc.strerror or exc})")
+
+    launcher_dir_fd = None
+    try:
+        rst = os.fstat(run_fd)
+        if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != my_uid or (rst.st_mode & 0o022) != 0:
+            fail_unsafe_launcher(f"refusing unsafe PROJ_WEB_RUN permissions/owner: {abs_run}")
+
+        try:
+            launcher_dir_fd = os.open(".launcher", dir_flags, dir_fd=run_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                fail_unsafe_launcher("refusing symlinked .launcher directory; refusing insecure fallback")
+            if exc.errno == errno.ENOTDIR:
+                fail_unsafe_launcher("refusing non-directory .launcher; refusing insecure fallback")
+            fail_unsafe_launcher(f"cannot inspect .launcher directory ({exc.strerror or exc})")
+
+        lst_dir = os.fstat(launcher_dir_fd)
+        if not stat.S_ISDIR(lst_dir.st_mode) or lst_dir.st_uid != my_uid:
+            fail_unsafe_launcher("refusing .launcher directory not owned by current user; refusing insecure fallback")
+        if stat.S_IMODE(lst_dir.st_mode) != 0o700:
+            fail_unsafe_launcher("refusing .launcher directory without exact 0700 mode; refusing insecure fallback")
+
+        def inspect_and_connect_once():
+            if not opath_flag:
+                return None, "O_PATH unavailable"
+            sfd = None
+            try:
+                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=launcher_dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return None, "missing"
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    fail_unsafe_launcher("refusing symlinked launcher.sock; refusing insecure fallback")
+                fail_unsafe_launcher(f"cannot inspect launcher.sock ({exc.strerror or exc})")
+            try:
+                sst = os.fstat(sfd)
+                if stat.S_ISLNK(sst.st_mode):
+                    fail_unsafe_launcher("refusing symlinked launcher.sock; refusing insecure fallback")
+                if not stat.S_ISSOCK(sst.st_mode):
+                    fail_unsafe_launcher("refusing non-socket launcher.sock; refusing insecure fallback")
+                if sst.st_uid != my_uid:
+                    fail_unsafe_launcher("refusing launcher.sock not owned by current user; refusing insecure fallback")
+                if stat.S_IMODE(sst.st_mode) != 0o600:
+                    fail_unsafe_launcher("refusing launcher.sock without exact 0600 mode; refusing insecure fallback")
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(5.0)
+                    sock.connect(f"/proc/self/fd/{sfd}")
+                    return sock, None
+                except OSError as exc:
+                    sock.close()
+                    if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                        return None, "refused"
+                    fail_unsafe_launcher(f"launcher.sock connect failed ({exc.strerror or exc})")
+            finally:
+                close_fd_quiet(sfd)
+
+        sock, status = inspect_and_connect_once()
+        if sock is not None:
+            return sock
+        if status == "missing":
+            return None
+
+        # Connection refused/ENOENT race: check launcher.lock non-blocking.
+        lock_flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
+        lock_held = False
+        try:
+            lfd = os.open("launcher.lock", lock_flags, dir_fd=launcher_dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                fail_unsafe_launcher("refusing symlinked launcher.lock")
+            fail_unsafe_launcher(f"cannot inspect launcher.lock ({exc.strerror or exc})")
+
+        try:
+            lst = os.fstat(lfd)
+            if not stat.S_ISREG(lst.st_mode) or lst.st_uid != my_uid:
+                fail_unsafe_launcher("refusing non-regular or foreign launcher.lock")
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_held = False
+            except BlockingIOError:
+                lock_held = True
+        finally:
+            close_fd_quiet(lfd)
+
+        if not lock_held:
+            return None
+
+        # Launcher holds lock (likely mid-startup); retry briefly up to 1.0s.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            sock, status = inspect_and_connect_once()
+            if sock is not None:
+                return sock
+            if status == "missing":
+                return None
+        fail_unsafe_launcher("launcher lock is held but launcher.sock is unreachable")
+    finally:
+        close_fd_quiet(launcher_dir_fd)
+        close_fd_quiet(run_fd)
+
+def read_json_line(sock_obj, buf):
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            raw = bytes(buf[:nl])
+            del buf[: nl + 1]
+            return json.loads(raw.decode("utf-8"))
+        if len(buf) > 65536:
+            raise RuntimeError("oversized response from launcher")
+        chunk = sock_obj.recv(4096)
+        if not chunk:
+            if not buf:
+                raise RuntimeError("launcher closed socket unexpectedly")
+            raw = bytes(buf)
+            buf.clear()
+            return json.loads(raw.decode("utf-8"))
+        buf.extend(chunk)
 
 def fdinfo_pid(pfd):
     with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
@@ -950,6 +1013,18 @@ def fdinfo_pid(pfd):
                     return -1
                 return int(val) if val.isdigit() else None
     return None
+
+def read_proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2:].split()
+        return int(fields[1]) if len(fields) > 1 else None
+    except (OSError, ValueError):
+        return None
 
 def verify_supervisor_pidfd(pid, expected_pgid, expected_start):
     pfd = os.pidfd_open(pid, 0)
@@ -986,68 +1061,18 @@ def verify_supervisor_pidfd(pid, expected_pgid, expected_start):
         close_fd_quiet(pfd)
         raise
 
-try:
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            supervisor_script,
-            "--config-fd", str(cfg_r),
-            "--ready-fd", str(ready_w),
-            "--go-fd", str(go_r),
-            "--name", name,
-            "--port", port_str,
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=log_fd,
-        stderr=log_fd,
-        env=child_env,
-        pass_fds=(cfg_r, ready_w, go_r),
-        close_fds=True,
-    )
-    close_fd_quiet(cfg_r); cfg_r = None
-    close_fd_quiet(ready_w); ready_w = None
-    close_fd_quiet(go_r); go_r = None
-    close_fd_quiet(log_fd); log_fd = None
+instance_id = secrets.token_hex(16)
+launcher_sock = open_launcher_socket_if_healthy()
+launcher_used = launcher_sock is not None
 
-    view = memoryview(launch_spec)
-    offset = 0
-    while offset < len(view):
-        written = os.write(cfg_w, view[offset:])
-        if written <= 0:
-            raise OSError("short write on supervisor config pipe")
-        offset += written
-    close_fd_quiet(cfg_w); cfg_w = None
+log_fd = None
+cfg_r = cfg_w = ready_r = ready_w = go_r = go_w = None
+proc = None
+sup_pid = None
+sup_pfd = None
+meta_written = False
 
-    rc = proc.wait(timeout=10)
-    if rc != 0:
-        raise RuntimeError(f"supervisor bootstrap exited with code {rc}")
-
-    ready_chunks = []
-    deadline = time.monotonic() + 10.0
-    while True:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError("timed out waiting for supervisor readiness handshake")
-        rlist, _, _ = select.select([ready_r], [], [], rem)
-        if not rlist:
-            raise TimeoutError("timed out waiting for supervisor readiness handshake")
-        chunk = os.read(ready_r, 4096)
-        if not chunk:
-            break
-        ready_chunks.append(chunk)
-        if b"\n" in chunk:
-            break
-    close_fd_quiet(ready_r); ready_r = None
-
-    ready_raw = b"".join(ready_chunks).decode("utf-8", errors="replace").strip()
-    if not ready_raw:
-        raise RuntimeError("supervisor exited before reporting readiness")
-    ready_info = json.loads(ready_raw)
-    sup_pid = int(ready_info["pid"])
-    pgid = int(ready_info["pgid"])
-    starttime = str(ready_info.get("starttime") or "")
-    sup_pfd = verify_supervisor_pidfd(sup_pid, pgid, starttime)
-
+def write_meta_atomic(pgid, starttime):
     meta = {
         "version": 1,
         "name": name,
@@ -1061,15 +1086,15 @@ try:
         "state_dir": canon_state,
         "started_at": int(time.time()),
         "supervised": True,
+        "launcher_used": launcher_used,
     }
     fd, tmp_meta = tempfile.mkstemp(prefix=f".{name}.meta.tmp.", dir=abs_run)
     try:
-        os.chmod(tmp_meta, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(meta, fh, separators=(",", ":"))
             fh.write("\n")
         os.replace(tmp_meta, meta_path)
-        meta_written = True
     except Exception:
         try:
             os.unlink(tmp_meta)
@@ -1077,9 +1102,201 @@ try:
             pass
         raise
 
-    os.write(go_w, b"1")
-    close_fd_quiet(go_w); go_w = None
+try:
+    if launcher_used:
+        raw_lock_fd = os.environ.get("_PROJ_WEB_LOCK_FD", "").strip()
+        if not raw_lock_fd.isdigit():
+            raise RuntimeError("missing _PROJ_WEB_LOCK_FD for web.lock ownership proof")
+        web_lock_fd = int(raw_lock_fd)
+        req = {
+            "action": "launch",
+            "name": name,
+            "port": int(port_str),
+            "command": cmd,
+            "cwd": os.getcwd(),
+            "state_dir": canon_state,
+            "instance_id": instance_id,
+            "backoff_initial_ms": backoff_initial_ms,
+            "backoff_max_ms": backoff_max_ms,
+            "stable_uptime_ms": stable_uptime_ms,
+            "stop_grace_ms": stop_grace_ms,
+        }
+        payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+        sent = launcher_sock.sendmsg(
+            [payload],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [web_lock_fd]))],
+        )
+        if sent < len(payload):
+            launcher_sock.sendall(payload[sent:])
+        sock_buf = bytearray()
+        ready_info = read_json_line(launcher_sock, sock_buf)
+        if not isinstance(ready_info, dict) or ready_info.get("ok") is not True or ready_info.get("phase") != "ready":
+            err_code = ready_info.get("error_code") if isinstance(ready_info, dict) else "unknown"
+            raise RuntimeError(f"launcher refused launch ({err_code})")
+
+        sup_pid = int(ready_info["pid"])
+        pgid = int(ready_info["pgid"])
+        starttime = str(ready_info.get("starttime") or "")
+        sup_pfd = verify_supervisor_pidfd(sup_pid, pgid, starttime)
+
+        write_meta_atomic(pgid, starttime)
+        meta_written = True
+
+        launcher_sock.sendall((json.dumps({"action": "go"}) + "\n").encode("utf-8"))
+        go_resp = read_json_line(launcher_sock, sock_buf)
+        if not isinstance(go_resp, dict) or go_resp.get("ok") is not True or go_resp.get("phase") != "started":
+            err_code = go_resp.get("error_code") if isinstance(go_resp, dict) else "unknown"
+            raise RuntimeError(f"launcher go handshake failed ({err_code})")
+        launcher_sock.close()
+        launcher_sock = None
+    else:
+        for p in (sup_state_path, stopped_path):
+            if os.path.lexists(p):
+                os.unlink(p)
+
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            log_fd = os.open(log_path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                sys.stderr.write(f"refusing symlinked web log file: {log_path}\n")
+            else:
+                sys.stderr.write(f"failed to open web log {log_path}: {exc.strerror or exc}\n")
+            sys.exit(1)
+
+        try:
+            lst = os.fstat(log_fd)
+            if not stat.S_ISREG(lst.st_mode):
+                sys.stderr.write(f"refusing non-regular web log file: {log_path}\n")
+                sys.exit(1)
+            if lst.st_uid != my_uid:
+                sys.stderr.write(f"refusing web log file not owned by uid {my_uid}: {log_path}\n")
+                sys.exit(1)
+            os.fchmod(log_fd, 0o600)
+            if hasattr(os, "O_NONBLOCK"):
+                log_fl = fcntl.fcntl(log_fd, fcntl.F_GETFL)
+                if log_fl & os.O_NONBLOCK:
+                    fcntl.fcntl(log_fd, fcntl.F_SETFL, log_fl & ~os.O_NONBLOCK)
+        except OSError as exc:
+            close_fd_quiet(log_fd)
+            sys.stderr.write(f"failed to secure web log {log_path}: {exc.strerror or exc}\n")
+            sys.exit(1)
+
+        child_env = os.environ.copy()
+        for k in list(child_env.keys()):
+            if k in STRIPPED_SESSION_ENV_EXACT or k.startswith(STRIPPED_SESSION_ENV_PREFIXES):
+                child_env.pop(k, None)
+        child_env.update({
+            "PROJ_WEB_MANAGED": "1",
+            "PROJ_WEB_NAME": name,
+            "PROJ_WEB_SERVICE": name,
+            "PROJ_WEB_PORT": port_str,
+            "PROJ_WEB_INSTANCE_ID": instance_id,
+            "PROJ_WEB_STATE_DIR": canon_state,
+        })
+
+        launch_spec = json.dumps({
+            "name": name,
+            "port": int(port_str),
+            "command": cmd,
+            "cwd": os.getcwd(),
+            "state_dir": canon_state,
+            "logs_dir": abs_logs,
+            "run_dir": abs_run,
+            "instance_id": instance_id,
+            "backoff_initial_ms": backoff_initial_ms,
+            "backoff_max_ms": backoff_max_ms,
+            "stable_uptime_ms": stable_uptime_ms,
+            "stop_grace_ms": stop_grace_ms,
+        }, separators=(",", ":")).encode("utf-8")
+
+        cfg_r, cfg_w = os.pipe()
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                supervisor_script,
+                "--config-fd", str(cfg_r),
+                "--ready-fd", str(ready_w),
+                "--go-fd", str(go_r),
+                "--name", name,
+                "--port", port_str,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            env=child_env,
+            pass_fds=(cfg_r, ready_w, go_r),
+            close_fds=True,
+        )
+        close_fd_quiet(cfg_r); cfg_r = None
+        close_fd_quiet(ready_w); ready_w = None
+        close_fd_quiet(go_r); go_r = None
+        close_fd_quiet(log_fd); log_fd = None
+
+        view = memoryview(launch_spec)
+        offset = 0
+        while offset < len(view):
+            written = os.write(cfg_w, view[offset:])
+            if written <= 0:
+                raise OSError("short write on supervisor config pipe")
+            offset += written
+        close_fd_quiet(cfg_w); cfg_w = None
+
+        rc = proc.wait(timeout=10)
+        if rc != 0:
+            raise RuntimeError(f"supervisor bootstrap exited with code {rc}")
+
+        ready_chunks = []
+        deadline = time.monotonic() + 10.0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timed out waiting for supervisor readiness handshake")
+            rlist, _, _ = select.select([ready_r], [], [], rem)
+            if not rlist:
+                raise TimeoutError("timed out waiting for supervisor readiness handshake")
+            chunk = os.read(ready_r, 4096)
+            if not chunk:
+                break
+            ready_chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        close_fd_quiet(ready_r); ready_r = None
+
+        ready_raw = b"".join(ready_chunks).decode("utf-8", errors="replace").strip()
+        if not ready_raw:
+            raise RuntimeError("supervisor exited before reporting readiness")
+        ready_info = json.loads(ready_raw)
+        sup_pid = int(ready_info["pid"])
+        pgid = int(ready_info["pgid"])
+        starttime = str(ready_info.get("starttime") or "")
+        sup_pfd = verify_supervisor_pidfd(sup_pid, pgid, starttime)
+
+        write_meta_atomic(pgid, starttime)
+        meta_written = True
+
+        os.write(go_w, b"1")
+        close_fd_quiet(go_w); go_w = None
 except Exception as exc:
+    if launcher_sock is not None:
+        try:
+            launcher_sock.sendall(b"{\"action\":\"abort\"}\n")
+        except OSError:
+            pass
+        try:
+            launcher_sock.close()
+        except OSError:
+            pass
+        launcher_sock = None
     # Closing go_w without sending b"1" triggers fail-closed EOF exit in the supervisor.
     close_fd_quiet(go_w); go_w = None
     sup_confirmed_dead = sup_pfd is None
@@ -1108,9 +1325,21 @@ except Exception as exc:
     sys.stderr.write(f"failed to launch supervised daemon \x27{name}\x27: {exc}\n")
     sys.exit(1)
 finally:
+    if launcher_sock is not None:
+        try:
+            launcher_sock.close()
+        except OSError:
+            pass
     close_fd_quiet(sup_pfd); sup_pfd = None
     for fd in (log_fd, cfg_r, cfg_w, ready_r, ready_w, go_r, go_w):
         close_fd_quiet(fd)
+
+sup_ppid = read_proc_ppid(sup_pid)
+if not launcher_used and sup_ppid is not None and sup_ppid != 1:
+    sys.stderr.write(
+        f"warning: service \x27{name}\x27 supervisor (pid={sup_pid}) is attached to non-PID-1 parent ppid={sup_ppid} "
+        f"(subreaper-captured); start the PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh) and run \x27proj web restart {name}\x27\n"
+    )
 
 print(sup_pid)
 ' "$PROJ_STATE" "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" "$PROJ_LIB_DIR" "$name" "$port" "$cmd"
@@ -1128,7 +1357,7 @@ import errno, json, os, signal, stat, sys
 
 state_dir, meta_path, sup_state_path, name = sys.argv[1:5]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
-my_uid = os.getuid()
+my_uid = os.geteuid()
 
 class UnverifiableError(Exception):
     pass
@@ -1434,7 +1663,7 @@ import errno, json, os, select, signal, stat, sys, time
 
 state_dir, meta_path, sup_state_path, name = sys.argv[1:5]
 canon_state = os.path.realpath(os.path.abspath(state_dir))
-my_uid = os.getuid()
+my_uid = os.geteuid()
 
 class UnverifiableError(Exception):
     pass
@@ -1775,7 +2004,7 @@ canon_state = os.path.realpath(os.path.abspath(state_dir))
 target_port = int(port_str)
 sup_pid = int(sup_pid_str)
 wait_ms = int(wait_ms_str)
-my_uid = os.getuid()
+my_uid = os.geteuid()
 
 meta_path = os.path.join(os.path.abspath(run_dir), f"{name}.meta")
 sup_path = os.path.join(os.path.abspath(run_dir), f"{name}.supervisor.json")
@@ -2066,6 +2295,20 @@ def is_regular_safe(path):
     except OSError:
         return False
 
+def read_proc_ppid(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+            raw = fh.read().strip()
+        rp = raw.rfind(")")
+        if rp == -1:
+            return None
+        fields = raw[rp + 2:].split()
+        if len(fields) <= 1 or fields[0] in ("Z", "X", "x"):
+            return None
+        return int(fields[1])
+    except (OSError, ValueError):
+        return None
+
 meta = read_json_safe(meta_path)
 sup = read_json_safe(sup_path)
 stopped_intentionally = is_regular_safe(stopped_path)
@@ -2078,11 +2321,17 @@ last_exit_code = None
 last_exit_signal = None
 starttime = None
 child_starttime = None
+supervisor_ppid = None
+detached_to_pid1 = None
+launcher_used = None
 
 if meta and meta.get("name") == name and status in ("running", "restarting", "stopping", "legacy"):
     raw_st = meta.get("starttime")
     if isinstance(raw_st, str) and raw_st:
         starttime = raw_st
+    raw_lu = meta.get("launcher_used")
+    if isinstance(raw_lu, bool):
+        launcher_used = raw_lu
 
 if status in ("running", "restarting", "stopping") and meta and meta.get("name") == name and meta.get("supervised") is True:
     supervised = True
@@ -2090,6 +2339,10 @@ if status in ("running", "restarting", "stopping") and meta and meta.get("name")
         pid_int = int(pid_str)
     except ValueError:
         pid_int = None
+    if pid_int and pid_int > 1:
+        supervisor_ppid = read_proc_ppid(pid_int)
+        if supervisor_ppid is not None:
+            detached_to_pid1 = (supervisor_ppid == 1)
     if sup and sup.get("name") == name:
         meta_inst = str(meta.get("instance_id") or "")
         sup_inst = str(sup.get("instance_id") or "")
@@ -2128,8 +2381,22 @@ print(json.dumps({
     "supervisor_state": supervisor_state,
     "last_exit_code": last_exit_code,
     "last_exit_signal": last_exit_signal,
+    "supervisor_ppid": supervisor_ppid,
+    "detached_to_pid1": detached_to_pid1,
+    "launcher_used": launcher_used,
 }, separators=(",", ":")))
 ' "$PROJ_WEB_RUN" "$name" "$port" "$status" "$pid" "$cmd"
+}
+
+_web_warn_if_subreaper_captured() {
+	local name="${1:-}" status_json sup_ppid sup_pid
+	status_json=$(web_status_json "$name" 2>/dev/null) || return 0
+	if printf '%s' "$status_json" | jq -e '.supervised == true and .detached_to_pid1 == false and (.supervisor_ppid | type == "number")' >/dev/null 2>&1; then
+		sup_pid=$(printf '%s' "$status_json" | jq -r '.pid')
+		sup_ppid=$(printf '%s' "$status_json" | jq -r '.supervisor_ppid')
+		printf "warning: service '%s' supervisor (pid=%s) has non-PID-1 parent ppid=%s (subreaper-captured); start the PID-1 launcher outside Orca and run 'proj web restart %s'\n" \
+			"$name" "$sup_pid" "$sup_ppid" "$name" >&2
+	fi
 }
 
 _web_registry_touch() {
@@ -2673,6 +2940,11 @@ web_ensure() {
 # web_doctor [--json] — strictly read-only runtime smoke verification (<2s, zero mutations)
 web_doctor() {
 	python3 "$PROJ_LIB_DIR/web-doctor.py" "$@"
+}
+
+# web_launcher <status|start|stop> [--allow-non-pid1] [--json] — PID-1 launcher daemon
+web_launcher() {
+	python3 "$PROJ_LIB_DIR/web-launcher.py" "$@"
 }
 
 # pr_audit [flags...] — deterministic diff risk classifier & pre-audit self-flight check

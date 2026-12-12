@@ -1760,13 +1760,13 @@ exit 1
 
       assert.deepEqual(parseQuotaArgs(["serve"]), {
         command: "serve",
-        flags: { port: null, host: null, authToken: null },
+        flags: { port: null, host: null, authToken: null, stateDir: null },
       });
       assert.deepEqual(
         parseQuotaArgs(["serve", "--port=6771", "--host", "127.0.0.1", "--auth-token", "0123456789abcdef"]),
         {
           command: "serve",
-          flags: { port: 6771, host: "127.0.0.1", authToken: "0123456789abcdef" },
+          flags: { port: 6771, host: "127.0.0.1", authToken: "0123456789abcdef", stateDir: null },
         }
       );
       assert.throws(() => parseQuotaArgs(["serve", "--port", "0"]), /between 1 and 65535/);
@@ -4126,8 +4126,8 @@ console.log(JSON.stringify({
     });
   });
 
-  // 14. Isolated 9-step .devcontainer/post-start.sh test (Coordinator Option A + web doctor hook)
-  await runTest("devcontainer: post-start.sh runs all 9 steps including quota setup and proj web doctor and degrades safely if quota absent", async () => {
+  // 14. Isolated 10-step .devcontainer/post-start.sh test (PID-1 launcher + web doctor hook)
+  await runTest("devcontainer: post-start.sh runs all 10 steps including launcher, quota setup, and proj web doctor and degrades safely if quota absent", async () => {
     await withSandbox(async ({ sandbox, env }) => {
       const repoRoot = path.resolve(QUOTA_DIR, "..", "..");
       const fakeRepo = path.join(sandbox, "fake-repo");
@@ -4147,6 +4147,7 @@ console.log(JSON.stringify({
         "start-agy-remote-control.sh",
         "start-tailscaled.sh",
         "start-tailscale-healthcheck.sh",
+        "start-proj-web-launcher.sh",
       ]) {
         writeExecutable(
           path.join(fakeRepo, ".devcontainer", s),
@@ -4194,7 +4195,7 @@ exit 2
 `
       );
 
-      // 14a. All 9 steps execute sequentially when autostart exits 2 (port conflict), quota setup exits 0, and web doctor exits 0
+      // 14a. All 10 steps execute sequentially when autostart exits 2 (port conflict), quota setup exits 0, and web doctor exits 0
       const res1 = await execFileAsync(
         "bash",
         [path.join(fakeRepo, ".devcontainer", "post-start.sh")],
@@ -4205,12 +4206,13 @@ exit 2
       );
       assert.equal(res1.stdout, "");
       assert.match(res1.stderr, /post-start warning: proj web autostart exited 2/);
-      const steps9 = fs.readFileSync(trace, "utf8").trim().split("\n");
-      assert.deepEqual(steps9, [
+      const steps10 = fs.readFileSync(trace, "utf8").trim().split("\n");
+      assert.deepEqual(steps10, [
         "start-orca-server.sh",
         "start-agy-remote-control.sh",
         "start-tailscaled.sh",
         "start-tailscale-healthcheck.sh",
+        "start-proj-web-launcher.sh",
         "proj-web-autostart",
         "proj-self-install-skill",
         "kb-setup",
@@ -4218,7 +4220,7 @@ exit 2
         "proj-web-doctor",
       ]);
 
-      // 14b. Non-zero exit in quota setup propagates exit 1 after running all 9 steps
+      // 14b. Non-zero exit in quota setup propagates exit 1 after running all 10 steps
       fs.writeFileSync(trace, "", "utf8");
       let failStderr = "";
       await assert.rejects(
@@ -4232,16 +4234,16 @@ exit 2
         (err) => err.code !== 0
       );
       assert.match(failStderr, /post-start error: quota setup exited 1/);
-      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 9);
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 10);
 
-      // 14c. When tools/quota/quota is absent, post-start.sh degrades safely with 8 steps and exit 0
+      // 14c. When tools/quota/quota is absent, post-start.sh degrades safely with 9 steps and exit 0
       fs.rmSync(fakeQuota);
       fs.writeFileSync(trace, "", "utf8");
       execFileSync("bash", [path.join(fakeRepo, ".devcontainer", "post-start.sh")], {
         env: { ...env, STUB_AUTOSTART_RC: "0", STUB_DOCTOR_RC: "0" },
         encoding: "utf8",
       });
-      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 8);
+      assert.equal(fs.readFileSync(trace, "utf8").trim().split("\n").length, 9);
     });
   });
 
@@ -6005,7 +6007,14 @@ exit 2
           execFileSync(repoProj, ["web", "registered", "--json"], { env, encoding: "utf8" })
         );
         const quotaReg = reg1.find((e) => e.name === "quota-mcp");
-        assert.match(quotaReg.command, new RegExp(`--port ${portA} --host 127\\.0\\.0\\.1$`));
+        assert.match(
+          quotaReg.command,
+          new RegExp(
+            `--port ${portA} --host 127\\.0\\.0\\.1 --state-dir ${fs
+              .realpathSync(stateDir)
+              .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
+          )
+        );
 
         const health = await fetch(`http://127.0.0.1:${portA}/health`).then((r) => r.json());
         assert.equal(health.ok, true);
@@ -12597,7 +12606,21 @@ print(json.dumps({"launch_sid": launch_sid}))
             fs.symlinkSync(mockQuotaBin, sysBin2);
             execFileSync(
               repoProj,
-              ["web", "start", "quota-mcp", String(portSpoof2), "--", sysBin2, "serve", "--port", String(portSpoof2), "--host", "127.0.0.1"],
+              [
+                "web",
+                "start",
+                "quota-mcp",
+                String(portSpoof2),
+                "--",
+                sysBin2,
+                "serve",
+                "--port",
+                String(portSpoof2),
+                "--host",
+                "127.0.0.1",
+                "--state-dir",
+                fs.realpathSync(state2),
+              ],
               { env: projEnv2, stdio: "ignore" }
             );
             const stNoBind = JSON.parse(
@@ -12790,6 +12813,107 @@ await runCli(["serve", "--port", ${JSON.stringify(String(fatalPort))}, "--host",
       assert.match(fatalProc.errOut, /event=fatal_uncaught_exception .*code=UNKNOWN/);
       assert.equal(fatalProc.errOut.includes(unlabelledCanary), false);
       assert.equal(fatalProc.out.includes(unlabelledCanary), false);
+    });
+
+    // 25h. Blocking 3: `quota serve --state-dir` loads non-default `$QUOTA_STATE/http.env` without QUOTA_STATE/token env, and `quota setup` omits `--state-dir` when stateDir == default
+    await withSandbox(async ({ homeDir, stateDir, sysBin, env }) => {
+      assert.equal(
+        parseQuotaArgs(["serve", "--state-dir", stateDir]).flags.stateDir,
+        path.resolve(stateDir)
+      );
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir", "/"]), /must not point to '\/'/);
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir", ""]), /non-empty directory path/);
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir="]), /requires a value/);
+      assert.throws(
+        () => parseQuotaArgs(["serve", "--state-dir", `${stateDir}\nbad`]),
+        /control characters/
+      );
+
+      const customState = path.join(path.dirname(stateDir), "explicit-quota-state");
+      fs.mkdirSync(customState, { recursive: true, mode: 0o700 });
+      const customToken = "custom_state_dir_token_gamma_2026";
+      const sCustom = runSetup({
+        stateDir: customState,
+        skipWeb: true,
+        homeDir,
+        sysBin,
+        env: { ...env, QUOTA_STATE: customState, QUOTA_HTTP_TOKEN: customToken },
+      });
+      assert.equal(sCustom.stateDir, customState);
+
+      // Launch real `quota serve --state-dir <customState>` with QUOTA_STATE & QUOTA_HTTP_TOKEN completely stripped
+      const srvPort = await allocFreePort();
+      const strippedEnv = { ...env };
+      delete strippedEnv.QUOTA_STATE;
+      delete strippedEnv.QUOTA_HTTP_TOKEN;
+      delete strippedEnv.QUOTA_ALLOWED_HOSTS;
+      const quotaBin = path.join(QUOTA_DIR, "quota");
+      const child = spawn(
+        quotaBin,
+        ["serve", "--port", String(srvPort), "--host", "127.0.0.1", "--state-dir", customState],
+        { env: strippedEnv, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      try {
+        const deadline = Date.now() + 5000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${srvPort}/health`);
+            if (h.ok) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // retry until ready
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(ready, true, "quota serve --state-dir should bind and respond on /health");
+
+        const unauth = await fetch(`http://127.0.0.1:${srvPort}/api/state`);
+        assert.equal(unauth.status, 401);
+        const authed = await fetch(`http://127.0.0.1:${srvPort}/api/state`, {
+          headers: { Authorization: `Bearer ${customToken}` },
+        });
+        assert.equal(authed.status, 200);
+      } finally {
+        child.kill("SIGTERM");
+        await new Promise((r) => child.once("exit", r));
+      }
+
+      // Default `$HOME/.config/quota` omits `--state-dir` in registered command
+      const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
+      const defaultStateDir = path.join(homeDir, ".config", "quota");
+      const defaultPort = await allocFreePort();
+      const sDef = runSetup({
+        stateDir: defaultStateDir,
+        skipWeb: false,
+        port: defaultPort,
+        homeDir,
+        sysBin,
+        env: { ...env, QUOTA_STATE: defaultStateDir },
+      });
+      try {
+        assert.ok(["started", "running", "reloaded"].includes(sDef.web.status));
+        const regDef = JSON.parse(
+          execFileSync(repoProj, ["web", "registered", "--json"], { env, encoding: "utf8" })
+        );
+        const qDef = regDef.find((e) => e.name === "quota-mcp");
+        assert.match(
+          qDef.command,
+          new RegExp(
+            `--port ${defaultPort} --host 127\\.0\\.0\\.1 --state-dir ${fs
+              .realpathSync(defaultStateDir)
+              .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
+          )
+        );
+      } finally {
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], { env, stdio: "ignore" });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     });
   });
 

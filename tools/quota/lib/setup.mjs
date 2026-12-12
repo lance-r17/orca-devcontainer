@@ -385,6 +385,28 @@ function shellSingleQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+function shellSafeArg(value) {
+  const str = String(value);
+  return /^[A-Za-z0-9._/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
+}
+
+function canonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent !== abs) {
+      try {
+        return path.join(fs.realpathSync(parent), path.basename(abs));
+      } catch {
+        return abs;
+      }
+    }
+    return abs;
+  }
+}
+
 function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -864,7 +886,7 @@ function configureProjWeb(
   port,
   toolDir,
   childEnv,
-  { httpEnvNeedsReload = false } = {}
+  { httpEnvNeedsReload = false, stateDir = null } = {}
 ) {
   const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
@@ -906,6 +928,11 @@ function configureProjWeb(
     prevStatus = null;
   }
 
+  const canonicalResolvedStateDir = canonicalPath(
+    stateDir || defaultQuotaStateDir({ HOME: resolvedHome })
+  );
+  const stateDirArgs = ["--state-dir", shellSafeArg(canonicalResolvedStateDir)];
+
   const ensureArgs = [
     "web",
     "ensure",
@@ -921,6 +948,7 @@ function configureProjWeb(
     String(port),
     "--host",
     "127.0.0.1",
+    ...stateDirArgs,
   ];
 
   let outRaw;
@@ -1078,6 +1106,7 @@ export function runSetup({
         ? { status: "skipped (--skip-web)", port: resolvedPort }
         : configureProjWeb(resolvedHome, quotaCmd, resolvedPort, toolDir, childEnv, {
             httpEnvNeedsReload: httpEnvReloadPending,
+            stateDir: resolvedStateDir,
           });
 
       if (

@@ -3,13 +3,39 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { validateSlug } from "./frontmatter.mjs";
+import {
+  assertStateDirOutsideVault,
+  defaultKbStateDir,
+  loadKbHttpEnvFile,
+  validateKbToken,
+} from "./http-env.mjs";
 import { handleMcpMessage } from "./mcp.mjs";
-import { getNote, getStatus, listTopics, searchNotes } from "./store.mjs";
+import { defaultKbRoot, getNote, getStatus, listTopics, searchNotes } from "./store.mjs";
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
 
-function isAuthorizedWrite(req) {
-  const expected = process.env.KB_MCP_TOKEN || "";
+export function resolveExpectedKbToken({ stateDir = null, env = process.env } = {}) {
+  const rawEnvToken = env?.KB_MCP_TOKEN;
+  if (typeof rawEnvToken === "string" && rawEnvToken !== "") {
+    return validateKbToken(rawEnvToken);
+  }
+  if (stateDir) {
+    const fileValues = loadKbHttpEnvFile(stateDir);
+    const fileToken = fileValues.KB_MCP_TOKEN;
+    if (typeof fileToken === "string" && fileToken !== "") {
+      return validateKbToken(fileToken);
+    }
+  }
+  return "";
+}
+
+function isAuthorizedWrite(req, { stateDir = null, env = process.env } = {}) {
+  let expected = "";
+  try {
+    expected = resolveExpectedKbToken({ stateDir, env });
+  } catch {
+    return false;
+  }
   if (!expected) return false;
   const auth = req.headers.authorization;
   if (typeof auth !== "string") return false;
@@ -548,7 +574,10 @@ const READER_HTML = `<!doctype html>
 /**
  * Create the Streamable HTTP MCP + Web Reader HTTP server instance (caller listens).
  */
-export function createHttpServer(kbRoot, { youtubeOptions = undefined } = {}) {
+export function createHttpServer(
+  kbRoot,
+  { stateDir = null, env = process.env, youtubeOptions = undefined } = {}
+) {
   return http.createServer(async (req, res) => {
     try {
       const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
@@ -578,7 +607,7 @@ export function createHttpServer(kbRoot, { youtubeOptions = undefined } = {}) {
         }
 
         const body = await readJsonBody(req);
-        const canWrite = isAuthorizedWrite(req);
+        const canWrite = isAuthorizedWrite(req, { stateDir, env });
 
         if (Array.isArray(body)) {
           const replies = [];
@@ -680,14 +709,24 @@ export function createHttpServer(kbRoot, { youtubeOptions = undefined } = {}) {
 }
 
 export function runHttpServer(
-  kbRoot,
+  kbRoot = defaultKbRoot(),
   {
     port = Number(process.env.KB_PORT || 6770),
     host = "0.0.0.0",
+    stateDir = null,
+    env = process.env,
     youtubeOptions = undefined,
   } = {}
 ) {
-  const server = createHttpServer(kbRoot, { youtubeOptions });
+  const effectiveStateDir = stateDir || defaultKbStateDir(env);
+  assertStateDirOutsideVault(effectiveStateDir, kbRoot);
+  loadKbHttpEnvFile(effectiveStateDir);
+  resolveExpectedKbToken({ stateDir: effectiveStateDir, env });
+  const server = createHttpServer(kbRoot, {
+    stateDir: effectiveStateDir,
+    env,
+    youtubeOptions,
+  });
   server.listen(port, host, () => {
     const addr = server.address();
     process.stderr.write(
