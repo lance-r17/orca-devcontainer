@@ -353,15 +353,17 @@ export function renderOrbitalSvg(
     const mx = (p1.x + p2.x) / 2 + nx * c;
     const my = (p1.y + p2.y) / 2 + ny * c;
     const d = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
-    const lx = 0.25 * p1.x + 0.5 * mx + 0.25 * p2.x;
-    const ly = 0.25 * p1.y + 0.5 * my + 0.25 * p2.y;
+    const t = e.labelT ?? 0.5;
+    const omt = 1 - t;
+    const lx = omt * omt * p1.x + 2 * omt * t * mx + t * t * p2.x;
+    const ly = omt * omt * p1.y + 2 * omt * t * my + t * t * p2.y;
     const lw = Math.max(46, e.label.length * 6.4 + 14);
 
     edgesSvg +=
       '<g>' +
       `<path d="${d}" fill="none" stroke="${e.color}" stroke-width="2" stroke-opacity="0.72" ${e.dashed ? 'stroke-dasharray="5 4"' : ''} marker-end="url(#sc-arrow-${uid})"/>` +
       (e.dashed ? '' : `<path d="${d}" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-opacity="0.5" class="sc-pulse"/>`) +
-      `<rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 9).toFixed(1)}" width="${lw.toFixed(1)}" height="18" rx="9" fill="#070810" stroke="${e.color}" stroke-opacity="0.65" stroke-width="1"/>` +
+      `<rect data-sc-edge-pill="${esc(`${e.from}->${e.to}`)}" x="${(lx - lw / 2).toFixed(1)}" y="${(ly - 9).toFixed(1)}" width="${lw.toFixed(1)}" height="18" rx="9" fill="#070810" stroke="${e.color}" stroke-opacity="0.65" stroke-width="1"/>` +
       `<text x="${lx.toFixed(1)}" y="${(ly + 3.2).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" font-family="var(--vm-font-mono, ui-monospace, 'Noto Sans SC Variable', sans-serif)" fill="#f8fafc">${esc(e.label)}</text>` +
       '</g>';
   }
@@ -385,7 +387,7 @@ export function renderOrbitalSvg(
       `<g transform="translate(${n.cx},${n.cy}) scale(${scale})">${botAvatarSvg(n.arch, n.color, uid)}</g>` +
       topBezel +
       miniEngineSatellite(n.engine, satX, satY, uid) +
-      `<rect x="${px}" y="${py}" width="${n.pw}" height="${n.ph}" rx="11" fill="rgba(11, 15, 28, 0.92)" stroke="${isSel ? '#ffffff' : n.color}" stroke-opacity="${isSel ? '0.95' : '0.6'}" stroke-width="${isSel ? '1.6' : '1.1'}"/>` +
+      `<rect data-sc-node-badge="${esc(n.id)}" x="${px}" y="${py}" width="${n.pw}" height="${n.ph}" rx="11" fill="rgba(11, 15, 28, 0.92)" stroke="${isSel ? '#ffffff' : n.color}" stroke-opacity="${isSel ? '0.95' : '0.6'}" stroke-width="${isSel ? '1.6' : '1.1'}"/>` +
       `<text x="${n.cx}" y="${py + 15}" text-anchor="middle" font-size="11.5" font-weight="700" font-family="var(--vm-font-sans, 'Noto Sans SC Variable', sans-serif)" fill="#f8fafc">${esc(n.title[locale])}</text>` +
       `<text x="${n.cx}" y="${py + 29}" text-anchor="middle" font-size="9.3" font-family="var(--vm-font-mono, ui-monospace, 'Noto Sans SC Variable', sans-serif)" fill="#94a3b8">${esc(n.sub[locale])}</text>` +
       '</g>';
@@ -439,14 +441,18 @@ export function renderPickerHtml(
   locale: SiteLocale,
   activeKey: CanonicalPatternKey,
   recommendedKey?: CanonicalPatternKey,
+  idPrefix = `sc-${locale}`,
 ): string {
   const recLabel = SCENARIO_I18N[locale].recTag;
+  const panelId = `${idPrefix}-panel`;
   return CANONICAL_PATTERN_ORDER.map((k, idx) => {
     const t = CANONICAL_TOPOLOGIES[k];
     const uid = `pk-${idx}`;
     const isRec = recommendedKey === k;
+    const isActive = k === activeKey;
+    const tabId = `${idPrefix}-tab-${k.toLowerCase()}`;
     return (
-      `<button type="button" class="sc-pick-btn${isRec ? ' is-recommended' : ''}" data-t="${k}" title="${esc(t.name[locale])}" aria-pressed="${k === activeKey ? 'true' : 'false'}">` +
+      `<button type="button" role="tab" id="${esc(tabId)}" aria-controls="${esc(panelId)}" aria-selected="${isActive ? 'true' : 'false'}" tabindex="${isActive ? '0' : '-1'}" class="sc-pick-btn${isRec ? ' is-recommended' : ''}" data-t="${k}" title="${esc(t.name[locale])}">` +
       '<div class="sc-pick-top">' +
       `<span class="sc-mini-orb"><svg viewBox="-22 -24 44 44" width="18" height="18" aria-hidden="true"><defs>${sharedSvgDefs(uid)}</defs>${botAvatarSvg(t.tabArch, t.accent, uid)}</svg></span>` +
       '<div class="sc-pick-head-text">' +

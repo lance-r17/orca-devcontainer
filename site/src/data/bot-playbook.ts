@@ -3,27 +3,13 @@ import type { BilingualText } from './architecture';
 export type BotPatternId = 'a' | 'b' | 'c' | 'd' | 'e';
 export type CanonicalPatternKey = 'C' | 'B' | 'A' | 'D' | 'E';
 
-export interface BotRoleSpec {
-  id: string;
-  role: BilingualText;
-  agent: string;
-  surface: string;
-  poll: string;
-}
-
 export interface BotTopologySpec {
   id: BotPatternId;
-  code: 'A' | 'B' | 'C' | 'D' | 'E';
   ownership: 'environment' | 'repo-managed';
   botsCount: string;
   hops: string;
-  enginesSummary: BilingualText;
   canonicalName: BilingualText;
   whenToUse: BilingualText;
-  whenToAvoid: BilingualText;
-  queueLabels: readonly string[];
-  roles: readonly BotRoleSpec[];
-  renderCommand: string;
 }
 
 export interface ExecutionPrimitiveSpec {
@@ -106,14 +92,13 @@ export interface CanonicalEdge {
   to: string;
   label: string;
   curve: number;
+  labelT?: number;
   dashed?: boolean;
   color: string;
 }
 
 export interface CanonicalTopologySpec {
   id: CanonicalPatternKey;
-  patternId: BotPatternId;
-  ownership: 'environment' | 'repo-managed';
   badge: string;
   tabArch: CanonicalArch;
   accent: string;
@@ -198,8 +183,6 @@ export const SCENARIO_I18N = {
 export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopologySpec> = {
   C: {
     id: 'C',
-    patternId: 'c',
-    ownership: 'repo-managed',
     badge: '5 Bots',
     tabArch: 'hub',
     accent: '#22d3ee',
@@ -403,16 +386,14 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
       { from: 'creator', to: 'shared_wt', label: 'Commit', curve: 18, color: '#34d399' },
       { from: 'shared_wt', to: 'builder', label: 'reset', curve: 16, color: '#34d399' },
       { from: 'builder', to: 'hub', label: '03 PR', curve: 22, color: '#34d399' },
-      { from: 'hub', to: 'auditor', label: '04 HEAD', curve: -18, color: '#fb7185' },
-      { from: 'auditor', to: 'challenger', label: 'Blind', curve: 0, dashed: true, color: '#f43f5e' },
-      { from: 'auditor', to: 'gate', label: 'PASS -> G2', curve: -14, color: '#fbbf24' },
+      { from: 'hub', to: 'auditor', label: '04 HEAD', curve: -18, labelT: 0.44, color: '#fb7185' },
+      { from: 'auditor', to: 'challenger', label: 'Blind', curve: 48, labelT: 0.59, dashed: true, color: '#f43f5e' },
+      { from: 'auditor', to: 'gate', label: 'PASS -> G2', curve: 4, color: '#fbbf24' },
     ],
   },
 
   B: {
     id: 'B',
-    patternId: 'b',
-    ownership: 'environment',
     badge: '2-3 Bots',
     tabArch: 'builder',
     accent: '#34d399',
@@ -602,8 +583,8 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
       },
     ],
     edges: [
-      { from: 'precheck', to: 'builder', label: 'Lane A', curve: -20, color: '#22d3ee' },
-      { from: 'precheck', to: 'designer', label: 'Lane B', curve: 20, color: '#c084fc' },
+      { from: 'precheck', to: 'builder', label: 'Lane A', curve: -24, labelT: 0.36, color: '#22d3ee' },
+      { from: 'precheck', to: 'designer', label: 'Lane B', curve: 18, labelT: 0.67, color: '#c084fc' },
       { from: 'builder', to: 'worker_a', label: 'child', curve: 0, color: '#34d399' },
       { from: 'designer', to: 'worker_b', label: 'child', curve: 0, color: '#a78bfa' },
       { from: 'worker_a', to: 'auditor', label: 'Track A', curve: -14, color: '#fb7185' },
@@ -614,8 +595,6 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
 
   A: {
     id: 'A',
-    patternId: 'a',
-    ownership: 'environment',
     badge: '1 Bot',
     tabArch: 'researcher',
     accent: '#38bdf8',
@@ -745,8 +724,6 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
 
   D: {
     id: 'D',
-    patternId: 'd',
-    ownership: 'environment',
     badge: '1 Cron Bot',
     tabArch: 'sentinel',
     accent: '#34d399',
@@ -877,15 +854,13 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
     edges: [
       { from: 'cron', to: 'sentinel', label: 'Precheck', curve: 0, color: '#22d3ee' },
       { from: 'sentinel', to: 'noreply', label: 'Clean (0)', curve: -22, color: '#34d399' },
-      { from: 'sentinel', to: 'digest', label: 'Drift (>=1)', curve: 22, color: '#fbbf24' },
+      { from: 'sentinel', to: 'digest', label: 'Drift (>=1)', curve: 14, labelT: 0.65, color: '#fbbf24' },
       { from: 'digest', to: 'queue', label: 'OK', curve: 0, color: '#22d3ee' },
     ],
   },
 
   E: {
     id: 'E',
-    patternId: 'e',
-    ownership: 'environment',
     badge: 'Front + Remote',
     tabArch: 'frontdesk',
     accent: '#c084fc',
@@ -898,8 +873,8 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
       'zh-cn': '模式 E：接线员中继与跨星主机',
     },
     sub: {
-      en: 'Slack / watch-pr · --on <server>',
-      'zh-cn': 'Slack / watch-pr · 跨主机 --on <server>',
+      en: 'Slack / watch-pr · --on SERVER_NAME',
+      'zh-cn': 'Slack / watch-pr · 跨主机 --on SERVER_NAME',
     },
     kicker: {
       en: 'FIREWALL BRIDGE · MULTI-HOST FEDERATED WORKER ORBIT',
@@ -909,8 +884,8 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
     engines: 'Operator + Local / Paired Host',
     mode: 'Reactive Event Bridge',
     why: {
-      en: 'Spatial & architectural rationale: Untrusted external signals stop at the ingress firewall. The Front-Desk Bot replies strictly via bot reply, anchors an Item, and yields after dispatching async local or paired-host (--on <server>) workers.',
-      'zh-cn': '选型与空间逻辑：来自 Slack/Linear/GitHub PR/Actions 监控的外部信号阻断在左侧不可信防火墙内；中枢 Front-Desk 仅用 bot reply 单一发声并建 Item，重活立刻异步脱手派发至本机或配对主机 (--on <server>) 的隔离沙盒，永不阻塞等待。',
+      en: 'Spatial & architectural rationale: Untrusted external signals stop at the ingress firewall. The Front-Desk Bot replies strictly via bot reply, anchors an Item, and yields after dispatching async local or paired-host (--on SERVER_NAME) workers.',
+      'zh-cn': '选型与空间逻辑：来自 Slack/Linear/GitHub PR/Actions 监控的外部信号阻断在左侧不可信防火墙内；中枢 Front-Desk 仅用 bot reply 单一发声并建 Item，重活立刻异步脱手派发至本机或配对主机 (--on SERVER_NAME) 的隔离沙盒，永不阻塞等待。',
     },
     renderCommand:
       'proj bot-team render --pattern e --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-e --dry-run --json',
@@ -1028,12 +1003,12 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
         engine: 'sandbox',
         color: '#22d3ee',
         title: { en: 'Paired Host Worker', 'zh-cn': 'Paired Host Worker' },
-        sub: { en: '--on <server> · Remote', 'zh-cn': '--on <server> · 远端' },
+        sub: { en: '--on SERVER_NAME · Remote', 'zh-cn': '--on SERVER_NAME · 远端' },
         detail: {
-          en: 'Dispatches isolated builds/tests on paired hosts via --on <server>.',
-          'zh-cn': '经 --on <server> 在配对主机拉起远端隔离任务。',
+          en: 'Dispatches isolated builds/tests on paired hosts via --on SERVER_NAME.',
+          'zh-cn': '经 --on SERVER_NAME 在配对主机拉起远端隔离任务。',
         },
-        tags: ['--on <server>'],
+        tags: ['--on SERVER_NAME'],
       },
     ],
     edges: [
@@ -1048,14 +1023,9 @@ export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopology
 export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
   {
     id: 'a',
-    code: 'A',
     ownership: 'environment',
     botsCount: '1',
     hops: '0',
-    enginesSummary: {
-      en: 'antigravity + subagents / new-child',
-      'zh-cn': 'antigravity + 只读子代理 / new-child',
-    },
     canonicalName: {
       en: 'Solo Specialist + Subagents / Worker',
       'zh-cn': '单兵专家 + 只读子代理 / 临时工作树',
@@ -1064,32 +1034,12 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'Single-domain CLIs, research and Knowledge Vault curation, daily repo utilities, or small repos with low merge contention.',
       'zh-cn': '单领域工具、调研与知识库整理、日常脚本维护，或合并冲突风险较低的中小型仓库。',
     },
-    whenToAvoid: {
-      en: 'High-risk shared repos requiring independent cross-engine PR sign-off before human review.',
-      'zh-cn': '需要独立跨引擎审校把关高风险变更、且单一视角容易遗漏缺陷的仓库。',
-    },
-    queueLabels: ['agent:queued', 'agent:in-flight', 'agent:needs-owner', 'route:specialist'],
-    roles: [
-      {
-        id: 'specialist',
-        role: { en: 'Solo Specialist', 'zh-cn': '单兵专家' },
-        agent: 'antigravity',
-        surface: 'repo-wide',
-        poll: '*/5 * * * *',
-      },
-    ],
-    renderCommand: CANONICAL_TOPOLOGIES.A.renderCommand,
   },
   {
     id: 'b',
-    code: 'B',
     ownership: 'environment',
     botsCount: '2-3',
     hops: '2',
-    enginesSummary: {
-      en: 'antigravity builders + pi auditor',
-      'zh-cn': 'antigravity 构建 + pi 审计',
-    },
     canonicalName: {
       en: 'Dual Directory-Fenced Builders + Cross-Engine Auditor',
       'zh-cn': '双目录围栏构建者 + 跨引擎审计者',
@@ -1098,46 +1048,12 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'Repos with clean directory boundaries (such as src/,tools/ vs site/,docs/) that do not need a Hub coordinator.',
       'zh-cn': '具备清晰目录隔离边界（如 src/,tools/ 与 site/,docs/）且无需中心协调者的仓库。',
     },
-    whenToAvoid: {
-      en: 'Tightly coupled features needing glossary updates, UI prototyping, and backend wiring on one shared branch.',
-      'zh-cn': '需要在同一特性分支上联动建模、UI 原型与后端联调的高耦合需求。',
-    },
-    queueLabels: ['agent:queued', 'agent:in-flight', 'agent:needs-owner', 'route:fence-a', 'route:fence-b'],
-    roles: [
-      {
-        id: 'builder-a',
-        role: { en: 'Fence A Builder', 'zh-cn': '围栏 A 构建者' },
-        agent: 'antigravity',
-        surface: 'src/,tools/',
-        poll: '*/5 * * * *',
-      },
-      {
-        id: 'builder-b',
-        role: { en: 'Fence B Builder', 'zh-cn': '围栏 B 构建者' },
-        agent: 'antigravity',
-        surface: 'site/,docs/',
-        poll: '*/5 * * * *',
-      },
-      {
-        id: 'auditor',
-        role: { en: 'Cross-Engine Auditor', 'zh-cn': '跨引擎审计者' },
-        agent: 'pi',
-        surface: 'read-only (--detach)',
-        poll: 'on-demand',
-      },
-    ],
-    renderCommand: CANONICAL_TOPOLOGIES.B.renderCommand,
   },
   {
     id: 'c',
-    code: 'C',
     ownership: 'repo-managed',
     botsCount: '5',
     hops: '6-10',
-    enginesSummary: {
-      en: 'orchestrator/ui/systems (AG) + strategist/auditor (PI)',
-      'zh-cn': '编排/UI/系统 (AG) + 策略/审计 (PI)',
-    },
     canonicalName: {
       en: '5-Role Hub-and-Spoke Product Factory',
       'zh-cn': '五角色 Hub-and-Spoke 产品工厂',
@@ -1146,67 +1062,12 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'Multi-layer product features governed by GLOSSARY.md, docs/adr/, Human Dual Gates (spec + merge), and repo-tracked bot charters.',
       'zh-cn': '受 GLOSSARY.md、docs/adr/、人工双门控（规格签字 + 合入签字）及仓库托管章程约束的复杂产品交付。',
     },
-    whenToAvoid: {
-      en: 'Small fixes, docs-only repos, or single-surface tools where 6-10 hops waste latency and tokens.',
-      'zh-cn': '小修小补、纯文档站点或单面工具，否则 6-10 跳通信会显著拉高时延与 Token 损耗。',
-    },
-    queueLabels: [
-      'agent:queued',
-      'agent:in-flight',
-      'agent:needs-owner',
-      'route:factory',
-      'gate:spec-signoff',
-      'gate:merge-signoff',
-    ],
-    roles: [
-      {
-        id: 'orchestrator',
-        role: { en: 'Orchestrator Hub', 'zh-cn': '中心编排枢纽' },
-        agent: 'antigravity',
-        surface: 'coordination-only (zero code edits)',
-        poll: '*/5 * * * *',
-      },
-      {
-        id: 'strategist',
-        role: { en: 'Domain Strategist', 'zh-cn': '领域策略师' },
-        agent: 'pi',
-        surface: 'GLOSSARY.md, docs/adr/ (spec-only)',
-        poll: 'on-demand',
-      },
-      {
-        id: 'ui-creator',
-        role: { en: 'UI / UX Creator', 'zh-cn': 'UI / UX 构建者' },
-        agent: 'antigravity',
-        surface: 'site/,docs/',
-        poll: 'on-demand',
-      },
-      {
-        id: 'systems-builder',
-        role: { en: 'Systems Builder', 'zh-cn': '系统构建者' },
-        agent: 'antigravity',
-        surface: 'src/,tools/',
-        poll: 'on-demand',
-      },
-      {
-        id: 'auditor',
-        role: { en: 'Cross-Engine Auditor', 'zh-cn': '跨引擎审计者' },
-        agent: 'pi',
-        surface: 'read-only (--detach)',
-        poll: 'on-demand',
-      },
-    ],
-    renderCommand: CANONICAL_TOPOLOGIES.C.renderCommand,
   },
   {
     id: 'd',
-    code: 'D',
     ownership: 'environment',
     botsCount: '1',
     hops: '0-1',
-    enginesSummary: {
-      en: 'antigravity (or pi S-tier) + --precheck',
-      'zh-cn': 'antigravity (或 pi S 级) + --precheck',
-    },
     canonicalName: {
       en: 'Read-Only Scheduled Drift Sentinel -> Queue',
       'zh-cn': '只读定时漂移哨兵 -> 队列提案',
@@ -1215,32 +1076,12 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'Weekly dependency CVEs, stale worktree/skill checks, or Topic note review_after staleness audits emitting NO_REPLY when clean.',
       'zh-cn': '每周依赖漏洞扫描、过期工作树/技能巡检或知识库过期笔记检查；无异常时静默返回 NO_REPLY。',
     },
-    whenToAvoid: {
-      en: 'Direct autonomous code edits on main without queueing reviewable issues or human confirmation.',
-      'zh-cn': '跳过队列与人工确认直接修改主干代码的场景。',
-    },
-    queueLabels: ['agent:queued', 'agent:in-flight', 'agent:needs-owner', 'route:maintenance'],
-    roles: [
-      {
-        id: 'drift-sentinel',
-        role: { en: 'Read-Only Scheduled Drift Sentinel', 'zh-cn': '只读定时漂移哨兵' },
-        agent: 'antigravity',
-        surface: 'read-only sweep',
-        poll: 'weekly',
-      },
-    ],
-    renderCommand: CANONICAL_TOPOLOGIES.D.renderCommand,
   },
   {
     id: 'e',
-    code: 'E',
     ownership: 'environment',
     botsCount: '1',
     hops: '0-1',
-    enginesSummary: {
-      en: 'antigravity front-desk + federated workers',
-      'zh-cn': 'antigravity 前台 + 联邦工作节点',
-    },
     canonicalName: {
       en: 'External Comms Front-Desk Triage + Federated Workers',
       'zh-cn': '外部通信前台分诊 + 联邦执行节点',
@@ -1249,21 +1090,6 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'Event-driven Slack, Linear, or GitHub triage speaking exclusively via orca bot reply, plus --on SERVER_NAME federated execution.',
       'zh-cn': '严格通过 orca bot reply 在唤醒线程中回复的事件驱动分诊，或需借助 --on SERVER_NAME 跨配对主机执行的任务。',
     },
-    whenToAvoid: {
-      en: 'Internal-only repos with zero external chat/ticket connectors or paired worker hosts.',
-      'zh-cn': '无任何外部通信连接器或跨机执行需求的纯本地单仓。',
-    },
-    queueLabels: ['agent:queued', 'agent:in-flight', 'agent:needs-owner', 'route:triage'],
-    roles: [
-      {
-        id: 'front-desk',
-        role: { en: 'External Comms Front-Desk Triage', 'zh-cn': '外部通信前台分诊' },
-        agent: 'antigravity',
-        surface: 'triage + federated new-child workers',
-        poll: '*/5 * * * *',
-      },
-    ],
-    renderCommand: CANONICAL_TOPOLOGIES.E.renderCommand,
   },
 ];
 
@@ -1400,8 +1226,8 @@ export const GUARDRAILS: readonly GuardrailSpec[] = [
       'zh-cn': '双轨所有权严格隔离',
     },
     enforcement: {
-      en: 'Separate Environment bots (.env-bot-managed, <!-- env-bot-managed -->, bots.tsv) from Repo-managed bots (Pattern c under docs/factory/bots/, <!-- repo-managed -->, repo_managed: true, .repo-managed); proj bot-sync refuses repo-managed targets fail-closed even with --adopt.',
-      'zh-cn': '环境级 Bot（.env-bot-managed、<!-- env-bot-managed -->、bots.tsv）与仓库托管 Bot（模式 c 位于 docs/factory/bots/，含 <!-- repo-managed -->、repo_managed: true 与 .repo-managed）彻底分轨；proj bot-sync 对仓库托管目标即便传入 --adopt 也会 fail-closed 拒绝覆写。',
+      en: 'Separate Environment bots (.env-bot-managed, env-bot-managed SOUL comment marker, bots.tsv) from Repo-managed bots (Pattern c under docs/factory/bots/, repo-managed SOUL comment marker, repo_managed: true, .repo-managed); proj bot-sync refuses repo-managed targets fail-closed even with --adopt.',
+      'zh-cn': '环境级 Bot（.env-bot-managed、env-bot-managed 注释标记、bots.tsv）与仓库托管 Bot（模式 c 位于 docs/factory/bots/，含 repo-managed 注释标记、repo_managed: true 与 .repo-managed）彻底分轨；proj bot-sync 对仓库托管目标即便传入 --adopt 也会 fail-closed 拒绝覆写。',
     },
   },
   {

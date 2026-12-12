@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import CategoriesTable from '../../../components/specs/CategoriesTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态、后台 Web 服务、运行时冒烟巡检（`proj web doctor`）及集成 `Oxlint` 反冗余门禁的 PR 爆炸半径预审（`proj pr-audit`）的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行，其中仅在显式标明 `--json` 的子命令上支持 JSON 结构化输出（纯文本变更类子命令如 `proj skill source-add` 与 `proj skill install-preset` 不支持 `--json`，详见下方对应命令条目的退出码说明）。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`GIT_URL`、`SKILL`、`SERVICE_NAME`、`PORT`、`DIR`、`REF`、`PR_BODY_FILE`、`FIRST_ALLOWED_HOST`、`YOUR_HOST_ADDRESS`、`USERNAME`）替换为真实值。
+`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态、后台 Web 服务、运行时冒烟巡检（`proj web doctor`）及集成 `Oxlint` 反冗余门禁的 PR 爆炸半径预审（`proj pr-audit`）的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行，其中仅在显式标明 `--json` 的子命令上支持 JSON 结构化输出（纯文本变更类子命令如 `proj skill source-add` 与 `proj skill install-preset` 不支持 `--json`，详见下方对应命令条目的退出码说明）。请将命令中的大写占位符（`CATEGORY`、`TARGET_CATEGORY`、`REPO_NAME`、`OWNER_REPO_OR_CAT_NAME`、`YOUR_GITHUB_USER`、`YOUR_REPO`、`SOURCE`、`GIT_URL`、`SKILL`、`SERVICE_NAME`、`PORT`、`DIR`、`OUT_DIR`、`BOT_ID`、`AGENT_ID`、`PATHS`、`CSV_BOTS`、`CSV_GLOBS`、`SUBCOMMAND`、`REF`、`PR_BODY_FILE`、`FIRST_ALLOWED_HOST`、`YOUR_HOST_ADDRESS`、`USERNAME`）替换为真实值。
 
 ## 6 个项目分类目录
 

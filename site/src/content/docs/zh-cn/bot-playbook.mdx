@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import BotTopologyExplorer from '../../../components/BotTopologyExplorer.astro';
 import BotPlaybookTables from '../../../components/specs/BotPlaybookTables.astro';
 
-内置技能 `orca-bot-playbook`（位于 `tools/proj/skills/orca-bot-playbook/`，通过 `proj self install-skill` 与 `proj-cli` 一同安装至 `~/.agents/skills/`）以及确定性脚手架命令 `proj bot-team` 共同规范了如何设计、定容、上线与审校 **环境级 Bot**（Environment bot）与 **仓库托管 Bot**（Repo-managed bot），在控制上下文污染的同时消除空转配额浪费。执行命令前，请将大写占位符（`YOUR_GITHUB_USER`、`YOUR_REPO`、`BOT_ID`、`AGENT_ID`、`OUT_DIR`、`ISO_RESET_TIMESTAMP`）替换为实际取值。
+内置技能 `orca-bot-playbook`（位于 `tools/proj/skills/orca-bot-playbook/`，通过 `proj self install-skill` 与 `proj-cli` 一同安装至 `~/.agents/skills/`）以及确定性脚手架命令 `proj bot-team` 共同规范了如何设计、定容、上线与审校 **环境级 Bot**（Environment bot）与 **仓库托管 Bot**（Repo-managed bot），在控制上下文污染的同时消除空转配额浪费。执行命令前，请将大写占位符（`YOUR_GITHUB_USER`、`YOUR_REPO`、`OWNER_REPO_OR_CAT_NAME`、`BOT_ID`、`AUDITOR_BOT_ID`、`AGENT_ID`、`OUT_DIR`、`ROUTE_NAME`、`FENCE_PATHS`、`SERVER_NAME`、`ISO_RESET_TIMESTAMP`）替换为实际取值。
 
 ## 三类执行原语与 Expected Pain 规模评估
 

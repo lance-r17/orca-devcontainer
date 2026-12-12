@@ -22,6 +22,7 @@ const { locale } = Astro.props;
 const isZh = locale === 'zh-cn';
 const strings = SCENARIO_I18N[locale];
 
+const idPrefix = `sc-${locale}`;
 const initialKey = 'C';
 const initialTopo = CANONICAL_TOPOLOGIES[initialKey];
 const initialSelId = CANONICAL_DEFAULT_SELECTED[initialKey];
@@ -32,7 +33,7 @@ const initialSelState: ScenarioSelectionState = {
 };
 const initialRec = pickRecommendedKey(initialSelState);
 
-const initialPickerHtml = renderPickerHtml(locale, initialKey, initialRec.key);
+const initialPickerHtml = renderPickerHtml(locale, initialKey, initialRec.key, idPrefix);
 const initialSvgHtml = renderOrbitalSvg(initialTopo, locale, initialSelId, 'data-sc-node', 'stage-main');
 const initialSpotlightHtml = renderSpotlightHtml(initialTopo, locale, initialSelId, 'spot-main');
 const initialLegendHtml = renderLegendHtml(locale);
@@ -52,10 +53,23 @@ const mdSummary = isZh
   aria-label={isZh ? 'Orca Bot 星座拓扑浏览器' : 'Orca Bot Orbital Constellation Explorer'}
 >
   {/* 1. 5-Pattern Orbital Picker (C, B, A, D, E order) */}
-  <div class="sc-picker" data-sc-picker set:html={initialPickerHtml} />
+  <div
+    class="sc-picker"
+    data-sc-picker
+    role="tablist"
+    aria-label={isZh ? '拓扑模式选择' : 'Topology patterns'}
+    set:html={initialPickerHtml}
+  />
 
   {/* 2. Canonical Obsidian-Aurora Style C Stage */}
-  <div class="sc-stage">
+  <div
+    class="sc-stage"
+    data-sc-stage
+    role="tabpanel"
+    id={`${idPrefix}-panel`}
+    aria-labelledby={`${idPrefix}-tab-${initialKey.toLowerCase()}`}
+    tabindex="0"
+  >
     <div class="sc-stage-bar">
       <div class="sc-stage-heading">
         <div class="sc-kicker" data-sc-kicker>{initialTopo.kicker[locale]}</div>
@@ -154,6 +168,7 @@ const mdSummary = isZh
 <script>
   import {
     CANONICAL_DEFAULT_SELECTED,
+    CANONICAL_PATTERN_ORDER,
     CANONICAL_TOPOLOGIES,
     SCENARIO_I18N,
     type CanonicalPatternKey,
@@ -174,6 +189,7 @@ const mdSummary = isZh
       root.dataset.initialized = 'true';
 
       const locale: SiteLocale = root.dataset.locale === 'zh-cn' ? 'zh-cn' : 'en';
+      const idPrefix = `sc-${locale}`;
       const strings = SCENARIO_I18N[locale];
 
       let activeTopo: CanonicalPatternKey =
@@ -192,6 +208,7 @@ const mdSummary = isZh
       };
 
       const pickerEl = root.querySelector<HTMLElement>('[data-sc-picker]');
+      const stageEl = root.querySelector<HTMLElement>('[data-sc-stage]');
       const kickerEl = root.querySelector<HTMLElement>('[data-sc-kicker]');
       const titleEl = root.querySelector<HTMLElement>('[data-sc-title]');
       const hopsEl = root.querySelector<HTMLElement>('[data-sc-chip-hops]');
@@ -226,25 +243,50 @@ const mdSummary = isZh
         }
       };
 
-      const renderPicker = () => {
+      const bindPickerTabs = () => {
         if (!pickerEl) return;
-        pickerEl.innerHTML = renderPickerHtml(locale, activeTopo, recommendedKey);
-        const btns = pickerEl.querySelectorAll<HTMLButtonElement>('.sc-pick-btn');
-        for (const btn of btns) {
+        const btns = [...pickerEl.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+        const activateTab = (key: CanonicalPatternKey, focusAfter: boolean) => {
+          if (!CANONICAL_TOPOLOGIES[key]) return;
+          activeTopo = key;
+          renderPicker();
+          renderStage();
+          if (focusAfter) {
+            pickerEl.querySelector<HTMLButtonElement>(`[data-t="${key}"]`)?.focus();
+          }
+        };
+
+        for (let idx = 0; idx < btns.length; idx++) {
+          const btn = btns[idx];
           btn.addEventListener('click', () => {
             const key = btn.dataset.t as CanonicalPatternKey | undefined;
-            if (!key || !CANONICAL_TOPOLOGIES[key]) return;
-            activeTopo = key;
-            renderPicker();
-            renderStage();
+            if (key) activateTab(key, false);
+          });
+          btn.addEventListener('keydown', (ev) => {
+            let nextIdx = -1;
+            if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % CANONICAL_PATTERN_ORDER.length;
+            else if (ev.key === 'ArrowLeft')
+              nextIdx = (idx - 1 + CANONICAL_PATTERN_ORDER.length) % CANONICAL_PATTERN_ORDER.length;
+            else if (ev.key === 'Home') nextIdx = 0;
+            else if (ev.key === 'End') nextIdx = CANONICAL_PATTERN_ORDER.length - 1;
+            if (nextIdx === -1) return;
+            ev.preventDefault();
+            activateTab(CANONICAL_PATTERN_ORDER[nextIdx], true);
           });
         }
+      };
+
+      const renderPicker = () => {
+        if (!pickerEl) return;
+        pickerEl.innerHTML = renderPickerHtml(locale, activeTopo, recommendedKey, idPrefix);
+        bindPickerTabs();
       };
 
       const renderStage = () => {
         const topo = CANONICAL_TOPOLOGIES[activeTopo];
         const selId = selectedByTopo[activeTopo] || topo.nodes[0].id;
         root.dataset.activePattern = activeTopo;
+        stageEl?.setAttribute('aria-labelledby', `${idPrefix}-tab-${activeTopo.toLowerCase()}`);
 
         if (kickerEl) kickerEl.textContent = topo.kicker[locale];
         if (titleEl) titleEl.textContent = topo.name[locale];
@@ -305,11 +347,11 @@ const mdSummary = isZh
         const copiedText = copyBtnEl.dataset.copiedLabel || strings.copiedBtn;
         copyBtnEl.addEventListener('click', async () => {
           const text = cmdCodeEl?.textContent?.trim() || '';
-          if (!text) return;
+          if (!text || !navigator.clipboard?.writeText) return;
           try {
             await navigator.clipboard.writeText(text);
           } catch {
-            // Fallback silently in restricted headless contexts
+            return;
           }
           copyBtnEl.textContent = copiedText;
           copyBtnEl.dataset.copied = 'true';
@@ -320,17 +362,8 @@ const mdSummary = isZh
         });
       }
 
-      // Bind initial SSR nodes & picker without tearing down initial SSR DOM unnecessarily
-      const initPickBtns = pickerEl?.querySelectorAll<HTMLButtonElement>('.sc-pick-btn') || [];
-      for (const btn of initPickBtns) {
-        btn.addEventListener('click', () => {
-          const key = btn.dataset.t as CanonicalPatternKey | undefined;
-          if (!key || !CANONICAL_TOPOLOGIES[key]) return;
-          activeTopo = key;
-          renderPicker();
-          renderStage();
-        });
-      }
+      // Bind initial SSR nodes & picker tabs without tearing down initial SSR DOM unnecessarily
+      bindPickerTabs();
       bindStageNodes();
     }
   }
@@ -397,11 +430,11 @@ const mdSummary = isZh
     background: var(--sc-accent);
   }
 
-  .vm-bot-explorer .sc-pick-btn.is-recommended:not([aria-pressed='true']) {
+  .vm-bot-explorer .sc-pick-btn.is-recommended:not([aria-selected='true']) {
     border-color: rgba(34, 211, 238, 0.45);
   }
 
-  .vm-bot-explorer .sc-pick-btn[aria-pressed='true'] {
+  .vm-bot-explorer .sc-pick-btn[aria-selected='true'] {
     border-color: var(--sc-primary);
     background: rgba(37, 99, 235, 0.16);
     box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.28);
@@ -410,7 +443,8 @@ const mdSummary = isZh
   .vm-bot-explorer .sc-pick-btn:focus-visible,
   .vm-bot-explorer .sc-opt-btn:focus-visible,
   .vm-bot-explorer .sc-copy-btn:focus-visible,
-  .vm-bot-explorer .sc-node:focus-visible {
+  .vm-bot-explorer .sc-node:focus-visible,
+  .vm-bot-explorer .sc-stage:focus-visible {
     outline: 1px solid #38bdf8;
     outline-offset: 2px;
   }
@@ -903,14 +937,21 @@ const mdSummary = isZh
     gap: 8px;
   }
 
-  /* Responsive Mobile Stacking (Zero Distortion on 960x450 SVG) */
+  /* Responsive Mobile Stacking (Symmetric Scroll Strip + Zero Distortion on 960x450 SVG) */
   @media (max-width: 56rem) {
     .vm-bot-explorer .sc-picker {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scroll-snap-type: x proximity;
+      padding-bottom: 4px;
+      max-width: 100%;
     }
 
-    .vm-bot-explorer .sc-pick-btn:nth-child(5) {
-      grid-column: 1 / -1;
+    .vm-bot-explorer .sc-pick-btn {
+      flex: 0 0 156px;
+      scroll-snap-align: start;
     }
 
     .vm-bot-explorer .sc-grid-3 {
