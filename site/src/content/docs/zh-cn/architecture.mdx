@@ -77,7 +77,7 @@ Docker 在挂载容器卷时会按先父目录后子目录的顺序依次挂载�
 oxlint -c .oxlintrc.json --disable-nested-config --deny-warnings tools/kb tools/quota
 ```
 
-`proj pr-audit` 在不读取工作区的前提下集成 `oxlint`：直接从 `--head` 提取 `tools/kb/` 与 `tools/quota/` 下的常规 `.mjs` Blob，在查找 `PATH` 之前优先校验 `--head` 的声明式 `.oxlintrc.json`（`<= 64 KiB`、禁止重复键与 `jsPlugins`/`js_plugins`/`extends`，不合规直接以 `unsafe_oxlint_config` fail-closed 失败），再执行 `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json`。若当前未重建容器且 `PATH` 缺少 `oxlint`，则记录非致命 `skip`（`skipped_missing_binary`）而不阻断其余预审。
+`proj pr-audit` 在不读取工作区的前提下集成 `oxlint`：直接从 `--head` 发现 `tools/kb/` 与 `tools/quota/` 下的常规 `.mjs` 条目（拒绝符号链接、非 Blob 对象及可执行 linter 配置文件），在查找 `PATH` 之前优先校验 `--head` 的声明式 `.oxlintrc.json`（`<= 64 KiB`、禁止重复键与 `jsPlugins`/`js_plugins`/`extends`，不合规直接以 `unsafe_oxlint_config` fail-closed 失败），随后在判定空目标或落盘文件之前检查 `PATH` 上是否存在 `oxlint`（缺少 `oxlint` 时即使零 `.mjs` 目标也优先记为 `skipped_missing_binary`，仅在 `oxlint` 存在时才适用 `no_mjs_targets`）。当 `oxlint` 存在且存在 `.mjs` 目标时，才将 Blob 落盘至临时目录（并在二进制检查之后强制校验单文件 `4 MiB` 上限）并执行 `oxlint -c TMP/.oxlintrc.json --disable-nested-config --deny-warnings --format json`。
 
 针对 `MEDIUM` 与 `HIGH` 风险 PR，`proj pr-audit --help` 与 `proj-cli/SKILL.md` 建议在 PR 正文添加不超过 25 行的 `## Structural Sketch`（概括调用树、模块树或 diff 形态）。与阻塞性的 `HIGH` 风险 `## Blast Radius & Rollback Plan` 门禁不同，`## Structural Sketch` 属于**建议性规范（advisory）**，`tools/proj/pr-audit.py` 不会因其缺失而报错失败。
 

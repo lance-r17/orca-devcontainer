@@ -348,6 +348,10 @@ function checkDist() {
         'unsafe_oxlint_config',
         '--disable-nested-config',
         'Structural Sketch',
+        '^[A-Za-z0-9][A-Za-z0-9._-]*$',
+        'ssh://git@example.org/demo.git',
+        'no_mjs_targets',
+        '4 MiB',
       ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Web Doctor / Skill Source / PR Audit token "${requiredToken}"`);
@@ -374,6 +378,8 @@ function checkDist() {
         'Structural Sketch',
         'tools/kb',
         'tools/quota',
+        'no_mjs_targets',
+        '4 MiB',
       ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Architecture / Oxlint / PR Risk token "${requiredToken}"`);
@@ -399,6 +405,9 @@ function checkDist() {
 
     if (/verified continuously by proj web doctor|Dockerfile\*/.test(html)) {
       errors.push(`Stale Round-1 audit phrase found in rendered HTML on ${route}`);
+    }
+    if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(html)) {
+      errors.push(`Stale blanket --json promise found in rendered HTML on ${route}`);
     }
 
     const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
@@ -1233,6 +1242,8 @@ function checkMarkdownAndLlms() {
       'Structural Sketch',
       'tools/kb',
       'tools/quota',
+      'no_mjs_targets',
+      '4 MiB',
       '> [!TIP]',
     ],
     '/proj-cli/': [
@@ -1269,6 +1280,10 @@ function checkMarkdownAndLlms() {
       'unsafe_oxlint_config',
       '--disable-nested-config',
       'Structural Sketch',
+      '^[A-Za-z0-9][A-Za-z0-9._-]*$',
+      'ssh://git@example.org/demo.git',
+      'no_mjs_targets',
+      '4 MiB',
       'proj server status',
       'proj web stop SERVICE_NAME \\| proj web restart SERVICE_NAME',
       '> [!NOTE]',
@@ -1430,6 +1445,9 @@ function checkMarkdownAndLlms() {
       }
       if (/verified continuously by proj web doctor|Dockerfile\*/.test(md)) {
         errors.push(`${relMd} contains stale Round-1 audit phrase`);
+      }
+      if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(md)) {
+        errors.push(`${relMd} contains stale blanket --json promise`);
       }
 
       for (const chrome of FORBIDDEN_UI_CHROME) {

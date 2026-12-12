@@ -736,8 +736,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill install-preset SOURCE [--scope user|project] [--project CATEGORY/REPO_NAME]',
       description: {
-        en: 'Non-interactively install every non-comment skill listed in ~/.config/proj/presets/SOURCE.txt via skill_install (defaults to --scope user; --scope project requires --project CATEGORY/REPO_NAME; exits non-zero if the source or preset is missing/empty or any install fails).',
-        'zh-cn': '非交互批量安装 ~/.config/proj/presets/SOURCE.txt 中的全部非注释预设技能（默认 --scope user；--scope project 必须配合 --project CATEGORY/REPO_NAME；若源或预设缺失/为空或任一安装失败则返回非零退出码）。',
+        en: 'Plain-text headless command (rejects --json with exit 2): non-interactively install every non-comment skill in ~/.config/proj/presets/SOURCE.txt via skill_install (defaults to --scope user; --scope project requires --project CATEGORY/REPO_NAME; exits 2 on unknown flags, missing flag values, or wrong arg count; exits 1 on invalid --scope, missing/invalid --project, unknown source, missing/empty/symlinked preset, or any failed install).',
+        'zh-cn': '纯文本无头命令（传 --json 退出 2）：非交互安装 ~/.config/proj/presets/SOURCE.txt 中的全部非注释预设技能（默认 --scope user；--scope project 需传 --project CATEGORY/REPO_NAME；未知标志、缺少取值或参数个数错误退出 2；非法 --scope、缺失/无效 --project、未知源、预设缺失/为空/软链或任一安装失败退出 1）。',
       },
     },
     {
@@ -771,8 +771,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill source-add SOURCE GIT_URL',
       description: {
-        en: 'Headlessly register a new skill source in ~/.config/proj/sources.tsv after validating the identifier, rejecting URLs with embedded userinfo/tokens/traversal/query/fragment, and refusing duplicate names (run proj skill sync SOURCE afterward).',
-        'zh-cn': '无头向 ~/.config/proj/sources.tsv 注册新技能源：校验源名称、拒绝含 userinfo/令牌/路径穿越/查询串/片段的 URL 并拒绝重名覆盖（随后执行 proj skill sync SOURCE 拉取缓存）。',
+        en: 'Plain-text headless command (rejects --json with exit 2): register a skill source in ~/.config/proj/sources.tsv after validating ^[A-Za-z0-9][A-Za-z0-9._-]*$ (starts with ASCII letter/digit), rejecting HTTP(S)/file userinfo and SSH passwords while allowing passwordless SSH usernames (e.g. ssh://git@example.org/demo.git), rejecting tokens/traversal/query/fragment, and refusing duplicates (exits 2 on missing/extra args or unknown flags; exits 1 on invalid name/URL or duplicate source; run proj skill sync SOURCE afterward).',
+        'zh-cn': '纯文本无头命令（传 --json 退出 2）：向 ~/.config/proj/sources.tsv 注册新技能源，校验名称符合 ^[A-Za-z0-9][A-Za-z0-9._-]*$（ASCII 字母或数字开头），拒绝 HTTP(S)/file userinfo 与 SSH 密码而允许无密码 SSH 用户名（如 ssh://git@example.org/demo.git），拒绝令牌/路径穿越/查询串/片段与重名覆盖（缺参/多参/未知标志退出 2；非法名称、被拒 URL 或重名退出 1；随后执行 proj skill sync SOURCE）。',
       },
     },
     {
@@ -875,8 +875,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj pr-audit [--repo DIR] [--base REF] [--head REF] [--pr-body PR_BODY_FILE] [--require-pr-body] [--json]',
       description: {
-        en: 'Classify deterministic LOW | MEDIUM | HIGH diff blast-radius risk from merge-base(base, head)..head and run rollback_plan, public_safety, head-commit skill_parity, and standalone oxlint checks (validating --head .oxlintrc.json and running oxlint --disable-nested-config --deny-warnings over committed tools/kb/ and tools/quota/ .mjs blobs, recording non-fatal skipped_missing_binary if oxlint is absent on PATH; advisory <= 25-line ## Structural Sketch guidance for MEDIUM/HIGH PRs; exits 0 ok, 1 check failed, 2 CLI/Git/unsafe-path error).',
-        'zh-cn': '基于 merge-base(base, head)..head 确定性判定 LOW | MEDIUM | HIGH 爆炸半径风险等级，并执行 rollback_plan、public_safety、基于 --head 的 skill_parity 与独立 oxlint 静态检查（严格校验 --head .oxlintrc.json 后以 --disable-nested-config --deny-warnings 扫描已提交的 tools/kb/ 与 tools/quota/ .mjs 文件；PATH 缺少 oxlint 时记录非致命 skipped_missing_binary；MEDIUM/HIGH PR 建议附带 <= 25 行 ## Structural Sketch；退出码 0 通过，1 检查失败，2 参数/Git/非法路径错误）。',
+        en: 'Classify deterministic LOW | MEDIUM | HIGH diff blast-radius risk from merge-base(base, head)..head and run rollback_plan, public_safety, head-commit skill_parity, and standalone oxlint checks (validates --head .oxlintrc.json first, then checks PATH so skipped_missing_binary wins before target-emptiness/materialization while no_mjs_targets and 4 MiB per-blob materialization apply only when oxlint is present to run --disable-nested-config --deny-warnings over committed tools/kb/ and tools/quota/ .mjs blobs; advisory <= 25-line ## Structural Sketch guidance for MEDIUM/HIGH PRs; exits 0 ok, 1 check failed, 2 CLI/Git/unsafe-path error).',
+        'zh-cn': '基于 merge-base(base, head)..head 确定性判定 LOW | MEDIUM | HIGH 爆炸半径风险等级，并执行 rollback_plan、public_safety、基于 --head 的 skill_parity 与独立 oxlint 静态检查（先校验 --head .oxlintrc.json，再检查 PATH 使 skipped_missing_binary 优先于空目标判定与落盘；仅当 oxlint 存在时才适用 no_mjs_targets 并在落盘阶段强制 4 MiB 上限后以 --disable-nested-config --deny-warnings 扫描 tools/kb/ 与 tools/quota/ .mjs Blob；MEDIUM/HIGH PR 建议附带 <= 25 行 ## Structural Sketch；退出码 0 通过，1 检查失败，2 参数/Git/非法路径错误）。',
       },
     },
   ],
@@ -1776,8 +1776,8 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
       'zh-cn': 'proj CLI：受监督 Web 服务、Web Doctor 与 PR 风险分级',
     },
     summary: {
-      en: `Headless --json commands, ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), curated skill sources (mattpocock, pstack, humanlayer) with headless source-add / install-preset, supervised web daemons with proj web doctor, and proj pr-audit with Oxlint.`,
-      'zh-cn': `覆盖无头 --json 命令契约、${PROJ_CATEGORIES.length} 个项目分类目录、精选技能源（mattpocock、pstack、humanlayer）及无头注册/预设安装、含 proj web doctor 冒烟巡检的受监督 Web 服务，以及集成 Oxlint 的 proj pr-audit 风险分级。`,
+      en: `Headless CLI (--json where supported), ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), curated skill sources (mattpocock, pstack, humanlayer) with headless source-add / install-preset, supervised web daemons with proj web doctor, and proj pr-audit with Oxlint.`,
+      'zh-cn': `覆盖无头 CLI（支持子命令提供 --json）、${PROJ_CATEGORIES.length} 个项目分类目录、精选技能源（mattpocock、pstack、humanlayer）及无头注册/预设安装、含 proj web doctor 冒烟巡检的受监督 Web 服务，以及集成 Oxlint 的 proj pr-audit 风险分级。`,
     },
   },
   {
