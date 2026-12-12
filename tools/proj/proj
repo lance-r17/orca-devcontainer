@@ -47,6 +47,11 @@ Bot sync:
   proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|export] [--adopt] [--dry-run] [--json]
     note: --adopt stamps .env-bot-managed on both live and backup bot directories (mutating the backup source on apply --adopt and live source on export --adopt); --dry-run is always read-only on both sides.
 
+Bot team scaffolding:
+  proj bot-team list [--json]
+  proj bot-team render --pattern <a|b|c|d|e> --repo <owner/repo|cat/name> --out <dir> [--builder-agent <id>] [--auditor-agent <id>] [--fence-a <paths>] [--fence-b <paths>] [--allow-same-engine] [--dry-run] [--json]
+    note: --out must be a fresh non-existent path (published atomically via renameat2 RENAME_NOREPLACE); local <cat/name> clones resolve github.com origins only.
+
 Orca server:
   proj server status [--json]
   proj server pair-url [address]
@@ -77,7 +82,7 @@ PR audit:
   proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]
 
 Misc:
-  proj self install-skill   install the proj-cli agent skill into ~/.agents/skills
+  proj self install-skill   install built-in skills (proj-cli, orca-bot-playbook) into ~/.agents/skills
   proj self update          pull the devcontainer repo and refresh the skill
 EOF
 }
@@ -190,6 +195,101 @@ cli_bot_sync() {
 	bot_sync "$mode" "$dir" "$bots_csv" "$exclude_csv" "$dry_run" "$json" "$adopt"
 }
 
+cli_bot_team() {
+	local verb="${1:-}"
+	shift || true
+	case "$verb" in
+		list)
+			local json=0
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--json) json=1; shift ;;
+					-h|--help) cli_usage; return 0 ;;
+					--) shift; break ;;
+					-*) echo "unknown flag for bot-team list: $1" >&2; return 2 ;;
+					*) echo "unexpected argument for bot-team list: $1" >&2; return 2 ;;
+				esac
+			done
+			[ $# -eq 0 ] || { echo "unexpected argument for bot-team list: $1" >&2; return 2; }
+			bot_team_list "$json" ;;
+		render)
+			local pattern="" repo="" out="" builder_agent="antigravity" auditor_agent="pi"
+			local fence_a="src/,tools/" fence_b="site/,docs/" allow_same_engine=0 dry_run=0 json=0 val=""
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--pattern)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--pattern needs a value" >&2; return 2; }
+						pattern="$2"; shift 2 ;;
+					--pattern=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--pattern requires a non-empty value" >&2; return 2; }
+						pattern="$val"; shift ;;
+					--repo)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--repo needs a value" >&2; return 2; }
+						repo="$2"; shift 2 ;;
+					--repo=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--repo requires a non-empty value" >&2; return 2; }
+						repo="$val"; shift ;;
+					--out)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--out needs a value" >&2; return 2; }
+						out="$2"; shift 2 ;;
+					--out=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--out requires a non-empty value" >&2; return 2; }
+						out="$val"; shift ;;
+					--builder-agent)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--builder-agent needs a value" >&2; return 2; }
+						builder_agent="$2"; shift 2 ;;
+					--builder-agent=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--builder-agent requires a non-empty value" >&2; return 2; }
+						builder_agent="$val"; shift ;;
+					--auditor-agent)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--auditor-agent needs a value" >&2; return 2; }
+						auditor_agent="$2"; shift 2 ;;
+					--auditor-agent=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--auditor-agent requires a non-empty value" >&2; return 2; }
+						auditor_agent="$val"; shift ;;
+					--fence-a)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--fence-a needs a value" >&2; return 2; }
+						fence_a="$2"; shift 2 ;;
+					--fence-a=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--fence-a requires a non-empty value" >&2; return 2; }
+						fence_a="$val"; shift ;;
+					--fence-b)
+						[ $# -ge 2 ] && [ -n "$2" ] || { echo "--fence-b needs a value" >&2; return 2; }
+						fence_b="$2"; shift 2 ;;
+					--fence-b=*)
+						val="${1#*=}"
+						[ -n "$val" ] || { echo "--fence-b requires a non-empty value" >&2; return 2; }
+						fence_b="$val"; shift ;;
+					--allow-same-engine) allow_same_engine=1; shift ;;
+					--dry-run) dry_run=1; shift ;;
+					--json) json=1; shift ;;
+					-h|--help) cli_usage; return 0 ;;
+					--) shift; break ;;
+					-*) echo "unknown flag for bot-team render: $1" >&2; return 2 ;;
+					*) echo "unexpected argument for bot-team render: $1" >&2; return 2 ;;
+				esac
+			done
+			[ $# -eq 0 ] || { echo "unexpected argument for bot-team render: $1" >&2; return 2; }
+			if [ -z "$pattern" ] || [ -z "$repo" ] || [ -z "$out" ]; then
+				echo "usage: proj bot-team render --pattern <a|b|c|d|e> --repo <owner/repo|cat/name> --out <dir> [--builder-agent <id>] [--auditor-agent <id>] [--fence-a <paths>] [--fence-b <paths>] [--allow-same-engine] [--dry-run] [--json]" >&2
+				return 2
+			fi
+			bot_team_render "$pattern" "$repo" "$out" "$builder_agent" "$auditor_agent" "$fence_a" "$fence_b" "$allow_same_engine" "$dry_run" "$json" ;;
+		-h|--help)
+			cli_usage
+			return 0 ;;
+		*)
+			echo "usage: proj bot-team <list|render> ..." >&2
+			return 2 ;;
+	esac
+}
+
 cli_quota() {
 	local quota_bin="$PROJ_DIR/../quota/quota"
 	if [ ! -x "$quota_bin" ]; then
@@ -299,6 +399,10 @@ cli_main() {
 		bot-sync)
 			shift
 			cli_bot_sync "$@"
+			return $? ;;
+		bot-team)
+			shift
+			cli_bot_team "$@"
 			return $? ;;
 		manifest)
 			shift
@@ -419,11 +523,7 @@ cli_main() {
 			git -C "$PROJ_DIR/../.." pull --ff-only \
 				&& cli_main self install-skill ;;
 		"self install-skill")
-			mkdir -p "$HOME/.agents/skills"
-			# goes through the normal install path so it is tracked in the
-			# manifest (source=self) with containment checks and staleness tracking
-			skill_install self proj-cli user \
-				&& echo "installed: $HOME/.agents/skills/proj-cli" ;;
+			proj_self_install_skills ;;
 		"web list")
 			if [ "${1:-}" = "--json" ]; then web_list | tsv_to_json port bind process pid local_url tailnet_url
 			else web_list; fi ;;

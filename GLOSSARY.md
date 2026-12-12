@@ -31,6 +31,19 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
 - **Repo-managed bot** — a project-owned bot whose parity is governed by a
   repository (`.repo-managed`, `.proj-bot-ignore`, Git tracking, `SOUL.md`/`bot.json`
   repo provenance, or exclude globs) and always refused by `proj bot-sync`.
+- **`orca-bot-playbook`** — the built-in Agent Skill bundled under
+  `tools/proj/skills/orca-bot-playbook/` (installed alongside `proj-cli` into
+  `~/.agents/skills/` via `proj self install-skill`) documenting Orca execution
+  primitives, `Expected Pain` sizing, the 5 universal repo-agnostic topologies
+  (`a`..`e`), the 4-step HITL onboarding workflow, the 10 Software Factory
+  guardrails (`G1`–`G10`), and the 9 anti-patterns matrix.
+- **Bot team bundle** — the deterministic directory scaffold rendered by
+  `proj bot-team render`, containing either **Environment bot** charters
+  (`bots.tsv` + `bots/<bot-id>/SOUL.md` with `<!-- env-bot-managed -->` ready for
+  `proj bot-sync apply`) for patterns `a`, `b`, `d`, `e` or **Repo-managed bot**
+  charters (`docs/factory/bots/<bot-id>/SOUL.md` with `<!-- repo-managed -->`
+  and `.repo-managed`) for pattern `c`, plus reviewable `offer-bots.sh`,
+  `labels.sh`, and `0`-token `--precheck` `automations.sh` scripts.
 - **Managed service** — a daemonized command registered in
   `${PROJ_STATE}/web.tsv` (`proj web start` or `proj web ensure`) running
   under `tools/proj/web-supervisor.py`, with distinct **supervisor identity**
