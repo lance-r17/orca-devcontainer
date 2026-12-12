@@ -1,5 +1,17 @@
 ---
-import { BOT_TOPOLOGIES, type OrbEdgeSpec, type OrbNodeSpec } from '../data/bot-playbook';
+import {
+  CANONICAL_DEFAULT_SELECTED,
+  CANONICAL_TOPOLOGIES,
+  SCENARIO_I18N,
+} from '../data/bot-playbook';
+import {
+  pickRecommendedKey,
+  renderLegendHtml,
+  renderOrbitalSvg,
+  renderPickerHtml,
+  renderSpotlightHtml,
+  type ScenarioSelectionState,
+} from '../lib/bot-topology-renderer';
 import type { SiteLocale } from '../utils/paths';
 
 interface Props {
@@ -8,1090 +20,920 @@ interface Props {
 
 const { locale } = Astro.props;
 const isZh = locale === 'zh-cn';
+const strings = SCENARIO_I18N[locale];
+
+const initialKey = 'C';
+const initialTopo = CANONICAL_TOPOLOGIES[initialKey];
+const initialSelId = CANONICAL_DEFAULT_SELECTED[initialKey];
+const initialSelState: ScenarioSelectionState = {
+  surface: 'coupled',
+  channel: 'local',
+  risk: 'medium',
+};
+const initialRec = pickRecommendedKey(initialSelState);
+
+const initialPickerHtml = renderPickerHtml(locale, initialKey, initialRec.key);
+const initialSvgHtml = renderOrbitalSvg(initialTopo, locale, initialSelId, 'data-sc-node', 'stage-main');
+const initialSpotlightHtml = renderSpotlightHtml(initialTopo, locale, initialSelId, 'spot-main');
+const initialLegendHtml = renderLegendHtml(locale);
 
 const mdSummary = isZh
-  ? '> 交互式 Style C 星座拓扑浏览器（模式 A–E）：页面交互视图支持切换 5 种场景与拓扑星座图；下方参考表与命令模板提供完整结构化对照。'
-  : '> Interactive Style C Orbital Topology Explorer (Patterns A–E): switch between all 5 scenarios and orbital constellations in the browser; the reference table below provides the full text/GFM specification.';
-
-function nodeRadius(kind: OrbNodeSpec['kind']): number {
-  if (kind === 'human') return 38;
-  if (kind === 'bot') return 32;
-  return 23;
-}
-
-function nodePillYOffset(kind: OrbNodeSpec['kind']): number {
-  if (kind === 'human') return 48;
-  if (kind === 'bot') return 40;
-  return 31;
-}
-
-function hexPoints(r: number): string {
-  const pts: string[] = [];
-  for (let i = 0; i < 6; i++) {
-    const angle = (Math.PI / 180) * (60 * i - 90);
-    const px = Math.round(r * Math.cos(angle) * 10) / 10;
-    const py = Math.round(r * Math.sin(angle) * 10) / 10;
-    pts.push(`${px},${py}`);
-  }
-  return pts.join(' ');
-}
-
-function computeEdgePath(edge: OrbEdgeSpec, nodesById: Map<string, OrbNodeSpec>): string {
-  const src = nodesById.get(edge.from);
-  const dst = nodesById.get(edge.to);
-  if (!src || !dst) return '';
-
-  const sr = nodeRadius(src.kind) + 5;
-  const dr = nodeRadius(dst.kind) + 7;
-  const dx = dst.x - src.x;
-  const dy = dst.y - src.y;
-
-  // Explicit cubic routing around intermediate center medallions/pills
-  if (edge.cubicControl) {
-    const dir = dx >= 0 ? 1 : -1;
-    const sx = src.x + dir * sr;
-    const sy = src.y;
-    const ex = dst.x + (dx >= 0 ? -dr * 0.85 : dr * 0.92);
-    const ey = dst.y - dr * 0.32;
-    const [c1x, c1y, c2x, c2y] = edge.cubicControl;
-    return `M ${Math.round(sx)},${Math.round(sy)} C ${c1x},${c1y} ${c2x},${c2y} ${Math.round(ex)},${Math.round(ey)}`;
-  }
-
-  // Vertical connection pointing up into top node (avoid its pill right below it)
-  if (Math.abs(dx) < 12 && dy < 0) {
-    const sx = src.x + sr * 0.92;
-    const sy = src.y - sr * 0.25;
-    const ex = dst.x + dr * 0.95;
-    const ey = dst.y + 8;
-    const cx = src.x + 148;
-    const cy = Math.round((src.y + dst.y) * 0.44);
-    return `M ${Math.round(sx)},${Math.round(sy)} Q ${cx},${cy} ${Math.round(ex)},${Math.round(ey)}`;
-  }
-
-  // Vertical connection pointing down from a node (route cleanly around source's bottom pill)
-  if (Math.abs(dx) < 12 && dy > 0) {
-    const sx = src.x - sr * 0.92;
-    const sy = src.y + sr * 0.25;
-    const ex = dst.x - dr * 0.95;
-    const ey = dst.y - 8;
-    const cx = src.x - 148;
-    const cy = Math.round((src.y + dst.y) * 0.54);
-    return `M ${Math.round(sx)},${Math.round(sy)} Q ${cx},${cy} ${Math.round(ex)},${Math.round(ey)}`;
-  }
-
-  // Diagonal connection starting downward from center medallion: exit horizontally from side of medallion to avoid its bottom pill
-  if (dy > 40 && Math.abs(dx) >= 12) {
-    const dir = dx > 0 ? 1 : -1;
-    const sx = src.x + dir * sr;
-    const sy = src.y + 4;
-    const ex = dst.x - dir * (dr * 0.38);
-    const ey = dst.y - dr;
-    const cx = Math.round(src.x + dx * 0.62);
-    const cy = Math.round(src.y + dy * 0.22);
-    return `M ${Math.round(sx)},${Math.round(sy)} Q ${cx},${cy} ${Math.round(ex)},${Math.round(ey)}`;
-  }
-
-  // Diagonal connection moving upward toward another node: exit top of source medallion
-  if (dy < -40 && Math.abs(dx) >= 12) {
-    const dir = dx > 0 ? 1 : -1;
-    const sx = src.x + dir * (sr * 0.35);
-    const sy = src.y - sr;
-    const ex = dst.x - dir * dr;
-    const ey = dst.y + 2;
-    const cx = Math.round(src.x + dx * 0.34);
-    const cy = Math.round(dst.y + Math.abs(dy) * 0.14);
-    return `M ${Math.round(sx)},${Math.round(sy)} Q ${cx},${cy} ${Math.round(ex)},${Math.round(ey)}`;
-  }
-
-  const dist = Math.hypot(dx, dy) || 1;
-  const ux = dx / dist;
-  const uy = dy / dist;
-  const sx = src.x + ux * sr;
-  const sy = src.y + uy * sr;
-  const ex = dst.x - ux * dr;
-  const ey = dst.y - uy * dr;
-  return `M ${Math.round(sx)},${Math.round(sy)} L ${Math.round(ex)},${Math.round(ey)}`;
-}
-
-function toneStroke(tone: OrbEdgeSpec['tone']): string {
-  if (tone === 'gold') return '#fbbf24';
-  if (tone === 'indigo') return '#818cf8';
-  if (tone === 'cyan') return '#38bdf8';
-  return 'rgba(255, 255, 255, 0.28)';
-}
-
-function markerEndId(tone: OrbEdgeSpec['tone']): string {
-  if (tone === 'gold') return 'url(#orb-arrow-gold)';
-  if (tone === 'indigo') return 'url(#orb-arrow-indigo)';
-  return 'url(#orb-arrow-cyan)';
-}
-
-function markerStartId(tone: OrbEdgeSpec['tone'], bidirectional?: boolean): string | undefined {
-  if (!bidirectional) return undefined;
-  if (tone === 'gold') return 'url(#orb-arrow-gold-rev)';
-  if (tone === 'indigo') return 'url(#orb-arrow-indigo-rev)';
-  return 'url(#orb-arrow-cyan-rev)';
-}
-
-const outerHex = hexPoints(23);
-const innerHex = hexPoints(14);
+  ? '> 交互式 Style C 星座拓扑浏览器（模式 C、B、A、D、E）：页面交互视图支持切换 5 种组队星轨、点击节点详情与 3 维度场景选型；下方参考表提供完整结构化对照。'
+  : '> Interactive Style C Orbital Constellation Explorer (Patterns C, B, A, D, E): switch among all 5 orbital constellations, click nodes to inspect contracts, and size scenarios across 3 dimensions; the reference table below provides the full GFM specification.';
 ---
 
 <section
   class="vm-bot-explorer not-content"
   data-bot-explorer
-  data-active-pattern="a"
-  data-copy-label={isZh ? '复制' : 'COPY'}
-  data-copied-label={isZh ? '已复制' : 'COPIED'}
+  data-locale={locale}
+  data-active-pattern={initialKey}
+  data-recommended-pattern={initialRec.key}
   data-md-summary={mdSummary}
   aria-label={isZh ? 'Orca Bot 星座拓扑浏览器' : 'Orca Bot Orbital Constellation Explorer'}
 >
-  {/* 1. Scenario Selector */}
-  <div class="vm-orb-scenario-bar">
-    <span class="vm-orb-bar-label">
-      {isZh ? '场景匹配 // SCENARIO' : 'SCENARIO // EXPECTED PAIN'}
-    </span>
-    <div
-      class="vm-orb-scenario-list"
-      role="group"
-      aria-label={isZh ? '按场景匹配拓扑模式' : 'Match topology by team scenario'}
-    >
-      {BOT_TOPOLOGIES.map((t, idx) => (
-        <button
-          type="button"
-          class:list={['vm-orb-scenario-btn', { 'is-active': idx === 0 }]}
-          data-scenario-trigger={t.id}
-          data-single-line-heading
-          aria-pressed={idx === 0 ? 'true' : 'false'}
-        >
-          <span class="vm-orb-scenario-key">{t.code}</span>
-          <span class="vm-orb-scenario-text">{isZh ? t.scenarioLabel['zh-cn'] : t.scenarioLabel.en}</span>
-        </button>
-      ))}
+  {/* 1. 5-Pattern Orbital Picker (C, B, A, D, E order) */}
+  <div class="sc-picker" data-sc-picker set:html={initialPickerHtml} />
+
+  {/* 2. Canonical Obsidian-Aurora Style C Stage */}
+  <div class="sc-stage">
+    <div class="sc-stage-bar">
+      <div class="sc-stage-heading">
+        <div class="sc-kicker" data-sc-kicker>{initialTopo.kicker[locale]}</div>
+        <h3 class="sc-stage-title" data-sc-title>{initialTopo.name[locale]}</h3>
+      </div>
+      <div class="sc-chips">
+        <span class="sc-chip cyan" data-sc-chip-hops>{initialTopo.hops}</span>
+        <span class="sc-chip" data-sc-chip-engines>{initialTopo.engines}</span>
+        <span class="sc-chip gold" data-sc-chip-mode>{initialTopo.mode}</span>
+      </div>
+    </div>
+
+    <div class="sc-svg-wrap" data-sc-svg-host set:html={initialSvgHtml} />
+
+    <div class="sc-scroll-hint" aria-hidden="true">{strings.scrollHint}</div>
+
+    <div class="sc-spotlight" data-sc-spotlight set:html={initialSpotlightHtml} />
+
+    <div class="sc-legend">
+      <div class="sc-legend-items" data-sc-legend set:html={initialLegendHtml} />
+      <span class="sc-legend-hint" data-sc-hint>{strings.hint}</span>
     </div>
   </div>
 
-  {/* 2. 5-Pattern Tabs */}
-  <div
-    class="vm-orb-tabs"
-    role="tablist"
-    aria-label={isZh ? '选择五种通用拓扑模式' : 'Select one of 5 universal topologies'}
-  >
-    {BOT_TOPOLOGIES.map((t, idx) => (
+  {/* 3. Spatial Rationale + Copy-Ready proj bot-team CLI Preview */}
+  <div class="sc-note-box" data-sc-why-box>{initialTopo.why[locale]}</div>
+
+  <div class="sc-cmd-bar">
+    <span class="sc-cmd-label">{strings.cmdLabel}</span>
+    <div class="sc-cmd-row">
+      <code class="sc-cmd-code" data-sc-cmd-code>{initialTopo.renderCommand}</code>
       <button
         type="button"
-        role="tab"
-        aria-selected={idx === 0 ? 'true' : 'false'}
-        class:list={['vm-orb-tab', { 'is-active': idx === 0 }]}
-        data-pattern-trigger={t.id}
+        class="sc-copy-btn"
+        data-sc-copy-btn
+        data-copy-label={strings.copyBtn}
+        data-copied-label={strings.copiedBtn}
       >
-        <span class="vm-orb-tab-code" data-single-line-heading>{t.tabCode}</span>
-        <span class="vm-orb-tab-sub" data-single-line-heading>
-          {isZh ? t.tabSublabel['zh-cn'] : t.tabSublabel.en}
-        </span>
+        {strings.copyBtn}
       </button>
-    ))}
+    </div>
   </div>
 
-  {/* 3. Style C Box-Free Orbital Constellation SVG Canvas */}
-  <div class="vm-orb-stage">
-    <svg
-      class="vm-orb-svg"
-      viewBox="0 0 780 560"
-      role="img"
-      aria-label={
-        isZh
-          ? 'Style C 无方框星座拓扑矢量图：展示人工双金星盘门控、常驻双环护目镜 Bot 与虚线六边形临时沙箱'
-          : 'Style C box-free orbital constellation diagram showing Human Sovereign Astrolabe gate, Persistent AI Bot visor medallions, and dashed hexagonal sandbox pods'
-      }
-    >
-      <defs>
-        <radialGradient id="orb-void-glow" cx="50%" cy="48%" r="54%">
-          <stop offset="0%" stop-color="#111626" stop-opacity="0.72" />
-          <stop offset="58%" stop-color="#080a10" stop-opacity="0.45" />
-          <stop offset="100%" stop-color="#050507" stop-opacity="0" />
-        </radialGradient>
-
-        <clipPath id="orb-stage-clip">
-          <rect x="12" y="10" width="756" height="540" />
-        </clipPath>
-
-        <clipPath id="orb-human-clip">
-          <circle cx="0" cy="0" r="28" />
-        </clipPath>
-
-        <radialGradient id="orb-human-bg" cx="35%" cy="25%" r="75%">
-          <stop offset="0%" stop-color="#1e293b" />
-          <stop offset="65%" stop-color="#0c111d" />
-          <stop offset="100%" stop-color="#05060a" />
-        </radialGradient>
-
-        <linearGradient id="orb-blazer-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#273449" />
-          <stop offset="100%" stop-color="#0b111e" />
-        </linearGradient>
-
-        <linearGradient id="orb-bot-core-ag" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#0c2638" />
-          <stop offset="100%" stop-color="#060910" />
-        </linearGradient>
-
-        <linearGradient id="orb-bot-core-pi" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="#1e1b4b" />
-          <stop offset="100%" stop-color="#070812" />
-        </linearGradient>
-
-        <marker id="orb-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 1 2 L 8.5 5 L 1 8 z" fill="#38bdf8" />
-        </marker>
-        <marker id="orb-arrow-cyan-rev" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 9 2 L 1.5 5 L 9 8 z" fill="#38bdf8" />
-        </marker>
-
-        <marker id="orb-arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 1 2 L 8.5 5 L 1 8 z" fill="#818cf8" />
-        </marker>
-        <marker id="orb-arrow-indigo-rev" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 9 2 L 1.5 5 L 9 8 z" fill="#818cf8" />
-        </marker>
-
-        <marker id="orb-arrow-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 1 2 L 8.5 5 L 1 8 z" fill="#fbbf24" />
-        </marker>
-        <marker id="orb-arrow-gold-rev" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 9 2 L 1.5 5 L 9 8 z" fill="#fbbf24" />
-        </marker>
-      </defs>
-
-      {/* Void Obsidian Background Glow & Concentric Orbital Rings (Box-Free) */}
-      <rect x="0" y="0" width="780" height="560" fill="#050507" />
-      <rect x="0" y="0" width="780" height="560" fill="url(#orb-void-glow)" />
-
-      <g clip-path="url(#orb-stage-clip)" class="vm-orb-rings" fill="none">
-        <line x1="390" y1="14" x2="390" y2="546" stroke="rgba(255,255,255,0.045)" stroke-width="1" stroke-dasharray="2 6" />
-        <line x1="28" y1="278" x2="752" y2="278" stroke="rgba(255,255,255,0.045)" stroke-width="1" stroke-dasharray="2 6" />
-        <circle cx="390" cy="278" r="118" stroke="rgba(56,189,248,0.12)" stroke-width="1" stroke-dasharray="4 6" />
-        <circle cx="390" cy="278" r="204" stroke="rgba(255,255,255,0.08)" stroke-width="1" />
-        <circle cx="390" cy="278" r="286" stroke="rgba(251,191,36,0.1)" stroke-width="1" stroke-dasharray="3 7" />
-      </g>
-
-      {BOT_TOPOLOGIES.map((topology, idx) => {
-        const nodesById = new Map(topology.nodes.map((n) => [n.id, n]));
-        return (
-          <g
-            class:list={['vm-orb-layer', { 'is-active': idx === 0 }]}
-            data-pattern-layer={topology.id}
-            style={idx === 0 ? undefined : 'display: none;'}
-          >
-            {/* Telemetry & Handoff Vectors */}
-            <g class="vm-orb-edges" fill="none">
-              {topology.edges.map((edge) => {
-                const pathD = computeEdgePath(edge, nodesById);
-                return (
-                  <path
-                    d={pathD}
-                    stroke={toneStroke(edge.tone)}
-                    stroke-width="1.5"
-                    stroke-opacity="0.72"
-                    stroke-dasharray={edge.dashed ? '5 4' : undefined}
-                    marker-end={markerEndId(edge.tone)}
-                    marker-start={markerStartId(edge.tone, edge.bidirectional)}
-                  />
-                );
-              })}
-            </g>
-
-            {/* Constellation Nodes */}
-            {topology.nodes.map((node) => {
-              const pillY = nodePillYOffset(node.kind);
-              const pillText = isZh ? node.label['zh-cn'] : node.label.en;
-              const pillX = -node.pillWidth / 2;
-
-              if (node.kind === 'human') {
-                return (
-                  <g
-                    class="vm-orb-cluster"
-                    data-node-kind="human"
-                    data-node-id={node.id}
-                    transform={`translate(${node.x}, ${node.y})`}
-                  >
-                    {/* Double Golden Astrolabe Ring */}
-                    <circle cx="0" cy="0" r="38" fill="none" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="8 4" stroke-opacity="0.86" />
-                    <line x1="0" y1="-41" x2="0" y2="-35" stroke="#fbbf24" stroke-width="1.4" />
-                    <line x1="0" y1="35" x2="0" y2="41" stroke="#fbbf24" stroke-width="1.4" />
-                    <line x1="-41" y1="0" x2="-35" y2="0" stroke="#fbbf24" stroke-width="1.4" />
-                    <line x1="35" y1="0" x2="41" y2="0" stroke="#fbbf24" stroke-width="1.4" />
-                    <circle cx="0" cy="0" r="30.5" fill="url(#orb-human-bg)" stroke="#f59e0b" stroke-width="1.6" />
-
-                    {/* Sculpted Principal Systems Architect Bust */}
-                    <g clip-path="url(#orb-human-clip)">
-                      <circle cx="0" cy="0" r="28" fill="url(#orb-human-bg)" />
-                      {/* Blazer Shoulders & Crisp Shirt Collar */}
-                      <path
-                        d="M -28,30 C -26,18 -17,13 -9,11 L 9,11 C 17,13 26,18 28,30 Z"
-                        fill="url(#orb-blazer-grad)"
-                        stroke="#475569"
-                        stroke-width="0.9"
-                      />
-                      <path d="M -7,11 L 0,21 L 7,11 L 5,7 L -5,7 Z" fill="#e2e8f0" />
-                      <path d="M -10,12 L -2,28 L -11,22 Z" fill="#334155" />
-                      <path d="M 10,12 L 2,28 L 11,22 Z" fill="#1e293b" />
-                      {/* Neck */}
-                      <path d="M -4.6,4 L 4.6,4 L 5.2,12 L -5.2,12 Z" fill="#c7b09b" />
-                      {/* Sculpted Jawline Base */}
-                      <path
-                        d="M -9.2,-7.5 C -9.4,-14.5 -5,-19.5 0,-19.5 C 5,-19.5 9.4,-14.5 9.2,-7.5 L 8.4,0.8 L 4.6,6.4 L 0,8.2 L -4.6,6.4 L -8.4,0.8 Z"
-                        fill="#d8c3ae"
-                      />
-                      {/* Three-Plane Key-Lit Facets */}
-                      <path d="M -9.0,-6.8 L -2.2,-7.5 L -1.2,7.2 L -4.6,6.1 L -8.2,0.8 Z" fill="#efe2d4" fill-opacity="0.7" />
-                      <path d="M -1.3,-11.5 L 1.2,-11.5 L 1.0,2.4 L -1.1,2.4 Z" fill="#f8efe5" fill-opacity="0.52" />
-                      <path d="M 1.4,-8.2 L 9.0,-7.0 L 8.3,0.8 L 4.6,6.4 L 0.2,8.1 Z" fill="#334155" fill-opacity="0.45" />
-                      {/* Hair Crown */}
-                      <path
-                        d="M -9.6,-7.2 C -10.4,-15.5 -5.4,-21.2 0.8,-21.0 C 6.6,-20.8 10.6,-15.2 9.5,-6.8 C 7.6,-11.6 3.5,-13.6 -0.8,-13.0 C -4.6,-12.5 -7.8,-11.2 -9.6,-7.2 Z"
-                        fill="#1e293b"
-                      />
-                      {/* Fine Titanium Half-Rim Glasses */}
-                      <rect x="-8.2" y="-6.0" width="6.2" height="3.6" rx="0.8" fill="rgba(125,211,252,0.16)" stroke="rgba(248,250,252,0.38)" stroke-width="0.6" />
-                      <rect x="2.0" y="-6.0" width="6.2" height="3.6" rx="0.8" fill="rgba(125,211,252,0.12)" stroke="rgba(248,250,252,0.34)" stroke-width="0.6" />
-                      <path d="M -9.4,-6.0 L -1.6,-6.0 Q 0,-7.0 1.6,-6.0 L 9.4,-6.0" fill="none" stroke="#f8fafc" stroke-width="1.15" />
-                    </g>
-
-                    {/* 45-Degree Approval Seal Badge */}
-                    <g transform="translate(27, -27)">
-                      <circle cx="0" cy="0" r="10.5" fill="#090b10" stroke="#fbbf24" stroke-width="1.4" />
-                      <path d="M -4.2,0.5 L -1.2,3.5 L 4.5,-3.0" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </g>
-
-                    {/* Frosted Pill */}
-                    <rect
-                      class="vm-orb-pill vm-orb-pill-human"
-                      x={pillX}
-                      y={pillY}
-                      width={node.pillWidth}
-                      height="24"
-                      rx="12"
-                      fill="rgba(16, 18, 26, 0.92)"
-                      stroke="rgba(251, 191, 36, 0.45)"
-                      stroke-width="1"
-                    />
-                    <text class="vm-orb-pill-text" x="0" y={pillY + 15.5} text-anchor="middle" fill="#fef3c7">
-                      {pillText}
-                    </text>
-                  </g>
-                );
-              }
-
-              if (node.kind === 'bot') {
-                const isPi = node.engine === 'pi';
-                const ringColor = isPi ? '#818cf8' : '#38bdf8';
-                const coreFill = isPi ? 'url(#orb-bot-core-pi)' : 'url(#orb-bot-core-ag)';
-                const satText = node.badgeCode || (isPi ? 'PI' : 'AG');
-                return (
-                  <g
-                    class="vm-orb-cluster"
-                    data-node-kind="bot"
-                    data-node-id={node.id}
-                    transform={`translate(${node.x}, ${node.y})`}
-                  >
-                    {/* Dual-Ring Visor Medallion */}
-                    <circle cx="0" cy="0" r="32" fill="none" stroke={ringColor} stroke-width="1.2" stroke-opacity="0.55" />
-                    <circle cx="0" cy="0" r="25" fill={coreFill} stroke={ringColor} stroke-width="1.7" />
-                    {/* Geometric Optical Visor Motif */}
-                    <rect x="-13" y="-5" width="26" height="10" rx="5" fill="rgba(5,5,7,0.85)" stroke={ringColor} stroke-width="1.1" />
-                    <line x1="-6.5" y1="0" x2="-2.5" y2="0" stroke={ringColor} stroke-width="2.2" stroke-linecap="round" />
-                    <line x1="2.5" y1="0" x2="6.5" y2="0" stroke={ringColor} stroke-width="2.2" stroke-linecap="round" />
-
-                    {/* 45-Degree Engine Satellite */}
-                    <g transform="translate(22, -22)">
-                      <circle cx="0" cy="0" r="10.5" fill="#050507" stroke={ringColor} stroke-width="1.4" />
-                      <text class="vm-orb-sat-code" x="0" y="3.3" text-anchor="middle" fill={ringColor}>
-                        {satText}
-                      </text>
-                    </g>
-
-                    {/* Frosted Pill */}
-                    <rect
-                      class="vm-orb-pill"
-                      x={pillX}
-                      y={pillY}
-                      width={node.pillWidth}
-                      height="24"
-                      rx="12"
-                      fill="rgba(13, 16, 24, 0.92)"
-                      stroke={isPi ? 'rgba(129,140,248,0.42)' : 'rgba(56,189,248,0.42)'}
-                      stroke-width="1"
-                    />
-                    <text class="vm-orb-pill-text" x="0" y={pillY + 15.5} text-anchor="middle" fill="#e4e7ef">
-                      {pillText}
-                    </text>
-                  </g>
-                );
-              }
-
-              return (
-                <g
-                  class="vm-orb-cluster"
-                  data-node-kind="sandbox"
-                  data-node-id={node.id}
-                  transform={`translate(${node.x}, ${node.y})`}
-                >
-                  {/* Dashed Hexagonal Hologram Pod */}
-                  <polygon
-                    points={outerHex}
-                    fill="rgba(56, 189, 248, 0.08)"
-                    stroke="#7dd3fc"
-                    stroke-width="1.35"
-                    stroke-dasharray="5 3"
-                  />
-                  <polygon
-                    points={innerHex}
-                    fill="rgba(5, 5, 7, 0.72)"
-                    stroke="rgba(129, 140, 248, 0.55)"
-                    stroke-width="1"
-                  />
-                  <text class="vm-orb-hex-code" x="0" y="3.5" text-anchor="middle" fill="#bae6fd">
-                    {node.badgeCode || 'WT'}
-                  </text>
-
-                  {/* Frosted Pill */}
-                  <rect
-                    class="vm-orb-pill"
-                    x={pillX}
-                    y={pillY}
-                    width={node.pillWidth}
-                    height="24"
-                    rx="12"
-                    fill="rgba(13, 16, 24, 0.92)"
-                    stroke="rgba(255, 255, 255, 0.22)"
-                    stroke-width="1"
-                  />
-                  <text class="vm-orb-pill-text" x="0" y={pillY + 15.5} text-anchor="middle" fill="#cbd5e1">
-                    {pillText}
-                  </text>
-                </g>
-              );
-            })}
-          </g>
-        );
-      })}
-    </svg>
-
-    {/* Compact Zero-Emoji Legend */}
-    <ul class="vm-orb-legend" aria-label={isZh ? '拓扑节点图例' : 'Constellation node legend'}>
-      <li>
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" fill="none" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="4 2" />
-          <circle cx="12" cy="12" r="5" fill="none" stroke="#f59e0b" stroke-width="1.4" />
+  {/* 4. Interactive 3-Dimension Scenario Selector */}
+  <div class="sc-card" data-sc-selector-card>
+    <div class="sc-card-head">
+      <h3 class="sc-card-title">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="M2 4h12M4 8h8M6 12h4" />
         </svg>
-        <span>{isZh ? '人工主权 / 审批门控 (Astrolabe)' : 'Human Sovereign / HITL Gate (Astrolabe)'}</span>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <circle cx="12" cy="12" r="8" fill="none" stroke="#38bdf8" stroke-width="1.4" />
-          <circle cx="18" cy="6" r="3" fill="#050507" stroke="#818cf8" stroke-width="1.3" />
-        </svg>
-        <span>{isZh ? '常驻 Bot + 45° 引擎卫星 (AG / PI)' : 'Persistent Bot + 45° Engine Satellite (AG / PI)'}</span>
-      </li>
-      <li>
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <polygon points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5" fill="rgba(56,189,248,0.12)" stroke="#7dd3fc" stroke-width="1.4" stroke-dasharray="3 2" />
-        </svg>
-        <span>{isZh ? '临时沙箱 Pod (new-child / 只读子代理)' : 'Ephemeral Sandbox Pod (new-child / Subagent)'}</span>
-      </li>
-    </ul>
-  </div>
+        <span>{strings.selInputTitle}</span>
+      </h3>
+      <span class="sc-badge sc-badge-chart-1">{strings.selBadge}</span>
+    </div>
 
-  {/* 4. Pre-Rendered Pattern Detail Panels (Zero JS HTML Rebuilding) */}
-  <div class="vm-orb-details">
-    {BOT_TOPOLOGIES.map((t, idx) => (
-      <div
-        class="vm-orb-detail"
-        data-pattern-detail={t.id}
-        hidden={idx !== 0}
-      >
-        <div class="vm-orb-detail-head">
-          <div class="vm-orb-head-main">
-            <h3 class="vm-orb-card-heading" data-single-line-heading>
-              {isZh ? t.shortHeading['zh-cn'] : t.shortHeading.en}
-            </h3>
-            <p class="vm-orb-canonical">
-              {isZh ? t.canonicalName['zh-cn'] : t.canonicalName.en}
-            </p>
-          </div>
-          <span class:list={['vm-orb-track-badge', t.ownership === 'repo-managed' ? 'is-repo' : 'is-env']}>
-            {t.ownership === 'repo-managed'
-              ? isZh
-                ? 'REPO-MANAGED // 仓库托管'
-                : 'REPO-MANAGED TRACK'
-              : isZh
-                ? 'ENVIRONMENT // 环境级'
-                : 'ENVIRONMENT TRACK'}
-          </span>
-        </div>
-
-        <dl class="vm-orb-metrics">
-          <div class="vm-orb-metric">
-            <dt>{isZh ? '常驻 BOT 数' : 'PERSISTENT BOTS'}</dt>
-            <dd>{t.botsCount}</dd>
-          </div>
-          <div class="vm-orb-metric">
-            <dt>{isZh ? '所有权轨道' : 'OWNERSHIP'}</dt>
-            <dd>{t.ownership}</dd>
-          </div>
-          <div class="vm-orb-metric">
-            <dt>{isZh ? '每 PR 通信跳数' : 'HOPS / PR'}</dt>
-            <dd>{t.hops}</dd>
-          </div>
-          <div class="vm-orb-metric">
-            <dt>{isZh ? '默认引擎配置' : 'DEFAULT ENGINES'}</dt>
-            <dd>{isZh ? t.enginesSummary['zh-cn'] : t.enginesSummary.en}</dd>
-          </div>
-        </dl>
-
-        <div class="vm-orb-fit-grid">
-          <div class="vm-orb-fit-cell">
-            <span class="vm-orb-fit-kicker">{isZh ? '适用场景 // WHEN TO USE' : 'WHEN TO USE'}</span>
-            <p>{isZh ? t.whenToUse['zh-cn'] : t.whenToUse.en}</p>
-          </div>
-          <div class="vm-orb-fit-cell">
-            <span class="vm-orb-fit-kicker">{isZh ? '规避拆分 // WHEN TO AVOID' : 'WHEN TO AVOID'}</span>
-            <p>{isZh ? t.whenToAvoid['zh-cn'] : t.whenToAvoid.en}</p>
-          </div>
-        </div>
-
-        <div class="vm-orb-roster-wrap">
-          <span class="vm-orb-fit-kicker">{isZh ? '角色与触发矩阵 // ROLE ROSTER' : 'ROLE ROSTER & POLLING'}</span>
-          <ul class="vm-orb-roster">
-            {t.roles.map((r) => (
-              <li>
-                <code>{r.id}</code>
-                <span class="vm-orb-role-title">{isZh ? r.role['zh-cn'] : r.role.en}</span>
-                <span class="vm-orb-role-meta">
-                  {r.agent} · {r.surface} · {r.poll}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        <div class="vm-orb-cmd-bar">
-          <span class="vm-orb-cmd-label">
-            {isZh ? '渲染脚手架预览命令' : 'DETERMINISTIC BUNDLE PREVIEW'}
-          </span>
-          <div class="vm-orb-cmd-row">
-            <code class="vm-orb-cmd-code" data-orb-cmd={t.id}>{t.renderCommand}</code>
-            <button
-              type="button"
-              class="vm-orb-copy-btn"
-              data-orb-copy={t.renderCommand}
-              aria-label={isZh ? `复制模式 ${t.code} 渲染命令` : `Copy Pattern ${t.code} render command`}
-            >
-              {isZh ? '复制' : 'COPY'}
-            </button>
-          </div>
+    <div class="sc-grid-3">
+      <div class="sc-field-group">
+        <div class="sc-field-label">{strings.qSurface}</div>
+        <div class="sc-option-row" data-sc-opt-group="surface">
+          <button type="button" class="sc-opt-btn" data-val="single" aria-pressed="false">{strings.sSingle}</button>
+          <button type="button" class="sc-opt-btn" data-val="disjoint" aria-pressed="false">{strings.sDisjoint}</button>
+          <button type="button" class="sc-opt-btn" data-val="coupled" aria-pressed="true">{strings.sCoupled}</button>
+          <button type="button" class="sc-opt-btn" data-val="sweep" aria-pressed="false">{strings.sSweep}</button>
         </div>
       </div>
-    ))}
+
+      <div class="sc-field-group">
+        <div class="sc-field-label">{strings.qChannel}</div>
+        <div class="sc-option-row" data-sc-opt-group="channel">
+          <button type="button" class="sc-opt-btn" data-val="local" aria-pressed="true">{strings.cLocal}</button>
+          <button type="button" class="sc-opt-btn" data-val="cron" aria-pressed="false">{strings.cCron}</button>
+          <button type="button" class="sc-opt-btn" data-val="external" aria-pressed="false">{strings.cExternal}</button>
+        </div>
+      </div>
+
+      <div class="sc-field-group">
+        <div class="sc-field-label">{strings.qRisk}</div>
+        <div class="sc-option-row cols-3" data-sc-opt-group="risk">
+          <button type="button" class="sc-opt-btn" data-val="low" aria-pressed="false">LOW</button>
+          <button type="button" class="sc-opt-btn" data-val="medium" aria-pressed="true">MEDIUM</button>
+          <button type="button" class="sc-opt-btn" data-val="high" aria-pressed="false">HIGH</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="sc-sel-result">
+      <div class="sc-sel-meta">
+        <span class="sc-kicker" data-sc-sel-kicker>{`${strings.selBestPrefix}${initialTopo.name[locale]}`}</span>
+        <span class="sc-chip cyan" data-sc-sel-ceremony>{initialRec.ceremony}</span>
+      </div>
+      <div class="sc-note-box" data-sc-sel-pitfall>{initialRec.pitfall[locale]}</div>
+    </div>
   </div>
 </section>
 
 <script>
-  function initBotTopologyExplorers() {
+  import {
+    CANONICAL_DEFAULT_SELECTED,
+    CANONICAL_TOPOLOGIES,
+    SCENARIO_I18N,
+    type CanonicalPatternKey,
+  } from '../data/bot-playbook';
+  import {
+    pickRecommendedKey,
+    renderOrbitalSvg,
+    renderPickerHtml,
+    renderSpotlightHtml,
+    type ScenarioSelectionState,
+  } from '../lib/bot-topology-renderer';
+  import type { SiteLocale } from '../utils/paths';
+
+  function initCanonicalBotExplorers() {
     const explorers = document.querySelectorAll<HTMLElement>('[data-bot-explorer]');
     for (const root of explorers) {
       if (root.dataset.initialized === 'true') continue;
       root.dataset.initialized = 'true';
 
-      const scenarioBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-scenario-trigger]')];
-      const patternTabs = [...root.querySelectorAll<HTMLButtonElement>('[data-pattern-trigger]')];
-      const svgLayers = [...root.querySelectorAll<SVGGElement>('[data-pattern-layer]')];
-      const detailPanels = [...root.querySelectorAll<HTMLElement>('[data-pattern-detail]')];
+      const locale: SiteLocale = root.dataset.locale === 'zh-cn' ? 'zh-cn' : 'en';
+      const strings = SCENARIO_I18N[locale];
 
-      const selectPattern = (patternId: string) => {
-        root.dataset.activePattern = patternId;
+      let activeTopo: CanonicalPatternKey =
+        (root.dataset.activePattern as CanonicalPatternKey) || 'C';
+      let recommendedKey: CanonicalPatternKey =
+        (root.dataset.recommendedPattern as CanonicalPatternKey) || 'C';
 
-        for (const btn of scenarioBtns) {
-          const active = btn.dataset.scenarioTrigger === patternId;
-          btn.classList.toggle('is-active', active);
-          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-        }
+      const selectedByTopo: Record<CanonicalPatternKey, string> = {
+        ...CANONICAL_DEFAULT_SELECTED,
+      };
 
-        for (const tab of patternTabs) {
-          const active = tab.dataset.patternTrigger === patternId;
-          tab.classList.toggle('is-active', active);
-          tab.setAttribute('aria-selected', active ? 'true' : 'false');
-        }
+      const selState: ScenarioSelectionState = {
+        surface: 'coupled',
+        channel: 'local',
+        risk: 'medium',
+      };
 
-        for (const layer of svgLayers) {
-          const active = layer.dataset.patternLayer === patternId;
-          layer.classList.toggle('is-active', active);
-          layer.style.display = active ? '' : 'none';
-        }
+      const pickerEl = root.querySelector<HTMLElement>('[data-sc-picker]');
+      const kickerEl = root.querySelector<HTMLElement>('[data-sc-kicker]');
+      const titleEl = root.querySelector<HTMLElement>('[data-sc-title]');
+      const hopsEl = root.querySelector<HTMLElement>('[data-sc-chip-hops]');
+      const enginesEl = root.querySelector<HTMLElement>('[data-sc-chip-engines]');
+      const modeEl = root.querySelector<HTMLElement>('[data-sc-chip-mode]');
+      const svgHostEl = root.querySelector<HTMLElement>('[data-sc-svg-host]');
+      const spotlightEl = root.querySelector<HTMLElement>('[data-sc-spotlight]');
+      const whyBoxEl = root.querySelector<HTMLElement>('[data-sc-why-box]');
+      const cmdCodeEl = root.querySelector<HTMLElement>('[data-sc-cmd-code]');
+      const copyBtnEl = root.querySelector<HTMLButtonElement>('[data-sc-copy-btn]');
+      const selKickerEl = root.querySelector<HTMLElement>('[data-sc-sel-kicker]');
+      const selCeremonyEl = root.querySelector<HTMLElement>('[data-sc-sel-ceremony]');
+      const selPitfallEl = root.querySelector<HTMLElement>('[data-sc-sel-pitfall]');
 
-        for (const panel of detailPanels) {
-          const active = panel.dataset.patternDetail === patternId;
-          if (active) {
-            panel.removeAttribute('hidden');
-          } else {
-            panel.setAttribute('hidden', '');
-          }
+      const bindStageNodes = () => {
+        if (!svgHostEl) return;
+        const nodes = svgHostEl.querySelectorAll<SVGGElement>('[data-sc-node]');
+        for (const nodeEl of nodes) {
+          const selectThisNode = () => {
+            const nodeId = nodeEl.getAttribute('data-sc-node');
+            if (!nodeId) return;
+            selectedByTopo[activeTopo] = nodeId;
+            renderStage();
+          };
+          nodeEl.addEventListener('click', selectThisNode);
+          nodeEl.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              selectThisNode();
+            }
+          });
         }
       };
 
-      for (const btn of scenarioBtns) {
-        btn.addEventListener('click', () => {
-          const pid = btn.dataset.scenarioTrigger;
-          if (pid) selectPattern(pid);
-        });
+      const renderPicker = () => {
+        if (!pickerEl) return;
+        pickerEl.innerHTML = renderPickerHtml(locale, activeTopo, recommendedKey);
+        const btns = pickerEl.querySelectorAll<HTMLButtonElement>('.sc-pick-btn');
+        for (const btn of btns) {
+          btn.addEventListener('click', () => {
+            const key = btn.dataset.t as CanonicalPatternKey | undefined;
+            if (!key || !CANONICAL_TOPOLOGIES[key]) return;
+            activeTopo = key;
+            renderPicker();
+            renderStage();
+          });
+        }
+      };
+
+      const renderStage = () => {
+        const topo = CANONICAL_TOPOLOGIES[activeTopo];
+        const selId = selectedByTopo[activeTopo] || topo.nodes[0].id;
+        root.dataset.activePattern = activeTopo;
+
+        if (kickerEl) kickerEl.textContent = topo.kicker[locale];
+        if (titleEl) titleEl.textContent = topo.name[locale];
+        if (hopsEl) hopsEl.textContent = topo.hops;
+        if (enginesEl) enginesEl.textContent = topo.engines;
+        if (modeEl) modeEl.textContent = topo.mode;
+        if (whyBoxEl) whyBoxEl.textContent = topo.why[locale];
+        if (cmdCodeEl) cmdCodeEl.textContent = topo.renderCommand;
+
+        if (svgHostEl) {
+          svgHostEl.innerHTML = renderOrbitalSvg(topo, locale, selId, 'data-sc-node', 'stage-main');
+          bindStageNodes();
+        }
+        if (spotlightEl) {
+          spotlightEl.innerHTML = renderSpotlightHtml(topo, locale, selId, 'spot-main');
+        }
+      };
+
+      const renderRecommendation = (syncStage: boolean) => {
+        const rec = pickRecommendedKey(selState);
+        recommendedKey = rec.key;
+        root.dataset.recommendedPattern = rec.key;
+        const recTopo = CANONICAL_TOPOLOGIES[rec.key];
+
+        if (selKickerEl) selKickerEl.textContent = `${strings.selBestPrefix}${recTopo.name[locale]}`;
+        if (selCeremonyEl) selCeremonyEl.textContent = rec.ceremony;
+        if (selPitfallEl) selPitfallEl.textContent = rec.pitfall[locale];
+
+        if (syncStage) {
+          activeTopo = rec.key;
+        }
+        renderPicker();
+        if (syncStage) {
+          renderStage();
+        }
+      };
+
+      const optGroups = root.querySelectorAll<HTMLElement>('[data-sc-opt-group]');
+      for (const group of optGroups) {
+        const key = group.dataset.scOptGroup as keyof ScenarioSelectionState | undefined;
+        if (!key) continue;
+        const btns = group.querySelectorAll<HTMLButtonElement>('.sc-opt-btn');
+        for (const btn of btns) {
+          btn.addEventListener('click', () => {
+            const val = btn.dataset.val;
+            if (!val) return;
+            (selState as Record<string, string>)[key] = val;
+            for (const b of btns) {
+              b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+            }
+            renderRecommendation(true);
+          });
+        }
       }
 
-      for (let i = 0; i < patternTabs.length; i++) {
-        const tab = patternTabs[i];
-        tab.addEventListener('click', () => {
-          const pid = tab.dataset.patternTrigger;
-          if (pid) selectPattern(pid);
-        });
-        tab.addEventListener('keydown', (e) => {
-          if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            const next = patternTabs[(i + 1) % patternTabs.length];
-            const pid = next?.dataset.patternTrigger;
-            if (pid) selectPattern(pid);
-            next?.focus();
-          } else if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            const prev = patternTabs[(i - 1 + patternTabs.length) % patternTabs.length];
-            const pid = prev?.dataset.patternTrigger;
-            if (pid) selectPattern(pid);
-            prev?.focus();
-          }
-        });
-      }
-
-      const copyDefault = root.dataset.copyLabel || 'COPY';
-      const copiedText = root.dataset.copiedLabel || 'COPIED';
-      const copyBtns = root.querySelectorAll<HTMLButtonElement>('[data-orb-copy]');
-
-      for (const copyBtn of copyBtns) {
-        copyBtn.addEventListener('click', async () => {
-          const text = copyBtn.dataset.orbCopy || '';
+      if (copyBtnEl) {
+        const copyDefault = copyBtnEl.dataset.copyLabel || strings.copyBtn;
+        const copiedText = copyBtnEl.dataset.copiedLabel || strings.copiedBtn;
+        copyBtnEl.addEventListener('click', async () => {
+          const text = cmdCodeEl?.textContent?.trim() || '';
           if (!text) return;
           try {
             await navigator.clipboard.writeText(text);
           } catch {
             // Fallback silently in restricted headless contexts
           }
-          copyBtn.textContent = copiedText;
-          copyBtn.dataset.copied = 'true';
+          copyBtnEl.textContent = copiedText;
+          copyBtnEl.dataset.copied = 'true';
           window.setTimeout(() => {
-            copyBtn.textContent = copyDefault;
-            delete copyBtn.dataset.copied;
+            copyBtnEl.textContent = copyDefault;
+            delete copyBtnEl.dataset.copied;
           }, 1400);
         });
       }
+
+      // Bind initial SSR nodes & picker without tearing down initial SSR DOM unnecessarily
+      const initPickBtns = pickerEl?.querySelectorAll<HTMLButtonElement>('.sc-pick-btn') || [];
+      for (const btn of initPickBtns) {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.t as CanonicalPatternKey | undefined;
+          if (!key || !CANONICAL_TOPOLOGIES[key]) return;
+          activeTopo = key;
+          renderPicker();
+          renderStage();
+        });
+      }
+      bindStageNodes();
     }
   }
 
-  initBotTopologyExplorers();
-  document.addEventListener('astro:page-load', initBotTopologyExplorers);
+  initCanonicalBotExplorers();
+  document.addEventListener('astro:page-load', initCanonicalBotExplorers);
 </script>
 
-<style>
+<style is:global>
   .vm-bot-explorer {
-    margin: 1.5rem 0 2rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.16);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-    padding: 1rem 0 1.1rem;
-    min-width: 0;
-    max-width: 100%;
-  }
+    --sc-bg: #070911;
+    --sc-card: #0c0f1a;
+    --sc-muted: #121728;
+    --sc-accent: #182038;
+    --sc-border: rgba(148, 163, 184, 0.22);
+    --sc-fg: #f8fafc;
+    --sc-muted-fg: #94a3b8;
+    --sc-primary: #2563eb;
+    --sc-chart-1: #38bdf8;
+    --sc-chart-3: #f59e0b;
 
-  .vm-orb-scenario-bar {
+    margin: 1.5rem 0 2rem;
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
-    margin-bottom: 0.9rem;
-  }
-
-  .vm-orb-bar-label {
-    font-family: var(--vm-font-mono);
-    font-size: 0.7rem;
-    letter-spacing: 0.12em;
-    color: #838998;
-    text-transform: uppercase;
-  }
-
-  .vm-orb-scenario-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-  }
-
-  .vm-orb-scenario-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    background: #0b0c10;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 2px;
-    padding: 0.34rem 0.62rem;
-    color: #a1a7b5;
+    gap: 12px;
+    min-width: 0;
+    max-width: 100%;
     font-family: var(--vm-font-sans);
-    font-size: 0.78rem;
-    line-height: 1.25;
-    white-space: nowrap;
+    line-height: 1.5;
+    color: var(--sc-fg);
+  }
+
+  .vm-bot-explorer *,
+  .vm-bot-explorer *::before,
+  .vm-bot-explorer *::after {
+    box-sizing: border-box;
+  }
+
+  /* 5-Pattern Picker Cards (C, B, A, D, E) */
+  .vm-bot-explorer .sc-picker {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .vm-bot-explorer .sc-pick-btn {
+    text-align: left;
+    background: var(--sc-card);
+    color: var(--sc-fg);
+    border: 1px solid var(--sc-border);
+    border-radius: 10px;
+    padding: 9px 10px;
     cursor: pointer;
-    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    margin: 0;
+    transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
   }
 
-  .vm-orb-scenario-key {
-    font-family: var(--vm-font-mono);
-    font-size: 0.7rem;
-    font-weight: 700;
-    color: #fbbf24;
+  .vm-bot-explorer .sc-pick-btn:hover {
+    transform: translateY(-1px);
+    background: var(--sc-accent);
   }
 
-  .vm-orb-scenario-btn:hover,
-  .vm-orb-scenario-btn.is-active {
-    border-color: #38bdf8;
-    color: #ffffff;
-    background: rgba(56, 189, 248, 0.08);
+  .vm-bot-explorer .sc-pick-btn.is-recommended:not([aria-pressed='true']) {
+    border-color: rgba(34, 211, 238, 0.45);
   }
 
-  .vm-orb-scenario-btn:focus-visible,
-  .vm-orb-tab:focus-visible,
-  .vm-orb-copy-btn:focus-visible {
+  .vm-bot-explorer .sc-pick-btn[aria-pressed='true'] {
+    border-color: var(--sc-primary);
+    background: rgba(37, 99, 235, 0.16);
+    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.28);
+  }
+
+  .vm-bot-explorer .sc-pick-btn:focus-visible,
+  .vm-bot-explorer .sc-opt-btn:focus-visible,
+  .vm-bot-explorer .sc-copy-btn:focus-visible,
+  .vm-bot-explorer .sc-node:focus-visible {
     outline: 1px solid #38bdf8;
     outline-offset: 2px;
   }
 
-  .vm-orb-tabs {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-    margin-bottom: 0.9rem;
+  .vm-bot-explorer .sc-pick-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
   }
 
-  .vm-orb-tab {
+  .vm-bot-explorer .sc-pick-head-text {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 0.16rem;
-    background: transparent;
-    border: none;
-    border-top: 2px solid transparent;
-    padding: 0.62rem 0.45rem;
-    cursor: pointer;
-    text-align: left;
+    gap: 2px;
     min-width: 0;
-    transition: border-color 150ms ease, background-color 150ms ease;
+    flex: 1;
   }
 
-  .vm-orb-tab:hover .vm-orb-tab-code,
-  .vm-orb-tab.is-active .vm-orb-tab-code {
-    color: #ffffff;
-  }
-
-  .vm-orb-tab.is-active {
-    border-top-color: #fbbf24;
-    background: rgba(255, 255, 255, 0.025);
-  }
-
-  .vm-orb-tab-code {
-    font-family: var(--vm-font-mono);
-    font-size: 0.72rem;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    color: #838998;
-    white-space: nowrap;
-  }
-
-  .vm-orb-tab-sub {
-    font-size: 0.76rem;
-    color: #a1a7b5;
-    white-space: nowrap;
-  }
-
-  @media (max-width: 48rem) {
-    .vm-orb-tabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.15rem 0.5rem;
-    }
-
-    .vm-orb-tab {
-      flex: 1 1 auto;
-      padding: 0.5rem 0.35rem;
-    }
-  }
-
-  .vm-orb-stage {
-    background: #050507;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 2px;
+  .vm-bot-explorer .sc-mini-orb {
+    flex: 0 0 24px;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #090d1a;
+    border: 1px solid rgba(148, 163, 184, 0.35);
     overflow: hidden;
   }
 
-  .vm-orb-svg {
+  .vm-bot-explorer .sc-pick-name {
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--sc-fg);
+    white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vm-bot-explorer .sc-pick-tag {
+    font-size: 9.8px;
+    font-weight: 700;
+    line-height: 1.3;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--sc-muted);
+    color: var(--sc-muted-fg);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    white-space: nowrap;
+    max-width: 100%;
+  }
+
+  .vm-bot-explorer .sc-pick-btn.is-recommended .sc-pick-tag {
+    color: #67e8f9;
+    border-color: rgba(34, 211, 238, 0.35);
+  }
+
+  .vm-bot-explorer .sc-pick-rec {
+    color: #22d3ee;
+    font-weight: 700;
+  }
+
+  .vm-bot-explorer .sc-pick-sub {
+    font-size: 11px;
+    color: var(--sc-muted-fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Orbital Obsidian-Aurora Canvas Stage */
+  .vm-bot-explorer .sc-stage {
+    background:
+      radial-gradient(circle at 50% 48%, rgba(99, 102, 241, 0.22), transparent 56%),
+      radial-gradient(circle at 16% 18%, rgba(34, 211, 238, 0.16), transparent 42%),
+      radial-gradient(circle at 84% 82%, rgba(236, 72, 153, 0.14), transparent 45%),
+      linear-gradient(180deg, #06070d 0%, #0b0f1c 100%);
+    color: #f8fafc;
+    border: 1px solid #2b3252;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 22px 48px -22px rgba(2, 6, 23, 0.72);
+    min-width: 0;
+  }
+
+  .vm-bot-explorer .sc-stage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: rgba(11, 15, 28, 0.78);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  }
+
+  .vm-bot-explorer .sc-stage-heading {
+    min-width: 0;
+    flex: 1 1 280px;
+  }
+
+  .vm-bot-explorer .sc-kicker {
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #22d3ee;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vm-bot-explorer .sc-stage-title {
+    margin: 2px 0 0;
+    font-family: var(--vm-font-display);
+    font-size: 15px;
+    line-height: 1.3;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: #f8fafc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vm-bot-explorer .sc-chips {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .vm-bot-explorer .sc-chip {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--vm-font-mono);
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    color: #e2e8f0;
+    white-space: nowrap;
+  }
+
+  .vm-bot-explorer .sc-chip.cyan {
+    border-color: rgba(34, 211, 238, 0.48);
+    color: #67e8f9;
+  }
+
+  .vm-bot-explorer .sc-chip.gold {
+    border-color: rgba(251, 191, 36, 0.48);
+    color: #fde68a;
+  }
+
+  .vm-bot-explorer .sc-svg-wrap {
+    padding: 8px 12px 4px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    max-width: 100%;
+  }
+
+  .vm-bot-explorer .sc-svg-wrap svg {
     display: block;
     width: 100%;
+    min-width: 720px;
     height: auto;
   }
 
-  .vm-orb-pill-text {
-    font-family: var(--vm-font-mono);
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.02em;
-  }
-
-  .vm-orb-sat-code,
-  .vm-orb-hex-code {
-    font-family: var(--vm-font-mono);
-    font-size: 9.5px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-  }
-
-  .vm-orb-legend {
-    list-style: none;
-    margin: 0;
-    padding: 0.65rem 0.85rem;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.55rem 1.25rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    background: #08090d;
-  }
-
-  .vm-orb-legend li {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.42rem;
-    font-family: var(--vm-font-mono);
-    font-size: 0.71rem;
-    color: #a1a7b5;
-  }
-
-  .vm-orb-details {
-    margin-top: 1rem;
-  }
-
-  .vm-orb-detail[hidden] {
+  .vm-bot-explorer .sc-scroll-hint {
     display: none;
-  }
-
-  .vm-orb-detail-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 0.6rem 1rem;
-    margin-bottom: 0.85rem;
-  }
-
-  .vm-orb-head-main {
-    min-width: 0;
-    flex: 1 1 16rem;
-  }
-
-  .vm-orb-card-heading {
-    margin: 0;
-    font-family: var(--vm-font-display);
-    font-size: clamp(0.95rem, 3.6vw, 1.25rem);
-    line-height: 1.25;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    color: #ffffff;
-    white-space: nowrap;
-  }
-
-  .vm-orb-canonical {
-    margin: 0.25rem 0 0;
-    font-size: 0.86rem;
-    color: #a1a7b5;
-  }
-
-  .vm-orb-track-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.22rem 0.52rem;
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    border-radius: 2px;
+    padding: 2px 14px 6px;
     font-family: var(--vm-font-mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.08em;
-    color: #7dd3fc;
-    background: rgba(56, 189, 248, 0.08);
-    white-space: nowrap;
+    font-size: 10.5px;
+    color: #67e8f9;
+    opacity: 0.85;
   }
 
-  .vm-orb-track-badge.is-repo {
-    border-color: rgba(251, 191, 36, 0.45);
-    color: #fde68a;
-    background: rgba(251, 191, 36, 0.08);
+  .vm-bot-explorer .sc-node {
+    cursor: pointer;
+    transition: filter 160ms ease;
   }
 
-  .vm-orb-metrics {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0.75rem 1rem;
-    margin: 0 0 0.9rem;
-    padding: 0.72rem 0;
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  .vm-bot-explorer .sc-node:hover {
+    filter: brightness(1.12);
   }
 
-  @media (max-width: 44rem) {
-    .vm-orb-metrics {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+  .vm-bot-explorer .sc-pulse {
+    stroke-dasharray: 4 11;
+    animation: sc-flow 2.5s linear infinite;
+  }
+
+  @keyframes sc-flow {
+    from {
+      stroke-dashoffset: 30;
+    }
+    to {
+      stroke-dashoffset: 0;
     }
   }
 
-  .vm-orb-metric dt {
-    font-family: var(--vm-font-mono);
-    font-size: 0.66rem;
-    letter-spacing: 0.09em;
-    color: #838998;
-    margin-bottom: 0.2rem;
+  @media (prefers-reduced-motion: reduce) {
+    .vm-bot-explorer .sc-pulse {
+      animation: none !important;
+    }
+    .vm-bot-explorer .sc-pick-btn,
+    .vm-bot-explorer .sc-node {
+      transition: none !important;
+    }
   }
 
-  .vm-orb-metric dd {
-    margin: 0;
-    font-family: var(--vm-font-mono);
-    font-size: 0.8rem;
-    color: #e4e7ef;
+  /* Spotlight Inspector */
+  .vm-bot-explorer .sc-spotlight {
+    margin: 4px 14px 12px;
+    padding: 11px 14px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(99, 102, 241, 0.36);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .vm-bot-explorer .sc-spot-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .vm-bot-explorer .sc-spot-avatar {
+    flex: 0 0 52px;
+    width: 52px;
+    height: 52px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(11, 15, 28, 0.92);
+    border: 1.5px solid rgba(34, 211, 238, 0.5);
+    overflow: hidden;
+  }
+
+  .vm-bot-explorer .sc-spot-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #f8fafc;
     overflow-wrap: anywhere;
   }
 
-  .vm-orb-fit-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.9rem 1.25rem;
-    margin-bottom: 0.95rem;
+  .vm-bot-explorer .sc-spot-desc {
+    font-size: 12px;
+    color: #cbd5e1;
+    margin-top: 2px;
+    line-height: 1.48;
   }
 
-  @media (max-width: 44rem) {
-    .vm-orb-fit-grid {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-
-  .vm-orb-fit-kicker {
-    display: block;
-    font-family: var(--vm-font-mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.1em;
-    color: #838998;
-    margin-bottom: 0.28rem;
-  }
-
-  .vm-orb-fit-cell p {
-    margin: 0;
-    font-size: 0.86rem;
-    line-height: 1.55;
-    color: #d4d8e2;
-  }
-
-  .vm-orb-roster-wrap {
-    margin-bottom: 0.95rem;
-    padding-top: 0.75rem;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-  }
-
-  .vm-orb-roster {
-    list-style: none;
-    margin: 0.35rem 0 0;
-    padding: 0;
+  .vm-bot-explorer .sc-spot-tags {
     display: flex;
-    flex-direction: column;
-    gap: 0.36rem;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
-  .vm-orb-roster li {
+  /* 4-Avatar Legend Strip */
+  .vm-bot-explorer .sc-legend {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.35rem 0.7rem;
-    font-size: 0.84rem;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 16px;
+    background: rgba(6, 7, 13, 0.9);
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    font-size: 11.5px;
+    color: #94a3b8;
   }
 
-  .vm-orb-roster code {
-    font-family: var(--vm-font-mono);
-    font-size: 0.76rem;
-    color: #38bdf8;
-    background: #0b0c10;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 2px;
-    padding: 0.08rem 0.34rem;
+  .vm-bot-explorer .sc-legend-items {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
   }
 
-  .vm-orb-role-title {
-    color: #ffffff;
-    font-weight: 600;
+  .vm-bot-explorer .sc-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  .vm-orb-role-meta {
-    font-family: var(--vm-font-mono);
-    font-size: 0.74rem;
-    color: #838998;
+  .vm-bot-explorer .sc-legend-hint {
+    font-size: 11px;
+    color: #94a3b8;
   }
 
-  .vm-orb-cmd-bar {
-    background: #0b0c10;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 2px;
-    padding: 0.58rem 0.75rem;
+  /* Note Box & CLI Preview Strip */
+  .vm-bot-explorer .sc-note-box {
+    box-shadow: inset 3px 0 0 var(--sc-chart-3);
+    background: var(--sc-muted);
+    padding: 10px 12px 10px 14px;
+    border-radius: 0 8px 8px 0;
+    font-size: 12.2px;
+    line-height: 1.55;
+    color: var(--sc-fg);
   }
 
-  .vm-orb-cmd-label {
+  .vm-bot-explorer .sc-cmd-bar {
+    background: var(--sc-card);
+    border: 1px solid var(--sc-border);
+    border-radius: 8px;
+    padding: 9px 12px;
+  }
+
+  .vm-bot-explorer .sc-cmd-label {
     display: block;
     font-family: var(--vm-font-mono);
-    font-size: 0.65rem;
-    letter-spacing: 0.1em;
-    color: #838998;
-    margin-bottom: 0.32rem;
+    font-size: 10.5px;
+    letter-spacing: 0.09em;
+    color: var(--sc-muted-fg);
+    margin-bottom: 5px;
   }
 
-  .vm-orb-cmd-row {
+  .vm-bot-explorer .sc-cmd-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.65rem;
+    gap: 10px;
     min-width: 0;
   }
 
-  .vm-orb-cmd-code {
+  .vm-bot-explorer .sc-cmd-code {
     flex: 1 1 auto;
     min-width: 0;
     font-family: var(--vm-font-mono);
-    font-size: 0.74rem;
-    color: #e4e7ef;
+    font-size: 11.5px;
+    color: #e2e8f0;
     background: transparent;
+    border: none;
+    padding: 0;
     overflow-x: auto;
     white-space: nowrap;
   }
 
-  .vm-orb-copy-btn {
+  .vm-bot-explorer .sc-copy-btn {
     flex-shrink: 0;
-    background: #050507;
-    color: #d4d8e2;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 2px;
-    padding: 0.24rem 0.58rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--sc-border);
+    background: var(--sc-bg);
+    color: var(--sc-fg);
     font-family: var(--vm-font-mono);
-    font-size: 0.68rem;
-    letter-spacing: 0.08em;
+    font-size: 11px;
+    font-weight: 600;
     cursor: pointer;
     transition: border-color 140ms ease, color 140ms ease;
   }
 
-  .vm-orb-copy-btn:hover,
-  .vm-orb-copy-btn[data-copied='true'] {
+  .vm-bot-explorer .sc-copy-btn:hover,
+  .vm-bot-explorer .sc-copy-btn[data-copied='true'] {
     border-color: #38bdf8;
     color: #38bdf8;
+  }
+
+  /* 3-Dimension Scenario Selector Card */
+  .vm-bot-explorer .sc-card {
+    background: var(--sc-card);
+    color: var(--sc-fg);
+    border: 1px solid var(--sc-border);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .vm-bot-explorer .sc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .vm-bot-explorer .sc-card-title {
+    margin: 0;
+    font-family: var(--vm-font-display);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--sc-fg);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .vm-bot-explorer .sc-badge {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid rgba(56, 189, 248, 0.36);
+    background: rgba(56, 189, 248, 0.14);
+    color: #38bdf8;
+    white-space: nowrap;
+  }
+
+  .vm-bot-explorer .sc-grid-3 {
+    display: grid;
+    grid-template-columns: minmax(0, 1.22fr) minmax(0, 1.12fr) minmax(0, 0.78fr);
+    gap: 10px;
+  }
+
+  .vm-bot-explorer .sc-field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .vm-bot-explorer .sc-field-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--sc-muted-fg);
+  }
+
+  .vm-bot-explorer .sc-option-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .vm-bot-explorer .sc-option-row.cols-3 {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .vm-bot-explorer .sc-opt-btn {
+    text-align: left;
+    padding: 7px 7px;
+    border-radius: 8px;
+    border: 1px solid var(--sc-border);
+    background: var(--sc-bg);
+    color: var(--sc-fg);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin: 0;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+
+  .vm-bot-explorer .sc-opt-btn:hover {
+    background: var(--sc-accent);
+  }
+
+  .vm-bot-explorer .sc-opt-btn[aria-pressed='true'] {
+    border-color: var(--sc-primary);
+    background: rgba(37, 99, 235, 0.18);
+    font-weight: 600;
+  }
+
+  .vm-bot-explorer .sc-sel-result {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+  }
+
+  .vm-bot-explorer .sc-sel-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Responsive Mobile Stacking (Zero Distortion on 960x450 SVG) */
+  @media (max-width: 56rem) {
+    .vm-bot-explorer .sc-picker {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .vm-bot-explorer .sc-pick-btn:nth-child(5) {
+      grid-column: 1 / -1;
+    }
+
+    .vm-bot-explorer .sc-grid-3 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 48rem) {
+    .vm-bot-explorer .sc-stage-heading {
+      flex: 1 1 100%;
+    }
+
+    .vm-bot-explorer .sc-spot-left {
+      flex: 1 1 100%;
+    }
+
+    .vm-bot-explorer .sc-spotlight {
+      margin: 4px 10px 10px;
+      padding: 10px 12px;
+    }
+
+    .vm-bot-explorer .sc-scroll-hint {
+      display: block;
+    }
   }
 </style>

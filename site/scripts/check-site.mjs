@@ -386,6 +386,15 @@ function checkDist() {
         'renameat2',
         'RENAME_NOREPLACE',
         'vm-bot-explorer',
+        'viewBox="0 0 960 450"',
+        'sc-stage',
+        'sc-picker',
+        'sc-spotlight',
+        'sc-legend',
+        'sc-grid-3',
+        'DETACHED READ-ONLY AUDIT SECTOR',
+        'Shared Child Worktree',
+        'Blind Challenger',
       ]) {
         if (!html.includes(requiredToken)) {
           errors.push(`Rendered HTML on ${route} missing required Bot Playbook token "${requiredToken}"`);

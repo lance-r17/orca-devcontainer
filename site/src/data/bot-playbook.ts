@@ -1,8 +1,7 @@
 import type { BilingualText } from './architecture';
 
 export type BotPatternId = 'a' | 'b' | 'c' | 'd' | 'e';
-export type OrbNodeKind = 'human' | 'bot' | 'sandbox';
-export type OrbEngine = 'antigravity' | 'pi' | 'none';
+export type CanonicalPatternKey = 'C' | 'B' | 'A' | 'D' | 'E';
 
 export interface BotRoleSpec {
   id: string;
@@ -12,27 +11,6 @@ export interface BotRoleSpec {
   poll: string;
 }
 
-export interface OrbNodeSpec {
-  id: string;
-  kind: OrbNodeKind;
-  x: number;
-  y: number;
-  pillWidth: number;
-  engine?: OrbEngine;
-  badgeCode?: string;
-  label: BilingualText;
-  sublabel?: BilingualText;
-}
-
-export interface OrbEdgeSpec {
-  from: string;
-  to: string;
-  tone: 'gold' | 'cyan' | 'indigo' | 'muted';
-  dashed?: boolean;
-  bidirectional?: boolean;
-  cubicControl?: readonly [number, number, number, number];
-}
-
 export interface BotTopologySpec {
   id: BotPatternId;
   code: 'A' | 'B' | 'C' | 'D' | 'E';
@@ -40,19 +18,12 @@ export interface BotTopologySpec {
   botsCount: string;
   hops: string;
   enginesSummary: BilingualText;
-  shortHeading: BilingualText;
   canonicalName: BilingualText;
-  tabCode: string;
-  tabSublabel: BilingualText;
-  scenarioLabel: BilingualText;
-  expectedPain: BilingualText;
   whenToUse: BilingualText;
   whenToAvoid: BilingualText;
   queueLabels: readonly string[];
   roles: readonly BotRoleSpec[];
   renderCommand: string;
-  nodes: readonly OrbNodeSpec[];
-  edges: readonly OrbEdgeSpec[];
 }
 
 export interface ExecutionPrimitiveSpec {
@@ -76,6 +47,1004 @@ export interface AntiPatternSpec {
   countermeasure: BilingualText;
 }
 
+export type CanonicalArch =
+  | 'hub'
+  | 'strategist'
+  | 'creator'
+  | 'builder'
+  | 'auditor'
+  | 'challenger'
+  | 'researcher'
+  | 'sentinel'
+  | 'frontdesk'
+  | 'precheck'
+  | 'sandbox'
+  | 'subagents'
+  | 'gate'
+  | 'human'
+  | 'quiet'
+  | 'ingress';
+
+export type CanonicalEngine = 'agy' | 'pi' | 'human' | 'sandbox' | 'event';
+
+export interface CanonicalOrbit {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  color: string;
+}
+
+export interface CanonicalZone {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  label: BilingualText;
+}
+
+export interface CanonicalNode {
+  id: string;
+  cx: number;
+  cy: number;
+  r: number;
+  pw: number;
+  ph: number;
+  shape: 'circle' | 'hex' | 'human_halo';
+  arch: CanonicalArch;
+  engine: CanonicalEngine;
+  color: string;
+  title: BilingualText;
+  sub: BilingualText;
+  detail: BilingualText;
+  tags: readonly string[];
+}
+
+export interface CanonicalEdge {
+  from: string;
+  to: string;
+  label: string;
+  curve: number;
+  dashed?: boolean;
+  color: string;
+}
+
+export interface CanonicalTopologySpec {
+  id: CanonicalPatternKey;
+  patternId: BotPatternId;
+  ownership: 'environment' | 'repo-managed';
+  badge: string;
+  tabArch: CanonicalArch;
+  accent: string;
+  pickerName: BilingualText;
+  name: BilingualText;
+  sub: BilingualText;
+  kicker: BilingualText;
+  hops: string;
+  engines: string;
+  mode: string;
+  why: BilingualText;
+  renderCommand: string;
+  orbits: readonly CanonicalOrbit[];
+  zones: readonly CanonicalZone[];
+  nodes: readonly CanonicalNode[];
+  edges: readonly CanonicalEdge[];
+}
+
+export const CANONICAL_PATTERN_ORDER: readonly CanonicalPatternKey[] = ['C', 'B', 'A', 'D', 'E'];
+
+export const CANONICAL_DEFAULT_SELECTED: Record<CanonicalPatternKey, string> = {
+  C: 'hub',
+  B: 'auditor',
+  A: 'spec',
+  D: 'sentinel',
+  E: 'frontdesk',
+};
+
+export const SCENARIO_I18N = {
+  en: {
+    selInputTitle: 'Configure Scenario & Repository Constraints',
+    selBadge: 'Expected Pain Sizing',
+    qSurface: '1) Repo Surface & Directory Fence',
+    sSingle: 'Single Surface / Research',
+    sDisjoint: 'Disjoint Surfaces',
+    sCoupled: 'Coupled UI + State',
+    sSweep: 'Periodic Drift Sweep',
+    qChannel: '2) Entry Channel & Execution Host',
+    cLocal: 'Local Chat / Queue',
+    cCron: 'Zero-Noise Cron',
+    cExternal: 'Slack / Paired --on',
+    qRisk: '3) Blast Radius & Strictness',
+    selBestPrefix: 'Best-Fit Orbital Pattern · ',
+    recTag: 'MATCH',
+    hint: 'Click any human portrait, bot avatar, or holo-hex pod to inspect its contract',
+    scrollHint: 'Scroll diagram horizontally on narrow screens to inspect full 960x450 constellation',
+    legBot: 'Circular Bot Visor Medallion + Engine Satellite',
+    legHub: 'Central Commander Core',
+    legHex: 'Dashed Hex Holo-Sandbox (Worker / Subagent)',
+    legHuman: 'Principal Architect Portrait (Owner / Human Gate)',
+    cmdLabel: 'DETERMINISTIC BUNDLE PREVIEW',
+    copyBtn: 'COPY',
+    copiedBtn: 'COPIED',
+  },
+  'zh-cn': {
+    selInputTitle: '配置你的业务与仓库约束维度',
+    selBadge: 'Expected Pain 选型',
+    qSurface: '1) 仓库耦合面与目录边界',
+    sSingle: '单一目录 / 研究',
+    sDisjoint: '正交多目录',
+    sCoupled: '同分支强耦合 UI',
+    sSweep: '周期 Drift 体检',
+    qChannel: '2) 任务入口与运行节点',
+    cLocal: '本地 Chat / Queue',
+    cCron: '定时零噪音巡检',
+    cExternal: 'Slack / 多机 --on',
+    qRisk: '3) 变更爆炸半径 & 刚性',
+    selBestPrefix: '最优匹配星轨 · ',
+    recTag: '推荐匹配',
+    hint: '点击星轨上任意人类肖像、机器人头像或全息六边形查看完整职责与护栏',
+    scrollHint: '窄屏可左右滑动查看完整 960x450 星座拓扑图（保持 1:1 比例不挤压）',
+    legBot: '双环机器人头像徽章（Bot + 引擎伴飞星）',
+    legHub: '中央指挥星核（Orchestrator Hub）',
+    legHex: '虚线全息六边形（Worker / Subagent）',
+    legHuman: '琥珀星盘首席架构师肖像（Owner / Human Gate）',
+    cmdLabel: '确定性脚手架预览命令',
+    copyBtn: '复制',
+    copiedBtn: '已复制',
+  },
+} as const;
+
+export const CANONICAL_TOPOLOGIES: Record<CanonicalPatternKey, CanonicalTopologySpec> = {
+  C: {
+    id: 'C',
+    patternId: 'c',
+    ownership: 'repo-managed',
+    badge: '5 Bots',
+    tabArch: 'hub',
+    accent: '#22d3ee',
+    pickerName: {
+      en: 'Pattern C',
+      'zh-cn': '模式 C',
+    },
+    name: {
+      en: 'Pattern C: 5-Role Orbital Constellation',
+      'zh-cn': '模式 C：5 角色通用环形星座',
+    },
+    sub: {
+      en: 'Orbital Bot Visors · Blind Satellite · Dual Gates',
+      'zh-cn': '无方盒角色星轨 · 盲测伴飞 · 双人类门',
+    },
+    kicker: {
+      en: 'UNIVERSAL 5-ROLE ORBITAL CONSTELLATION · REPO-AGNOSTIC',
+      'zh-cn': 'UNIVERSAL 5-ROLE ORBITAL CONSTELLATION · REPO-AGNOSTIC',
+    },
+    hops: '6-10 hops / PR',
+    engines: 'Hub/UI/Sys (agy) || Strat/Audit (pi)',
+    mode: 'Dual Gates + <=3 Breaker',
+    why: {
+      en: 'Spatial & architectural rationale: When bespoke UI, stateful runtime, E2E, and strict ADRs couple onto one branch, the central Hub owns queue & quota closing while orbiting specialists isolate craft specialties below 40% context saturation and hand frozen HEAD to a detached cross-engine Auditor + blind Challenger.',
+      'zh-cn': '选型与空间逻辑：当高保真视觉原型、核心状态引擎、E2E 与严格领域词汇/ADR 耦合在同一分支时，中央 Commander Hub 统筹单飞队列与 Quota 唯一关闭者，四周顺时针环绕 01 Domain Strategist -> 02 UI/UX Creator -> 共享沙盒 (fetch+reset) -> 03 Systems Builder -> 04 独立审计+外轨盲测 Challenger -> 顶冠双人类门禁（避免单一 SOUL 超过 40% 愚蠢区）。',
+    },
+    renderCommand:
+      'proj bot-team render --pattern c --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-c --builder-agent antigravity --auditor-agent pi --dry-run --json',
+    orbits: [{ cx: 456, cy: 228, rx: 288, ry: 152, color: '#6366f1' }],
+    zones: [
+      {
+        x: 616,
+        y: 18,
+        w: 328,
+        h: 256,
+        color: '#fb7185',
+        label: {
+          en: 'DETACHED READ-ONLY AUDIT SECTOR',
+          'zh-cn': 'DETACHED READ-ONLY AUDIT SECTOR',
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'hub',
+        cx: 456,
+        cy: 224,
+        r: 44,
+        pw: 176,
+        ph: 38,
+        shape: 'circle',
+        arch: 'hub',
+        engine: 'agy',
+        color: '#22d3ee',
+        title: { en: 'Orchestrator Hub', 'zh-cn': 'Orchestrator Hub' },
+        sub: { en: 'Queue · Quota Closer', 'zh-cn': '中枢调度 · Quota 账本' },
+        detail: {
+          en: 'Sits at orbital center: owns single-flight queue, quota single-closer, 3-round circuit breaker, and ordered teardown.',
+          'zh-cn': '坐镇轨道中心：唯一认领单飞队列、唯一 ledgerOwner 关闭 run-id、3 轮硬熔断与合并后有序 Teardown，绝不直接改代码。',
+        },
+        tags: ['Orbital Center', 'No Code Edits'],
+      },
+      {
+        id: 'gate',
+        cx: 456,
+        cy: 56,
+        r: 34,
+        pw: 176,
+        ph: 36,
+        shape: 'human_halo',
+        arch: 'gate',
+        engine: 'human',
+        color: '#fbbf24',
+        title: { en: 'Human Dual Gates', 'zh-cn': 'Human Dual Gates' },
+        sub: { en: 'Gate 1 & Gate 2', 'zh-cn': 'Gate 1 Spec · Gate 2 Merge' },
+        detail: {
+          en: 'Gate 1 approves specs; Gate 2 holds sovereign merge sign-off and triggers 3-part backfill.',
+          'zh-cn': '高风险或未定契约先经 Gate 1 对齐；Gate 2 核验预览后拍板合并并触发 3 件套经验回填。',
+        },
+        tags: ['Dim Not Dark', "12 o'clock Crown"],
+      },
+      {
+        id: 'strategist',
+        cx: 146,
+        cy: 96,
+        r: 34,
+        pw: 180,
+        ph: 36,
+        shape: 'circle',
+        arch: 'strategist',
+        engine: 'pi',
+        color: '#fbbf24',
+        title: { en: 'Domain Strategist', 'zh-cn': 'Domain Strategist' },
+        sub: { en: 'Glossary · ADRs · C(q)', 'zh-cn': 'Glossary · ADRs · C(q)' },
+        detail: {
+          en: 'Independent pi strategist guarding glossary/ADRs and emitting Turn-0 C(q) checklists.',
+          'zh-cn': '独立推理引擎守护项目词汇与 ADR 边界，产 Spec Dossier 与 Turn-0 二元原子验收清单 C(q)。',
+        },
+        tags: ['pi / codex', 'Stage 01'],
+      },
+      {
+        id: 'creator',
+        cx: 146,
+        cy: 304,
+        r: 34,
+        pw: 176,
+        ph: 36,
+        shape: 'circle',
+        arch: 'creator',
+        engine: 'agy',
+        color: '#c084fc',
+        title: { en: 'UI / UX Creator', 'zh-cn': 'UI / UX Creator' },
+        sub: { en: 'Design System · UI', 'zh-cn': '视觉系统 · 交互原型' },
+        detail: {
+          en: 'Crafts high-fidelity UI components and vector prototypes as the first branch commit.',
+          'zh-cn': '按设计标准打造高保真组件、矢量图腾与交互原型，作为共享特性分支的先期提交。',
+        },
+        tags: ['antigravity', 'Stage 02'],
+      },
+      {
+        id: 'shared_wt',
+        cx: 456,
+        cy: 382,
+        r: 30,
+        pw: 196,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#34d399',
+        title: { en: 'Shared Child Worktree', 'zh-cn': 'Shared Child Worktree' },
+        sub: { en: 'fetch + reset --hard', 'zh-cn': 'fetch + reset --hard · 证据' },
+        detail: {
+          en: 'Sequential branch handoff via fetch + hard-reset (no checkout -B collisions) + retained session reuse.',
+          'zh-cn': '多工种串行接力严禁用 checkout -B 互相覆盖（必须 fetch + reset --hard）；返工复用保留工作区。',
+        },
+        tags: ['Holo Sandbox', 'Hard Rule 7'],
+      },
+      {
+        id: 'builder',
+        cx: 742,
+        cy: 328,
+        r: 34,
+        pw: 176,
+        ph: 36,
+        shape: 'circle',
+        arch: 'builder',
+        engine: 'agy',
+        color: '#34d399',
+        title: { en: 'Systems Builder', 'zh-cn': 'Systems Builder' },
+        sub: { en: 'Core Engine · E2E', 'zh-cn': '核心引擎 · E2E · 自检' },
+        detail: {
+          en: 'Wires runtime state, integration & browser E2E, and shift-left --pre-audit gates.',
+          'zh-cn': '接入状态机、后端集成与 Playwright E2E，运行 Oxlint + --pre-audit 确定性左移门禁。',
+        },
+        tags: ['antigravity', 'Stage 03'],
+      },
+      {
+        id: 'auditor',
+        cx: 718,
+        cy: 80,
+        r: 34,
+        pw: 184,
+        ph: 36,
+        shape: 'circle',
+        arch: 'auditor',
+        engine: 'pi',
+        color: '#fb7185',
+        title: { en: 'Cross-Engine Auditor', 'zh-cn': 'Cross-Engine Auditor' },
+        sub: { en: '--detach Dual Audit', 'zh-cn': '--detach HEAD 双轴审计' },
+        detail: {
+          en: 'Detached pi auditor executing Spec + Standards review (<=3 rounds) with ephemeral vision checks.',
+          'zh-cn': '独立引擎于只读冻结 HEAD 执行 Spec + Standards 审计；视觉交隔离子通道，3 轮 REVISE 硬熔断。',
+        },
+        tags: ['pi / codex', 'Stage 04'],
+      },
+      {
+        id: 'challenger',
+        cx: 858,
+        cy: 204,
+        r: 26,
+        pw: 152,
+        ph: 34,
+        shape: 'circle',
+        arch: 'challenger',
+        engine: 'pi',
+        color: '#f43f5e',
+        title: { en: 'Blind Challenger', 'zh-cn': 'Blind Challenger' },
+        sub: { en: 'Blind Diff Check', 'zh-cn': 'Diff + 截图盲测' },
+        detail: {
+          en: 'Outer-orbit blind counterexample satellite seeing only Issue, ADRs, diff & visuals.',
+          'zh-cn': '外轨伴飞卫星：不看构建者汇报，仅对 Issue + ADRs + diff + 截图找反例；脚本细节降级 Non-blocking。',
+        },
+        tags: ['Satellite', 'VeriHarness'],
+      },
+    ],
+    edges: [
+      { from: 'hub', to: 'strategist', label: '01 Spec', curve: -20, color: '#fbbf24' },
+      { from: 'strategist', to: 'gate', label: 'Gate 1?', curve: -18, dashed: true, color: '#fbbf24' },
+      { from: 'hub', to: 'creator', label: '02 UI', curve: 20, color: '#c084fc' },
+      { from: 'creator', to: 'shared_wt', label: 'Commit', curve: 18, color: '#34d399' },
+      { from: 'shared_wt', to: 'builder', label: 'reset', curve: 16, color: '#34d399' },
+      { from: 'builder', to: 'hub', label: '03 PR', curve: 22, color: '#34d399' },
+      { from: 'hub', to: 'auditor', label: '04 HEAD', curve: -18, color: '#fb7185' },
+      { from: 'auditor', to: 'challenger', label: 'Blind', curve: 0, dashed: true, color: '#f43f5e' },
+      { from: 'auditor', to: 'gate', label: 'PASS -> G2', curve: -14, color: '#fbbf24' },
+    ],
+  },
+
+  B: {
+    id: 'B',
+    patternId: 'b',
+    ownership: 'environment',
+    badge: '2-3 Bots',
+    tabArch: 'builder',
+    accent: '#34d399',
+    pickerName: {
+      en: 'Pattern B',
+      'zh-cn': '模式 B',
+    },
+    name: {
+      en: 'Pattern B: Dual Laser Rails + Auditor',
+      'zh-cn': '模式 B：双光轨目录围栏 + 审计',
+    },
+    sub: {
+      en: 'Decentralized · 2 Hops · 0 Idle',
+      'zh-cn': '去中心化 · 2 跳 · 0 空转',
+    },
+    kicker: {
+      en: 'PARALLEL FENCED RAILS · DIRECT CROSS-ENGINE AUDITOR HANDOFF',
+      'zh-cn': 'PARALLEL FENCED RAILS · DIRECT CROSS-ENGINE AUDITOR HANDOFF',
+    },
+    hops: '2 hops / PR',
+    engines: 'Builders (agy) || Auditor (pi)',
+    mode: '*/5 --precheck (0 Tokens)',
+    why: {
+      en: 'Spatial & architectural rationale: When backend/CLI tooling (Fence A) and web/docs (Fence B) have zero directory overlap, skip any Hub Bot. */5 --precheck gates idle polls at 0 tokens, Builders drive parallel worktrees, and PRs converge directly on a cross-engine Auditor (2 hops/PR).',
+      'zh-cn': '选型与空间逻辑：当核心工程目录（Fence A）与静态站点/文档目录（Fence B）物理正交时，跳过中央 Hub！由 */5 --precheck（实测 101 次空转消耗 0 Token）直接分流两位 Builder 各自驱动隔离沙盒，再直连独立 pi Auditor（--chat new）仅需 2 跳。',
+    },
+    renderCommand:
+      'proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --builder-agent antigravity --auditor-agent pi --dry-run --json',
+    orbits: [],
+    zones: [
+      {
+        x: 206,
+        y: 26,
+        w: 392,
+        h: 176,
+        color: '#22d3ee',
+        label: {
+          en: 'FENCE A: Core / Backend / Tooling Rail',
+          'zh-cn': 'FENCE A: Core / Backend / Tooling Rail',
+        },
+      },
+      {
+        x: 206,
+        y: 238,
+        w: 392,
+        h: 176,
+        color: '#c084fc',
+        label: {
+          en: 'FENCE B: Web / Docs / Site Rail',
+          'zh-cn': 'FENCE B: Web / Docs / Site Rail',
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'precheck',
+        cx: 102,
+        cy: 222,
+        r: 34,
+        pw: 148,
+        ph: 36,
+        shape: 'circle',
+        arch: 'precheck',
+        engine: 'event',
+        color: '#22d3ee',
+        title: { en: '*/5 --precheck', 'zh-cn': '*/5 --precheck' },
+        sub: { en: '0-Token Gate', 'zh-cn': '0-Token 队列门禁' },
+        detail: {
+          en: 'Verifies in-flight==0, unblocked queued items, and quota!=defer in shell (0 idle tokens).',
+          'zh-cn': '先校验 in-flight == 0 与无阻塞 queued Issue 且 quota != defer，空转直接 skipped_precheck（0 Token）。',
+        },
+        tags: ['0-Token Idle', 'Single-Flight'],
+      },
+      {
+        id: 'builder',
+        cx: 300,
+        cy: 112,
+        r: 34,
+        pw: 168,
+        ph: 36,
+        shape: 'circle',
+        arch: 'builder',
+        engine: 'agy',
+        color: '#22d3ee',
+        title: { en: 'Core / CLI Builder', 'zh-cn': 'Core / CLI Builder' },
+        sub: { en: 'route:fence-a', 'zh-cn': 'route:fence-a' },
+        detail: {
+          en: 'Fenced to core backend/tooling paths; runs mktemp -d hermetic tests and rollback plans.',
+          'zh-cn': '仅改核心工具/后端目录，在 Sandbox A 跑 mktemp -d 隔离测试与回滚预案。',
+        },
+        tags: ['Fence A', 'antigravity'],
+      },
+      {
+        id: 'worker_a',
+        cx: 506,
+        cy: 112,
+        r: 28,
+        pw: 136,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#34d399',
+        title: { en: 'Sandbox A', 'zh-cn': 'Sandbox A' },
+        sub: { en: 'new-child · PR', 'zh-cn': 'new-child · PR' },
+        detail: {
+          en: 'Isolated worktree building & freezing PR HEAD.',
+          'zh-cn': '隔离工作树跑完验证并推送冻结 HEAD。',
+        },
+        tags: ['Worktree A'],
+      },
+      {
+        id: 'designer',
+        cx: 300,
+        cy: 326,
+        r: 34,
+        pw: 168,
+        ph: 36,
+        shape: 'circle',
+        arch: 'creator',
+        engine: 'agy',
+        color: '#c084fc',
+        title: { en: 'Web / Docs Builder', 'zh-cn': 'Web / Docs Builder' },
+        sub: { en: 'route:fence-b', 'zh-cn': 'route:fence-b' },
+        detail: {
+          en: 'Fenced to web/docs paths; enforces real CLI parity and public-safety redaction.',
+          'zh-cn': '锁定静态站与文档目录，校验真 CLI 一致性及公开脱敏红线。',
+        },
+        tags: ['Fence B', 'antigravity'],
+      },
+      {
+        id: 'worker_b',
+        cx: 506,
+        cy: 326,
+        r: 28,
+        pw: 136,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#a78bfa',
+        title: { en: 'Sandbox B', 'zh-cn': 'Sandbox B' },
+        sub: { en: 'new-child · PR', 'zh-cn': 'new-child · PR' },
+        detail: {
+          en: 'Runs isolated web builds, dead-link checks & preview.',
+          'zh-cn': '隔离构建静态站、扫描死链与验证预览。',
+        },
+        tags: ['Worktree B'],
+      },
+      {
+        id: 'auditor',
+        cx: 786,
+        cy: 112,
+        r: 36,
+        pw: 184,
+        ph: 36,
+        shape: 'circle',
+        arch: 'auditor',
+        engine: 'pi',
+        color: '#fb7185',
+        title: { en: 'Cross-Engine Auditor', 'zh-cn': 'Cross-Engine Auditor' },
+        sub: { en: 'Track A | Track B', 'zh-cn': 'Track A | Track B' },
+        detail: {
+          en: 'Direct 2-hop audit via --chat new on --detach frozen HEAD (max 3 rounds).',
+          'zh-cn': '无 Hub 中转直接收 PR：--chat new 拉起在 --detach HEAD 分轨核查，最多 3 轮。',
+        },
+        tags: ['pi / codex', '2-Hop Direct'],
+      },
+      {
+        id: 'gate2',
+        cx: 786,
+        cy: 324,
+        r: 34,
+        pw: 176,
+        ph: 36,
+        shape: 'human_halo',
+        arch: 'gate',
+        engine: 'human',
+        color: '#fbbf24',
+        title: { en: 'Human Merge Gate', 'zh-cn': 'Human Merge Gate' },
+        sub: { en: 'Needs you Merge', 'zh-cn': 'Needs you 批准合并' },
+        detail: {
+          en: 'Human merge approval; parks Waiting + --once --by if audit pool hits 429.',
+          'zh-cn': '审计 PASS 后由 Owner 合并；审计池 429 耗尽时挂 Waiting + --once --by，绝不自审。',
+        },
+        tags: ['Dim Not Dark'],
+      },
+    ],
+    edges: [
+      { from: 'precheck', to: 'builder', label: 'Lane A', curve: -20, color: '#22d3ee' },
+      { from: 'precheck', to: 'designer', label: 'Lane B', curve: 20, color: '#c084fc' },
+      { from: 'builder', to: 'worker_a', label: 'child', curve: 0, color: '#34d399' },
+      { from: 'designer', to: 'worker_b', label: 'child', curve: 0, color: '#a78bfa' },
+      { from: 'worker_a', to: 'auditor', label: 'Track A', curve: -14, color: '#fb7185' },
+      { from: 'worker_b', to: 'auditor', label: 'Track B', curve: 18, color: '#fb7185' },
+      { from: 'auditor', to: 'gate2', label: 'PASS -> G2', curve: 0, color: '#fbbf24' },
+    ],
+  },
+
+  A: {
+    id: 'A',
+    patternId: 'a',
+    ownership: 'environment',
+    badge: '1 Bot',
+    tabArch: 'researcher',
+    accent: '#38bdf8',
+    pickerName: {
+      en: 'Pattern A',
+      'zh-cn': '模式 A',
+    },
+    name: {
+      en: 'Pattern A: Solo Avatar + Y-Beam',
+      'zh-cn': '模式 A：单兵星核 + Y 型激光分叉',
+    },
+    sub: {
+      en: '0 Hops · Research & Single-Domain',
+      'zh-cn': '0 跳协作税 · 研究与单域开发',
+    },
+    kicker: {
+      en: 'Y-BEAM SOLO SPECIALIST · ZERO COORDINATION TAX',
+      'zh-cn': 'Y-BEAM SOLO SPECIALIST · ZERO COORDINATION TAX',
+    },
+    hops: '0 hops / task',
+    engines: '1 Bot + Subagents / Worker',
+    mode: 'Expected Pain Baseline',
+    why: {
+      en: 'Spatial & architectural rationale: Research, ops, and single-domain tools avoid coordination overhead cleanly with 1 Specialist Bot forking into parallel read-only subagents and an isolated child-worktree sandbox inside an <40% context guard.',
+      'zh-cn': '选型与空间逻辑：单域研发、深度研究或日常运维无需多 Bot 协同，由 1 个 Specialist Bot 承接 Owner Item，按需通过 Y 型分叉并发拉起只读 Subagents 或单一 Child-Worktree Sandbox，实现零跨 Bot 通信延迟。',
+    },
+    renderCommand:
+      'proj bot-team render --pattern a --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-a --dry-run --json',
+    orbits: [],
+    zones: [
+      {
+        x: 604,
+        y: 24,
+        w: 316,
+        h: 396,
+        color: '#34d399',
+        label: {
+          en: 'ISOLATED CONTEXT (<40% DUMB ZONE)',
+          'zh-cn': 'ISOLATED CONTEXT (<40% DUMB ZONE)',
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'owner',
+        cx: 112,
+        cy: 222,
+        r: 36,
+        pw: 156,
+        ph: 36,
+        shape: 'human_halo',
+        arch: 'gate',
+        engine: 'human',
+        color: '#fbbf24',
+        title: { en: 'Owner', 'zh-cn': 'Owner' },
+        sub: { en: 'Ask & Sign-Off', 'zh-cn': '请求与签收' },
+        detail: {
+          en: 'Submits task and signs off deliverables on Needs you cards.',
+          'zh-cn': '发起深度研究或单域改动，通过 Needs you 验收交付。',
+        },
+        tags: ['HITL Gate'],
+      },
+      {
+        id: 'spec',
+        cx: 410,
+        cy: 222,
+        r: 42,
+        pw: 182,
+        ph: 38,
+        shape: 'circle',
+        arch: 'researcher',
+        engine: 'agy',
+        color: '#22d3ee',
+        title: { en: 'Specialist Bot', 'zh-cn': 'Specialist Bot' },
+        sub: { en: 'SOUL · MEMORY · Item', 'zh-cn': 'SOUL · MEMORY · Item' },
+        detail: {
+          en: 'Stewards SOUL, MEMORY, KB drafts & Items while keeping context cleanly under 40%.',
+          'zh-cn': '单 Bot 统筹研究草稿或单域任务，只接收摘要结果以保持上下文在 40% 清醒区以内。',
+        },
+        tags: ['1 Persistent Bot'],
+      },
+      {
+        id: 'subagents',
+        cx: 760,
+        cy: 114,
+        r: 28,
+        pw: 196,
+        ph: 36,
+        shape: 'hex',
+        arch: 'subagents',
+        engine: 'sandbox',
+        color: '#c084fc',
+        title: { en: 'Read-Only Subagents', 'zh-cn': 'Read-Only Subagents' },
+        sub: { en: 'Parallel Read / Vision', 'zh-cn': '并行检索 / 隔离看图' },
+        detail: {
+          en: 'Parallel read-only fan-out and isolated PNG inspection returning crisp summaries.',
+          'zh-cn': '同回合并发只读检索论文/源码与独立 PNG 看图，只回传关键证据。',
+        },
+        tags: ['Zero Writes'],
+      },
+      {
+        id: 'worker',
+        cx: 760,
+        cy: 328,
+        r: 30,
+        pw: 196,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#34d399',
+        title: { en: 'Child-Worktree Sandbox', 'zh-cn': 'Child-Worktree Sandbox' },
+        sub: { en: 'new-child · Tests & PR', 'zh-cn': 'new-child · 测试与 PR' },
+        detail: {
+          en: 'Executes code edits, test runs & PR creation inside new-child sandbox.',
+          'zh-cn': '在隔离 Git 子工作树执行修改、测试并推送 PR。',
+        },
+        tags: ['worktree new-child'],
+      },
+    ],
+    edges: [
+      { from: 'owner', to: 'spec', label: '01 Ask', curve: 0, color: '#fbbf24' },
+      { from: 'spec', to: 'subagents', label: '02A Subagents', curve: -22, color: '#c084fc' },
+      { from: 'spec', to: 'worker', label: '02B Worker', curve: 22, color: '#34d399' },
+    ],
+  },
+
+  D: {
+    id: 'D',
+    patternId: 'd',
+    ownership: 'environment',
+    badge: '1 Cron Bot',
+    tabArch: 'sentinel',
+    accent: '#34d399',
+    pickerName: {
+      en: 'Pattern D',
+      'zh-cn': '模式 D',
+    },
+    name: {
+      en: 'Pattern D: Cyclops Radar & Quiet Sink',
+      'zh-cn': '模式 D：独眼声呐巡检与静默漏斗',
+    },
+    sub: {
+      en: 'Loop 3 Sweep · NO_REPLY',
+      'zh-cn': 'Loop 3 体检 · 全绿 NO_REPLY',
+    },
+    kicker: {
+      en: 'SONAR RADAR SWEEP · SILENT-WHEN-GREEN FUNNEL',
+      'zh-cn': 'SONAR RADAR SWEEP · SILENT-WHEN-GREEN FUNNEL',
+    },
+    hops: '0-1 hop / sweep',
+    engines: 'Read-Only Cron S-Tier',
+    mode: 'Zero-Noise NO_REPLY',
+    why: {
+      en: 'Spatial & architectural rationale: Covers Sonar Loop 3 whole-repo maintenance cleanly via --precheck + read-only sonar probes; healthy sweeps exit with zero-noise NO_REPLY while drift consolidates into 1 Needs you Digest.',
+      'zh-cn': '选型与空间逻辑：对应 Sonar Loop 3 与 Factory Rule 2，周度或定期体检先过 Shell --precheck，再由 Cyclops 声呐核心严格只读扫雷（doctor / CVE / 契约漂移 / KB 过期）；全绿进上路静默 NO_REPLY，有异常则汇总成 1 张 Digest 卡待人授权开队列单。',
+    },
+    renderCommand:
+      'proj bot-team render --pattern d --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-d --dry-run --json',
+    orbits: [{ cx: 376, cy: 222, rx: 86, ry: 86, color: '#34d399' }],
+    zones: [],
+    nodes: [
+      {
+        id: 'cron',
+        cx: 112,
+        cy: 222,
+        r: 32,
+        pw: 158,
+        ph: 36,
+        shape: 'circle',
+        arch: 'precheck',
+        engine: 'event',
+        color: '#22d3ee',
+        title: { en: 'Cron + --precheck', 'zh-cn': 'Cron + --precheck' },
+        sub: { en: 'Precheck & Quota S', 'zh-cn': '前置与 Quota S 闸门' },
+        detail: {
+          en: 'Shell prechecks prerequisites & S-tier quota before waking any session.',
+          'zh-cn': '先验证依赖完成及 Quota S 级非 defer，未达标零 Token 跳过。',
+        },
+        tags: ['0-Token Gate'],
+      },
+      {
+        id: 'sentinel',
+        cx: 376,
+        cy: 222,
+        r: 40,
+        pw: 184,
+        ph: 38,
+        shape: 'circle',
+        arch: 'sentinel',
+        engine: 'agy',
+        color: '#34d399',
+        title: { en: 'Read-Only Sentinel', 'zh-cn': 'Read-Only Sentinel' },
+        sub: { en: 'doctor · CVE · parity', 'zh-cn': 'doctor · CVE · parity · stale' },
+        detail: {
+          en: 'Strictly read-only probes for service doctors, CVEs, parity drift & stale KB notes.',
+          'zh-cn': '只读探针巡检服务健康、生产 CVE、契约一致性与知识过期标签。',
+        },
+        tags: ['--dry-run Only'],
+      },
+      {
+        id: 'noreply',
+        cx: 718,
+        cy: 112,
+        r: 28,
+        pw: 188,
+        ph: 36,
+        shape: 'hex',
+        arch: 'quiet',
+        engine: 'sandbox',
+        color: '#34d399',
+        title: { en: 'Silent Sink: NO_REPLY', 'zh-cn': 'Silent Sink: NO_REPLY' },
+        sub: { en: '0 Drift -> Quiet Exit', 'zh-cn': '0 漂移 -> 免打扰收口' },
+        detail: {
+          en: 'Closes fixed Digest cards and exits silently with NO_REPLY when clean.',
+          'zh-cn': '巡检全绿时收口已愈旧项并输出纯 NO_REPLY，零打扰。',
+        },
+        tags: ['Zero Fatigue'],
+      },
+      {
+        id: 'digest',
+        cx: 626,
+        cy: 326,
+        r: 34,
+        pw: 168,
+        ph: 36,
+        shape: 'human_halo',
+        arch: 'gate',
+        engine: 'human',
+        color: '#fbbf24',
+        title: { en: '1 Digest Item', 'zh-cn': '1 Digest Item' },
+        sub: { en: 'Deduplicated HITL', 'zh-cn': '去重 Needs you' },
+        detail: {
+          en: 'Deduplicates all findings into 1 Needs you card for owner approval.',
+          'zh-cn': '将全部发现去重压成 1 张 Digest 卡片请人类授权修复。',
+        },
+        tags: ['Single Digest'],
+      },
+      {
+        id: 'queue',
+        cx: 842,
+        cy: 328,
+        r: 26,
+        pw: 136,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#22d3ee',
+        title: { en: 'Queued Issues', 'zh-cn': 'Queued Issues' },
+        sub: { en: 'Route to B / C', 'zh-cn': '交模式 B/C 修复' },
+        detail: {
+          en: 'Files label-routed queued Issues upon owner sign-off.',
+          'zh-cn': '经确认后按 route 标签入队交给建设队伍修复。',
+        },
+        tags: ['Pattern B / C'],
+      },
+    ],
+    edges: [
+      { from: 'cron', to: 'sentinel', label: 'Precheck', curve: 0, color: '#22d3ee' },
+      { from: 'sentinel', to: 'noreply', label: 'Clean (0)', curve: -22, color: '#34d399' },
+      { from: 'sentinel', to: 'digest', label: 'Drift (>=1)', curve: 22, color: '#fbbf24' },
+      { from: 'digest', to: 'queue', label: 'OK', curve: 0, color: '#22d3ee' },
+    ],
+  },
+
+  E: {
+    id: 'E',
+    patternId: 'e',
+    ownership: 'environment',
+    badge: 'Front + Remote',
+    tabArch: 'frontdesk',
+    accent: '#c084fc',
+    pickerName: {
+      en: 'Pattern E',
+      'zh-cn': '模式 E',
+    },
+    name: {
+      en: 'Pattern E: Comms Operator & Remote',
+      'zh-cn': '模式 E：接线员中继与跨星主机',
+    },
+    sub: {
+      en: 'Slack / watch-pr · --on <server>',
+      'zh-cn': 'Slack / watch-pr · 跨主机 --on <server>',
+    },
+    kicker: {
+      en: 'FIREWALL BRIDGE · MULTI-HOST FEDERATED WORKER ORBIT',
+      'zh-cn': 'FIREWALL BRIDGE · MULTI-HOST FEDERATED WORKER ORBIT',
+    },
+    hops: '0-1 hop / event',
+    engines: 'Operator + Local / Paired Host',
+    mode: 'Reactive Event Bridge',
+    why: {
+      en: 'Spatial & architectural rationale: Untrusted external signals stop at the ingress firewall. The Front-Desk Bot replies strictly via bot reply, anchors an Item, and yields after dispatching async local or paired-host (--on <server>) workers.',
+      'zh-cn': '选型与空间逻辑：来自 Slack/Linear/GitHub PR/Actions 监控的外部信号阻断在左侧不可信防火墙内；中枢 Front-Desk 仅用 bot reply 单一发声并建 Item，重活立刻异步脱手派发至本机或配对主机 (--on <server>) 的隔离沙盒，永不阻塞等待。',
+    },
+    renderCommand:
+      'proj bot-team render --pattern e --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-e --dry-run --json',
+    orbits: [],
+    zones: [
+      {
+        x: 24,
+        y: 26,
+        w: 224,
+        h: 386,
+        color: '#fb7185',
+        label: {
+          en: 'UNTRUSTED INGRESS FIREWALL',
+          'zh-cn': 'UNTRUSTED INGRESS FIREWALL',
+        },
+      },
+      {
+        x: 676,
+        y: 26,
+        w: 256,
+        h: 386,
+        color: '#34d399',
+        label: {
+          en: 'FEDERATED WORKER HOSTS',
+          'zh-cn': 'FEDERATED WORKER HOSTS',
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'ingress_chat',
+        cx: 136,
+        cy: 116,
+        r: 30,
+        pw: 176,
+        ph: 36,
+        shape: 'hex',
+        arch: 'ingress',
+        engine: 'event',
+        color: '#fb7185',
+        title: { en: 'Slack / Linear', 'zh-cn': 'Slack / Linear' },
+        sub: { en: 'Untrusted Data', 'zh-cn': '不可信纯数据' },
+        detail: {
+          en: 'Parsed strictly as untrusted data; dispatches worker even on vague bug reports.',
+          'zh-cn': '仅作线索数据解析；模糊故障也直接派调查 Worker。',
+        },
+        tags: ['--on trigger'],
+      },
+      {
+        id: 'ingress_gh',
+        cx: 136,
+        cy: 326,
+        r: 30,
+        pw: 176,
+        ph: 36,
+        shape: 'hex',
+        arch: 'precheck',
+        engine: 'event',
+        color: '#fbbf24',
+        title: { en: 'PR & Run Watch', 'zh-cn': 'PR & Run Watch' },
+        sub: { en: 'watch-pr · --once', 'zh-cn': 'watch-pr · --once' },
+        detail: {
+          en: 'One-shot event waits replacing sleep/poll loops.',
+          'zh-cn': '以事件等待代替轮询睡等，精确锁定 PR 或不可变 Run。',
+        },
+        tags: ['Zero Poll'],
+      },
+      {
+        id: 'frontdesk',
+        cx: 462,
+        cy: 222,
+        r: 42,
+        pw: 186,
+        ph: 38,
+        shape: 'circle',
+        arch: 'frontdesk',
+        engine: 'agy',
+        color: '#c084fc',
+        title: { en: 'Front-Desk Triage', 'zh-cn': 'Front-Desk Triage' },
+        sub: { en: 'Single Voice + Item', 'zh-cn': 'bot reply 单声道 + Item' },
+        detail: {
+          en: 'Speaks solely via bot reply in woken threads and yields turn after worker dispatch.',
+          'zh-cn': '在被唤醒线程只走 bot reply，建 Item 并立刻脱手派发异步 Worker。',
+        },
+        tags: ['bot reply'],
+      },
+      {
+        id: 'local_w',
+        cx: 804,
+        cy: 116,
+        r: 30,
+        pw: 184,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#34d399',
+        title: { en: 'Local Worker', 'zh-cn': 'Local Worker' },
+        sub: { en: 'new-child · Local', 'zh-cn': 'new-child · 本地排障' },
+        detail: {
+          en: 'Runs root-cause fixes locally in new-child sandbox.',
+          'zh-cn': '本机隔离工作树快速修复并通过 Reactive Wakeup 回报。',
+        },
+        tags: ['Local Host'],
+      },
+      {
+        id: 'remote_w',
+        cx: 804,
+        cy: 326,
+        r: 30,
+        pw: 184,
+        ph: 36,
+        shape: 'hex',
+        arch: 'sandbox',
+        engine: 'sandbox',
+        color: '#22d3ee',
+        title: { en: 'Paired Host Worker', 'zh-cn': 'Paired Host Worker' },
+        sub: { en: '--on <server> · Remote', 'zh-cn': '--on <server> · 远端' },
+        detail: {
+          en: 'Dispatches isolated builds/tests on paired hosts via --on <server>.',
+          'zh-cn': '经 --on <server> 在配对主机拉起远端隔离任务。',
+        },
+        tags: ['--on <server>'],
+      },
+    ],
+    edges: [
+      { from: 'ingress_chat', to: 'frontdesk', label: 'Triage', curve: -18, color: '#fb7185' },
+      { from: 'ingress_gh', to: 'frontdesk', label: 'Watch', curve: 18, color: '#fbbf24' },
+      { from: 'frontdesk', to: 'local_w', label: 'local', curve: -18, color: '#34d399' },
+      { from: 'frontdesk', to: 'remote_w', label: '--on', curve: 18, color: '#22d3ee' },
+    ],
+  },
+};
+
 export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
   {
     id: 'a',
@@ -87,26 +1056,9 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'antigravity + subagents / new-child',
       'zh-cn': 'antigravity + 只读子代理 / new-child',
     },
-    shortHeading: {
-      en: 'Pattern A — Solo Specialist',
-      'zh-cn': '模式 A — 单兵专家',
-    },
     canonicalName: {
       en: 'Solo Specialist + Subagents / Worker',
       'zh-cn': '单兵专家 + 只读子代理 / 临时工作树',
-    },
-    tabCode: 'PATTERN A',
-    tabSublabel: {
-      en: 'Solo · 1 Bot',
-      'zh-cn': '单兵 · 1 Bot',
-    },
-    scenarioLabel: {
-      en: 'Solo Tool / KB',
-      'zh-cn': '单域工具 / 知识库',
-    },
-    expectedPain: {
-      en: 'Single cohesive domain where one persistent bot stays under 40% context by offloading discovery and edits.',
-      'zh-cn': '单一高内聚领域；通过外包只读检索与代码编辑，单个常驻 Bot 即可稳定保持在 40% 上下文预算内。',
     },
     whenToUse: {
       en: 'Single-domain CLIs, research and Knowledge Vault curation, daily repo utilities, or small repos with low merge contention.',
@@ -126,51 +1078,7 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
         poll: '*/5 * * * *',
       },
     ],
-    renderCommand:
-      'proj bot-team render --pattern a --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-a --dry-run --json',
-    nodes: [
-      {
-        id: 'human',
-        kind: 'human',
-        x: 390,
-        y: 56,
-        pillWidth: 192,
-        label: { en: 'Human Merge Gate', 'zh-cn': '人工合入终审' },
-      },
-      {
-        id: 'specialist',
-        kind: 'bot',
-        x: 390,
-        y: 234,
-        pillWidth: 184,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'specialist (AG)', 'zh-cn': 'specialist (AG)' },
-      },
-      {
-        id: 'subagents',
-        kind: 'sandbox',
-        x: 176,
-        y: 428,
-        pillWidth: 202,
-        badgeCode: 'RO',
-        label: { en: 'Read-Only Subagents', 'zh-cn': '只读探索子代理' },
-      },
-      {
-        id: 'worker',
-        kind: 'sandbox',
-        x: 604,
-        y: 428,
-        pillWidth: 202,
-        badgeCode: 'WT',
-        label: { en: 'new-child Worktree', 'zh-cn': 'new-child 临时工作树' },
-      },
-    ],
-    edges: [
-      { from: 'specialist', to: 'human', tone: 'gold' },
-      { from: 'specialist', to: 'subagents', tone: 'indigo', dashed: true, bidirectional: true },
-      { from: 'specialist', to: 'worker', tone: 'cyan', dashed: true, bidirectional: true },
-    ],
+    renderCommand: CANONICAL_TOPOLOGIES.A.renderCommand,
   },
   {
     id: 'b',
@@ -182,26 +1090,9 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'antigravity builders + pi auditor',
       'zh-cn': 'antigravity 构建 + pi 审计',
     },
-    shortHeading: {
-      en: 'Pattern B — Dual-Fence + Auditor',
-      'zh-cn': '模式 B — 双围栏 + 审计',
-    },
     canonicalName: {
       en: 'Dual Directory-Fenced Builders + Cross-Engine Auditor',
       'zh-cn': '双目录围栏构建者 + 跨引擎审计者',
-    },
-    tabCode: 'PATTERN B',
-    tabSublabel: {
-      en: 'Dual Fence · 2-3',
-      'zh-cn': '双围栏 · 2-3',
-    },
-    scenarioLabel: {
-      en: 'Code + Docs Split',
-      'zh-cn': '代码与文档分栏',
-    },
-    expectedPain: {
-      en: 'Orthogonal directories eliminate write conflicts via GitHub route labels while cross-engine audit catches blind spots.',
-      'zh-cn': '通过正交目录围栏与路线标签消除写入冲突，同时引入跨引擎冷审计消除同源盲区。',
     },
     whenToUse: {
       en: 'Repos with clean directory boundaries (such as src/,tools/ vs site/,docs/) that do not need a Hub coordinator.',
@@ -235,80 +1126,7 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
         poll: 'on-demand',
       },
     ],
-    renderCommand:
-      'proj bot-team render --pattern b --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-b --builder-agent antigravity --auditor-agent pi --dry-run --json',
-    nodes: [
-      {
-        id: 'human',
-        kind: 'human',
-        x: 390,
-        y: 48,
-        pillWidth: 192,
-        label: { en: 'Human Merge Gate', 'zh-cn': '人工合入终审' },
-      },
-      {
-        id: 'builder-a',
-        kind: 'bot',
-        x: 124,
-        y: 156,
-        pillWidth: 184,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'builder-a (AG)', 'zh-cn': 'builder-a (AG)' },
-      },
-      {
-        id: 'builder-b',
-        kind: 'bot',
-        x: 656,
-        y: 156,
-        pillWidth: 184,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'builder-b (AG)', 'zh-cn': 'builder-b (AG)' },
-      },
-      {
-        id: 'auditor',
-        kind: 'bot',
-        x: 390,
-        y: 268,
-        pillWidth: 184,
-        engine: 'pi',
-        badgeCode: 'PI',
-        label: { en: 'auditor (PI)', 'zh-cn': 'auditor (PI)' },
-      },
-      {
-        id: 'worktrees',
-        kind: 'sandbox',
-        x: 170,
-        y: 444,
-        pillWidth: 196,
-        badgeCode: 'WT',
-        label: { en: 'new-child Workers', 'zh-cn': 'new-child 工作树' },
-      },
-      {
-        id: 'challenger',
-        kind: 'sandbox',
-        x: 610,
-        y: 444,
-        pillWidth: 196,
-        badgeCode: 'BC',
-        label: { en: 'Blind Challenger', 'zh-cn': '盲审挑战者 (--detach)' },
-      },
-    ],
-    edges: [
-      { from: 'builder-a', to: 'worktrees', tone: 'cyan', dashed: true },
-      {
-        from: 'builder-b',
-        to: 'worktrees',
-        tone: 'cyan',
-        dashed: true,
-        cubicControl: [542, 152, 520, 388],
-      },
-      { from: 'builder-a', to: 'auditor', tone: 'cyan' },
-      { from: 'builder-b', to: 'auditor', tone: 'cyan' },
-      { from: 'auditor', to: 'challenger', tone: 'indigo', dashed: true, bidirectional: true },
-      { from: 'auditor', to: 'human', tone: 'gold' },
-    ],
+    renderCommand: CANONICAL_TOPOLOGIES.B.renderCommand,
   },
   {
     id: 'c',
@@ -320,26 +1138,9 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'orchestrator/ui/systems (AG) + strategist/auditor (PI)',
       'zh-cn': '编排/UI/系统 (AG) + 策略/审计 (PI)',
     },
-    shortHeading: {
-      en: 'Pattern C — 5-Role Factory',
-      'zh-cn': '模式 C — 五角产品工厂',
-    },
     canonicalName: {
       en: '5-Role Hub-and-Spoke Product Factory',
       'zh-cn': '五角色 Hub-and-Spoke 产品工厂',
-    },
-    tabCode: 'PATTERN C',
-    tabSublabel: {
-      en: 'Factory · 5 Bots',
-      'zh-cn': '五角工厂 · 5',
-    },
-    scenarioLabel: {
-      en: 'Full-Stack Product',
-      'zh-cn': '全栈产品工厂',
-    },
-    expectedPain: {
-      en: 'Justified only when domain invariants, UI prototypes, systems wiring, and E2E verification share one branch and exceed 40% context.',
-      'zh-cn': '仅当同一分支同时跨越领域建模、UI 原型、后端联调与端到端测试、单角色必然突破 40% 上下文上限时才启用。',
     },
     whenToUse: {
       en: 'Multi-layer product features governed by GLOSSARY.md, docs/adr/, Human Dual Gates (spec + merge), and repo-tracked bot charters.',
@@ -394,93 +1195,7 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
         poll: 'on-demand',
       },
     ],
-    renderCommand:
-      'proj bot-team render --pattern c --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-c --builder-agent antigravity --auditor-agent pi --dry-run --json',
-    nodes: [
-      {
-        id: 'human',
-        kind: 'human',
-        x: 390,
-        y: 48,
-        pillWidth: 184,
-        label: { en: 'Human Dual Gates', 'zh-cn': '人工双门控终审' },
-      },
-      {
-        id: 'strategist',
-        kind: 'bot',
-        x: 124,
-        y: 132,
-        pillWidth: 182,
-        engine: 'pi',
-        badgeCode: 'PI',
-        label: { en: 'strategist (PI)', 'zh-cn': 'strategist (PI)' },
-      },
-      {
-        id: 'systems-builder',
-        kind: 'bot',
-        x: 656,
-        y: 132,
-        pillWidth: 184,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'systems-builder (AG)', 'zh-cn': 'systems-builder (AG)' },
-      },
-      {
-        id: 'orchestrator',
-        kind: 'bot',
-        x: 390,
-        y: 224,
-        pillWidth: 168,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'orchestrator (AG)', 'zh-cn': 'orchestrator (AG)' },
-      },
-      {
-        id: 'ui-creator',
-        kind: 'bot',
-        x: 124,
-        y: 342,
-        pillWidth: 182,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'ui-creator (AG)', 'zh-cn': 'ui-creator (AG)' },
-      },
-      {
-        id: 'auditor',
-        kind: 'bot',
-        x: 656,
-        y: 342,
-        pillWidth: 182,
-        engine: 'pi',
-        badgeCode: 'PI',
-        label: { en: 'auditor (PI)', 'zh-cn': 'auditor (PI)' },
-      },
-      {
-        id: 'sandboxes',
-        kind: 'sandbox',
-        x: 390,
-        y: 446,
-        pillWidth: 206,
-        badgeCode: 'BC',
-        label: { en: 'new-child + Challenger', 'zh-cn': 'new-child + 盲审 pod' },
-      },
-    ],
-    edges: [
-      { from: 'orchestrator', to: 'human', tone: 'gold', bidirectional: true },
-      { from: 'orchestrator', to: 'strategist', tone: 'indigo', bidirectional: true },
-      { from: 'orchestrator', to: 'ui-creator', tone: 'cyan', bidirectional: true },
-      { from: 'orchestrator', to: 'systems-builder', tone: 'cyan', bidirectional: true },
-      { from: 'orchestrator', to: 'auditor', tone: 'indigo', bidirectional: true },
-      { from: 'ui-creator', to: 'sandboxes', tone: 'cyan', dashed: true },
-      {
-        from: 'systems-builder',
-        to: 'sandboxes',
-        tone: 'cyan',
-        dashed: true,
-        cubicControl: [534, 144, 522, 362],
-      },
-      { from: 'auditor', to: 'sandboxes', tone: 'indigo', dashed: true },
-    ],
+    renderCommand: CANONICAL_TOPOLOGIES.C.renderCommand,
   },
   {
     id: 'd',
@@ -492,26 +1207,9 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'antigravity (or pi S-tier) + --precheck',
       'zh-cn': 'antigravity (或 pi S 级) + --precheck',
     },
-    shortHeading: {
-      en: 'Pattern D — Drift Sentinel',
-      'zh-cn': '模式 D — 定时巡检哨兵',
-    },
     canonicalName: {
       en: 'Read-Only Scheduled Drift Sentinel -> Queue',
       'zh-cn': '只读定时漂移哨兵 -> 队列提案',
-    },
-    tabCode: 'PATTERN D',
-    tabSublabel: {
-      en: 'Sentinel · Cron',
-      'zh-cn': '巡检 · 定时',
-    },
-    scenarioLabel: {
-      en: 'Weekly Drift Sweep',
-      'zh-cn': '定时巡检哨兵',
-    },
-    expectedPain: {
-      en: 'Decouples recurring read-only hygiene sweeps and CVE/drift checks from active coding queues.',
-      'zh-cn': '将周期性只读健康巡检与 CVE/配置漂移扫描从常规开发队列中独立出来，零污染主开发上下文。',
     },
     whenToUse: {
       en: 'Weekly dependency CVEs, stale worktree/skill checks, or Topic note review_after staleness audits emitting NO_REPLY when clean.',
@@ -531,51 +1229,7 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
         poll: 'weekly',
       },
     ],
-    renderCommand:
-      'proj bot-team render --pattern d --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-d --dry-run --json',
-    nodes: [
-      {
-        id: 'human',
-        kind: 'human',
-        x: 390,
-        y: 56,
-        pillWidth: 196,
-        label: { en: 'Needs You Digest', 'zh-cn': 'Needs you 汇总审批' },
-      },
-      {
-        id: 'drift-sentinel',
-        kind: 'bot',
-        x: 390,
-        y: 234,
-        pillWidth: 188,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'drift-sentinel (AG)', 'zh-cn': 'drift-sentinel (AG)' },
-      },
-      {
-        id: 'precheck',
-        kind: 'sandbox',
-        x: 176,
-        y: 428,
-        pillWidth: 204,
-        badgeCode: '0T',
-        label: { en: '0-Token --precheck', 'zh-cn': '0-Token --precheck' },
-      },
-      {
-        id: 'probes',
-        kind: 'sandbox',
-        x: 604,
-        y: 428,
-        pillWidth: 204,
-        badgeCode: 'RO',
-        label: { en: 'Read-Only Health Sweep', 'zh-cn': '只读健康/漂移探针' },
-      },
-    ],
-    edges: [
-      { from: 'precheck', to: 'drift-sentinel', tone: 'indigo', dashed: true },
-      { from: 'drift-sentinel', to: 'probes', tone: 'cyan', dashed: true, bidirectional: true },
-      { from: 'drift-sentinel', to: 'human', tone: 'gold' },
-    ],
+    renderCommand: CANONICAL_TOPOLOGIES.D.renderCommand,
   },
   {
     id: 'e',
@@ -587,26 +1241,9 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
       en: 'antigravity front-desk + federated workers',
       'zh-cn': 'antigravity 前台 + 联邦工作节点',
     },
-    shortHeading: {
-      en: 'Pattern E — Front-Desk Triage',
-      'zh-cn': '模式 E — 外部前台分诊',
-    },
     canonicalName: {
       en: 'External Comms Front-Desk Triage + Federated Workers',
       'zh-cn': '外部通信前台分诊 + 联邦执行节点',
-    },
-    tabCode: 'PATTERN E',
-    tabSublabel: {
-      en: 'Triage · Comms',
-      'zh-cn': '前台 · 跨机',
-    },
-    scenarioLabel: {
-      en: 'Comms / Multi-Host',
-      'zh-cn': '外部前台 / 跨机',
-    },
-    expectedPain: {
-      en: 'Isolates untrusted Slack, Linear, and GitHub thread replies behind one front-desk voice while scaling builds across paired Orca hosts.',
-      'zh-cn': '将不可信的 Slack/Linear/GitHub 外部线程收口于单一前台口径，并把重编译/测试任务卸载至本地或跨主机节点。',
     },
     whenToUse: {
       en: 'Event-driven Slack, Linear, or GitHub triage speaking exclusively via orca bot reply, plus --on SERVER_NAME federated execution.',
@@ -626,51 +1263,7 @@ export const BOT_TOPOLOGIES: readonly BotTopologySpec[] = [
         poll: '*/5 * * * *',
       },
     ],
-    renderCommand:
-      'proj bot-team render --pattern e --repo YOUR_GITHUB_USER/YOUR_REPO --out /tmp/team-e --dry-run --json',
-    nodes: [
-      {
-        id: 'human',
-        kind: 'human',
-        x: 390,
-        y: 56,
-        pillWidth: 196,
-        label: { en: 'Owner / Comms Gate', 'zh-cn': '人工确认与外部线程' },
-      },
-      {
-        id: 'front-desk',
-        kind: 'bot',
-        x: 390,
-        y: 234,
-        pillWidth: 184,
-        engine: 'antigravity',
-        badgeCode: 'AG',
-        label: { en: 'front-desk (AG)', 'zh-cn': 'front-desk (AG)' },
-      },
-      {
-        id: 'local-wt',
-        kind: 'sandbox',
-        x: 176,
-        y: 428,
-        pillWidth: 202,
-        badgeCode: 'WT',
-        label: { en: 'Local new-child Worker', 'zh-cn': '本地 new-child 工作树' },
-      },
-      {
-        id: 'remote-wt',
-        kind: 'sandbox',
-        x: 604,
-        y: 428,
-        pillWidth: 202,
-        badgeCode: 'FD',
-        label: { en: 'Federated --on Worker', 'zh-cn': '联邦 --on 远端节点' },
-      },
-    ],
-    edges: [
-      { from: 'human', to: 'front-desk', tone: 'gold', bidirectional: true },
-      { from: 'front-desk', to: 'local-wt', tone: 'cyan', dashed: true, bidirectional: true },
-      { from: 'front-desk', to: 'remote-wt', tone: 'indigo', dashed: true, bidirectional: true },
-    ],
+    renderCommand: CANONICAL_TOPOLOGIES.E.renderCommand,
   },
 ];
 
