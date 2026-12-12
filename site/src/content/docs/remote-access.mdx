@@ -35,7 +35,7 @@ Before serving `/workspaces/orca/site/dist` at `/` via `python3 -m http.server`,
 
 <CliReferenceTable locale="en" group="remotePreview" />
 
-You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader. Because userspace `tailscaled` forwards Tailnet TCP directly onto `127.0.0.1:6771`, keep the managed `:6771` [Quota Broker](../quota-broker/) daemon bound to `127.0.0.1:6771` (do **not** bind `0.0.0.0:6771` unless stopping `quota-mcp` for a non-Tailscale LAN setup) and expose it safely by setting `QUOTA_HTTP_TOKEN` (`>= 16` chars) and `QUOTA_ALLOWED_HOSTS` in `.devcontainer/.env` — Docker reads `.devcontainer/.env` via `--env-file` **only when creating or rebuilding** the container (before `post-start.sh`), whereas **restarting or reopening an existing container** retains the creation-time environment, so edits to `.devcontainer/.env` require a rebuild/recreate to take effect; to apply changes in an existing container without rebuilding, run inline `QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 proj web restart quota-mcp` (loopback binds fail closed with `403` on non-loopback `Host` headers without an auth token). When auth is enabled, `GET /` serves the **Token Sign-In** form (`POST /auth/login`) or accepts Bearer auth to mint an 8h `HttpOnly`, `SameSite=Strict` `quota_session` cookie (`; Secure` over HTTPS) with header `SIGN OUT` (`POST /auth/logout`), while `/api/state` accepts that cookie or Bearer auth (`401` JSON otherwise). Note that `QUOTA_ALLOWED_HOSTS` is HTTP `Host`-header validation and **not** network isolation — enforce private Tailscale ACLs on `:6771` (never Tailscale Funnel or public internet), and block or authenticate `POST /statusline/claude` at any reverse proxy forwarding over `127.0.0.1`.
+You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobile to search canonical Knowledge Vault notes through the read-only Web Knowledge Reader. Because userspace `tailscaled` forwards Tailnet TCP directly onto `127.0.0.1:6771`, keep the managed `:6771` [Quota Broker](../quota-broker/) daemon bound to `127.0.0.1:6771` (do **not** bind `0.0.0.0:6771` unless stopping `quota-mcp` for a non-Tailscale LAN setup) and expose it safely by setting `QUOTA_HTTP_TOKEN` (`>= 16` chars) and `QUOTA_ALLOWED_HOSTS` in `.devcontainer/.env` — Docker reads `.devcontainer/.env` via `--env-file` **only when creating or rebuilding** the container (before `post-start.sh`), whereas **restarting or reopening an existing container** retains the creation-time environment, so edits to `.devcontainer/.env` require a rebuild/recreate to take effect; to apply and persist changes in an existing container without rebuilding, run `QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 quota setup` (which persists `0600` `$QUOTA_STATE/http.env` and atomically reloads `quota-mcp`, or run inline `proj web restart quota-mcp` for a session-only override; loopback binds fail closed with `403` on non-loopback `Host` headers without an auth token). When auth is enabled, `GET /` serves the **Token Sign-In** form (`POST /auth/login`) or accepts Bearer auth to mint an 8h `HttpOnly`, `SameSite=Strict` `quota_session` cookie (`; Secure` over HTTPS) with header `SIGN OUT` (`POST /auth/logout`), while `/api/state` accepts that cookie or Bearer auth (`401` JSON otherwise). Note that `QUOTA_ALLOWED_HOSTS` is HTTP `Host`-header validation and **not** network isolation — enforce private Tailscale ACLs on `:6771` (never Tailscale Funnel or public internet), and block or authenticate `POST /statusline/claude` at any reverse proxy forwarding over `127.0.0.1`.
 
 ## Operational Constraints
 
@@ -45,5 +45,17 @@ You can also browse `http://orca-devcontainer.YOUR_TAILNET.ts.net:6770` on mobil
 ## Troubleshooting
 
 <CliReferenceTable locale="en" group="tailscale" />
+
+### Post-Deploy & Post-Restart Smoke Check (`proj web doctor`)
+
+After starting, restarting, or updating `http.env` / `.devcontainer/.env`, run `proj web doctor --json` (`<2s`, read-only) to confirm all three runtime invariants in one pass:
+
+- **Supervised services (`services`)**: Verifies `kb-mcp` (`:6770`) and `quota-mcp` (`:6771`) run behind `web-supervisor.py`, own their TCP listeners, and return HTTP `200` on `/health` (unless intentionally stopped via `.stopped`).
+- **Tailnet MagicDNS `Host` allowlist (`quota_allowed_host`)**: When `$QUOTA_STATE/http.env` sets both `QUOTA_HTTP_TOKEN` and `QUOTA_ALLOWED_HOSTS`, probes loopback `GET /health` on `:6771` using the first configured `Host` entry (`orca-devcontainer.YOUR_TAILNET.ts.net:6771`) and asserts HTTP `200` (catching `403 Forbidden host` regressions without echoing hostnames or tokens).
+- **`:6770/mcp` write-fence (`kb_mcp_write_fence`)**: Verifies unauthenticated `POST /mcp` `tools/list` returns HTTP `200` with `0` write tools exposed.
+
+```bash
+proj web doctor --json
+```
 
 You can also check the `:16768` healthcheck process directly with `pgrep -f 'tailscale-healthcheck\.py'` and inspect `~/.tailscale-healthcheck.log`.

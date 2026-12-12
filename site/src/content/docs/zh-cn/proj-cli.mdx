@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import CategoriesTable from '../../../components/specs/CategoriesTable.astro';
 import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro';
 
-`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态及后台 Web 服务的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`SKILL`、`SERVICE_NAME`、`PORT`、`YOUR_HOST_ADDRESS`）替换为真实值。
+`proj`（`tools/proj/proj` + `tools/proj/lib.sh`）是容器内项目仓库、Agent 技能、Orca Server 状态、后台 Web 服务、运行时冒烟巡检（`proj web doctor`）及 PR 爆炸半径预审（`proj pr-audit`）的统一管理工具。不带任何参数运行 `proj` 将启动面向人工操作的交互式 TUI（依赖 `gum` / `fzf` / `glow`）；下方列出的所有子命令均支持无头自动化执行与 `--json` 结构化输出。请将命令中的大写占位符（`CATEGORY`、`REPO_NAME`、`SOURCE`、`SKILL`、`SERVICE_NAME`、`PORT`、`DIR`、`REF`、`PR_BODY_FILE`、`FIRST_ALLOWED_HOST`、`YOUR_HOST_ADDRESS`、`USERNAME`）替换为真实值。
 
 ## 6 个项目分类目录
 
@@ -44,13 +44,77 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 
 <CliReferenceTable locale="zh-cn" group="projWebDiscovery" />
 
-### 持久化守护进程注册表
+### 持久化守护进程注册表与单属主监督
 
 <CliReferenceTable locale="zh-cn" group="projWebManaged" />
+
+所有通过 `proj web start` 或 `proj web ensure` 注册的**受管服务**（Managed service）均在 `$PROJ_STATE/web.lock` 锁保护下交由零依赖 Python 3 监督器（`tools/proj/web-supervisor.py`）托管运行：
+
+- **会话退出免疫**：经两次 `fork` 脱离启动会话（`setsid`、非会话组长 `setpgid(0, 0)`、`/dev/null` 标准输入、经 UID 校验的 `0600` 常规日志文件 `O_NOFOLLOW` + `fchmod`、关闭继承锁与 PTY 文件描述符、忽略 `SIGHUP`），并剥离匹配前缀 `ANTIGRAVITY_*`、`TMUX*`、`VSCODE_*`、`ORCA_AGENT_*`、`ORCA_TERMINAL_*`、`ORCA_CHAT_*`、`ORCA_STRUCTURED_*`、`ORCA_SESSION_*`、`ORCA_WORKTREE_*`、`ORCA_DISPATCH_*` 与精确名称 `ORCA_PAIRING_CODE`、`TERM_SESSION_ID`、`STY`、`WINDOW`、`WT_SESSION`、`ITERM_SESSION_ID`、`SSH_TTY`、`GPG_TTY`、`_PROJ_WEB_LOCK_BASHPID` 的瞬态会话/IPC 环境变量。
+- **监督器与子进程身份分离及有界退避重启**：在 `$PROJ_WEB_RUN/SERVICE_NAME.meta` 记录监督器身份（`pid`、`pgid`、`starttime`、随机 `instance_id`、规范 `$PROJ_STATE`、`supervised: true`），并在 `$PROJ_WEB_RUN/SERVICE_NAME.supervisor.json` 独立记录子进程状态（`child_pid`、`child_starttime`、`restarts`、`state`、`last_exit_code`、`last_exit_signal`）。意外退出按 `1s..30s` 有界指数退避重启（健康运行满 `60s` 后重置退避）；就绪等待强制校验 `/proc` 套接字 inode 归属（`PROJ_WEB_START_WAIT_MS` 默认 `2000`，传 `0` 可跳过非监听测试命令），且仅当 `pidfd` 停止明确确认进程退出（`rc=0`）时才清理回滚元数据与注册行。
+- **内核 `pidfd` 身份校验与 `.stopped` 持久化**：所有生命周期命令严格通过 `pidfd_open` + `/proc/<pid>/stat` + `pidfd_send_signal` 发送信号（零裸 PID `kill`），明确区分 `running`、`restarting`、`stopping`、`legacy`、`unsupervised`、`stopped`、`port-conflict` 与 `unverifiable` 状态；当验证被拒绝时 fail-closed 标记 `unverifiable` 并保留元数据；写入 `$PROJ_WEB_RUN/SERVICE_NAME.stopped` 后，在 `proj web autostart` 与 `proj web ensure --respect-stopped`（即使变更端口或原端口被无关进程占用）期间均持续保持停止，直至显式执行 `proj web restart SERVICE_NAME` 或 `proj web rm SERVICE_NAME --yes`。
+- **`proj web ensure` 与 `autostart` 返回契约**：`proj web ensure ... --json` 返回 `{ name, port, action, status, pid }`（成功退出 `0`、`port-conflict`/用法错误退出 `2`、硬错误退出 `1`），可无感升级旧版 `legacy`/`unsupervised` 进程。`proj web autostart` 在全部活跃服务正常时退出 `0`，仅发生 `port-conflict` 时退出 `2`（`.devcontainer/post-start.sh` 仅告警并继续后续步骤），遇注册表、文件锁、`unverifiable` 或启动硬错误时退出 `1`。
+
+### 运行时冒烟巡检（`proj web doctor`）
+
+`proj web doctor [--json]`（亦支持 `-h`/`--help`）是快速、严格只读的部署后与重启后运行时冒烟探针（共享从进程启动计时的 `1.5s` `<2s` 单调墙钟截止时间、单探针 `0.45s` 上限、零上游 LLM 请求、零 `$PROJ_STATE` 写入）。`.devcontainer/post-start.sh` 将 `proj web doctor` 作为最后一道启动门禁，若 `autostart` 遗留未解决的 `port-conflict`、服务 `/health` 异常、允许主机头回归或未鉴权 `/mcp` 写入越权，启动脚本将返回非零退出码（`ok: true` 退出 `0`，任意检查失败退出 `1`，非法参数退出 `2`）。若墙钟预算耗尽，剩余巡检会立即在内存中生成 `deadline_exceeded` 项并中止，不触发额外文件系统或 `/proc` I/O。
+
+| 检查项 | 覆盖范围与触发条件 | 只读校验逻辑与失败条件 |
+| :--- | :--- | :--- |
+| **Check A**（`checks.services`） | `$PROJ_WEB_REGISTRY`（`web.tsv`）中的全部服务行 | 携带常规非符号链接 `.stopped` 标记（`O_NOFOLLOW`）的服务报告 `status: "stopped"`（`stopped_intentionally: true`）而不导致 `ok` 失败（若进程仍存活则报错 `stopped_marker_process_alive`）。活跃服务必须通过 `pidfd` 预检、监督器（`supervised: true`、`supervisor_state: "running"`、`/proc/<pid>/stat` + `cmdline`，零 `/environ` 扫描）与子进程身份核验、严格限定于 `child_pid` 进程树的 `/proc/net/tcp`+`tcp6` 套接字 inode 监听归属校验（端口冲突则失败），以及回环 `GET http://127.0.0.1:PORT/health` 返回 HTTP `200`（单字节状态行读取 `<= 256` 字节，遇 `\n` 即停，零响应头/体读取）。 |
+| **Check B**（`checks.quota_allowed_host`） | 当 `quota-mcp` 通过 Check A **且** `$QUOTA_STATE/http.env` 同时配置 `QUOTA_HTTP_TOKEN` 与 `QUOTA_ALLOWED_HOSTS` 时激活（否则 `skip`） | 校验可信祖先目录链与叶目录 `$QUOTA_STATE`（`O_DIRECTORY \| O_NOFOLLOW`、UID 匹配、非组/全局可写），经由 dirfd 锚定 `O_NOFOLLOW` 打开 `http.env`（校验常规文件、UID、`0600`/`0400` 权限与 `<= 16 KiB` 体积）。向回环发送带 `Host: FIRST_ALLOWED_HOST:PORT` 的 `GET /health`（仅读状态行）并断言 HTTP `200`，及时捕获 `403 Forbidden host` 回归，同时在 stdout、stderr 与 JSON 中严格脱敏主机名、令牌与原始异常文本。 |
+| **Check C**（`checks.kb_mcp_write_fence`） | 当 `kb-mcp` 通过 Check A 时激活（缺失、`.stopped` 或 Check A 失败时 `skip`） | 发送未鉴权 JSON-RPC 2.0 `POST http://127.0.0.1:PORT/mcp` `tools/list` 请求（`Accept: application/json, text/event-stream`，按需自动执行一次 `initialize` + `Mcp-Session-Id` 握手，`32 KiB` 响应头 / `256 KiB` 响应体上限；纯只读探针，绝不调用 `tools/call` 或修改 `$KB_ROOT`）。断言 HTTP `200`、非空 `result.tools[]` 且 `exposed_write_tools: []`（若出现 `kb_save_draft`、`kb_promote`、`kb_delete_draft` 或 `kb_ingest_youtube` 则返回 `mcp_write_tools_exposed` 失败）。 |
+
+- **`proj web doctor --json` 结构**：输出 `{ ok, duration_ms, checks: { services, quota_allowed_host, kb_mcp_write_fence } }`。`checks.services` 包含 `{ status, error_code, total, active, stopped, failed, items[], detail }`，其中每个条目报告 `{ name, port, status, service_status, error_code, supervised, supervisor_state, stopped_intentionally, owns_listener, port_conflict, http_status, detail }`；`checks.quota_allowed_host` 报告 `{ status, error_code, http_status, detail }`；`checks.kb_mcp_write_fence` 报告 `{ status, error_code, http_status, tool_count, exposed_write_tools, detail }`（`http_status` 于 HTTP 状态异常时输出，`tool_count` 与 `exposed_write_tools` 于解码 `tools/list` 后输出）。
+
+```bash
+# 运行部署后 / 重启后运行时冒烟巡检（<2s，严格只读）
+proj web doctor
+proj web doctor --json
+
+# 查看单个受监督服务的元数据与重启计数
+proj web status kb-mcp --json
+```
 
 <Aside type="tip" title="自动过滤系统内部套接字">
 `proj web list` 会自动屏蔽 `tailscaled`、`agy`、`agy remote-control serve` 与 `vscode-server` 占用的内部套接字，列表仅呈现开发者实际启动的 Web 服务。
 </Aside>
+
+## PR 爆炸半径风险分级与提交前自检（`proj pr-audit`）
+
+`proj pr-audit`（`tools/proj/pr-audit.py`）将分支变更 diff 确定性划分至 `LOW | MEDIUM | HIGH` 爆炸半径等级，并执行合入前人工回滚方案、开源公共安全扫描与 CLI/`SKILL.md` 参数一致性自检。
+
+<CliReferenceTable locale="zh-cn" group="projPrAudit" />
+
+### 参数默认值与 JSON 输出契约
+
+- **默认参数**：`--repo .`，`--base` 依次解析 `origin/main` 与 `main`（通过 `git merge-base BASE HEAD` 确定基线点并回退至 `BASE`），`--head HEAD`。同时支持 `--flag VALUE` 与 `--flag=VALUE` 传参（`-h`/`--help` 打印用法）。
+- **退出码**：`ok: true` 时退出 `0`；`rollback_plan`、`public_safety` 或 `skill_parity` 任一项为 `fail` 时退出 `1`；非法参数、Git 解析失败或 `--pr-body` 为符号链接/非常规/超限（`> 256 KiB`）文件时退出 `2`。
+- **`--json` 结构**：输出 `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity } }`，其中 `files[]` 来自 `git -c core.quotePath=false diff -z --numstat`，记录 `{ path, added, deleted, binary, old_path? }`。
+
+### 确定性爆炸半径风险分级（`LOW | MEDIUM | HIGH`）
+
+工具会同时检查每个变更文件路径（`path` 及重命名旧路径 `old_path`）与总变更行数 `changed_lines`（`added + deleted`）：
+
+| 风险等级 | 确定性判定规则（`classify_risk()`） | 回滚要求与审查范围 |
+| :--- | :--- | :--- |
+| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制文件，且**全部**变更路径均为纯文档/测试：`*.md`；`docs/`（排除 `.sh`、`.py`、`.mjs`、`.js`、`.ts`）；`site/` 下的 `.md`、`.mdx`、`.css`、`.svg`、`.png`；`test.{sh,mjs,js,py}`、`*.test.{mjs,js,ts}`、`*_test.py`、`test_*.py`，或位于 `tests/` / `__tests__/` 目录下。 | `rollback_plan` 为可选（未提供时记为 `skip`）。适用常规文档/测试校验。 |
+| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制资源，或修改了非文档/测试代码文件（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 内的 `.ts`/`.mjs` 脚本）。 | `rollback_plan` 为可选（未提供时记为 `skip`）。需通过对应模块单测与预审检查。 |
+| **`HIGH`** | 命中**任一**条件即触发：`.devcontainer/*`、`.github/workflows/*`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、文件名 `http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/*`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求**在 `--pr-body PR_BODY_FILE` 中包含非空的 `## Blast Radius & Rollback Plan` 章节（传入 `--require-pr-body` 可在未提供 `--pr-body` 时直接 fail）。 |
+
+### 三项提交前自检（`rollback_plan`、`public_safety`、`skill_parity`）
+
+1. **`rollback_plan`**：读取 `--pr-body PR_BODY_FILE`（`O_NOFOLLOW`、`<= 256 KiB`）。当风险等级为 `HIGH` 时，校验是否存在 `## Blast Radius & Rollback Plan` 章节且包含有效正文（忽略 HTML 注释、`---` 分割线与空标题）；在 CI 或交付脚本中传入 `--require-pr-body`，可在省略 `--pr-body` 时 fail 而不是 `skip`。
+2. **`public_safety`**：扫描 `git diff -U0 --no-color` 中的新增行（精确追踪 `@@` Hunk 行号并反转义 Git C 风格引用路径）及 `--pr-body`，覆盖 7 类敏感泄露规则且绝不打印原始密钥值：`private_knowledge_repo`、`url_embedded_credentials`（内嵌 `user:password` 凭据的 URL）、`tailscale_hostname`（非占位 `*.ts.net`）、`orca_pairing_link`（真实配对链接）、`private_key_material`、`api_or_auth_token`（厂商令牌前缀、真实 `Authorization: Bearer` 头及硬编码密钥赋值）与 `personal_absolute_path`（`/Users/USERNAME/` 与 `C:\Users\USERNAME\`）。注意该项属于确定性预审辅助，不能替代人工隐私审查。
+3. **`skill_parity`**：直接从 `--head` 提交历史读取常规 Git Blob（`git ls-tree` + `git cat-file`，绝不读取工作区），验证 `proj`（`tools/proj/proj` 实现 → `cli_usage()` → `tools/proj/proj-cli/SKILL.md`）、`quota`（`tools/quota/bin/quota.mjs` `USAGE` → `tools/quota/skills/quota-broker/SKILL.md`）与 `kb ingest-youtube`（`tools/kb/bin/kb.mjs` → `tools/kb/skills/researcher/SKILL.md`）的子命令与 `--flag` 标志完全同步。
+
+```bash
+# 评估当前分支变更风险并执行 public_safety 与 skill_parity 预审
+proj pr-audit --base origin/main --head HEAD --json
+
+# 配合 PR 正文文件强制校检 HIGH 风险回滚计划章节
+proj pr-audit --repo . --base origin/main --head HEAD --pr-body /tmp/pr-body.md --require-pr-body --json
+```
 
 ## Orca 服务端与自更新命令
 

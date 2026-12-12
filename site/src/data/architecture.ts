@@ -219,26 +219,26 @@ export const PORTS: readonly PortSpec[] = [
     port: 6770,
     id: 'kb-mcp',
     service: 'kb serve',
-    bind: '0.0.0.0:6770 (proj web daemon)',
+    bind: '0.0.0.0:6770 (proj web ensure)',
     envVar: 'KB_PORT',
     logPath: '~/.config/proj/web-logs/kb-mcp.log',
     protocol: 'Streamable HTTP POST /mcp + Web Reader GET /',
     summary: {
-      en: 'Read-only HTTP MCP (4 read tools) & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks all 8 tools including write & YouTube ingestion tools.',
-      'zh-cn': '默认提供只读 HTTP MCP（4 个只读工具）与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后解锁全部 8 个工具（含写入与 YouTube 视频摄取）。',
+      en: 'Managed by proj web ensure kb-mcp 6770 --respect-stopped behind web-supervisor.py (teardown-immune + .stopped tracking, matching quota-mcp). Read-only HTTP MCP (4 read tools) & Knowledge Reader by default; Bearer KB_MCP_TOKEN unlocks all 8 tools including write & YouTube ingestion tools, verified continuously by proj web doctor Check C (kb_mcp_write_fence).',
+      'zh-cn': '由 proj web ensure kb-mcp 6770 --respect-stopped 交由 web-supervisor.py 监督托管（具备会话退出免疫与 .stopped 意图持久化，与 quota-mcp 一致）。默认提供只读 HTTP MCP（4 个只读工具）与 Web 知识阅读器；配置 Bearer KB_MCP_TOKEN 后解锁全部 8 个工具（含写入与 YouTube 视频摄取），并由 proj web doctor Check C（kb_mcp_write_fence）持续校验只读隔离。',
     },
   },
   {
     port: 6771,
     id: 'quota-mcp',
     service: 'quota serve',
-    bind: '127.0.0.1:6771 (proj web daemon)',
+    bind: '127.0.0.1:6771 (proj web ensure)',
     envVar: 'QUOTA_PORT',
     logPath: '~/.config/proj/web-logs/quota-mcp.log',
     protocol: 'EduView v8.4 Bento UI GET / (+ Token Sign-In) + Streamable HTTP POST /mcp + POST /statusline/claude',
     summary: {
-      en: 'Loopback-only default supervised by proj web; serves the read-only v8.4 EduView Bento dashboard (with Token Sign-In / SIGN OUT when HTTP auth is enabled), Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars), and loopback QUOTA_ALLOWED_HOSTS entries are honored only when HTTP auth is configured (403 otherwise).',
-      'zh-cn': '默认仅监听回环地址并由 proj web 托管，提供只读 v8.4 EduView Bento 面板（启用 HTTP 鉴权时提供 Token Sign-In / SIGN OUT）、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符），回环监听仅在同时配置 HTTP 鉴权时才放行 QUOTA_ALLOWED_HOSTS（否则 fail-closed 返回 403）。',
+      en: 'Loopback-only default supervised via proj web ensure behind web-supervisor.py; serves the read-only v8.4 EduView Bento dashboard (with Token Sign-In / SIGN OUT when HTTP auth is enabled), Streamable HTTP /mcp, and passive Claude statusLine receiver. Non-loopback binds require QUOTA_HTTP_TOKEN or --auth-token (>=16 chars), loopback QUOTA_ALLOWED_HOSTS entries are honored only when HTTP auth is configured (403 otherwise), quota setup persists valid auth/hosts into 0600 $QUOTA_STATE/http.env, and proj web doctor Check B (quota_allowed_host) checks Host-header acceptance.',
+      'zh-cn': '默认仅监听回环地址并经由 proj web ensure 托管在 web-supervisor.py 之下，提供只读 v8.4 EduView Bento 面板（启用 HTTP 鉴权时提供 Token Sign-In / SIGN OUT）、Streamable HTTP /mcp 与被动 Claude statusLine 接收端点；绑定非回环地址时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token（>=16 字符），回环监听仅在同时配置 HTTP 鉴权时才放行 QUOTA_ALLOWED_HOSTS（否则 fail-closed 返回 403），quota setup 会将合法鉴权与主机白名单原子持久化至 0600 权限的 $QUOTA_STATE/http.env，并由 proj web doctor Check B（quota_allowed_host）校验允许主机头回归。',
     },
   },
   {
@@ -479,20 +479,20 @@ export const ENV_VARS: readonly EnvVarSpec[] = [
     name: 'QUOTA_STATE / QUOTA_PORT / QUOTA_HOST',
     defaultValue: '$HOME/.config/quota / 6771 / 127.0.0.1',
     requiredInEnvFile: false,
-    sourceFile: '.devcontainer/.env.example & tools/quota/bin/quota.mjs, lib/store.mjs, lib/http.mjs',
+    sourceFile: '.devcontainer/.env.example & tools/quota/bin/quota.mjs, lib/store.mjs, lib/http.mjs, lib/http-env.mjs',
     description: {
-      en: 'Overrides the Quota SQLite WAL state directory (quota.sqlite, config.json, claude-statusline.json), HTTP/MCP server port, and bind host (non-loopback QUOTA_HOST requires QUOTA_HTTP_TOKEN or --auth-token).',
-      'zh-cn': '覆盖 Quota SQLite WAL 状态目录（含 quota.sqlite、config.json、claude-statusline.json）、HTTP/MCP 服务端口与监听地址（绑定非回环 QUOTA_HOST 时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token）。',
+      en: 'Overrides the Quota SQLite WAL state directory (quota.sqlite, config.json, claude-statusline.json, and 0600 http.env), HTTP/MCP server port, and bind host (non-loopback QUOTA_HOST requires QUOTA_HTTP_TOKEN or --auth-token).',
+      'zh-cn': '覆盖 Quota SQLite WAL 状态目录（含 quota.sqlite、config.json、claude-statusline.json 与 0600 权限的 http.env）、HTTP/MCP 服务端口与监听地址（绑定非回环 QUOTA_HOST 时强制要求 QUOTA_HTTP_TOKEN 或 --auth-token）。',
     },
   },
   {
     name: 'QUOTA_HTTP_TOKEN / QUOTA_ALLOWED_HOSTS',
     defaultValue: '(unset — loopback only)',
     requiredInEnvFile: false,
-    sourceFile: '.devcontainer/.env.example & tools/quota/lib/http.mjs',
+    sourceFile: '.devcontainer/.env.example & tools/quota/lib/http.mjs, lib/http-env.mjs, lib/setup.mjs',
     description: {
-      en: 'Optional >=16-char non-whitespace secret enabling the Token Sign-In / SIGN OUT UI on / (POST /auth/login and POST /auth/logout mint/revoke an 8h HttpOnly SameSite=Strict quota_session cookie, +Secure over HTTPS), Bearer or quota_session auth on /api/state (returns 401 JSON when unauthenticated), and mandatory Authorization: Bearer auth on /mcp (rejects quota_session cookies with 401 regardless of auth config after Host/Origin 403 checks); mandatory for non-loopback binds. QUOTA_ALLOWED_HOSTS performs HTTP Host-header validation (not network isolation) and on loopback binds is honored only when HTTP auth is also configured (403 Forbidden host otherwise).',
-      'zh-cn': '可选 >=16 字符非空白鉴权密钥，启用后在 / 开启 Token Sign-In / SIGN OUT 界面（通过 POST /auth/login 与 POST /auth/logout 签发或撤销 8h HttpOnly SameSite=Strict quota_session Cookie，HTTPS 下附加 Secure），在 /api/state 校验 Authorization: Bearer 或 quota_session Cookie（未鉴权返回 401 JSON），并在 /mcp 强制校验 Authorization: Bearer（在 Host/Origin 403 校验之后无论鉴权配置如何均以 401 拒绝 quota_session Cookie）；绑定非回环地址时必须设置。QUOTA_ALLOWED_HOSTS 仅执行 HTTP Host 头校验（不提供网络隔离），在回环监听下仅于同时配置 HTTP 鉴权时放行（否则 fail-closed 返回 403 Forbidden host）。',
+      en: 'Optional >=16-char non-whitespace secret enabling the Token Sign-In / SIGN OUT UI on / (POST /auth/login and POST /auth/logout mint/revoke an 8h HttpOnly SameSite=Strict quota_session cookie, +Secure over HTTPS), Bearer or quota_session auth on /api/state (returns 401 JSON when unauthenticated), and mandatory Authorization: Bearer auth on /mcp (rejects quota_session cookies with 401 regardless of auth config after Host/Origin 403 checks); mandatory for non-loopback binds. QUOTA_ALLOWED_HOSTS performs HTTP Host-header validation (not network isolation) and on loopback binds is honored only when HTTP auth is also configured (403 Forbidden host otherwise). quota setup validates and atomically persists non-empty values into 0600 $QUOTA_STATE/http.env (precedence: --auth-token > env > http.env, never stored in web.tsv or quota.sqlite; read-only loaded by quota serve, claude-statusline-hook.sh, and proj web doctor Check B).',
+      'zh-cn': '可选 >=16 字符非空白鉴权密钥，启用后在 / 开启 Token Sign-In / SIGN OUT 界面（通过 POST /auth/login 与 POST /auth/logout 签发或撤销 8h HttpOnly SameSite=Strict quota_session Cookie，HTTPS 下附加 Secure），在 /api/state 校验 Authorization: Bearer 或 quota_session Cookie（未鉴权返回 401 JSON），并在 /mcp 强制校验 Authorization: Bearer（在 Host/Origin 403 校验之后无论鉴权配置如何均以 401 拒绝 quota_session Cookie）；绑定非回环地址时必须设置。QUOTA_ALLOWED_HOSTS 仅执行 HTTP Host 头校验（不提供网络隔离），在回环监听下仅于同时配置 HTTP 鉴权时放行（否则 fail-closed 返回 403 Forbidden host）。quota setup 会校验并将非空配置原子持久化到 0600 权限的 $QUOTA_STATE/http.env（优先级：--auth-token > 环境变量 > http.env，绝不写入 web.tsv 或 quota.sqlite；由 quota serve、claude-statusline-hook.sh 与 proj web doctor Check B 只读加载）。',
     },
   },
   {
@@ -598,10 +598,10 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
   {
     order: '05',
     scriptOrCommand: 'bash tools/proj/proj web autostart',
-    logOrState: '~/.config/proj/web.tsv',
+    logOrState: '~/.config/proj/web.tsv, ~/.config/proj/web-run/',
     description: {
-      en: 'Replays all registered daemons in ~/.config/proj/web.tsv whose ports are not yet bound (exits 2 as a non-fatal warning on port conflict so later steps still run).',
-      'zh-cn': '自动拉起 ~/.config/proj/web.tsv 中已注册但尚未监听的持久化 Web 服务（遇端口冲突时返回退出码 2 并发出非致命告警，不阻塞后续步骤）。',
+      en: 'Replays registered Managed services in ~/.config/proj/web.tsv under $PROJ_STATE/web.lock, honors .stopped markers, and transitions legacy/unsupervised daemons to web-supervisor.py (exits 0 when healthy, 2 on port-conflict only as a warning so steps 06-08 run, and 1 on hard errors).',
+      'zh-cn': '在 $PROJ_STATE/web.lock 锁保护下重放 ~/.config/proj/web.tsv 中的受管服务，尊重 .stopped 标记并将 legacy/unsupervised 进程过渡至 web-supervisor.py（全部就绪返回 0，仅端口冲突返回 2 并记录警告使后续 06-08 步继续运行，硬错误返回 1）。',
     },
   },
   {
@@ -619,8 +619,8 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
     targetPort: PORT_BY_ID['kb-mcp'].port,
     logOrState: `:${PORT_BY_ID['kb-mcp'].port} (${PORT_BY_ID['kb-mcp'].logPath})`,
     description: {
-      en: `Ensures vault + researcher skill + Antigravity/Codex/Pi MCP entries and keeps kb-mcp running on :${PORT_BY_ID['kb-mcp'].port}.`,
-      'zh-cn': `确保知识库、researcher 技能、三大 Agent MCP 注册及 :${PORT_BY_ID['kb-mcp'].port} 端口上的 kb-mcp 守护进程处于就绪状态。`,
+      en: `Ensures vault + researcher skill + Antigravity/Codex/Pi MCP entries and supervises kb-mcp on :${PORT_BY_ID['kb-mcp'].port} via proj web ensure kb-mcp ${PORT_BY_ID['kb-mcp'].port} --respect-stopped --json (verifying /proc listener ownership and GET /health).`,
+      'zh-cn': `确保知识库、researcher 技能与三大 Agent MCP 注册就绪，并通过 proj web ensure kb-mcp ${PORT_BY_ID['kb-mcp'].port} --respect-stopped --json 托管运行在 :${PORT_BY_ID['kb-mcp'].port} 的 kb-mcp 守护进程（校验 /proc 监听归属与 GET /health）。`,
     },
   },
   {
@@ -629,8 +629,17 @@ export const POST_START_STEPS: readonly LifecycleStep[] = [
     targetPort: PORT_BY_ID['quota-mcp'].port,
     logOrState: `:${PORT_BY_ID['quota-mcp'].port} (${PORT_BY_ID['quota-mcp'].logPath})`,
     description: {
-      en: `Ensures Quota ledger, quota-broker skill, agent MCP entries, passive Claude statusLine hook, and keeps quota-mcp listening on 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} (verified via GET /health).`,
-      'zh-cn': `确保 Quota 账本、quota-broker 技能、Agent MCP 注册与 Claude statusLine 钩子就绪，并托管运行在 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} 的 quota-mcp 服务（经 GET /health 探活）。`,
+      en: `Ensures Quota ledger, quota-broker skill, agent MCP entries, passive Claude statusLine hook, and 0600 $QUOTA_STATE/http.env persistence/reload state, and supervises quota-mcp on 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} via proj web ensure quota-mcp ${PORT_BY_ID['quota-mcp'].port} --respect-stopped --json [--reload] (verified via /proc loopback ownership and classifyHttpLiveness()).`,
+      'zh-cn': `确保 Quota 账本、quota-broker 技能、Agent MCP 注册、Claude statusLine 钩子与 0600 $QUOTA_STATE/http.env 持久化/重载标记就绪，并通过 proj web ensure quota-mcp ${PORT_BY_ID['quota-mcp'].port} --respect-stopped --json [--reload] 托管运行 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} 的 quota-mcp（校验 /proc 回环监听归属与 classifyHttpLiveness()）。`,
+    },
+  },
+  {
+    order: '09',
+    scriptOrCommand: 'bash tools/proj/proj web doctor',
+    logOrState: '~/.config/proj/web.tsv, :6770, :6771',
+    description: {
+      en: 'Final read-only runtime smoke gate (<2s, zero mutations): verifies active (non-.stopped) supervised Managed services own their TCP listeners and return HTTP 200 on /health, probes quota-mcp allowed-host Host header when $QUOTA_STATE/http.env sets both QUOTA_HTTP_TOKEN and QUOTA_ALLOWED_HOSTS, and asserts unauthenticated :6770/mcp hides all 4 write tools — turning any unresolved autostart port-conflict into a non-zero post-start.sh exit.',
+      'zh-cn': '最终只读运行时冒烟门禁（<2s、零状态修改）：校验所有未标记 .stopped 的受管服务由 web-supervisor.py 监督、拥有 TCP 监听套接字且 /health 返回 HTTP 200；当 $QUOTA_STATE/http.env 同时配置 QUOTA_HTTP_TOKEN 与 QUOTA_ALLOWED_HOSTS 时校验 quota-mcp 允许主机头；并校验未鉴权 :6770/mcp 隐藏全部 4 个写入工具——将 autostart 遗留的未解决端口冲突转为 post-start.sh 非零退出码。',
     },
   },
 ];
@@ -779,43 +788,73 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj web registered [--json]',
       description: {
-        en: 'List managed daemons from ~/.config/proj/web.tsv with live running/stopped status and PID.',
-        'zh-cn': '列出 ~/.config/proj/web.tsv 中登记的持久化服务及其运行状态与 PID。',
+        en: 'List managed daemons from ~/.config/proj/web.tsv with live status (running, restarting, stopping, legacy, unsupervised, stopped, port-conflict, or unverifiable) and PID.',
+        'zh-cn': '列出 ~/.config/proj/web.tsv 中登记的受管服务及实时状态（running、restarting、stopping、legacy、unsupervised、stopped、port-conflict 或 unverifiable）与 PID。',
+      },
+    },
+    {
+      command: 'proj web status [SERVICE_NAME] [--json]',
+      description: {
+        en: 'Inspect all registered services or one SERVICE_NAME (--json adds supervised, stopped_intentionally, starttime, child_pid, child_starttime, restarts, supervisor_state, last_exit_code, last_exit_signal).',
+        'zh-cn': '查看全部或单个 SERVICE_NAME 的受管服务状态（单服务 --json 额外返回 supervised、stopped_intentionally、starttime、child_pid、child_starttime、restarts、supervisor_state、last_exit_code 与 last_exit_signal）。',
       },
     },
     {
       command: 'proj web start SERVICE_NAME PORT -- COMMAND_ARGS',
       description: {
-        en: 'Register COMMAND_ARGS in web.tsv and launch in background (logs at ~/.config/proj/web-logs/SERVICE_NAME.log); replayed at boot without preserving cwd.',
-        'zh-cn': '将 COMMAND_ARGS 写入 web.tsv 并后台启动（日志位于 ~/.config/proj/web-logs/SERVICE_NAME.log）；容器开机重放时不保留原工作目录。',
+        en: 'Register COMMAND_ARGS in web.tsv and launch behind tools/proj/web-supervisor.py (logs at ~/.config/proj/web-logs/SERVICE_NAME.log); verifies socket-inode ownership (PROJ_WEB_START_WAIT_MS default 2000) and replays at boot without preserving cwd.',
+        'zh-cn': '将 COMMAND_ARGS 注册到 web.tsv 并在 tools/proj/web-supervisor.py 监督下后台启动（日志位于 ~/.config/proj/web-logs/SERVICE_NAME.log）；校验套接字 inode 归属（PROJ_WEB_START_WAIT_MS 默认 2000），容器开机重放时不保留原工作目录。',
+      },
+    },
+    {
+      command: 'proj web ensure SERVICE_NAME PORT [--reload] [--respect-stopped] [--json] -- COMMAND_ARGS',
+      description: {
+        en: 'Atomic single-owner start, reload (--reload), or legacy/unsupervised upgrade under $PROJ_STATE/web.lock; --respect-stopped preserves $PROJ_WEB_RUN/SERVICE_NAME.stopped across setups (--json emits {name, port, action, status, pid}; exits 0 ok, 2 port-conflict/usage, 1 hard error).',
+        'zh-cn': '在 $PROJ_STATE/web.lock 下原子单属主拉起、重载（--reload）或升级 legacy/unsupervised 进程；传 --respect-stopped 时保留 $PROJ_WEB_RUN/SERVICE_NAME.stopped 意图停止状态（--json 返回 {name, port, action, status, pid}；退出码 0 正常，2 端口冲突/用法错误，1 硬错误）。',
       },
     },
     {
       command: 'proj web stop SERVICE_NAME | proj web restart SERVICE_NAME',
       description: {
-        en: 'Stop or restart a registered service while retaining its registration row.',
-        'zh-cn': '停止或重启已注册服务并保留其在 web.tsv 中的注册项。',
+        en: 'Verify process identity via kernel pidfd before signaling; stop records $PROJ_WEB_RUN/SERVICE_NAME.stopped while retaining the web.tsv row (inspects orphaned metadata too), and restart clears .stopped and relaunches.',
+        'zh-cn': '发送信号前先经内核 pidfd 核验身份；stop 写入 $PROJ_WEB_RUN/SERVICE_NAME.stopped 并保留 web.tsv 注册行（同时安全回收孤立元数据），restart 清除 .stopped 后重新拉起。',
       },
     },
     {
       command: 'proj web logs SERVICE_NAME',
       description: {
-        en: 'Print ~/.config/proj/web-logs/SERVICE_NAME.log.',
-        'zh-cn': '打印指定服务的日志文件。',
+        en: 'Print ~/.config/proj/web-logs/SERVICE_NAME.log (refuses symlinks and non-regular files via O_NOFOLLOW).',
+        'zh-cn': '打印 ~/.config/proj/web-logs/SERVICE_NAME.log（通过 O_NOFOLLOW 拒绝符号链接与非常规文件）。',
       },
     },
     {
       command: 'proj web rm SERVICE_NAME --yes',
       description: {
-        en: 'Stop the service if running and remove its row from web.tsv (requires --yes).',
-        'zh-cn': '停止运行中的服务并从 web.tsv 注销（必须传 --yes）。',
+        en: 'Confirm stop via pidfd before deleting metadata/.stopped and removing the web.tsv row (fails closed preserving state on unverifiable rc=3; requires --yes).',
+        'zh-cn': '经 pidfd 确认进程停止后清理元数据与 .stopped 并注销 web.tsv 行（不可校验 rc=3 时 fail-closed 保留元数据；必须传 --yes）。',
       },
     },
     {
       command: 'proj web autostart',
       description: {
-        en: 'Idempotently replay unregistered-port daemons from web.tsv (invoked by postStartCommand).',
-        'zh-cn': '按 web.tsv 幂等拉起尚未监听的服务（由 postStartCommand 自动调用）。',
+        en: 'Replay web.tsv under $PROJ_STATE/web.lock, honoring .stopped and upgrading legacy/unsupervised processes (exits 0 ok, 2 port-conflict only, 1 hard error).',
+        'zh-cn': '在 $PROJ_STATE/web.lock 下重放 web.tsv，尊重 .stopped 并将 legacy/unsupervised 升级为受监督实例（退出码 0 成功，2 仅端口冲突，1 硬错误）。',
+      },
+    },
+    {
+      command: 'proj web doctor [--json]',
+      description: {
+        en: 'Read-only runtime smoke probes (<2s shared wall-clock deadline, zero LLM calls or $PROJ_STATE mutations): checks supervisor/child identity, listener ownership & GET /health HTTP 200 (Check A), quota-mcp allowed-host Host header when http.env configures auth + hosts (Check B), and unauthenticated :6770/mcp write-tool exclusion (Check C); exits 0 ok, 1 fail, 2 bad flag.',
+        'zh-cn': '只读运行时冒烟巡检（共享 <2s 墙钟截止时间、零上游 LLM 调用且零 $PROJ_STATE 写入）：检查受管服务身份、监听归属与 /health HTTP 200（Check A）、http.env 启用鉴权与主机白名单时的 quota-mcp 允许主机头（Check B）及未鉴权 :6770/mcp 写入工具隔离（Check C）；退出码 0 正常，1 失败，2 参数错误。',
+      },
+    },
+  ],
+  projPrAudit: [
+    {
+      command: 'proj pr-audit [--repo DIR] [--base REF] [--head REF] [--pr-body PR_BODY_FILE] [--require-pr-body] [--json]',
+      description: {
+        en: 'Classify deterministic LOW | MEDIUM | HIGH diff blast-radius risk from merge-base(base, head)..head and run pre-handoff rollback_plan, public_safety, and head-commit SKILL.md flag-parity checks (defaults: --repo ., --base origin/main|main, --head HEAD; exits 0 ok, 1 check failed, 2 CLI/Git/unsafe-path error).',
+        'zh-cn': '基于 merge-base(base, head)..head 确定性判定 LOW | MEDIUM | HIGH 爆炸半径风险等级，并执行提交前 rollback_plan、public_safety 与基于 --head 提交历史的 SKILL.md 参数一致性校验（默认：--repo .、--base origin/main|main、--head HEAD；退出码 0 通过，1 检查失败，2 参数/Git/非法路径错误）。',
       },
     },
   ],
@@ -944,8 +983,8 @@ export const CLI_CONTRACTS = {
     {
       command: `kb setup [--skip-web] [--port ${PORT_BY_ID['kb-mcp'].port}] [--json]`,
       description: {
-        en: `Idempotently clone KB_REMOTE if set, init vault, symlink kb, install researcher skill, register MCP clients, and ensure kb-mcp daemon runs on :${PORT_BY_ID['kb-mcp'].port}.`,
-        'zh-cn': `幂等克隆 KB_REMOTE（若设置）、初始化库、安装 researcher 技能、配置各 Agent MCP 并启动 :${PORT_BY_ID['kb-mcp'].port} 守护进程。`,
+        en: `Idempotently clone KB_REMOTE if set, init vault, symlink kb, install researcher skill, register MCP clients, and supervise kb-mcp on :${PORT_BY_ID['kb-mcp'].port} via proj web ensure kb-mcp ${PORT_BY_ID['kb-mcp'].port} --respect-stopped --json (verifying /proc listener ownership and GET /health).`,
+        'zh-cn': `幂等克隆 KB_REMOTE（若设置）、初始化库、安装 researcher 技能、配置各 Agent MCP，并通过 proj web ensure kb-mcp ${PORT_BY_ID['kb-mcp'].port} --respect-stopped --json 在 :${PORT_BY_ID['kb-mcp'].port} 监督运行 kb-mcp（校验 /proc 监听归属与 GET /health）。`,
       },
     },
     {
@@ -1044,8 +1083,8 @@ export const CLI_CONTRACTS = {
     {
       command: `quota setup [--skip-web] [--port ${PORT_BY_ID['quota-mcp'].port}] [--json]`,
       description: {
-        en: `Idempotently initialize SQLite ledger, PATH links, quota-broker skill, agent MCP configs, Claude statusLine hook, and quota-mcp daemon on :${PORT_BY_ID['quota-mcp'].port}.`,
-        'zh-cn': `幂等初始化 SQLite 账本、命令软链、quota-broker 技能、各 Agent MCP 配置、Claude statusLine 钩子及 :${PORT_BY_ID['quota-mcp'].port} 守护进程。`,
+        en: `Idempotently initialize SQLite ledger, 0600 $QUOTA_STATE/http.env persistence/reload marker, PATH links, quota-broker skill, agent MCP configs, Claude statusLine hook, and supervised quota-mcp on 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} via proj web ensure quota-mcp ${PORT_BY_ID['quota-mcp'].port} --respect-stopped --json [--reload].`,
+        'zh-cn': `幂等初始化 SQLite 账本、0600 $QUOTA_STATE/http.env 持久化与重载标记、命令软链、quota-broker 技能、各 Agent MCP 配置、Claude statusLine 钩子，并通过 proj web ensure quota-mcp ${PORT_BY_ID['quota-mcp'].port} --respect-stopped --json [--reload] 在 127.0.0.1:${PORT_BY_ID['quota-mcp'].port} 监督运行 quota-mcp。`,
       },
     },
     {
@@ -1092,6 +1131,13 @@ export const CLI_CONTRACTS = {
       description: {
         en: 'Inspect tailnet peer connectivity and assigned node IPv4 address.',
         'zh-cn': '查看 tailnet 节点联机状态与分配的节点 IPv4 地址。',
+      },
+    },
+    {
+      command: 'proj web doctor --json',
+      description: {
+        en: 'Fast (<2s) read-only smoke check verifying supervised Managed services (:6770, :6771), Tailnet MagicDNS Host-header acceptance on :6771 when http.env sets auth + hosts, and unauthenticated :6770/mcp write-tool isolation.',
+        'zh-cn': '快速（<2s）只读运行时冒烟检查：校验受管服务（:6770、:6771）监督与健康状态、http.env 启用鉴权时 :6771 对 Tailnet MagicDNS Host 头的放行情况以及 :6770/mcp 未鉴权只读隔离。',
       },
     },
     {
@@ -1403,8 +1449,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
       'zh-cn': '仅校验 Host 头（无需 Bearer Token）',
     },
     behavior: {
-      en: 'Returns { ok: true, service: "quota-mcp", version: "0.3.0", pools: N } used by quota setup readiness checks.',
-      'zh-cn': '返回 { ok: true, service: "quota-mcp", version: "0.3.0", pools: N }，供 quota setup 与外部探针做就绪检查。',
+      en: 'Returns { ok: true, http_live: true, ledger_ok: true|false, service: "quota-mcp", version: "0.3.0", pools: N } used by quota setup (classifyHttpLiveness()) and proj web doctor (status-line-only read).',
+      'zh-cn': '返回 { ok: true, http_live: true, ledger_ok: true|false, service: "quota-mcp", version: "0.3.0", pools: N }，供 quota setup（classifyHttpLiveness()）与 proj web doctor（仅读取状态行）做就绪与冒烟校验。',
     },
   },
   {
@@ -1432,8 +1478,8 @@ export const QUOTA_HTTP_ENDPOINTS: readonly QuotaEndpointSpec[] = [
   {
     endpoint: 'POST /statusline/claude',
     access: {
-      en: 'Precedence: Host check (403) -> rejects EVERY request carrying any browser Origin header (including same-origin requests, not only cross-origin requests) with 403 -> quota_session cookies rejected with 401 regardless of auth config (even with Bearer) -> when HTTP auth is configured, requires Authorization: Bearer if either peer remoteAddress or Host header is non-loopback (401) -> POST-only (405) (claude-statusline-hook.sh attaches QUOTA_HTTP_TOKEN from process env; keep :6771 private-Tailnet-only and block/auth this path at any 127.0.0.1 L7 reverse proxy)',
-      'zh-cn': '校验顺序：Host（403）-> 拒绝所有携带任意浏览器 Origin 请求头的请求（包括同源请求，而非仅跨域请求，返回 403）-> 无论鉴权配置如何均以 401 拒绝 quota_session Cookie（即使携带 Bearer）-> 启用 HTTP 鉴权后，只要对端 remoteAddress 或 Host 头任一为非回环即强制要求 Authorization: Bearer（401）-> 仅限 POST（405）（claude-statusline-hook.sh 自动从进程环境注入 QUOTA_HTTP_TOKEN；务必保持 :6771 仅限私有 Tailnet 访问，并在任何 127.0.0.1 L7 反向代理拦截或鉴权该路径）',
+      en: 'Precedence: Host check (403) -> rejects EVERY request carrying any browser Origin header (including same-origin requests, not only cross-origin requests) with 403 -> quota_session cookies rejected with 401 regardless of auth config (even with Bearer) -> when HTTP auth is configured, requires Authorization: Bearer if either peer remoteAddress or Host header is non-loopback (401) -> POST-only (405) (claude-statusline-hook.sh attaches QUOTA_HTTP_TOKEN from process env or falls back read-only to 0600/0400 $QUOTA_STATE/http.env; keep :6771 private-Tailnet-only and block/auth this path at any 127.0.0.1 L7 reverse proxy)',
+      'zh-cn': '校验顺序：Host（403）-> 拒绝所有携带任意浏览器 Origin 请求头的请求（包括同源请求，而非仅跨域请求，返回 403）-> 无论鉴权配置如何均以 401 拒绝 quota_session Cookie（即使携带 Bearer）-> 启用 HTTP 鉴权后，只要对端 remoteAddress 或 Host 头任一为非回环即强制要求 Authorization: Bearer（401）-> 仅限 POST（405）（claude-statusline-hook.sh 优先从进程环境读取 QUOTA_HTTP_TOKEN，未设置时只读回退至 0600/0400 的 $QUOTA_STATE/http.env；务必保持 :6771 仅限私有 Tailnet 访问，并在任何 127.0.0.1 L7 反向代理拦截或鉴权该路径）',
     },
     behavior: {
       en: 'Ingests throttled 64 KiB JSON from claude-statusline-hook.sh, strips all fields outside numeric windows/spend/plan_tier, and writes claude-statusline.json + tier2_telemetry SQLite snapshot.',
@@ -1702,14 +1748,14 @@ export const EDITORIAL_INDEX: readonly EditorialIndexItem[] = [
     numeral: '04',
     slugLabel: 'PROJ CLI',
     route: '/proj-cli/',
-    meta: `${PROJ_CATEGORIES.length} CATEGORIES · --json · WEB RUNNER`,
+    meta: `${PROJ_CATEGORIES.length} CATEGORIES · WEB DOCTOR · PR AUDIT`,
     title: {
-      en: 'proj CLI, Project Categories, Skills & Web Daemons',
-      'zh-cn': 'proj CLI：项目分类、技能清单与 Web 守护进程',
+      en: 'proj CLI, Supervised Web Daemons, Web Doctor & PR Risk Tiers',
+      'zh-cn': 'proj CLI：受监督 Web 服务、Web Doctor 与 PR 风险分级',
     },
     summary: {
-      en: `Headless --json commands, ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), skill manifests, and boot-replayed web daemons.`,
-      'zh-cn': `覆盖无头 --json 命令契约、${PROJ_CATEGORIES.length} 个项目分类目录、技能源/清单同步与跨重建自启的 Web 服务管理。`,
+      en: `Headless --json commands, ${PROJ_CATEGORIES.length} /workspaces/projects categories (${categoryNamesSummary}), skill manifests, supervised web daemons with proj web doctor, and proj pr-audit risk tiers.`,
+      'zh-cn': `覆盖无头 --json 命令契约、${PROJ_CATEGORIES.length} 个项目分类目录、技能清单、含 proj web doctor 冒烟巡检的受监督 Web 服务，以及 proj pr-audit 风险分级。`,
     },
   },
   {

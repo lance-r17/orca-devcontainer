@@ -20,7 +20,7 @@ Every `quota status` or `quota recommend` call acquires a kernel-held `flock(2)`
 <QuotaSpecTable locale="en" kind="collectors" />
 
 <Aside type="note" title="Claude passive statusLine hook & custom hook preservation">
-`quota setup` installs `tools/quota/bin/claude-statusline-hook.sh --port 6771` into `~/.claude/settings.json` only when `statusLine` is unset or already quota-managed — custom user `statusLine` commands are preserved untouched. The hook uses `flock(2)` (`>= 15s` throttle via `claude-statusline.last_post`), strips proxy environment variables (`http_proxy`, `https_proxy`, `NO_PROXY`, `CURL_HOME`), filters the payload to numeric windows, spend, and `plan_tier`, attaches `Authorization: Bearer` directly from `QUOTA_HTTP_TOKEN` in Node's process environment when set (never on CLI argv), and posts exclusively to `http://127.0.0.1:6771/statusline/claude`. Passive snapshots remain valid for `60` minutes (`MAX_CLAUDE_STATUSLINE_AGE_MS`) before marking stale.
+`quota setup` installs `tools/quota/bin/claude-statusline-hook.sh --port 6771` into `~/.claude/settings.json` only when `statusLine` is unset or already quota-managed — custom user `statusLine` commands are preserved untouched. The hook uses `flock(2)` (`>= 15s` throttle via `claude-statusline.last_post`), strips proxy environment variables (`http_proxy`, `https_proxy`, `NO_PROXY`, `CURL_HOME`), filters the payload to numeric windows, spend, and `plan_tier`, attaches `Authorization: Bearer` directly from `QUOTA_HTTP_TOKEN` in Node's process environment — or falls back read-only to validated `0600`/`0400` `$QUOTA_STATE/http.env` when unset/empty (never on CLI argv) — and posts exclusively to `http://127.0.0.1:6771/statusline/claude`. Passive snapshots remain valid for `60` minutes (`MAX_CLAUDE_STATUSLINE_AGE_MS`) before marking stale.
 </Aside>
 
 ## Dual-Source Exhaustion Latch & Kimi Monthly Blind-Spot Safeguards
@@ -110,7 +110,7 @@ quota history --days 30 --group-by task_size --json
 
 Allowlisted keys in `$QUOTA_STATE/config.json` managed via `quota config get|set`: `monthly_budget_usd`, `overflow_api.enabled`, `overflow_api.providers`, `overflow_api.monthly_budget_usd`, `default_allow_degrade`, `enable_claude_oauth_probe`, `preferred_agent` (accepts canonical provider/pool IDs plus aliases such as `kimi`, `kimi:default`, `kimi-coding`, `moonshot`, `agy`, `gemini`, `claude-gpt`, `openai`, `github-copilot`, `gh`), `cache_ttl_ms`, `providers.PROVIDER.monthly_budget_usd`, and `providers.PROVIDER.overflow_enabled`.
 
-### Devcontainer Setup & `proj web` Integration
+### Devcontainer Setup & `proj web` Supervision Integration
 
 `quota setup` runs automatically during `postCreateCommand` (`--skip-web`) and `postStartCommand` (`:6771`):
 
@@ -118,7 +118,8 @@ Allowlisted keys in `$QUOTA_STATE/config.json` managed via `quota config get|set
 - Installs `tools/quota/skills/quota-broker` into `~/.agents/skills/quota-broker` and updates `~/.config/proj/installed.tsv`.
 - Registers `quota mcp` in `~/.gemini/config/mcp_config.json` (Antigravity), `codex mcp add quota` (Codex CLI), and `pi mcp add quota --exposure deferred` (Pi).
 - Installs the passive `claude-statusline-hook.sh` into `~/.claude/settings.json` (when safe to do so).
-- Registers `quota-mcp` (`quota serve --port 6771 --host 127.0.0.1`) via `proj web start` and verifies readiness against `GET /health` (refusing to hijack an existing `port-conflict` listener).
+- Validates and atomically persists non-empty `QUOTA_HTTP_TOKEN` / `QUOTA_ALLOWED_HOSTS` into `0600` `$QUOTA_STATE/http.env` (`O_NOFOLLOW` + dirfd-anchored write, recording `quota_meta.http_env_reload_pending` before writing and clearing it only after verified live startup/restart — never writing tokens into `web.tsv` or `quota.sqlite`).
+- Manages `quota-mcp` (`127.0.0.1:6771`) through one locked `proj web ensure quota-mcp 6771 --respect-stopped --json [--reload] -- quota serve --port 6771 --host 127.0.0.1` call behind `tools/proj/web-supervisor.py` (double-fork teardown immunity, `1s..30s` bounded backoff reset after `60s`, kernel `pidfd` signaling, and intentional `.stopped` persistence honored across `autostart` and `quota setup`), verifying `supervised: true`, `supervisor_state: "running"`, `/proc/net/tcp` loopback socket-inode ownership under `child_pid`'s tree, reload freshness, and `classifyHttpLiveness()` against `GET /health` (refusing unmanaged `port-conflict` listeners; `--skip-web` applies only to that invocation, whereas `proj web stop quota-mcp` persists across `.devcontainer/post-start.sh`).
 
 ## Dual MCP (`stdio` + `:6771/mcp`) & HTTP Endpoints
 
@@ -161,12 +162,21 @@ QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 
 Docker reads `.devcontainer/.env` via `--env-file` (`.devcontainer/devcontainer.json`) **only when creating or rebuilding** the container (after which `.devcontainer/post-start.sh` invokes `proj web autostart` and `quota setup` so `_web_launch_daemon` in `tools/proj/lib.sh` propagates those variables into `quota-mcp`). By contrast, **restarting or reopening an existing container** retains the environment captured when the container was created, so edits to `.devcontainer/.env` do **not** take effect until you rebuild or recreate the container.
 
-To apply changes immediately inside an **existing** container session without rebuilding, restart `quota-mcp` with inline env vars (note `proj web restart` inherits only the invoking shell's environment and does **not** re-read `.devcontainer/.env`; also save them to `.devcontainer/.env` so the next rebuild/recreate persists them):
+To apply and persist changes inside an **existing** container session without rebuilding, run `quota setup` with inline env vars (which validates and writes `0600` `$QUOTA_STATE/http.env` and atomically reloads `quota-mcp` so settings survive restarts and stripped `post-start.sh` / bot environments; `proj web restart quota-mcp` alone inherits only the invoking shell's environment unless persisted in `http.env` or `.devcontainer/.env`):
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
-proj web restart quota-mcp
+quota setup --json
+
+# Fast (<2s, read-only) verification including Check B (quota_allowed_host HTTP 200)
+proj web doctor --json
+```
+
+To remove the persisted `http.env` fallback and reload `quota-mcp`:
+
+```bash
+rm -f "${QUOTA_STATE:-$HOME/.config/quota}/http.env" && proj web restart quota-mcp
 ```
 
 `QUOTA_ALLOWED_HOSTS` validates the HTTP `Host` header only and is **not** network isolation — enforce private Tailscale ACLs on `:6771` and never expose it to the public internet or Tailscale Funnel.
