@@ -4566,18 +4566,20 @@ print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout}))
 		run_proj "$sb" web rm "stall-$idx" --yes >/dev/null
 	done
 
-	# 8. Round 2 Blocking #1b: stalled local listener lookup and stalled descendant walk finish strictly < 2s with deadline_exceeded (never not_running)
-	local sb_fi p_slow p_later p_kept p_fi_quota p_fi_kb fi_res fi_wall_ms
+	# 8. Round 2 Blocking #1b & Round 3 Zero-FS Expiry + Bounded web.tsv/http.env Reads
+	local sb_fi p_pre p_slow p_later p_post p_fi_quota p_fi_kb fi_res fi_wall_ms
 	sb_fi=$(make_sandbox)
+	p_pre=$(alloc_free_port)
 	p_slow=$(alloc_free_port)
 	p_later=$(alloc_free_port)
-	p_kept=$(alloc_free_port)
+	p_post=$(alloc_free_port)
 	p_fi_quota=$(alloc_free_port)
 	p_fi_kb=$(alloc_free_port)
 	mkdir -p "$sb_fi/state/web-run"
-	printf 'slow-unstarted\t%s\techo slow\nlater-active\t%s\techo later\nkept-stopped\t%s\techo stopped\nquota-mcp\t%s\techo quota\nkb-mcp\t%s\techo kb\n' \
-		"$p_slow" "$p_later" "$p_kept" "$p_fi_quota" "$p_fi_kb" > "$sb_fi/state/web.tsv"
-	printf 'stopped\n' > "$sb_fi/state/web-run/kept-stopped.stopped"
+	printf 'pre-stopped\t%s\techo pre\nslow-unstarted\t%s\techo slow\nlater-active\t%s\techo later\npost-stopped\t%s\techo post\nquota-mcp\t%s\techo quota\nkb-mcp\t%s\techo kb\n' \
+		"$p_pre" "$p_slow" "$p_later" "$p_post" "$p_fi_quota" "$p_fi_kb" > "$sb_fi/state/web.tsv"
+	printf 'stopped\n' > "$sb_fi/state/web-run/pre-stopped.stopped"
+	printf 'stopped\n' > "$sb_fi/state/web-run/post-stopped.stopped"
 
 	fi_res=$("$REAL_PYTHON3" -c '
 import json, subprocess, sys, time
@@ -4598,25 +4600,42 @@ import importlib.util, sys, time
 spec = importlib.util.spec_from_file_location("web_doctor", sys.argv[1])
 wd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wd)
+orig_open_regular_at = wd.open_regular_at
+post_expiry_log = sys.argv[2]
+post_stopped_targets = {
+    "later-active.stopped",
+    "post-stopped.stopped",
+    "quota-mcp.stopped",
+    "kb-mcp.stopped",
+}
+def wrapped_open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
+    if filename in post_stopped_targets:
+        with open(post_expiry_log, "a", encoding="utf-8") as fh:
+            fh.write(filename + "\n")
+        time.sleep(0.75)
+    return orig_open_regular_at(dir_fd, filename, max_bytes=max_bytes, required_modes=required_modes)
+wd.open_regular_at = wrapped_open_regular_at
 wd.listening_inodes_for_port = lambda port: (time.sleep(3.0), (set(), False))[1]
 sys.argv = [sys.argv[1], "--json"]
 wd.main()
-' "$PROJ_DIR/web-doctor.py")
+' "$PROJ_DIR/web-doctor.py" "$sb_fi/post-expiry-stopped.log")
 	fi_wall_ms=$(printf '%s' "$fi_res" | jq -r '.wall_ms')
-	[ "$fi_wall_ms" -lt 2000 ] || fail "stalled listener lookup exceeded 2s wall clock (${fi_wall_ms}ms): $fi_res"
+	[ "$fi_wall_ms" -lt 2000 ] || fail "stalled listener + 750ms stopped probe exceeded 2s wall clock (${fi_wall_ms}ms): $fi_res"
+	[ ! -e "$sb_fi/post-expiry-stopped.log" ] || fail "zero .stopped marker reads may occur after deadline expiry: $(cat "$sb_fi/post-expiry-stopped.log")"
 	printf '%s' "$fi_res" | jq -e '
 		.rc == 1 and
 		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			(.checks.services.items | map(select(.name == "pre-stopped" and .status == "stopped" and .stopped_intentionally == true)) | length == 1) and
 			(.checks.services.items | map(select(.name == "slow-unstarted" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
 			(.checks.services.items | map(select(.name == "later-active" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
-			(.checks.services.items | map(select(.name == "kept-stopped" and .status == "stopped" and .stopped_intentionally == true)) | length == 1) and
+			(.checks.services.items | map(select(.name == "post-stopped" and .status == "fail" and .error_code == "deadline_exceeded" and .stopped_intentionally == false)) | length == 1) and
 			(.checks.services.items | map(select(.name == "quota-mcp" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
 			(.checks.services.items | map(select(.name == "kb-mcp" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1) and
 			(.checks.services.items | map(select(.error_code == "not_running")) | length == 0) and
 			.checks.quota_allowed_host.status == "fail" and .checks.quota_allowed_host.error_code == "deadline_exceeded" and
 			.checks.kb_mcp_write_fence.status == "fail" and .checks.kb_mcp_write_fence.error_code == "deadline_exceeded"
 		)
-	' >/dev/null || fail "fault-injected listener lookup deadline assertions failed: $fi_res"
+	' >/dev/null || fail "fault-injected zero-FS expiry assertions failed: $fi_res"
 
 	local sb_fi2 p_live fi2_res fi2_wall_ms
 	sb_fi2=$(make_sandbox)
@@ -4655,6 +4674,104 @@ wd.main()
 			(.checks.services.items | map(select(.name == "live-svc" and .status == "fail" and .error_code == "deadline_exceeded")) | length == 1)
 		)
 	' >/dev/null || fail "fault-injected descendant walk deadline assertions failed: $fi2_res"
+
+	# Round 3 Case 2: delayed initial web.tsv read (> 2.0s) aborts < 2s with deadline_exceeded
+	local sb_fi3 p_tsv fi3_res fi3_wall_ms
+	sb_fi3=$(make_sandbox)
+	p_tsv=$(alloc_free_port)
+	mkdir -p "$sb_fi3/state"
+	printf 'svc-tsv\t%s\techo hi\n' "$p_tsv" > "$sb_fi3/state/web.tsv"
+	fi3_res=$("$REAL_PYTHON3" -c '
+import json, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+ms = int((time.monotonic() - t0) * 1000)
+print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout, "err": proc.stderr}))
+' env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST -u QUOTA_HTTP_TOKEN -u QUOTA_ALLOWED_HOSTS \
+		HOME="$sb_fi3/home" CODEX_HOME="$sb_fi3/home/.codex" CLAUDE_CONFIG_DIR="$sb_fi3/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb_fi3/home/.pi/agent" GH_CONFIG_DIR="$sb_fi3/home/.config/gh" \
+		QUOTA_STATE="$sb_fi3/quota-state" PROJ_ROOT="$sb_fi3/projects" PROJ_STATE="$sb_fi3/state" \
+		PROJ_CACHE="$sb_fi3/cache" PROJ_SOURCES_FILE="$sb_fi3/state/sources.tsv" PROJ_MANIFEST="$sb_fi3/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_fi3/state/web.tsv" PROJ_WEB_LOGS="$sb_fi3/state/web-logs" \
+		PROJ_WEB_RUN="$sb_fi3/state/web-run" PROJ_WEB_LOCK="$sb_fi3/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb_fi3/orca-bots" KB_ROOT="$sb_fi3/kb" \
+		"$REAL_PYTHON3" -c '
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("web_doctor", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+orig_open_regular_at = wd.open_regular_at
+def slow_web_tsv(dir_fd, filename, max_bytes=None, required_modes=None):
+    if filename == "web.tsv":
+        time.sleep(2.5)
+    return orig_open_regular_at(dir_fd, filename, max_bytes=max_bytes, required_modes=required_modes)
+wd.open_regular_at = slow_web_tsv
+sys.argv = [sys.argv[1], "--json"]
+wd.main()
+' "$PROJ_DIR/web-doctor.py")
+	fi3_wall_ms=$(printf '%s' "$fi3_res" | jq -r '.wall_ms')
+	[ "$fi3_wall_ms" -lt 2000 ] || fail "delayed web.tsv read exceeded 2s wall clock (${fi3_wall_ms}ms): $fi3_res"
+	printf '%s' "$fi3_res" | jq -e '
+		.rc == 1 and
+		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			.checks.services.status == "fail" and
+			.checks.services.error_code == "deadline_exceeded" and
+			.checks.services.detail == "deadline_exceeded" and
+			.checks.quota_allowed_host.status == "fail" and
+			.checks.quota_allowed_host.error_code == "deadline_exceeded" and
+			.checks.kb_mcp_write_fence.status == "fail" and
+			.checks.kb_mcp_write_fence.error_code == "deadline_exceeded"
+		)
+	' >/dev/null || fail "delayed initial web.tsv deadline assertions failed: $fi3_res"
+
+	# Round 3 Case 3: delayed http.env read (> 2.0s) in Check B aborts < 2s with deadline_exceeded
+	local sb_fi4 p_qenv fi4_res fi4_wall_ms
+	sb_fi4=$(make_sandbox)
+	p_qenv=$(alloc_free_port)
+	mkdir -p "$sb_fi4/quota-state"
+	chmod 0700 "$sb_fi4/quota-state"
+	printf 'QUOTA_HTTP_TOKEN="canary_tok_fi4"\nQUOTA_ALLOWED_HOSTS="fi4.example.test"\n' > "$sb_fi4/quota-state/http.env"
+	chmod 0600 "$sb_fi4/quota-state/http.env"
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb_fi4" web ensure quota-mcp "$p_qenv" --json -- \
+		"$REAL_PYTHON3" "$sb/ok-health.py" "$p_qenv" >/dev/null
+	fi4_res=$("$REAL_PYTHON3" -c '
+import json, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+ms = int((time.monotonic() - t0) * 1000)
+print(json.dumps({"rc": proc.returncode, "wall_ms": ms, "out": proc.stdout, "err": proc.stderr}))
+' env -u DEEPSEEK_API_KEY -u OPENROUTER_API_KEY -u GH_HOST -u QUOTA_HTTP_TOKEN -u QUOTA_ALLOWED_HOSTS \
+		HOME="$sb_fi4/home" CODEX_HOME="$sb_fi4/home/.codex" CLAUDE_CONFIG_DIR="$sb_fi4/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb_fi4/home/.pi/agent" GH_CONFIG_DIR="$sb_fi4/home/.config/gh" \
+		QUOTA_STATE="$sb_fi4/quota-state" PROJ_ROOT="$sb_fi4/projects" PROJ_STATE="$sb_fi4/state" \
+		PROJ_CACHE="$sb_fi4/cache" PROJ_SOURCES_FILE="$sb_fi4/state/sources.tsv" PROJ_MANIFEST="$sb_fi4/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_fi4/state/web.tsv" PROJ_WEB_LOGS="$sb_fi4/state/web-logs" \
+		PROJ_WEB_RUN="$sb_fi4/state/web-run" PROJ_WEB_LOCK="$sb_fi4/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb_fi4/orca-bots" KB_ROOT="$sb_fi4/kb" \
+		"$REAL_PYTHON3" -c '
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("web_doctor", sys.argv[1])
+wd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wd)
+orig_open_regular_at = wd.open_regular_at
+def slow_http_env(dir_fd, filename, max_bytes=None, required_modes=None):
+    if filename == "http.env":
+        time.sleep(2.5)
+    return orig_open_regular_at(dir_fd, filename, max_bytes=max_bytes, required_modes=required_modes)
+wd.open_regular_at = slow_http_env
+sys.argv = [sys.argv[1], "--json"]
+wd.main()
+' "$PROJ_DIR/web-doctor.py")
+	run_proj "$sb_fi4" web rm quota-mcp --yes >/dev/null
+	fi4_wall_ms=$(printf '%s' "$fi4_res" | jq -r '.wall_ms')
+	[ "$fi4_wall_ms" -lt 2000 ] || fail "delayed http.env read exceeded 2s wall clock (${fi4_wall_ms}ms): $fi4_res"
+	printf '%s' "$fi4_res" | jq -e '
+		.rc == 1 and
+		(.out | fromjson | .ok == false and .duration_ms < 2000 and
+			.checks.quota_allowed_host.status == "fail" and
+			.checks.quota_allowed_host.error_code == "deadline_exceeded"
+		)
+	' >/dev/null || fail "delayed http.env deadline assertions failed: $fi4_res"
 }
 
 # ----------------------------------------------------------------------------

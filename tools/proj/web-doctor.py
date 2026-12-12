@@ -135,6 +135,7 @@ def map_socket_exception(exc, deadline):
 
 def open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
     """Strictly open a dirfd-anchored regular file with O_NOFOLLOW and fstat before reading."""
+    check_deadline()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = None
     try:
@@ -149,6 +150,7 @@ def open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
                 return None, None, "not_regular"
             return None, None, "unreadable"
 
+        check_deadline()
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, st, "not_regular"
@@ -163,6 +165,7 @@ def open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
         total = 0
         limit = max_bytes if max_bytes is not None else MAX_REGISTRY_BYTES
         while True:
+            check_deadline()
             chunk = os.read(fd, 8192)
             if not chunk:
                 break
@@ -183,24 +186,21 @@ def open_regular_at(dir_fd, filename, max_bytes=None, required_modes=None):
 
 def open_dir_nofollow(path):
     """Open a directory with O_NOFOLLOW and verify ownership; returns (fd, None) or (None, code)."""
+    check_deadline()
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = None
+    returned = False
     try:
         fd = os.open(path, flags)
+        check_deadline()
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
-            os.close(fd)
             return None, "not_directory"
         if st.st_uid != os.geteuid():
-            os.close(fd)
             return None, "owner_mismatch"
+        returned = True
         return fd, None
     except OSError as exc:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
         if exc.errno == errno.ENOENT:
             return None, "ENOENT"
         if exc.errno in (errno.ELOOP, errno.EMLINK):
@@ -208,11 +208,19 @@ def open_dir_nofollow(path):
         if exc.errno == errno.ENOTDIR:
             return None, "not_directory"
         return None, "unreadable"
+    finally:
+        if fd is not None and not returned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def is_contained_path(root_dir, target_path, allow_self=False):
+    check_deadline()
     abs_root = os.path.abspath(root_dir)
     abs_target = os.path.abspath(target_path)
+    check_deadline()
     canon_root = os.path.realpath(abs_root)
     canon_target = os.path.realpath(abs_target)
     try:
@@ -232,6 +240,7 @@ def is_contained_path(root_dir, target_path, allow_self=False):
 
 def verify_dir_not_symlink(path):
     """Return ('missing'|'ok'|'error', categorical_code) without creating anything."""
+    check_deadline()
     abs_p = os.path.abspath(path)
     try:
         st = os.lstat(abs_p)
@@ -247,6 +256,7 @@ def verify_dir_not_symlink(path):
 
 
 def preflight_pidfd():
+    check_deadline()
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
         return False, "pidfd_unsupported"
     self_pid = os.getpid()
@@ -256,6 +266,7 @@ def preflight_pidfd():
         fd_pid = None
         with open(f"/proc/self/fdinfo/{pfd}", "r", encoding="utf-8", errors="ignore") as fh:
             for line in fh:
+                check_deadline()
                 if line.startswith("Pid:"):
                     val = line.split(":", 1)[1].strip()
                     if val.isdigit():
@@ -263,6 +274,7 @@ def preflight_pidfd():
                     break
         if fd_pid != self_pid:
             return False, "fdinfo_mismatch"
+        check_deadline()
         with open("/proc/self/stat", "r", encoding="utf-8", errors="ignore") as fh:
             raw = fh.read().strip()
         rparen = raw.rfind(")")
@@ -776,7 +788,7 @@ def make_service_item_skeleton(name, port):
     }
 
 
-def check_stopped_marker(name, port, run_fd, item):
+def check_stopped_marker(name, port, run_fd, item, deadline):
     if not SERVICE_NAME_RE.match(name):
         item["error_code"] = "invalid_service_name"
         item["detail"] = "invalid service name"
@@ -786,11 +798,21 @@ def check_stopped_marker(name, port, run_fd, item):
         item["detail"] = "invalid port"
         return None, True
 
+    if time.monotonic() >= deadline:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return None, True
+
     stopped_intentionally = False
     if run_fd is not None:
-        stopped_bytes, _, stopped_err = open_regular_at(
-            run_fd, f"{name}.stopped", max_bytes=MAX_META_BYTES
-        )
+        try:
+            stopped_bytes, _, stopped_err = run_with_deadline(
+                deadline, open_regular_at, run_fd, f"{name}.stopped", max_bytes=MAX_META_BYTES
+            )
+        except DeadlineExceededError:
+            item["error_code"] = "deadline_exceeded"
+            item["detail"] = "deadline_exceeded"
+            return None, True
         if stopped_err not in (None, "ENOENT"):
             item["error_code"] = "unsafe_stopped_marker"
             item["detail"] = f"unsafe .stopped marker ({stopped_err})"
@@ -800,15 +822,16 @@ def check_stopped_marker(name, port, run_fd, item):
     return stopped_intentionally, False
 
 
-def make_deadline_exceeded_service_item(name, port, run_fd):
+def make_deadline_exceeded_service_item(name, port):
+    """Build a purely in-memory deadline_exceeded item with zero filesystem or /proc I/O."""
     item = make_service_item_skeleton(name, port)
-    stopped_intentionally, early_return = check_stopped_marker(name, port, run_fd, item)
-    if early_return:
+    if not SERVICE_NAME_RE.match(name):
+        item["error_code"] = "invalid_service_name"
+        item["detail"] = "invalid service name"
         return item
-    if stopped_intentionally:
-        item["status"] = "stopped"
-        item["service_status"] = "stopped"
-        item["detail"] = "intentionally stopped (.stopped marker)"
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        item["error_code"] = "invalid_port"
+        item["detail"] = "invalid port"
         return item
     item["error_code"] = "deadline_exceeded"
     item["detail"] = "deadline_exceeded"
@@ -817,11 +840,11 @@ def make_deadline_exceeded_service_item(name, port, run_fd):
 
 def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline):
     item = make_service_item_skeleton(name, port)
-    stopped_intentionally, early_return = check_stopped_marker(name, port, run_fd, item)
+    stopped_intentionally, early_return = check_stopped_marker(name, port, run_fd, item, deadline)
     if early_return:
         return item
 
-    if not stopped_intentionally and time.monotonic() >= deadline:
+    if time.monotonic() >= deadline:
         item["error_code"] = "deadline_exceeded"
         item["detail"] = "deadline_exceeded"
         return item
@@ -838,9 +861,14 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
 
     meta = None
     if run_fd is not None:
-        meta_bytes, _, meta_err = open_regular_at(
-            run_fd, f"{name}.meta", max_bytes=MAX_META_BYTES
-        )
+        try:
+            meta_bytes, _, meta_err = run_with_deadline(
+                deadline, open_regular_at, run_fd, f"{name}.meta", max_bytes=MAX_META_BYTES
+            )
+        except DeadlineExceededError:
+            item["error_code"] = "deadline_exceeded"
+            item["detail"] = "deadline_exceeded"
+            return item
         if meta_err not in (None, "ENOENT"):
             item["error_code"] = "unsafe_meta_file"
             item["detail"] = f"unsafe .meta file ({meta_err})"
@@ -956,9 +984,18 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         item["detail"] = "missing supervisor state directory"
         return item
 
-    sup_bytes, _, sup_err = open_regular_at(
-        run_fd, f"{name}.supervisor.json", max_bytes=MAX_META_BYTES
-    )
+    try:
+        sup_bytes, _, sup_err = run_with_deadline(
+            deadline,
+            open_regular_at,
+            run_fd,
+            f"{name}.supervisor.json",
+            max_bytes=MAX_META_BYTES,
+        )
+    except DeadlineExceededError:
+        item["error_code"] = "deadline_exceeded"
+        item["detail"] = "deadline_exceeded"
+        return item
     if sup_err == "ENOENT":
         item["error_code"] = "missing_supervisor_state"
         item["detail"] = "missing supervisor state file"
@@ -1244,6 +1281,73 @@ def parse_host_entry(raw_host):
     return hostname, port, bracketed
 
 
+def _load_quota_http_env(resolved_dir):
+    canon_anc = verify_ancestor_chain_ro(os.path.dirname(resolved_dir))
+    if canon_anc is None:
+        return "skip", {"status": "skip", "error_code": None, "detail": "http.env not present"}
+
+    leaf_path = os.path.join(canon_anc, os.path.basename(resolved_dir))
+    dir_fd, dir_err = open_dir_nofollow(leaf_path)
+    if dir_err == "ENOENT":
+        return "skip", {"status": "skip", "error_code": None, "detail": "http.env not present"}
+    if dir_err is not None:
+        return "fail", {
+            "status": "fail",
+            "error_code": "unsafe_quota_state_dir",
+            "detail": f"refusing unsafe QUOTA_STATE directory ({dir_err})",
+        }
+
+    try:
+        dir_st = os.fstat(dir_fd)
+        try:
+            verify_leaf_dir_stat(dir_st, os.geteuid())
+        except ProbeError as exc:
+            return "fail", {
+                "status": "fail",
+                "error_code": exc.code,
+                "detail": "refusing QUOTA_STATE directory with unsafe owner or permissions",
+            }
+
+        raw_bytes, _, read_err = open_regular_at(
+            dir_fd,
+            "http.env",
+            max_bytes=MAX_HTTP_ENV_BYTES,
+            required_modes=(0o600, 0o400),
+        )
+        if read_err == "ENOENT":
+            return "skip", {"status": "skip", "error_code": None, "detail": "http.env not present"}
+        if read_err == "symlink":
+            return "fail", {
+                "status": "fail",
+                "error_code": "http_env_symlink",
+                "detail": "refusing symlinked http.env",
+            }
+        if read_err == "unsafe_permissions":
+            return "fail", {
+                "status": "fail",
+                "error_code": "http_env_unsafe_permissions",
+                "detail": "refusing http.env with unsafe permissions (require 0600 or 0400)",
+            }
+        if read_err == "too_large":
+            return "fail", {
+                "status": "fail",
+                "error_code": "http_env_too_large",
+                "detail": "refusing http.env exceeding 16 KiB",
+            }
+        if read_err is not None:
+            return "fail", {
+                "status": "fail",
+                "error_code": f"http_env_{read_err}",
+                "detail": f"refusing unsafe http.env ({read_err})",
+            }
+        return "ok", raw_bytes
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
     if quota_item is None:
         return {"status": "skip", "error_code": None, "detail": "quota-mcp not registered"}
@@ -1266,7 +1370,7 @@ def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
         }
 
     try:
-        canon_anc = verify_ancestor_chain_ro(os.path.dirname(resolved_dir), deadline=deadline)
+        load_kind, load_payload = run_with_deadline(deadline, _load_quota_http_env, resolved_dir)
     except DeadlineExceededError:
         return {
             "status": "fail",
@@ -1276,68 +1380,9 @@ def check_quota_allowed_host(quota_item, quota_state_dir, deadline):
         }
     except ProbeError as exc:
         return {"status": "fail", "error_code": exc.code, "detail": f"unsafe QUOTA_STATE path ({exc.code})"}
-    if canon_anc is None:
-        return {"status": "skip", "error_code": None, "detail": "http.env not present"}
-
-    leaf_path = os.path.join(canon_anc, os.path.basename(resolved_dir))
-    dir_fd, dir_err = open_dir_nofollow(leaf_path)
-    if dir_err == "ENOENT":
-        return {"status": "skip", "error_code": None, "detail": "http.env not present"}
-    if dir_err is not None:
-        return {
-            "status": "fail",
-            "error_code": "unsafe_quota_state_dir",
-            "detail": f"refusing unsafe QUOTA_STATE directory ({dir_err})",
-        }
-
-    try:
-        dir_st = os.fstat(dir_fd)
-        try:
-            verify_leaf_dir_stat(dir_st, os.geteuid())
-        except ProbeError as exc:
-            return {
-                "status": "fail",
-                "error_code": exc.code,
-                "detail": "refusing QUOTA_STATE directory with unsafe owner or permissions",
-            }
-
-        raw_bytes, _, read_err = open_regular_at(
-            dir_fd,
-            "http.env",
-            max_bytes=MAX_HTTP_ENV_BYTES,
-            required_modes=(0o600, 0o400),
-        )
-        if read_err == "ENOENT":
-            return {"status": "skip", "error_code": None, "detail": "http.env not present"}
-        if read_err == "symlink":
-            return {
-                "status": "fail",
-                "error_code": "http_env_symlink",
-                "detail": "refusing symlinked http.env",
-            }
-        if read_err == "unsafe_permissions":
-            return {
-                "status": "fail",
-                "error_code": "http_env_unsafe_permissions",
-                "detail": "refusing http.env with unsafe permissions (require 0600 or 0400)",
-            }
-        if read_err == "too_large":
-            return {
-                "status": "fail",
-                "error_code": "http_env_too_large",
-                "detail": "refusing http.env exceeding 16 KiB",
-            }
-        if read_err is not None:
-            return {
-                "status": "fail",
-                "error_code": f"http_env_{read_err}",
-                "detail": f"refusing unsafe http.env ({read_err})",
-            }
-    finally:
-        try:
-            os.close(dir_fd)
-        except OSError:
-            pass
+    if load_kind != "ok":
+        return load_payload
+    raw_bytes = load_payload
 
     if time.monotonic() >= deadline:
         return {
@@ -1608,77 +1653,22 @@ def check_kb_mcp_write_fence(kb_item, deadline):
     }
 
 
-def run_doctor(started=None):
-    started = time.monotonic() if started is None else started
-    deadline = started + DOCTOR_BUDGET_SEC
-
-    home_dir = os.environ.get("HOME") or os.path.expanduser("~")
-    state_dir = os.environ.get("PROJ_STATE") or os.path.join(home_dir, ".config", "proj")
-    registry_path = os.environ.get("PROJ_WEB_REGISTRY") or os.path.join(state_dir, "web.tsv")
-    run_dir = os.environ.get("PROJ_WEB_RUN") or os.path.join(state_dir, "web-run")
-    quota_state_dir = os.environ.get("QUOTA_STATE") or os.path.join(home_dir, ".config", "quota")
-
-    report = {
-        "ok": True,
-        "duration_ms": 0,
-        "checks": {
-            "services": {
-                "status": "skip",
-                "total": 0,
-                "active": 0,
-                "stopped": 0,
-                "failed": 0,
-                "items": [],
-                "detail": "no registered Managed services",
-            },
-            "quota_allowed_host": {"status": "skip", "error_code": None, "detail": "quota-mcp not registered"},
-            "kb_mcp_write_fence": {"status": "skip", "error_code": None, "detail": "kb-mcp not registered"},
-        },
-    }
-
+def _load_initial_state(state_dir, registry_path, run_dir):
     state_status, state_err = verify_dir_not_symlink(state_dir)
     if state_status == "error":
-        report["ok"] = False
-        report["checks"]["services"] = {
-            "status": "fail",
-            "total": 0,
-            "active": 0,
-            "stopped": 0,
-            "failed": 1,
-            "items": [],
-            "detail": f"unsafe PROJ_STATE ({state_err})",
-        }
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "state_error", state_err, None, None
     if state_status == "missing":
-        report["checks"]["services"]["detail"] = "PROJ_STATE not present"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "state_missing", None, None, None
 
     if not is_contained_path(state_dir, registry_path, allow_self=False):
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = "PROJ_WEB_REGISTRY escapes PROJ_STATE"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", "PROJ_WEB_REGISTRY escapes PROJ_STATE", None, None
 
     if not is_contained_path(state_dir, run_dir, allow_self=False):
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = "PROJ_WEB_RUN escapes PROJ_STATE"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", "PROJ_WEB_RUN escapes PROJ_STATE", None, None
 
     state_fd, state_fd_err = open_dir_nofollow(os.path.abspath(state_dir))
     if state_fd_err is not None:
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = f"unsafe PROJ_STATE ({state_fd_err})"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", f"unsafe PROJ_STATE ({state_fd_err})", None, None
 
     try:
         reg_rel = os.path.relpath(os.path.abspath(registry_path), os.path.abspath(state_dir))
@@ -1687,7 +1677,9 @@ def run_doctor(started=None):
                 state_fd, reg_rel, max_bytes=MAX_REGISTRY_BYTES
             )
         else:
-            reg_parent_fd, reg_parent_err = open_dir_nofollow(os.path.dirname(os.path.abspath(registry_path)))
+            reg_parent_fd, reg_parent_err = open_dir_nofollow(
+                os.path.dirname(os.path.abspath(registry_path))
+            )
             if reg_parent_err == "ENOENT":
                 reg_bytes, reg_err = None, "ENOENT"
             elif reg_parent_err is not None:
@@ -1705,50 +1697,30 @@ def run_doctor(started=None):
         os.close(state_fd)
 
     if reg_err == "ENOENT":
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "reg_missing", None, None, None
     if reg_err is not None:
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = f"unsafe web.tsv ({reg_err})"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", f"unsafe web.tsv ({reg_err})", None, None
 
     try:
         reg_text = reg_bytes.decode("utf-8")
     except UnicodeDecodeError:
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = "invalid UTF-8 in web.tsv"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", "invalid UTF-8 in web.tsv", None, None
 
     run_status, run_err = verify_dir_not_symlink(run_dir)
     if run_status == "error":
-        report["ok"] = False
-        report["checks"]["services"]["status"] = "fail"
-        report["checks"]["services"]["failed"] = 1
-        report["checks"]["services"]["detail"] = f"unsafe PROJ_WEB_RUN ({run_err})"
-        report["duration_ms"] = int((time.monotonic() - started) * 1000)
-        return report
+        return "fail_detail", f"unsafe PROJ_WEB_RUN ({run_err})", None, None
 
     run_fd = None
     if run_status == "ok":
         run_fd, run_fd_err = open_dir_nofollow(os.path.abspath(run_dir))
         if run_fd_err not in (None, "ENOENT"):
-            report["ok"] = False
-            report["checks"]["services"]["status"] = "fail"
-            report["checks"]["services"]["failed"] = 1
-            report["checks"]["services"]["detail"] = f"unsafe PROJ_WEB_RUN ({run_fd_err})"
-            report["duration_ms"] = int((time.monotonic() - started) * 1000)
-            return report
+            return "fail_detail", f"unsafe PROJ_WEB_RUN ({run_fd_err})", None, None
 
     try:
         entries = []
         parse_errors = []
         for line in reg_text.splitlines():
+            check_deadline()
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             parts = line.split("\t")
@@ -1793,6 +1765,111 @@ def run_doctor(started=None):
             entries.append((svc_name, int(port_raw)))
 
         canon_state = os.path.realpath(os.path.abspath(state_dir))
+        check_deadline()
+        return "ok", (entries, parse_errors), run_fd, canon_state
+    except BaseException:
+        if run_fd is not None:
+            try:
+                os.close(run_fd)
+            except OSError:
+                pass
+        raise
+
+
+def run_doctor(started=None):
+    started = time.monotonic() if started is None else started
+    deadline = started + DOCTOR_BUDGET_SEC
+
+    report = {
+        "ok": True,
+        "duration_ms": 0,
+        "checks": {
+            "services": {
+                "status": "skip",
+                "error_code": None,
+                "total": 0,
+                "active": 0,
+                "stopped": 0,
+                "failed": 0,
+                "items": [],
+                "detail": "no registered Managed services",
+            },
+            "quota_allowed_host": {"status": "skip", "error_code": None, "detail": "quota-mcp not registered"},
+            "kb_mcp_write_fence": {"status": "skip", "error_code": None, "detail": "kb-mcp not registered"},
+        },
+    }
+
+    try:
+        if time.monotonic() >= deadline:
+            raise DeadlineExceededError()
+        home_dir = os.environ.get("HOME")
+        if not home_dir:
+            home_dir = run_with_deadline(deadline, os.path.expanduser, "~")
+        state_dir = os.environ.get("PROJ_STATE") or os.path.join(home_dir, ".config", "proj")
+        registry_path = os.environ.get("PROJ_WEB_REGISTRY") or os.path.join(state_dir, "web.tsv")
+        run_dir = os.environ.get("PROJ_WEB_RUN") or os.path.join(state_dir, "web-run")
+        quota_state_dir = os.environ.get("QUOTA_STATE") or os.path.join(home_dir, ".config", "quota")
+
+        load_status, load_payload, run_fd, canon_state = run_with_deadline(
+            deadline, _load_initial_state, state_dir, registry_path, run_dir
+        )
+    except DeadlineExceededError:
+        report["ok"] = False
+        report["checks"]["services"] = {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "total": 0,
+            "active": 0,
+            "stopped": 0,
+            "failed": 1,
+            "items": [],
+            "detail": "deadline_exceeded",
+        }
+        report["checks"]["quota_allowed_host"] = {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "http_status": None,
+            "detail": "deadline_exceeded",
+        }
+        report["checks"]["kb_mcp_write_fence"] = {
+            "status": "fail",
+            "error_code": "deadline_exceeded",
+            "detail": "deadline_exceeded",
+        }
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
+
+    if load_status == "state_error":
+        report["ok"] = False
+        report["checks"]["services"] = {
+            "status": "fail",
+            "error_code": load_payload,
+            "total": 0,
+            "active": 0,
+            "stopped": 0,
+            "failed": 1,
+            "items": [],
+            "detail": f"unsafe PROJ_STATE ({load_payload})",
+        }
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
+    if load_status == "state_missing":
+        report["checks"]["services"]["detail"] = "PROJ_STATE not present"
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
+    if load_status == "reg_missing":
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
+    if load_status == "fail_detail":
+        report["ok"] = False
+        report["checks"]["services"]["status"] = "fail"
+        report["checks"]["services"]["failed"] = 1
+        report["checks"]["services"]["detail"] = load_payload
+        report["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return report
+
+    entries, parse_errors = load_payload
+    try:
         if time.monotonic() >= deadline:
             pidfd_ok, pidfd_err = False, "deadline_exceeded"
         else:
@@ -1805,7 +1882,7 @@ def run_doctor(started=None):
         by_name = {}
         for svc_name, port in entries:
             if time.monotonic() >= deadline:
-                item = make_deadline_exceeded_service_item(svc_name, port, run_fd)
+                item = make_deadline_exceeded_service_item(svc_name, port)
             else:
                 item = inspect_managed_service(
                     svc_name, port, canon_state, run_fd, pidfd_ok, pidfd_err, deadline
@@ -1839,6 +1916,11 @@ def run_doctor(started=None):
 
     report["checks"]["services"] = {
         "status": svc_status,
+        "error_code": (
+            "deadline_exceeded"
+            if any(i.get("error_code") == "deadline_exceeded" for i in items)
+            else None
+        ),
         "total": total,
         "active": active_count,
         "stopped": stopped_count,
