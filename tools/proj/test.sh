@@ -5430,6 +5430,340 @@ EOF
 	[ ! -e "$sentinel_file" ] || fail "oxlint binary MUST NOT run when executable linter config file is present"
 }
 
+# ----------------------------------------------------------------------------
+test_self_install_skill_multi_bundle() {
+	local sb out
+	sb=$(make_sandbox)
+
+	out=$(run_proj "$sb" self install-skill)
+	assert_contains "$out" "installed: $sb/home/.agents/skills/proj-cli" "self install-skill installs proj-cli"
+	assert_contains "$out" "installed: $sb/home/.agents/skills/orca-bot-playbook" "self install-skill installs orca-bot-playbook"
+
+	[ -f "$sb/home/.agents/skills/proj-cli/SKILL.md" ] || fail "missing installed proj-cli SKILL.md"
+	[ -f "$sb/home/.agents/skills/orca-bot-playbook/SKILL.md" ] || fail "missing installed orca-bot-playbook SKILL.md"
+	[ -f "$sb/home/.agents/skills/orca-bot-playbook/references/topologies.md" ] || fail "missing topologies.md reference"
+	[ -f "$sb/home/.agents/skills/orca-bot-playbook/references/guardrails-and-antipatterns.md" ] || fail "missing guardrails-and-antipatterns.md reference"
+
+	# Both skills must be recorded idempotently in manifest with source=self and scope=user
+	run_proj "$sb" self install-skill >/dev/null
+	assert_eq "$(wc -l < "$sb/state/installed.tsv" | tr -d ' ')" "2" "manifest should have exactly 2 rows after repeated self install-skill"
+	out=$(run_proj "$sb" skill installed --json)
+	printf '%s' "$out" | jq -e '
+		length == 2 and
+		any(.[]; .skill == "proj-cli" and .source == "self" and .scope == "user") and
+		any(.[]; .skill == "orca-bot-playbook" and .source == "self" and .scope == "user")
+	' >/dev/null || fail "skill installed --json missing bundled self skills: $out"
+
+	# skill doctor must report zero untracked or stale warnings
+	out=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$out" | jq -e 'length == 0' >/dev/null || fail "expected clean skill doctor after self install-skill, got: $out"
+
+	# Untracked orca-bot-playbook origin-aware staleness check
+	awk -F'\t' '$1 != "orca-bot-playbook"' "$sb/state/installed.tsv" > "$sb/state/installed.tsv.tmp"
+	mv "$sb/state/installed.tsv.tmp" "$sb/state/installed.tsv"
+	out=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$out" | jq -e '
+		length == 1 and
+		.[0].kind == "untracked" and
+		.[0].skill == "orca-bot-playbook" and
+		.[0].detail == "origin=proj repo; current"
+	' >/dev/null || fail "expected origin=proj repo; current for untracked orca-bot-playbook, got: $out"
+
+	printf '\n# local drift\n' >> "$sb/home/.agents/skills/orca-bot-playbook/SKILL.md"
+	out=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$out" | jq -e '
+		length == 1 and
+		.[0].kind == "untracked" and
+		.[0].skill == "orca-bot-playbook" and
+		(.[0].detail | contains("STALE"))
+	' >/dev/null || fail "expected STALE warning when untracked orca-bot-playbook drifts: $out"
+
+	# Help output covers bot-team and multi-skill install-skill
+	out=$(run_proj "$sb" --help)
+	assert_contains "$out" "proj bot-team list" "help lists proj bot-team list"
+	assert_contains "$out" "proj bot-team render" "help lists proj bot-team render"
+	assert_contains "$out" "orca-bot-playbook" "help mentions orca-bot-playbook"
+
+	# Refuse symlinked skill destination
+	local sb_sym outside_dir
+	sb_sym=$(make_sandbox)
+	outside_dir="$sb_sym/outside"
+	mkdir -p "$outside_dir" "$sb_sym/home/.agents/skills"
+	ln -s "$outside_dir" "$sb_sym/home/.agents/skills/orca-bot-playbook"
+	if run_proj "$sb_sym" self install-skill >/dev/null 2>&1; then
+		fail "self install-skill must refuse symlinked destination directory"
+	fi
+}
+
+# ----------------------------------------------------------------------------
+test_bot_team_list_and_render_patterns() {
+	local sb out pat out_dir script
+	sb=$(make_sandbox)
+
+	# 1. proj bot-team list (human + JSON)
+	out=$(run_proj "$sb" bot-team list)
+	assert_contains "$out" "PATTERN" "human list header"
+	assert_contains "$out" "environment" "human list includes environment ownership"
+	assert_contains "$out" "repo-managed" "human list includes repo-managed ownership"
+	[ ! -e "$sb/state" ] || fail "proj bot-team list must not touch PROJ_STATE"
+
+	out=$(run_proj "$sb" bot-team list --json)
+	printf '%s' "$out" | jq -e '
+		length == 5 and
+		(map(.pattern) == ["a","b","c","d","e"]) and
+		all(.[]; (.name | length > 0) and (.bots | length > 0) and (.ownership | length > 0) and (.hops | length > 0) and (.summary | length > 0)) and
+		(any(.[]; .pattern == "c" and .ownership == "repo-managed")) and
+		(any(.[]; .pattern == "b" and .ownership == "environment" and .hops == "2"))
+	' >/dev/null || fail "bot-team list --json schema mismatch: $out"
+
+	# 2. --dry-run --json performs zero filesystem writes
+	out=$(run_proj "$sb" bot-team render --pattern b --repo example-org/sample-app --out "$sb/dry-out" --dry-run --json)
+	printf '%s' "$out" | jq -e '
+		.dry_run == true and
+		.written == false and
+		.pattern == "b" and
+		.ownership == "environment" and
+		.repo == "example-org/sample-app" and
+		.repo_source == "slug" and
+		.builder_agent == "antigravity" and
+		.auditor_agent == "pi" and
+		.bot_ids == ["builder-a","builder-b","auditor"] and
+		(.files | index("bots.tsv") != null) and
+		(.files | index("offer-bots.sh") != null)
+	' >/dev/null || fail "bot-team render --dry-run --json mismatch: $out"
+	[ ! -e "$sb/dry-out" ] || fail "--dry-run must not create --out directory"
+	[ ! -e "$sb/state" ] || fail "--dry-run must not create PROJ_STATE"
+
+	# --flag=value syntax also works cleanly
+	out=$(run_proj "$sb" bot-team render --pattern=a --repo=example-org/tool-one --out="$sb/dry-eq" --dry-run --json)
+	printf '%s' "$out" | jq -e '.pattern == "a" and .repo == "example-org/tool-one" and .bot_ids == ["specialist"]' >/dev/null || fail "--flag=value syntax failed: $out"
+	[ ! -e "$sb/dry-eq" ] || fail "--dry-run with = flags must not create --out"
+
+	# 3. Render all 5 patterns (a..e) and validate scripts + ownership markers
+	for pat in a b c d e; do
+		out_dir="$sb/out-$pat"
+		out=$(run_proj "$sb" bot-team render --pattern "$pat" --repo example-org/sample-app --out "$out_dir" --json)
+		printf '%s' "$out" | jq -e --arg p "$pat" '.dry_run == false and .written == true and .pattern == $p' >/dev/null || fail "render failed for pattern $pat: $out"
+
+		for script in offer-bots.sh labels.sh automations.sh; do
+			[ -x "$out_dir/$script" ] || fail "missing executable $script for pattern $pat"
+			bash -n "$out_dir/$script" || fail "bash -n failed on $out_dir/$script"
+		done
+
+		if [ "$pat" = "c" ]; then
+			[ ! -e "$out_dir/bots.tsv" ] || fail "Pattern c must not emit bots.tsv"
+			[ ! -e "$out_dir/bots" ] || fail "Pattern c must not emit bots/"
+			local bid
+			for bid in orchestrator strategist ui-creator systems-builder auditor; do
+				[ -f "$out_dir/docs/factory/bots/$bid/SOUL.md" ] || fail "missing Pattern c SOUL.md for $bid"
+				[ -f "$out_dir/docs/factory/bots/$bid/.repo-managed" ] || fail "missing Pattern c .repo-managed for $bid"
+				assert_contains "$(cat "$out_dir/docs/factory/bots/$bid/SOUL.md")" "<!-- repo-managed -->" "Pattern c SOUL.md has repo-managed header"
+				assert_contains "$(cat "$out_dir/docs/factory/bots/$bid/SOUL.md")" "repo_managed: true" "Pattern c SOUL.md has repo_managed: true"
+			done
+		else
+			[ -f "$out_dir/bots.tsv" ] || fail "missing bots.tsv for environment pattern $pat"
+			[ ! -e "$out_dir/docs" ] || fail "environment pattern $pat must not emit docs/factory"
+			local bid
+			while IFS=$'\t' read -r bid _own; do
+				[ -n "$bid" ] || continue
+				assert_eq "$_own" "environment" "bots.tsv column 2 must be environment"
+				[ -f "$out_dir/bots/$bid/SOUL.md" ] || fail "missing bots/$bid/SOUL.md for pattern $pat"
+				assert_contains "$(cat "$out_dir/bots/$bid/SOUL.md")" "<!-- env-bot-managed -->" "env SOUL.md must carry env-bot-managed header"
+				assert_contains "$(cat "$out_dir/bots/$bid/SOUL.md")" "quota recommend" "env SOUL.md includes quota recommend"
+				assert_contains "$(cat "$out_dir/bots/$bid/SOUL.md")" "usage_limited" "env SOUL.md includes usage_limited"
+			done < "$out_dir/bots.tsv"
+		fi
+	done
+
+	# Pattern-specific details: b omits background cron for auditor, d uses weekly + NO_REPLY, e uses orca bot reply + --on
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-a" "Pattern b automations include builder-a"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-b" "Pattern b automations include builder-b"
+	assert_not_contains "$(cat "$sb/out-b/automations.sh")" "--bot auditor" "Pattern b auditor must not run background cron poll"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "quota recommend" "Pattern b precheck includes quota recommend"
+	assert_contains "$(cat "$sb/out-d/automations.sh")" "--trigger weekly --day 1 --time 09:00" "Pattern d uses weekly schedule"
+	assert_contains "$(cat "$sb/out-d/bots/drift-sentinel/SOUL.md")" "NO_REPLY" "Pattern d sentinel documents NO_REPLY"
+	assert_contains "$(cat "$sb/out-e/bots/front-desk/SOUL.md")" "orca bot reply" "Pattern e front-desk documents orca bot reply"
+	assert_contains "$(cat "$sb/out-e/bots/front-desk/SOUL.md")" "--on <server>" "Pattern e front-desk documents federated --on"
+
+	# 4. Custom fences (including spaces) preserve safe shell quoting and pass bash -n
+	out=$(run_proj "$sb" bot-team render --pattern b --repo example-org/sample-app --out "$sb/out-fence" \
+		--fence-a "tools/core/, src/my app/" --fence-b "site/, docs/guide/" --json)
+	printf '%s' "$out" | jq -e '.fence_a == "tools/core/,src/my app/" and .fence_b == "site/,docs/guide/"' >/dev/null || fail "custom fences mismatch: $out"
+	assert_contains "$(cat "$sb/out-fence/bots/builder-a/SOUL.md")" "tools/core/,src/my app/" "builder-a charter uses custom fence-a"
+	assert_contains "$(cat "$sb/out-fence/bots/builder-b/SOUL.md")" "site/,docs/guide/" "builder-b charter uses custom fence-b"
+	bash -n "$sb/out-fence/offer-bots.sh"
+	bash -n "$sb/out-fence/labels.sh"
+	bash -n "$sb/out-fence/automations.sh"
+}
+
+# ----------------------------------------------------------------------------
+test_bot_team_guards_validation_and_bot_sync_compat() {
+	local sb out rc=0
+	sb=$(make_sandbox)
+
+	# 1. Cross-engine enforcement on b & c vs --allow-same-engine vs single-bot pattern a
+	rc=0
+	run_proj "$sb" bot-team render --pattern b --repo example-org/sample --out "$sb/same-b" \
+		--builder-agent antigravity --auditor-agent antigravity >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "Pattern b must fail closed when builder-agent == auditor-agent"
+	[ ! -e "$sb/same-b" ] || fail "failed cross-engine guard on Pattern b must write zero files"
+
+	rc=0
+	run_proj "$sb" bot-team render --pattern c --repo example-org/sample --out "$sb/same-c" \
+		--builder-agent pi --auditor-agent pi >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "Pattern c must fail closed when builder-agent == auditor-agent"
+	[ ! -e "$sb/same-c" ] || fail "failed cross-engine guard on Pattern c must write zero files"
+
+	out=$(run_proj "$sb" bot-team render --pattern b --repo example-org/sample --out "$sb/same-b-ok" \
+		--builder-agent antigravity --auditor-agent antigravity --allow-same-engine --json)
+	printf '%s' "$out" | jq -e '.allow_same_engine == true and .auditor_agent == "antigravity"' >/dev/null || fail "--allow-same-engine failed: $out"
+
+	out=$(run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/same-a-ok" \
+		--builder-agent pi --json)
+	printf '%s' "$out" | jq -e '.pattern == "a" and .builder_agent == "pi"' >/dev/null || fail "Pattern a must allow builder-agent pi without --allow-same-engine: $out"
+
+	# 2. Invalid CLI flags / arguments exit 2
+	for bad_call in \
+		"bot-team" \
+		"bot-team list extra" \
+		"bot-team list --bogus" \
+		"bot-team render --pattern a --repo example-org/sample" \
+		"bot-team render --pattern z --repo example-org/sample --out $sb/bad-p" \
+		"bot-team render --pattern a --repo example-org/sample --out $sb/bad-f --bogus"; do
+		rc=0
+		# shellcheck disable=SC2086
+		run_proj "$sb" $bad_call >/dev/null 2>&1 || rc=$?
+		assert_eq "$rc" "2" "expected exit 2 for: $bad_call"
+	done
+
+	# 3. Path traversal, symlinks, control characters, unsafe IDs, and bad repo slugs fail closed
+	local outside="$sb/outside"
+	mkdir -p "$outside"
+	ln -s "$outside" "$sb/sym-out-dir"
+	ln -s "$sb/nonexistent-target" "$sb/sym-dangling"
+	mkdir -p "$sb/existing-out"
+	ln -s "$outside/hijack.sh" "$sb/existing-out/offer-bots.sh"
+	printf 'not-a-dir\n' > "$sb/regular-file"
+
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "../escape" >/dev/null 2>&1; then
+		fail "must reject .. traversal in --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/a/../b" >/dev/null 2>&1; then
+		fail "must reject embedded .. traversal in --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-out-dir" >/dev/null 2>&1; then
+		fail "must reject symlinked --out target"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-dangling" >/dev/null 2>&1; then
+		fail "must reject dangling symlink --out target"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-out-dir/nested" >/dev/null 2>&1; then
+		fail "must reject symlinked ancestor dir in --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/existing-out" >/dev/null 2>&1; then
+		fail "must reject symlinked file inside existing --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/regular-file" >/dev/null 2>&1; then
+		fail "must reject regular file as --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/ctrl"$'\n'"out" >/dev/null 2>&1; then
+		fail "must reject newline control char in --out"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/ctrl-fence" --fence-a $'src/\nrm -rf /' >/dev/null 2>&1; then
+		fail "must reject control char in --fence-a"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/abs-fence" --fence-a "/etc/passwd" >/dev/null 2>&1; then
+		fail "must reject absolute path in --fence-a"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/bad-agent" --builder-agent "../evil" >/dev/null 2>&1; then
+		fail "must reject unsafe --builder-agent"
+	fi
+
+	local bad_repo
+	for bad_repo in "onlyone" "a/b/c" "example-org/repo.git" "example-org/repo?x=1" "user@example-org/repo" "../bad/repo"; do
+		if run_proj "$sb" bot-team render --pattern a --repo "$bad_repo" --out "$sb/bad-repo-out" >/dev/null 2>&1; then
+			fail "must reject invalid --repo: $bad_repo"
+		fi
+	done
+
+	# 4. Local <category>/<name> clone resolution under $PROJ_ROOT
+	local bare_app
+	bare_app=$(make_bare_repo "$sb" "demo-app" "README.md" "demo")
+	mkdir -p "$sb/projects/work"
+	git clone "$bare_app" "$sb/projects/work/demo-app" >/dev/null 2>&1
+	git -C "$sb/projects/work/demo-app" remote set-url origin "https://github.com/example-org/demo-app.git"
+
+	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-https" --dry-run --json)
+	printf '%s' "$out" | jq -e '.repo == "example-org/demo-app" and .repo_source == "project_clone"' >/dev/null || fail "HTTPS project_clone origin resolution failed: $out"
+
+	git -C "$sb/projects/work/demo-app" remote set-url origin "git@github.com:example-org/demo-ssh.git"
+	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-ssh" --dry-run --json)
+	printf '%s' "$out" | jq -e '.repo == "example-org/demo-ssh" and .repo_source == "project_clone"' >/dev/null || fail "SSH project_clone origin resolution failed: $out"
+
+	# Unsafe credentialed HTTPS origin must fail closed
+	local cred_origin
+	cred_origin=$(printf 'https://%s:%s@%s/%s/%s.git' 'alice' 'secretpw99' 'github.com' 'example-org' 'demo-app')
+	git -C "$sb/projects/work/demo-app" remote set-url origin "$cred_origin"
+	if run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-bad-cred" --dry-run --json >/dev/null 2>&1; then
+		fail "must reject local clone origin containing embedded HTTPS credentials"
+	fi
+
+	# Missing origin remote in local clone must fail closed
+	git -C "$sb/projects/work/demo-app" remote remove origin
+	if run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-no-origin" --dry-run --json >/dev/null 2>&1; then
+		fail "must fail closed when local clone lacks origin remote"
+	fi
+
+	# Symlinked local clone directory must fail closed
+	ln -s "$outside" "$sb/projects/work/sym-clone"
+	if run_proj "$sb" bot-team render --pattern b --repo work/sym-clone --out "$sb/clone-sym" --dry-run --json >/dev/null 2>&1; then
+		fail "must reject symlinked local project clone"
+	fi
+
+	# 5. Downstream proj bot-sync compatibility (Pattern b accepted, Pattern c refused fail-closed)
+	local out_b="$sb/sync-b" out_c="$sb/sync-c" c_no_marker="$sb/sync-c-nomarker"
+	run_proj "$sb" bot-team render --pattern b --repo example-org/sample --out "$out_b" --json >/dev/null
+	out=$(run_proj "$sb" bot-sync apply "$out_b" --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '
+		.dry_run == true and
+		.noop == false and
+		.synced == ["auditor","builder-a","builder-b"] and
+		.refused == [] and
+		.errors == []
+	' >/dev/null || fail "bot-sync dry-run on rendered Pattern b failed: $out"
+	[ ! -e "$sb/orca-bots" ] || fail "bot-sync --dry-run must not create ORCA_BOTS_DIR"
+
+	out=$(run_proj "$sb" bot-sync apply "$out_b" --adopt --json)
+	printf '%s' "$out" | jq -e '.dry_run == false and .applied_changes == 3 and .synced == ["auditor","builder-a","builder-b"] and .errors == []' >/dev/null || fail "bot-sync apply on rendered Pattern b failed: $out"
+	[ -f "$sb/orca-bots/builder-a/SOUL.md" ] || fail "builder-a SOUL.md not synced"
+	[ -f "$sb/orca-bots/builder-b/.env-bot-managed" ] || fail "builder-b .env-bot-managed not stamped"
+	[ -f "$sb/orca-bots/auditor/SOUL.md" ] || fail "auditor SOUL.md not synced"
+
+	# Pattern c: root has no bots/ dir and docs/factory/bots/* triggers fail-closed refusal
+	run_proj "$sb" bot-team render --pattern c --repo example-org/sample --out "$out_c" --json >/dev/null
+	if run_proj "$sb" bot-sync apply "$out_c" --adopt --dry-run --json >/dev/null 2>&1; then
+		fail "bot-sync apply on Pattern c bundle root must fail closed"
+	fi
+
+	out=$(run_proj "$sb" bot-sync apply "$out_c/docs/factory" \
+		--bots orchestrator,strategist,ui-creator,systems-builder,auditor --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '
+		.synced == [] and
+		(.refused | length == 5) and
+		all(.bots[]; .action == "refused" and .reason == "repo-managed-marker")
+	' >/dev/null || fail "Pattern c docs/factory/bots must fail closed with repo-managed-marker: $out"
+
+	cp -R "$out_c/docs/factory" "$c_no_marker"
+	rm -f "$c_no_marker"/bots/*/.repo-managed
+	out=$(run_proj "$sb" bot-sync apply "$c_no_marker" \
+		--bots orchestrator,strategist,ui-creator,systems-builder,auditor --adopt --dry-run --json)
+	printf '%s' "$out" | jq -e '
+		.synced == [] and
+		(.refused | length == 5) and
+		all(.bots[]; .action == "refused" and .reason == "repo-managed-soul")
+	' >/dev/null || fail "Pattern c SOUL.md provenance must still refuse without .repo-managed marker: $out"
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -5475,5 +5809,8 @@ run_test "proj pr-audit classifies LOW/MEDIUM/HIGH risk, enforces rollback plan,
 run_test "proj_init seeds humanlayer source/preset hermetically and handles nested plugins/ + frontmatter fallback" test_humanlayer_init_presets_and_frontmatter_layout
 run_test "proj skill source-add and install-preset validate inputs and install user/project scopes non-interactively" test_headless_skill_source_add_and_install_preset
 run_test "proj pr-audit oxlint gate passes, fails deterministically, and records skipped_missing_binary when absent" test_proj_pr_audit_oxlint_gate
+run_test "proj self install-skill installs proj-cli and orca-bot-playbook idempotently with clean doctor checks" test_self_install_skill_multi_bundle
+run_test "proj bot-team list and render emit valid a..e bundles, scripts, fences, and zero-write --dry-run" test_bot_team_list_and_render_patterns
+run_test "proj bot-team render enforces cross-engine, path/symlink, clone-origin, and bot-sync ownership fences" test_bot_team_guards_validation_and_bot_sync_compat
 
 printf 'All tools/proj tests passed.\n'

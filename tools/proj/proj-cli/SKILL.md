@@ -111,6 +111,19 @@ proj bot-sync [apply|export] <dir> [--bots csv] [--exclude csv] [--mode apply|ex
   - `--adopt` can stamp `.env-bot-managed` on **both** the live bot directory and the backup bot directory (mutating the **backup source** during `apply --adopt` and the **live source** during `export --adopt`), so neither `apply --adopt` nor `export --adopt` leaves its source read-only. Passing `--dry-run` remains strictly read-only on both live and backup directories, even with `--adopt`.
   - Skill scan or copy failures (`rsync` errors) fail closed and propagate in both human and `--json` output; skill sync uses symlink-free `rsync` flags (`--no-links`, omitting device/special files).
 
+## Bot team scaffolding
+
+Inspect the 5 canonical universal Orca Bot topologies (`a`..`e`) and render deterministic **Bot team bundles** (`SOUL.md` charters, `bots.tsv` or repo-managed `docs/factory/bots/` provenance, plus reviewable `offer-bots.sh`, `labels.sh`, and 0-token `--precheck` `automations.sh` scripts):
+
+```bash
+proj bot-team list [--json]
+proj bot-team render --pattern <a|b|c|d|e> --repo <owner/repo|cat/name> --out <dir> [--builder-agent <id>] [--auditor-agent <id>] [--fence-a <paths>] [--fence-b <paths>] [--allow-same-engine] [--dry-run] [--json]
+```
+
+- **Cross-engine guard**: Defaults to `--builder-agent antigravity` and `--auditor-agent pi`. Patterns `b` and `c` fail closed (zero writes) if `--builder-agent` equals `--auditor-agent` unless `--allow-same-engine` is passed.
+- **Repository & path validation**: `--repo` accepts either a safe `<owner>/<repo>` slug or an existing `<category>/<name>` clone under `$PROJ_ROOT` (resolving its `origin` remote into `<owner>/<repo>`). `--out` rejects `..` traversal, control characters, NUL bytes, symlinked targets, and symlinked ancestor/parent directories; `--dry-run` performs zero filesystem writes.
+- **Dual-track output**: Environment patterns (`a`, `b`, `d`, `e`) emit `<out>/bots.tsv` + `<out>/bots/<bot-id>/SOUL.md` (`<!-- env-bot-managed -->`, ready for `proj bot-sync apply <out> --adopt --dry-run --json`). Pattern `c` emits `<out>/docs/factory/bots/<bot-id>/SOUL.md` carrying `<!-- repo-managed -->`, `repo_managed: true`, and `.repo-managed` so `proj bot-sync` fail-closed refuses overwriting them.
+
 ## Orca server
 
 ```bash
@@ -163,13 +176,13 @@ proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [-
 ## Maintenance
 
 ```bash
-proj self install-skill   # install/refresh proj-cli skill into ~/.agents/skills
-proj self update          # pull devcontainer repo (--ff-only) and refresh skill
+proj self install-skill   # install/refresh built-in skills (proj-cli, orca-bot-playbook) into ~/.agents/skills
+proj self update          # pull devcontainer repo (--ff-only) and refresh skills
 ```
 
 ## Rules for agents
 
-- Parse output with `--json` on read commands, `manifest`, `bot-sync`, `quota`, `web doctor`, `pr-audit`, and `skill doctor`.
+- Parse output with `--json` on read commands, `manifest`, `bot-sync`, `bot-team`, `quota`, `web doctor`, `pr-audit`, and `skill doctor`.
 - Preview `manifest apply` and `bot-sync` with `--dry-run --json` before applying changes; inspect `web.tsv` before passing `--include-web --trust-web-commands`, remember `bot-sync --adopt` (without `--dry-run`) stamps `.env-bot-managed` on both the live and backup bot directories (including the backup source during `apply --adopt` and the live source during `export --adopt`), and only pass `--force` or `--adopt` when explicitly intended.
 - Never bypass `bot-sync` **Repo-managed bot** exclusions or sync unverified bots without explicit adoption.
 - Never run `project delete`, `skill remove`, or `server restart` unless the user

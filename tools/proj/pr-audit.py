@@ -726,7 +726,7 @@ def expand_usage_command_line(cli_name, line_text):
     # First token may have a|b or <a|b> alternatives, or optional [apply|export].
     if cli_name == "proj" and first == "bot-sync":
         return [("bot-sync", flags)]
-    if cli_name == "proj" and first in ("manifest", "project", "skill", "server", "web", "quota", "self"):
+    if cli_name == "proj" and first in ("manifest", "bot-team", "project", "skill", "server", "web", "quota", "self"):
         if len(tokens) >= 2 and not tokens[1].startswith("[") and not tokens[1].startswith("<") and not tokens[1].startswith("-"):
             verbs = tokens[1].split("|")
             return [(f"{first} {v}", set(flags)) for v in verbs if v]
@@ -844,6 +844,13 @@ def extract_proj_implemented(proj_text):
     m_botsync = re.search(r"\ncli_bot_sync\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
     if m_botsync:
         cmds["bot-sync"] = extract_flags_from_block(m_botsync.group(1))
+
+    m_botteam = re.search(r"\ncli_bot_team\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
+    if m_botteam:
+        for sub, arm_body in extract_case_arms(
+            m_botteam.group(1), re.compile(r"^\t\t(list|render)\)")
+        ).items():
+            cmds[f"bot-team {sub}"] = extract_flags_from_block(arm_body)
 
     m_doctor = re.search(r"\ncli_web_doctor\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
     if m_doctor:
