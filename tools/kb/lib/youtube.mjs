@@ -61,6 +61,7 @@ const PROTECTED_SYSTEM_DIRS = ["/etc", "/proc", "/sys", "/dev", "/run"];
 const PROTECTED_PATH_SEGMENTS = new Set([".git", ".devcontainer"]);
 const SECRET_FILENAME_RE = /^(?:auth\.json|http\.env|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..+)?)$/i;
 const SECRET_BASENAME_SUBSTRING_RE = /(?:credentials|secret|token)/i;
+// oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
 const FOCUS_CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 const FOCUS_SECRET_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
@@ -353,6 +354,7 @@ export function normalizeYouTubeUrl(rawUrl) {
     throw new Error("YouTube URL must be a string");
   }
   const trimmed = rawUrl.trim();
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   if (!trimmed || /[\u0000-\u001F\u007F\s]/.test(trimmed)) {
     throw new Error("Invalid YouTube URL: empty or contains whitespace/control characters");
   }
@@ -1112,7 +1114,7 @@ async function raceWithAbort(promise, signal, onAbort) {
   if (signal.aborted) {
     try {
       await onAbort?.();
-    } catch {}
+    } catch { /* best-effort abort cleanup */ }
     const reason = signal.reason;
     throw reason instanceof Error ? reason : new Error(String(reason || "Aborted"));
   }
@@ -1124,7 +1126,7 @@ async function raceWithAbort(promise, signal, onAbort) {
       reject(reason instanceof Error ? reason : new Error(String(reason || "Aborted")));
       try {
         Promise.resolve(onAbort?.()).catch(() => {});
-      } catch {}
+      } catch { /* best-effort abort cleanup */ }
     };
     signal.addEventListener("abort", abortListener, { once: true });
   });
@@ -1203,7 +1205,7 @@ async function fetchTextWithDeadline(
       } finally {
         try {
           reader.releaseLock();
-        } catch {}
+        } catch { /* best-effort reader lock release */ }
       }
     } else if (typeof res?.text === "function") {
       text = await raceWithAbort(

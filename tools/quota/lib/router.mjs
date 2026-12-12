@@ -235,6 +235,7 @@ function cleanLabel(value, label, { required = true, maxLen = 128 } = {}) {
     if (required) throw usageError(`${label} cannot be empty`);
     return null;
   }
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   if (/[\x00-\x1f\x7f]/.test(trimmed)) {
     throw usageError(`${label} contains invalid control characters`);
   }
@@ -718,7 +719,6 @@ function pickWinningCandidate(passingList, preferredAgent) {
 
 function buildCandidateRecord({
   pool,
-  profile,
   calibration,
   estDelta,
   gate1,

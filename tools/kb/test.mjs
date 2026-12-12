@@ -18,7 +18,7 @@ import {
   serializeNote,
   validateSlug,
 } from "./lib/frontmatter.mjs";
-import { createHttpServer, resolveExpectedKbToken, runHttpServer } from "./lib/http.mjs";
+import { createHttpServer, resolveExpectedKbToken } from "./lib/http.mjs";
 import {
   assertStateDirOutsideVault,
   clearKbReloadPending,
@@ -57,7 +57,6 @@ import {
   readPublicFocusFile,
   redactSecrets,
   resolveCredentials,
-  validatePublicFocusText,
 } from "./lib/youtube.mjs";
 
 const KB_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1234,10 +1233,10 @@ async function run() {
         } finally {
           try {
             occupier.close();
-          } catch {}
+          } catch { /* best-effort teardown */ }
           try {
             execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
       });
     });
@@ -1280,7 +1279,7 @@ async function run() {
         } finally {
           try {
             execFileSync(repoProjBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
       });
     });
@@ -2480,12 +2479,12 @@ async function run() {
         for (const r of stalledResponses) {
           try {
             r.destroy();
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
         for (const s of sockets) {
           try {
             s.destroy();
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
         await new Promise((resolve) => mockServer.close(resolve));
       }
@@ -3995,7 +3994,7 @@ async function run() {
                 ready = true;
                 break;
               }
-            } catch {}
+            } catch { /* retry until ready */ }
             await new Promise((r) => setTimeout(r, 50));
           }
           assert.equal(ready, true, "kb serve --root --state-dir should respond on /health");
@@ -4196,7 +4195,7 @@ async function run() {
         } finally {
           try {
             execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
       });
     });

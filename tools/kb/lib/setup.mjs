@@ -175,7 +175,7 @@ function symlinkForce(target, linkPath, { allowSudo = false, env = process.env }
     fs.mkdirSync(path.dirname(linkPath), { recursive: true });
     execFileSync("ln", ["-sf", target, linkPath], { env, stdio: "pipe" });
     return true;
-  } catch (err) {
+  } catch {
     if (!allowSudo || !commandExists("sudo", env)) return false;
     try {
       execFileSync("sudo", ["-n", "ln", "-sf", target, linkPath], {

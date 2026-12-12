@@ -1,6 +1,6 @@
 ---
 name: proj-cli
-description: Manage projects, agent skills, recovery snapshots, environment bot charters, unified LLM quota visibility, and the Orca server in this devcontainer through the `proj` CLI. Use when cloning GitHub repos into /workspaces/projects (categories work/personal/oss/experiments/learning/tools), listing or installing agent skills from configured sources (mattpocock, pstack), exporting or applying recovery snapshots, syncing declared environment bot SOUL.md and skills/, auditing skill hygiene with doctor, inspecting LLM quota pools with quota, or checking the Orca server or creating a pairing link. For machine parsing pass --json to read, manifest, bot-sync, and quota commands.
+description: Manage projects, agent skills, recovery snapshots, environment bot charters, unified LLM quota visibility, and the Orca server in this devcontainer through the `proj` CLI. Use when cloning GitHub repos into /workspaces/projects (categories work/personal/oss/experiments/learning/tools), listing or installing agent skills from configured sources (mattpocock, pstack, humanlayer), exporting or applying recovery snapshots, syncing declared environment bot SOUL.md and skills/, auditing skill hygiene with doctor, inspecting LLM quota pools with quota, or checking the Orca server or creating a pairing link. For machine parsing pass --json to read, manifest, bot-sync, and quota commands.
 ---
 
 # proj CLI
@@ -59,11 +59,17 @@ proj skill sync <source>               # pull the cached source repo
 proj skill preset <source>             # the source's recommended starter set
 proj skill installed [--json]          # + staleness status: current/outdated/unknown
 proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
+proj skill install-preset <source> [--scope user|project] [--project <cat/name>]
 proj skill upgrade                     # re-install outdated skills from sources
 proj skill doctor [--json]             # untracked dirs, missing files, category hygiene warnings
 proj skill remove <skill> --yes        # DESTRUCTIVE, see rules below
+proj skill source-add <name> <url>     # register a validated skill source repo
 proj skill source-remove <name> --yes  # DESTRUCTIVE, validates source + cache containment
 ```
+
+Fresh initialization (`proj_init`) seeds three curated **Sources** (`mattpocock`, `pstack`, and `humanlayer` at `https://github.com/humanlayer/skills.git`) when creating a fresh/empty `sources.tsv`, and seeds `$PROJ_STATE/presets/humanlayer.txt` with five daily skills (`show-me`, `rpi`, `visual-pr`, `improve-claude-md`, `narrow-react-prop-types`; workflow scaffolding skills `design-control-loop` and `build-iterated-agentic-loop` remain opt-in via `proj skill install humanlayer <skill>`). Nested layouts such as `plugins/<plugin>/skills/<skill>/SKILL.md` are discovered recursively, and skill lookups fall back to exact YAML frontmatter `name:` matching when no directory basename matches.
+
+`proj skill source-add <name> <url>` validates the **Source** identifier, rejects URLs with userinfo/tokens/traversal/query/fragment, and refuses duplicates. `proj skill install-preset <source>` reads non-comment lines from `$PROJ_STATE/presets/<source>.txt` and installs each skill non-interactively via `skill_install` under `--scope user` (default) or `--scope project --project <cat/name>`, failing non-zero if the source or preset is missing/empty or any install fails.
 
 `proj skill source-remove` requires a valid **Source** identifier, exact column-1 membership in `sources.tsv`, and canonical `realpath` containment under `$PROJ_CACHE/sources/` before removing cached directories.
 
@@ -152,9 +158,10 @@ proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [-
   - **`MEDIUM`**: Scoped `tools/proj/`, `tools/kb/`, or `tools/quota/` changes `<= 400` changed lines without high-risk triggers.
   - **`HIGH`**: Touches `.devcontainer/*`, `tools/proj/web-supervisor.py`, `tools/proj/web-launcher.py`, HTTP auth/host-allowlist/credential modules (`http.mjs`, `http-env.mjs`, `youtube.mjs`, `tools/quota/lib/adapters/*`, `claude-statusline-hook.sh`, `Dockerfile`), `.github/workflows/`, OR `> 400` changed lines.
 - **Pre-audit checks**:
-  - `rollback_plan`: `HIGH` risk requires a non-empty `## Blast Radius & Rollback Plan` section in `--pr-body <file>` (pass `--require-pr-body` to fail when `--pr-body` is omitted).
+  - `rollback_plan`: `HIGH` risk requires a non-empty `## Blast Radius & Rollback Plan` section in `--pr-body <file>` (pass `--require-pr-body` to fail when `--pr-body` is omitted). For `MEDIUM` and `HIGH` PR bodies, include a concise `<= 25`-line `## Structural Sketch` summarizing the call-tree, module tree, or diff shape.
   - `public_safety`: Deterministic regex pre-audit scan over added diff lines (and `--pr-body` if provided) for private knowledge repo URLs, embedded URL credentials, non-placeholder `*.ts.net` hostnames, concrete `orca://pair?...` links, private keys, personal `/Users/<name>/` and `C:\Users\<name>\` home paths, and API/Bearer tokens without printing raw leaked values. This is a deterministic pre-audit aid, not a complete privacy gate replacing manual review.
   - `skill_parity`: Reads CLI scripts and `SKILL.md` blobs directly from `--head` commit history (never the working tree) and verifies CLI subcommands and `--flag` options in `tools/proj/proj`, `tools/quota/bin/quota.mjs`, and `tools/kb/bin/kb.mjs` stay synced with their `SKILL.md` docs.
+  - `oxlint`: Runs standalone `oxlint` (using `--head` `.oxlintrc.json` when present) against committed `.mjs` blobs under `tools/kb/` and `tools/quota/`, failing `pr-audit` on lint errors/warnings. When `oxlint` is absent on `PATH`, records a non-fatal `skipped_missing_binary` diagnostic instead of failing.
 - Exits `0` when `ok: true`, `1` on failed check, and `2` on invalid flags, Git errors, or unsafe `--pr-body` paths.
 
 ## Maintenance

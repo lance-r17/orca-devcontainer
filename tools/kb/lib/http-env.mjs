@@ -98,6 +98,7 @@ export function validateKbToken(rawToken) {
   if (typeof rawToken !== "string") {
     throw usageError("KB_MCP_TOKEN must be a string");
   }
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   if (/[\x00-\x1f\x7f]/.test(rawToken)) {
     throw usageError("KB_MCP_TOKEN must not contain control characters");
   }
@@ -130,6 +131,7 @@ export function parseKbHttpEnvText(rawText) {
     const lineNo = i + 1;
     const line = lines[i];
 
+    // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
     if (/[\x00-\x08\x0b-\x1f\x7f]/.test(line)) {
       throw usageError(
         `Invalid http.env line ${lineNo}: control characters are not allowed`
@@ -177,6 +179,7 @@ export function parseKbHttpEnvText(rawText) {
           `Invalid http.env line ${lineNo}: unexpected trailing content after closing quote`
         );
       }
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(val)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`
@@ -222,6 +225,7 @@ export function parseKbHttpEnvText(rawText) {
           `Invalid http.env line ${lineNo}: unexpected trailing content after closing quote`
         );
       }
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(acc)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`
@@ -230,6 +234,7 @@ export function parseKbHttpEnvText(rawText) {
       val = acc;
     } else {
       val = rawRest.replace(/[ \t]+#.*$/, "").trim();
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(val)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`

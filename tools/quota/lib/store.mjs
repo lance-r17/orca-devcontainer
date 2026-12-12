@@ -102,6 +102,7 @@ const PROVIDER_ALIAS_MAP = new Map([
 ]);
 
 const ALLOWED_TELEMETRY_SOURCES = new Set(["pi", "codex", "claude", "unknown"]);
+// oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
 const MODEL_FORBIDDEN_CHAR_RE = /[\s@:?#&=\\\x00-\x1f\x7f]/;
 const CLAUDE_MODEL_RE =
   /^(?:anthropic\/)?(claude-(?:opus|sonnet|haiku)(?:-\d{1,2}(?:[.-]\d{1,2})?)?)(?:-\d{8})?$/;
@@ -186,6 +187,7 @@ const SECRET_VALUE_PATTERNS = [
   /Bearer\s+\S+/i,
   /x-access-token:[^\s]+/i,
   /oauth2:[^\s@]+/i,
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   /[\x00-\x1f\x7f]/,
 ];
 
@@ -1570,7 +1572,7 @@ export function setQuotaConfigValue(stateDir = defaultQuotaStateDir(), key, rawV
   let assignedValue;
 
   if (spec.kind === "provider") {
-    const entry = { ...(next.providers[spec.provider] || {}) };
+    const entry = { ...next.providers[spec.provider] };
     if (spec.field === "monthly_budget_usd") {
       if (rawVal === null || rawVal === "" || rawVal === "null") {
         delete entry.monthly_budget_usd;

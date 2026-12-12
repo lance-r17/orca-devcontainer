@@ -344,7 +344,7 @@ async function executeTool(
         }
         // Forward only whitelisted MCP fields so callers cannot inject keys or endpoints.
         const ingested = await ingestYouTube(url, {
-          ...(youtubeOptions || {}),
+          ...youtubeOptions,
           kbRoot,
           focus: args?.focus,
           clip: args?.clip,

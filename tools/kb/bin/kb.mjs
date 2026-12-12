@@ -81,6 +81,7 @@ function validateDirFlag(raw, flagName) {
   if (!raw || raw.trim() === "") {
     throw new Error(`Flag ${flagName} requires a non-empty directory path`);
   }
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   if (/[\x00-\x1f\x7f]/.test(raw)) {
     throw new Error(`Flag ${flagName} must not contain control characters`);
   }
