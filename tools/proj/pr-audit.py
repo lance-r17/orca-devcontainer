@@ -343,8 +343,10 @@ def classify_risk(file_stats, changed_lines, any_binary):
             reasons.append(f"touches .devcontainer/ ({p})")
         if p.startswith(".github/workflows/"):
             reasons.append(f"touches .github/workflows/ ({p})")
-        if p == "tools/proj/web-supervisor.py" or re.match(r"^tools/proj/.*supervisor.*\.py$", p):
-            reasons.append(f"touches supervisor ({p})")
+        if p in ("tools/proj/web-supervisor.py", "tools/proj/web-launcher.py") or re.match(
+            r"^tools/proj/.*(?:supervisor|launcher).*\.py$", p
+        ):
+            reasons.append(f"touches supervisor/launcher ({p})")
         if base in HIGH_RISK_BASENAMES:
             reasons.append(f"touches HTTP/auth/media module ({p})")
         if p.startswith("tools/quota/lib/adapters/"):
@@ -788,6 +790,10 @@ def extract_proj_implemented(proj_text):
     m_doctor = re.search(r"\ncli_web_doctor\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
     if m_doctor:
         cmds["web doctor"] = extract_flags_from_block(m_doctor.group(1))
+
+    m_launcher = re.search(r"\ncli_web_launcher\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
+    if m_launcher:
+        cmds["web launcher"] = extract_flags_from_block(m_launcher.group(1))
 
     m_audit = re.search(r"\ncli_pr_audit\(\)\s*\{(.*?)\n\}", proj_text, re.DOTALL)
     if m_audit:

@@ -1993,7 +1993,7 @@ test_devcontainer_post_start_isolation() {
 	cp "$repo_root/.devcontainer/post-start.sh" "$fake_repo/.devcontainer/post-start.sh"
 
 	local s
-	for s in start-orca-server.sh start-agy-remote-control.sh start-tailscaled.sh start-tailscale-healthcheck.sh; do
+	for s in start-orca-server.sh start-agy-remote-control.sh start-tailscaled.sh start-tailscale-healthcheck.sh start-proj-web-launcher.sh; do
 		printf '#!/usr/bin/env bash\necho "%s" >> %q\n' "$s" "$trace" > "$fake_repo/.devcontainer/$s"
 		chmod +x "$fake_repo/.devcontainer/$s"
 	done
@@ -2044,8 +2044,8 @@ STUB_QUOTA
 	assert_eq "$rc" "0" "post-start.sh must exit 0 when web autostart exits 2 (port-conflict only)"
 	assert_contains "$out" "post-start warning: proj web autostart exited 2" "post-start.sh should warn on autostart exit 2"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
-		"all 9 post-start steps must execute sequentially on exit 2"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,start-proj-web-launcher.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 10 post-start steps must execute sequentially on exit 2"
 
 	# 2. Hard failure in proj web autostart (exit 1) logs error, still runs remaining steps, and exits non-zero
 	: > "$trace"
@@ -2056,8 +2056,8 @@ STUB_QUOTA
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when web autostart exits 1 (hard failure)"
 	assert_contains "$out" "post-start error: proj web autostart exited 1" "post-start.sh should report error on autostart hard failure"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
-		"all 9 post-start steps must still execute sequentially when autostart fails hard"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,start-proj-web-launcher.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 10 post-start steps must still execute sequentially when autostart fails hard"
 
 	# 3. Failure in kb setup propagates non-zero exit while still running all steps including proj web doctor
 	: > "$trace"
@@ -2068,8 +2068,8 @@ STUB_QUOTA
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when kb setup fails"
 	assert_contains "$out" "post-start error: kb setup exited 1" "post-start.sh should report fatal step error"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
-		"all 9 post-start steps must execute sequentially even when kb setup fails"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,start-proj-web-launcher.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"all 10 post-start steps must execute sequentially even when kb setup fails"
 
 	# 4. Failure in proj web doctor at the end propagates non-zero exit without aborting earlier steps
 	: > "$trace"
@@ -2080,8 +2080,8 @@ STUB_QUOTA
 	[ "$rc" -ne 0 ] || fail "post-start.sh must propagate error when proj web doctor fails"
 	assert_contains "$out" "post-start error: proj web doctor exited 1" "post-start.sh should report proj web doctor failure"
 	assert_eq "$(paste -sd ',' "$trace")" \
-		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
-		"proj web doctor must execute after autostart, self install-skill, kb setup, and quota setup"
+		"start-orca-server.sh,start-agy-remote-control.sh,start-tailscaled.sh,start-tailscale-healthcheck.sh,start-proj-web-launcher.sh,proj-web-autostart,proj-self-install-skill,kb-setup,quota-setup,proj-web-doctor" \
+		"proj web doctor must execute after launcher, autostart, self install-skill, kb setup, and quota setup"
 }
 
 # ----------------------------------------------------------------------------
@@ -4775,6 +4775,584 @@ wd.main()
 }
 
 # ----------------------------------------------------------------------------
+test_proj_web_launcher_subreaper_and_security() {
+	local sb repo_root out rc=0
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+
+	# 0. Verify web launcher status/stop are strictly read-only when $PROJ_STATE is absent
+	out=$(run_proj "$sb" web launcher status --json)
+	printf '%s' "$out" | jq -e '.status == "stopped" and .running == false and .socket_safe == true' >/dev/null || fail "launcher status empty check failed: $out"
+	[ ! -e "$sb/state" ] || fail "web launcher status must not create PROJ_STATE"
+	out=$(run_proj "$sb" web launcher stop --json)
+	printf '%s' "$out" | jq -e '.action == "already_stopped" and .status == "stopped"' >/dev/null || fail "launcher stop empty check failed: $out"
+	[ ! -e "$sb/state" ] || fail "web launcher stop must not create PROJ_STATE"
+
+	# 1. Start sandboxed launcher outside an inner PR_SET_CHILD_SUBREAPER wrapper, launch both a
+	#    proj web start health service and real quota serve via proj web ensure from INSIDE the
+	#    subreaper, tear down the subreaper with SIGKILL sweep, and verify full survival.
+	local p_svc p_quota
+	p_svc=$(alloc_free_port)
+	p_quota=$(alloc_free_port)
+	mkdir -p "$sb/quota-state" "$sb/outside"
+	chmod 0700 "$sb/quota-state"
+	printf 'OUTSIDE_LAUNCHER_CANARY\n' > "$sb/outside/canary.txt"
+
+	mkdir -p "$sb/state/web-run"
+	: > "$sb/state/web-run/launcher.log"
+	chmod 0644 "$sb/state/web-run/launcher.log"
+
+	local token_canary="tok_launcher_canary_${PROJ_TEST_RUN_ID}_99"
+	local pair_canary="orca_pair_canary_${PROJ_TEST_RUN_ID}_99"
+	local sess_canary="sess_launcher_canary_${PROJ_TEST_RUN_ID}_99"
+	local kb_canary="kb_launcher_canary_${PROJ_TEST_RUN_ID}_99"
+	local ds_canary="ds_launcher_canary_${PROJ_TEST_RUN_ID}_99"
+
+	out=$(env \
+		ORCA_AGENT_SESSION_ID="$sess_canary" \
+		ORCA_PAIRING_CODE="$pair_canary" \
+		QUOTA_HTTP_TOKEN="$token_canary" \
+		KB_MCP_TOKEN="$kb_canary" \
+		DEEPSEEK_API_KEY="$ds_canary" \
+		HOME="$sb/home" CODEX_HOME="$sb/home/.codex" CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb/state/web.tsv" PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" ORCA_BOTS_DIR="$sb/orca-bots" KB_ROOT="$sb/kb" \
+		"$PROJ_BIN" web launcher start --allow-non-pid1 --json)
+	printf '%s' "$out" | jq -e '.action == "started" and .status == "running" and .socket_safe == true and .pid > 1' >/dev/null || fail "launcher start failed: $out"
+	local launcher_pid
+	launcher_pid=$(printf '%s' "$out" | jq -r '.pid')
+
+	# Security checks on file modes and launcher /proc environ sanitization
+	assert_eq "$(stat -c '%a' "$sb/state/web-run")" "700" "web-run dir must be 0700"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.sock")" "600" "launcher.sock must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.meta")" "600" "launcher.meta must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.lock")" "600" "launcher.lock must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.log")" "600" "pre-existing 0644 launcher.log must be tightened to 0600"
+
+	"$REAL_PYTHON3" -c '
+import sys
+pid = int(sys.argv[1])
+canaries = sys.argv[2:]
+env_bytes = open(f"/proc/{pid}/environ", "rb").read()
+for c in canaries:
+    assert c.encode("utf-8") not in env_bytes, f"canary leaked into launcher /proc/{pid}/environ"
+' "$launcher_pid" "$sess_canary" "$pair_canary" "$token_canary" "$kb_canary" "$ds_canary"
+
+	cat > "$sb/health-svc.py" <<'HEALTH_SVC'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+            return
+        self.send_response(404)
+        self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+HEALTH_SVC
+
+	local subreaper_out
+	subreaper_out=$("$REAL_PYTHON3" - "$PROJ_BIN" "$repo_root" "$REAL_PYTHON3" "$sb" "$p_svc" "$p_quota" "$PROJ_TEST_RUN_ID" \
+		"$sess_canary" "$pair_canary" "$token_canary" "$kb_canary" "$ds_canary" <<'TEST_SUBREAPER_SURVIVAL'
+import ctypes, json, os, signal, subprocess, sys, time, urllib.request
+
+proj_bin, repo_root, py_bin, sb, p_svc, p_quota, run_id = sys.argv[1:8]
+canaries = sys.argv[8:]
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
+PR_GET_CHILD_SUBREAPER = 37
+
+env = {
+    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    "HOME": f"{sb}/home",
+    "CODEX_HOME": f"{sb}/home/.codex",
+    "CLAUDE_CONFIG_DIR": f"{sb}/home/.claude",
+    "PI_CODING_AGENT_DIR": f"{sb}/home/.pi/agent",
+    "GH_CONFIG_DIR": f"{sb}/home/.config/gh",
+    "QUOTA_STATE": f"{sb}/quota-state",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+    "PROJ_TEST_RUN_ID": run_id,
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "PROJ_WEB_START_WAIT_MS": "5000",
+    "GIT_TERMINAL_PROMPT": "0",
+    "ORCA_AGENT_SESSION_ID": canaries[0],
+    "ORCA_PAIRING_CODE": canaries[1],
+    "QUOTA_HTTP_TOKEN": canaries[2],
+    "KB_MCP_TOKEN": canaries[3],
+    "DEEPSEEK_API_KEY": canaries[4],
+}
+
+def read_ppid(pid):
+    raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8").read().strip()
+    return int(raw[raw.rfind(")") + 2:].split()[1])
+
+ready_r, ready_w = os.pipe()
+td_r, td_w = os.pipe()
+done_r, done_w = os.pipe()
+
+pid_reaper = os.fork()
+if pid_reaper == 0:
+    os.close(ready_r); os.close(td_w); os.close(done_r)
+    assert libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    val = ctypes.c_int(0)
+    assert libc.prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(val), 0, 0, 0) == 0 and val.value == 1
+
+    ar, aw = os.pipe()
+    agent = subprocess.Popen(
+        [py_bin, "-c", f"""
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+subprocess.run(["bash", {proj_bin!r}, "web", "start", "repro-svc", {p_svc!r}, "--", {py_bin!r}, {f"{sb}/health-svc.py"!r}, {p_svc!r}], stdout=subprocess.DEVNULL, check=True)
+subprocess.run(["bash", {proj_bin!r}, "web", "ensure", "quota-mcp", {p_quota!r}, "--json", "--", f"{repo_root}/tools/quota/quota", "serve", "--port", {p_quota!r}, "--host", "127.0.0.1"], stdout=subprocess.DEVNULL, check=True)
+os.write({aw}, b"1")
+os.close({aw})
+while True:
+    time.sleep(10)
+"""],
+        env=env,
+        start_new_session=True,
+        pass_fds=(aw,),
+    )
+    os.close(aw)
+    assert os.read(ar, 8) == b"1"
+    os.close(ar)
+    os.write(ready_w, json.dumps({"reaper_pid": os.getpid(), "agent_pid": agent.pid}).encode())
+    os.close(ready_w)
+
+    os.read(td_r, 8)
+    os.close(td_r)
+    try:
+        os.killpg(agent.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    agent.wait(timeout=3)
+
+    killed = []
+    my_pid = os.getpid()
+    dl = time.monotonic() + 2.0
+    while time.monotonic() < dl:
+        no_kids = False
+        while True:
+            try:
+                wp, _ = os.waitpid(-1, os.WNOHANG)
+                if wp == 0:
+                    break
+            except ChildProcessError:
+                no_kids = True
+                break
+        if no_kids:
+            break
+        for e in os.listdir("/proc"):
+            if not e.isdigit():
+                continue
+            p = int(e)
+            if p <= 1 or p == my_pid:
+                continue
+            try:
+                raw = open(f"/proc/{p}/stat", "r", encoding="utf-8").read().strip()
+                f = raw[raw.rfind(")") + 2:].split()
+                if f[0] not in ("Z", "X", "x") and int(f[1]) == my_pid:
+                    os.kill(p, signal.SIGKILL)
+                    killed.append(p)
+            except OSError:
+                continue
+        time.sleep(0.05)
+
+    os.write(done_w, json.dumps({"killed": killed}).encode())
+    os.close(done_w)
+    os._exit(0)
+
+os.close(ready_w); os.close(td_r); os.close(done_w)
+r_info = json.loads(os.read(ready_r, 4096).decode())
+os.close(ready_r)
+reaper_pid = r_info["reaper_pid"]
+
+st_svc_before = json.loads(subprocess.check_output(["bash", proj_bin, "web", "status", "repro-svc", "--json"], env=env, text=True))
+st_q_before = json.loads(subprocess.check_output(["bash", proj_bin, "web", "status", "quota-mcp", "--json"], env=env, text=True))
+assert st_svc_before["status"] == "running" and st_svc_before["launcher_used"] is True
+assert st_q_before["status"] == "running" and st_q_before["launcher_used"] is True
+assert st_svc_before["supervisor_ppid"] != reaper_pid
+assert st_q_before["supervisor_ppid"] != reaper_pid
+
+# Ensure zero secret/session canaries leaked into supervisor cmdline/environ or child environ
+for st_obj in (st_svc_before, st_q_before):
+    for p_check in (int(st_obj["pid"]), int(st_obj["child_pid"])):
+        eb = open(f"/proc/{p_check}/environ", "rb").read()
+        cb = open(f"/proc/{p_check}/cmdline", "rb").read()
+        for c in canaries:
+            assert c.encode("utf-8") not in eb, f"canary leaked in /proc/{p_check}/environ"
+            assert c.encode("utf-8") not in cb, f"canary leaked in /proc/{p_check}/cmdline"
+
+os.write(td_w, b"go"); os.close(td_w)
+d_info = json.loads(os.read(done_r, 4096).decode())
+os.close(done_r)
+os.waitpid(pid_reaper, 0)
+assert d_info["killed"] == [], f"reaper should have killed 0 launcher-spawned pids, got {d_info}"
+
+st_svc_after = json.loads(subprocess.check_output(["bash", proj_bin, "web", "status", "repro-svc", "--json"], env=env, text=True))
+st_q_after = json.loads(subprocess.check_output(["bash", proj_bin, "web", "status", "quota-mcp", "--json"], env=env, text=True))
+assert st_svc_after["status"] == "running" and st_svc_after["pid"] == st_svc_before["pid"] and st_svc_after["restarts"] == 0
+assert st_q_after["status"] == "running" and st_q_after["pid"] == st_q_before["pid"] and st_q_after["restarts"] == 0
+
+for port in (p_svc, p_quota):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+        assert resp.status == 200
+
+print(json.dumps({"svc_pid": st_svc_after["pid"], "svc_child": st_svc_after["child_pid"], "q_pid": st_q_after["pid"], "q_child": st_q_after["child_pid"]}))
+TEST_SUBREAPER_SURVIVAL
+)
+	local svc_pid q_pid
+	svc_pid=$(printf '%s' "$subreaper_out" | jq -r '.svc_pid')
+	q_pid=$(printf '%s' "$subreaper_out" | jq -r '.q_pid')
+
+	# Launcher log must contain zero secret/canary values
+	local canary_chk
+	for canary_chk in "$sess_canary" "$pair_canary" "$token_canary" "$kb_canary" "$ds_canary"; do
+		assert_file_not_contains "$sb/state/web-run/launcher.log" "$canary_chk" "launcher.log must never contain secret/session canary"
+	done
+
+	# 2. Stopping the launcher must NOT stop already-running supervised services
+	out=$(run_proj "$sb" web launcher stop --json)
+	printf '%s' "$out" | jq -e '.action == "stopped" and .status == "stopped"' >/dev/null || fail "launcher stop failed: $out"
+	local st_svc_stop st_q_stop
+	st_svc_stop=$(run_proj "$sb" web status repro-svc --json)
+	printf '%s' "$st_svc_stop" | jq -e --arg p "$svc_pid" '.status == "running" and .pid == $p and .restarts == 0' >/dev/null || fail "repro-svc stopped when launcher stopped (expected pid=$svc_pid): $st_svc_stop"
+	st_q_stop=$(run_proj "$sb" web status quota-mcp --json)
+	printf '%s' "$st_q_stop" | jq -e --arg p "$q_pid" '.status == "running" and .pid == $p and .restarts == 0' >/dev/null || fail "quota-mcp stopped when launcher stopped (expected pid=$q_pid): $st_q_stop"
+	"$REAL_PYTHON3" -c '
+import sys, urllib.request
+for port in sys.argv[1:]:
+    assert urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2).status == 200
+' "$p_svc" "$p_quota"
+
+	# 3. Restart launcher and verify raw socket security, abort cleanup, and >107-byte socket path support
+	run_proj "$sb" web launcher start --allow-non-pid1 --json >/dev/null
+	"$REAL_PYTHON3" - "$sb" "$PROJ_BIN" "$REAL_PYTHON3" <<'TEST_SOCKET_SECURITY'
+import json, os, socket, sys, time
+
+sb, proj_bin, py_bin = sys.argv[1:4]
+run_dir = os.path.join(sb, "state", "web-run")
+canon_state = os.path.realpath(os.path.join(sb, "state"))
+dfd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+def send_req(obj, close_after_ready=False):
+    sfd = os.open("launcher.sock", os.O_PATH | os.O_NOFOLLOW, dir_fd=dfd)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(f"/proc/self/fd/{sfd}")
+    os.close(sfd)
+    try:
+        if isinstance(obj, bytes):
+            s.sendall(obj)
+        else:
+            s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+        data = b""
+        while b"\n" not in data:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        resp = json.loads(data.decode("utf-8")) if data else None
+        if close_after_ready:
+            s.close()
+        return resp
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+try:
+    r = send_req({"action": "launch", "name": "../bad", "port": 12345, "command": "sleep 5", "cwd": sb, "state_dir": canon_state})
+    assert r["ok"] is False and r["error_code"] == "invalid_service_name", r
+
+    r = send_req({"action": "launch", "name": "okname", "port": 12345, "command": "sleep 5", "cwd": sb, "state_dir": "/tmp/wrong-state"})
+    assert r["ok"] is False and r["error_code"] == "state_dir_mismatch", r
+
+    r = send_req({"action": "launch", "name": "okname", "port": 12345, "command": "sleep 5", "cwd": sb, "state_dir": canon_state, "env": {"EVIL": "1"}})
+    assert r["ok"] is False and r["error_code"] == "unexpected_fields", r
+
+    big = (b'{"action":"launch","name":"' + (b"a" * 70000) + b'"}\n')
+    r = send_req(big)
+    assert r["ok"] is False and r["error_code"] == "payload_too_large", r
+
+    # Disconnecting after phase-1 ready must terminate supervisor cleanly without orphan processes
+    r = send_req({"action": "launch", "name": "abort-test", "port": 12345, "command": "sleep 60", "cwd": sb, "state_dir": canon_state}, close_after_ready=True)
+    assert r["ok"] is True and r["phase"] == "ready", r
+    aborted_pid = int(r["pid"])
+    dead = False
+    for _ in range(40):
+        if not os.path.exists(f"/proc/{aborted_pid}"):
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead, f"aborted supervisor pid {aborted_pid} was not terminated"
+finally:
+    os.close(dfd)
+TEST_SOCKET_SECURITY
+
+	run_proj "$sb" web rm repro-svc --yes >/dev/null
+	run_proj "$sb" web rm quota-mcp --yes >/dev/null
+	run_proj "$sb" web launcher stop --json >/dev/null
+
+	# Symlinked and permissive (0644) launcher.sock must fail closed on both proj web start and proj web doctor
+	local p_bad
+	p_bad=$(alloc_free_port)
+	ln -s "$sb/outside/canary.txt" "$sb/state/web-run/launcher.sock"
+	rc=0
+	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start sym-sock "$p_bad" -- sleep 60 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web start must fail closed on symlinked launcher.sock"
+	assert_contains "$out" "symlinked launcher.sock" "symlinked launcher.sock diagnostic"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on symlinked launcher.sock"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "launcher_socket_symlink"' >/dev/null || fail "expected launcher_socket_symlink in doctor: $out"
+	rm -f "$sb/state/web-run/launcher.sock"
+
+	"$REAL_PYTHON3" -c '
+import os, socket, sys
+run_dir = sys.argv[1]
+dfd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+orig = os.open(".", os.O_RDONLY)
+os.fchdir(dfd)
+s.bind("launcher.sock")
+os.chmod("launcher.sock", 0o644)
+os.fchdir(orig); os.close(orig); os.close(dfd)
+s.close()
+' "$sb/state/web-run"
+	rc=0
+	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mode-sock "$p_bad" -- sleep 60 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web start must fail closed on 0644 launcher.sock"
+	assert_contains "$out" "permissive mode" "0644 launcher.sock diagnostic"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 0644 launcher.sock"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "launcher_socket_unsafe_permissions"' >/dev/null || fail "expected launcher_socket_unsafe_permissions in doctor: $out"
+
+	# 4. Stale 0600 launcher.sock (dead launcher, unheld lock) falls back cleanly to direct launch,
+	#    and proj web status / proj web doctor flag non-PID-1 subreaper capture cleanly.
+	chmod 0600 "$sb/state/web-run/launcher.sock"
+	local p_stale
+	p_stale=$(alloc_free_port)
+	"$REAL_PYTHON3" - "$PROJ_BIN" "$REAL_PYTHON3" "$sb" "$p_stale" "$PROJ_TEST_RUN_ID" <<'TEST_STALE_FALLBACK_SUBREAPER'
+import ctypes, json, os, subprocess, sys
+
+proj_bin, py_bin, sb, p_stale, run_id = sys.argv[1:6]
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
+
+env = {
+    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    "HOME": f"{sb}/home",
+    "CODEX_HOME": f"{sb}/home/.codex",
+    "CLAUDE_CONFIG_DIR": f"{sb}/home/.claude",
+    "PI_CODING_AGENT_DIR": f"{sb}/home/.pi/agent",
+    "GH_CONFIG_DIR": f"{sb}/home/.config/gh",
+    "QUOTA_STATE": f"{sb}/quota-state",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+    "PROJ_TEST_RUN_ID": run_id,
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "PROJ_WEB_START_WAIT_MS": "5000",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+ready_r, ready_w = os.pipe()
+td_r, td_w = os.pipe()
+
+pid_reaper = os.fork()
+if pid_reaper == 0:
+    os.close(ready_r); os.close(td_w)
+    try:
+        assert libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+        res = subprocess.run(
+            ["bash", proj_bin, "web", "start", "stale-fb", p_stale, "--", py_bin, f"{sb}/health-svc.py", p_stale],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        os.write(ready_w, json.dumps({
+            "reaper_pid": os.getpid(),
+            "rc": res.returncode,
+            "start_stderr": res.stderr,
+        }).encode("utf-8"))
+        os.close(ready_w)
+        os.read(td_r, 8)
+    finally:
+        os.close(td_r)
+        os._exit(0)
+
+os.close(ready_w); os.close(td_r)
+try:
+    r_info = json.loads(os.read(ready_r, 65536).decode("utf-8"))
+    os.close(ready_r)
+    assert r_info["rc"] == 0, f"stale fallback start failed: {r_info}"
+    reaper_pid = int(r_info["reaper_pid"])
+    assert "non-PID-1 parent" in r_info["start_stderr"], f"missing non-PID-1 stderr warning: {r_info}"
+
+    st_res = subprocess.run(
+        ["bash", proj_bin, "web", "status", "stale-fb", "--json"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    st_json = json.loads(st_res.stdout)
+    assert st_json["status"] == "running", st_json
+    assert st_json["launcher_used"] is False, st_json
+    assert st_json["detached_to_pid1"] is False, st_json
+    assert st_json["supervisor_ppid"] == reaper_pid, (st_json, reaper_pid)
+
+    human_st = subprocess.run(
+        ["bash", proj_bin, "web", "status", "stale-fb"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    assert "subreaper-captured" in human_st.stderr, f"missing human stderr warning: {human_st.stderr!r}"
+
+    doc_res = subprocess.run(
+        ["bash", proj_bin, "web", "doctor", "--json"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True,
+    )
+    doc = json.loads(doc_res.stdout)
+    assert doc["ok"] is True, doc
+    assert doc["checks"]["launcher"]["status"] == "warn", doc["checks"]["launcher"]
+    assert doc["checks"]["launcher"]["warning_code"] == "launcher_stale", doc["checks"]["launcher"]
+    stale_items = [i for i in doc["checks"]["services"]["items"] if i["name"] == "stale-fb"]
+    assert len(stale_items) == 1, doc["checks"]["services"]
+    it = stale_items[0]
+    assert it["status"] == "pass", it
+    assert it["subreaper_captured"] is True, it
+    assert it["detached_to_pid1"] is False, it
+    assert it["launcher_used"] is False, it
+    assert "subreaper_captured" in it["warnings"], it
+    assert it["remediation"], it
+
+    subprocess.run(
+        ["bash", proj_bin, "web", "rm", "stale-fb", "--yes"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, check=True,
+    )
+finally:
+    try:
+        os.write(td_w, b"1")
+    except OSError:
+        pass
+    os.close(td_w)
+    os.waitpid(pid_reaper, 0)
+TEST_STALE_FALLBACK_SUBREAPER
+	rm -f "$sb/state/web-run/launcher.sock"
+
+	# 5. Deep >107-byte socket path support + idempotent start-proj-web-launcher.sh + fail-closed without --allow-non-pid1
+	local sb_long
+	sb_long=$(make_sandbox)
+	local long_state="$sb_long/$(printf 'x%.0s' $(seq 1 95))/state"
+	mkdir -p "$long_state"
+	local long_env=(
+		HOME="$sb_long/home"
+		CODEX_HOME="$sb_long/home/.codex"
+		CLAUDE_CONFIG_DIR="$sb_long/home/.claude"
+		PI_CODING_AGENT_DIR="$sb_long/home/.pi/agent"
+		GH_CONFIG_DIR="$sb_long/home/.config/gh"
+		QUOTA_STATE="$sb_long/quota-state"
+		PROJ_ROOT="$sb_long/projects"
+		PROJ_STATE="$long_state"
+		PROJ_CACHE="$sb_long/cache"
+		PROJ_SOURCES_FILE="$long_state/sources.tsv"
+		PROJ_MANIFEST="$long_state/installed.tsv"
+		PROJ_WEB_REGISTRY="$long_state/web.tsv"
+		PROJ_WEB_LOGS="$long_state/web-logs"
+		PROJ_WEB_RUN="$long_state/web-run"
+		PROJ_WEB_LOCK="$long_state/web.lock"
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID"
+		ORCA_BOTS_DIR="$sb_long/orca-bots"
+		KB_ROOT="$sb_long/kb"
+		GIT_TERMINAL_PROMPT=0
+	)
+	env "${long_env[@]}" "$repo_root/.devcontainer/start-proj-web-launcher.sh" --allow-non-pid1 >/dev/null
+	local pid_1 pid_2
+	pid_1=$(env "${long_env[@]}" "$PROJ_BIN" web launcher status --json | jq -r '.pid')
+	env "${long_env[@]}" "$repo_root/.devcontainer/start-proj-web-launcher.sh" --allow-non-pid1 >/dev/null &
+	local p_c1=$!
+	env "${long_env[@]}" "$repo_root/.devcontainer/start-proj-web-launcher.sh" --allow-non-pid1 >/dev/null &
+	local p_c2=$!
+	wait "$p_c1" "$p_c2"
+	pid_2=$(env "${long_env[@]}" "$PROJ_BIN" web launcher status --json | jq -r '.pid')
+	assert_eq "$pid_2" "$pid_1" "idempotent start-proj-web-launcher.sh must preserve live launcher PID"
+	local p_long
+	p_long=$(alloc_free_port)
+	env "${long_env[@]}" PROJ_WEB_START_WAIT_MS=0 \
+		"$PROJ_BIN" web start long-svc "$p_long" -- sleep 60 >/dev/null
+	env "${long_env[@]}" "$PROJ_BIN" web status long-svc --json | jq -e '.status == "running" and .launcher_used == true' >/dev/null || fail "long-path launcher delegation failed"
+	env "${long_env[@]}" "$PROJ_BIN" web rm long-svc --yes >/dev/null
+	env "${long_env[@]}" "$PROJ_BIN" web launcher stop --json >/dev/null
+
+	# Starting without --allow-non-pid1 inside a PR_SET_CHILD_SUBREAPER wrapper must fail closed
+	local sb_np1
+	sb_np1=$(make_sandbox)
+	rc=0
+	out=$("$REAL_PYTHON3" - "$repo_root/.devcontainer/start-proj-web-launcher.sh" "$sb_np1" "$PROJ_TEST_RUN_ID" <<'TEST_NON_PID1_REFUSE' 2>&1
+import ctypes, os, subprocess, sys
+script_path, sb, run_id = sys.argv[1:4]
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+assert libc.prctl(36, 1, 0, 0, 0) == 0
+env = os.environ.copy()
+env.update({
+    "HOME": f"{sb}/home",
+    "CODEX_HOME": f"{sb}/home/.codex",
+    "CLAUDE_CONFIG_DIR": f"{sb}/home/.claude",
+    "PI_CODING_AGENT_DIR": f"{sb}/home/.pi/agent",
+    "GH_CONFIG_DIR": f"{sb}/home/.config/gh",
+    "QUOTA_STATE": f"{sb}/quota-state",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "PROJ_WEB_REGISTRY": f"{sb}/state/web.tsv",
+    "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock",
+    "PROJ_TEST_RUN_ID": run_id,
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "GIT_TERMINAL_PROMPT": "0",
+})
+res = subprocess.run(["bash", script_path], env=env, capture_output=True, text=True)
+sys.stdout.write(res.stdout)
+sys.stderr.write(res.stderr)
+sys.exit(res.returncode)
+TEST_NON_PID1_REFUSE
+	) || rc=$?
+	[ "$rc" -ne 0 ] || fail "start-proj-web-launcher.sh without --allow-non-pid1 must fail inside non-PID-1 subreaper"
+	assert_contains "$out" "PR_SET_CHILD_SUBREAPER" "non-PID-1 refusal diagnostic must explain subreaper constraint"
+	[ ! -e "$sb_np1/state/web-run/launcher.sock" ] || fail "refused non-PID-1 start must not leave launcher.sock"
+	[ ! -e "$sb_np1/state/web-run/launcher.meta" ] || fail "refused non-PID-1 start must not leave launcher.meta"
+}
+
+# ----------------------------------------------------------------------------
 test_proj_pr_audit_risk_and_preflight() {
 	local sb repo_root out rc=0
 	sb=$(make_sandbox)
@@ -5055,6 +5633,7 @@ run_test "TUI launch banner 5-layer stack, colors, animation, layouts, and fallb
 run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI zero-delay" test_tui_banner_signal_cursor_restore_and_headless_cli
 run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough
 run_test "proj web doctor probes supervisor, listener ownership, allowed hosts, /mcp write fence, and redaction" test_proj_web_doctor_probes_and_hygiene
+run_test "proj web launcher defeats PR_SET_CHILD_SUBREAPER teardown, enforces socket/peer/env security, and warns when captured" test_proj_web_launcher_subreaper_and_security
 run_test "proj pr-audit classifies LOW/MEDIUM/HIGH risk, enforces rollback plan, scans leaks, and checks SKILL.md parity" test_proj_pr_audit_risk_and_preflight
 
 printf 'All tools/proj tests passed.\n'

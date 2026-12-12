@@ -361,43 +361,50 @@ def supervisor_cmdline_matches(pid, name, port):
     return has_name and has_port
 
 
+def launcher_cmdline_matches(pid):
+    argv = read_proc_cmdline(pid)
+    if not argv or len(argv) < 2:
+        return False
+    return os.path.basename(argv[1]) == "web-launcher.py"
+
+
 def verify_recorded_supervisor(
     sup_pid, meta_pgid, meta_start, name, port, supervised_flag, deadline=None
 ):
     """Verify the recorded supervisor (or legacy) process strictly via pidfd + /proc/stat + cmdline."""
     check_deadline(deadline)
     if not isinstance(sup_pid, int) or isinstance(sup_pid, bool) or sup_pid <= 1 or sup_pid == os.getpid():
-        return False
+        return False, None
     my_uid = os.geteuid()
     pfd = None
     try:
         try:
             if os.stat(f"/proc/{sup_pid}").st_uid != my_uid:
-                return False
+                return False, None
             pfd = os.pidfd_open(sup_pid, 0)
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ESRCH):
-                return False
+                return False, None
             raise ProbeError("pidfd_denied") from exc
 
         if fdinfo_pid(pfd) != sup_pid:
-            return False
+            return False, None
         check_deadline(deadline)
         st = read_proc_stat(sup_pid)
         if st is None:
-            return False
-        _, _, live_pgid, live_start = st
+            return False, None
+        _, live_ppid, live_pgid, live_start = st
         if not meta_start or live_start != meta_start:
-            return False
+            return False, None
         if meta_pgid is None or live_pgid != meta_pgid:
-            return False
+            return False, None
         check_deadline(deadline)
         if supervised_flag and not supervisor_cmdline_matches(sup_pid, name, port):
-            return False
+            return False, None
         check_deadline(deadline)
         if fdinfo_pid(pfd) != sup_pid:
-            return False
-        return True
+            return False, None
+        return True, live_ppid
     finally:
         if pfd is not None:
             try:
@@ -784,6 +791,12 @@ def make_service_item_skeleton(name, port):
         "owns_listener": False,
         "port_conflict": False,
         "http_status": None,
+        "supervisor_ppid": None,
+        "detached_to_pid1": None,
+        "subreaper_captured": False,
+        "launcher_used": None,
+        "warnings": [],
+        "remediation": None,
         "detail": "",
     }
 
@@ -894,8 +907,12 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
     instance_id = ""
     supervised_flag = False
     supervisor_alive = False
+    supervisor_ppid = None
 
     if meta is not None:
+        raw_lu = meta.get("launcher_used")
+        if isinstance(raw_lu, bool):
+            item["launcher_used"] = raw_lu
         raw_pid = meta.get("pid")
         recorded_pid = (
             raw_pid
@@ -913,7 +930,7 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         supervised_flag = meta.get("supervised") is True
         if recorded_pid is not None:
             try:
-                supervisor_alive = run_with_deadline(
+                supervisor_alive, supervisor_ppid = run_with_deadline(
                     deadline,
                     verify_recorded_supervisor,
                     recorded_pid,
@@ -973,6 +990,16 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         return item
 
     item["supervised"] = True
+    item["supervisor_ppid"] = supervisor_ppid
+    if supervisor_ppid is not None:
+        item["detached_to_pid1"] = (supervisor_ppid == 1)
+        if supervisor_ppid != 1:
+            item["subreaper_captured"] = True
+            item["warnings"].append("subreaper_captured")
+            item["remediation"] = (
+                f"supervisor ppid={supervisor_ppid} (subreaper-captured); start the PID-1 launcher outside Orca "
+                f"(.devcontainer/start-proj-web-launcher.sh) and run 'proj web restart {name}'"
+            )
 
     if time.monotonic() >= deadline:
         item["error_code"] = "deadline_exceeded"
@@ -1117,7 +1144,12 @@ def inspect_managed_service(name, port, canon_state, run_fd, pidfd_ok, pidfd_err
         return item
 
     item["status"] = "pass"
-    item["detail"] = "supervised, listener owned, /health HTTP 200"
+    if item["subreaper_captured"]:
+        item["detail"] = (
+            f"supervised, listener owned, /health HTTP 200 (warning: subreaper-captured ppid={item['supervisor_ppid']})"
+        )
+    else:
+        item["detail"] = "supervised, listener owned, /health HTTP 200"
     return item
 
 
@@ -1738,6 +1770,12 @@ def _load_initial_state(state_dir, registry_path, run_dir):
                         "owns_listener": False,
                         "port_conflict": False,
                         "http_status": None,
+                        "supervisor_ppid": None,
+                        "detached_to_pid1": None,
+                        "subreaper_captured": False,
+                        "launcher_used": None,
+                        "warnings": [],
+                        "remediation": None,
                         "detail": "malformed web.tsv row",
                     }
                 )
@@ -1758,6 +1796,12 @@ def _load_initial_state(state_dir, registry_path, run_dir):
                         "owns_listener": False,
                         "port_conflict": False,
                         "http_status": None,
+                        "supervisor_ppid": None,
+                        "detached_to_pid1": None,
+                        "subreaper_captured": False,
+                        "launcher_used": None,
+                        "warnings": [],
+                        "remediation": None,
                         "detail": f"invalid port '{port_raw}'",
                     }
                 )
@@ -1776,6 +1820,328 @@ def _load_initial_state(state_dir, registry_path, run_dir):
         raise
 
 
+def make_launcher_skeleton(status="skip", detail="launcher not running"):
+    return {
+        "status": status,
+        "running": False,
+        "pid": None,
+        "launcher_ppid": None,
+        "detached_to_pid1": None,
+        "socket_safe": None,
+        "error_code": None,
+        "warning_code": None,
+        "detail": detail,
+        "remediation": None,
+    }
+
+
+def verify_recorded_launcher(rec_pid, meta_pgid, meta_start, deadline=None):
+    check_deadline(deadline)
+    if not isinstance(rec_pid, int) or isinstance(rec_pid, bool) or rec_pid <= 1 or rec_pid == os.getpid():
+        return False, None
+    my_uid = os.geteuid()
+    pfd = None
+    try:
+        try:
+            if os.stat(f"/proc/{rec_pid}").st_uid != my_uid:
+                return False, None
+            pfd = os.pidfd_open(rec_pid, 0)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return False, None
+            raise ProbeError("pidfd_denied") from exc
+
+        if fdinfo_pid(pfd) != rec_pid:
+            return False, None
+        check_deadline(deadline)
+        st = read_proc_stat(rec_pid)
+        if st is None:
+            return False, None
+        _, live_ppid, live_pgid, live_start = st
+        if not meta_start or live_start != meta_start:
+            return False, None
+        if meta_pgid is None or live_pgid != meta_pgid:
+            return False, None
+        check_deadline(deadline)
+        if not launcher_cmdline_matches(rec_pid):
+            return False, None
+        if fdinfo_pid(pfd) != rec_pid:
+            return False, None
+        return True, live_ppid
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+
+
+def ping_launcher_socket_fd(sfd, deadline):
+    check_deadline(deadline)
+    probe_deadline = min(deadline, time.monotonic() + PER_PROBE_MAX_SEC)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+        sock.connect(f"/proc/self/fd/{sfd}")
+        sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+        sock.sendall(b'{"action":"ping"}\n')
+        buf = bytearray()
+        while True:
+            if len(buf) > 8192:
+                raise ProbeError("launcher_ping_failed")
+            sock.settimeout(next_socket_timeout(deadline, probe_deadline))
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in buf:
+                break
+        line = bytes(buf.split(b"\n", 1)[0])
+        if not line:
+            raise ProbeError("launcher_ping_failed")
+        return json.loads(line.decode("utf-8"))
+    except ProbeError:
+        raise
+    except Exception as exc:
+        if time.monotonic() >= deadline:
+            raise DeadlineExceededError() from exc
+        raise ProbeError("launcher_ping_failed") from exc
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pidfd_ok, pidfd_err, deadline):
+    check_deadline(deadline)
+    if run_fd is None:
+        run_status, run_err = verify_dir_not_symlink(run_dir)
+        if run_status == "error":
+            res = make_launcher_skeleton("fail", f"unsafe PROJ_WEB_RUN ({run_err})")
+            res["socket_safe"] = False
+            res["error_code"] = "unsafe_launcher_run_dir"
+            return res
+        if has_active_services:
+            res = make_launcher_skeleton("warn", "PID-1 launcher is not running while active Managed services exist")
+            res["socket_safe"] = True
+            res["warning_code"] = "launcher_not_running"
+            res["remediation"] = "Start PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh) and restart subreaper-captured services"
+            return res
+        res = make_launcher_skeleton("skip", "launcher not running (no active services)")
+        res["socket_safe"] = True
+        return res
+
+    my_uid = os.geteuid()
+    opath_flag = getattr(os, "O_PATH", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    sfd = None
+    try:
+        try:
+            run_st = os.fstat(run_fd)
+        except OSError as exc:
+            res = make_launcher_skeleton("fail", "unreadable PROJ_WEB_RUN")
+            res["socket_safe"] = False
+            res["error_code"] = "unsafe_launcher_run_dir"
+            return res
+        if not stat.S_ISDIR(run_st.st_mode) or run_st.st_uid != my_uid or (run_st.st_mode & 0o022) != 0:
+            res = make_launcher_skeleton("fail", "unsafe owner or permissions on PROJ_WEB_RUN")
+            res["socket_safe"] = False
+            res["error_code"] = "unsafe_launcher_run_dir"
+            return res
+
+        sst = None
+        if opath_flag:
+            try:
+                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=run_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    sfd = None
+                elif exc.errno in (errno.ELOOP, errno.EMLINK):
+                    res = make_launcher_skeleton("fail", "refusing symlinked launcher.sock")
+                    res["socket_safe"] = False
+                    res["error_code"] = "launcher_socket_symlink"
+                    return res
+                else:
+                    res = make_launcher_skeleton("fail", "unreadable launcher.sock")
+                    res["socket_safe"] = False
+                    res["error_code"] = "launcher_socket_unreadable"
+                    return res
+            if sfd is not None:
+                sst = os.fstat(sfd)
+        else:
+            try:
+                sst = os.lstat("launcher.sock", dir_fd=run_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    sst = None
+                else:
+                    res = make_launcher_skeleton("fail", "unreadable launcher.sock")
+                    res["socket_safe"] = False
+                    res["error_code"] = "launcher_socket_unreadable"
+                    return res
+
+        if sst is not None:
+            if stat.S_ISLNK(sst.st_mode):
+                res = make_launcher_skeleton("fail", "refusing symlinked launcher.sock")
+                res["socket_safe"] = False
+                res["error_code"] = "launcher_socket_symlink"
+                return res
+            if not stat.S_ISSOCK(sst.st_mode):
+                res = make_launcher_skeleton("fail", "refusing non-socket launcher.sock")
+                res["socket_safe"] = False
+                res["error_code"] = "launcher_socket_not_socket"
+                return res
+            if sst.st_uid != my_uid:
+                res = make_launcher_skeleton("fail", "refusing launcher.sock not owned by current user")
+                res["socket_safe"] = False
+                res["error_code"] = "launcher_socket_owner_mismatch"
+                return res
+            if (stat.S_IMODE(sst.st_mode) & 0o077) != 0:
+                res = make_launcher_skeleton("fail", "refusing launcher.sock with unsafe permissions (require 0600)")
+                res["socket_safe"] = False
+                res["error_code"] = "launcher_socket_unsafe_permissions"
+                return res
+
+        has_sock = sst is not None
+        meta_bytes, _, meta_err = open_regular_at(run_fd, "launcher.meta", max_bytes=MAX_META_BYTES)
+        if meta_err not in (None, "ENOENT"):
+            res = make_launcher_skeleton("fail", f"unsafe launcher.meta ({meta_err})")
+            res["socket_safe"] = True if has_sock else None
+            res["error_code"] = "unsafe_launcher_meta"
+            return res
+
+        if meta_bytes is None and not has_sock:
+            if has_active_services:
+                res = make_launcher_skeleton("warn", "PID-1 launcher is not running while active Managed services exist")
+                res["socket_safe"] = True
+                res["warning_code"] = "launcher_not_running"
+                res["remediation"] = "Start PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh) and restart subreaper-captured services"
+                return res
+            res = make_launcher_skeleton("skip", "launcher not running (no active services)")
+            res["socket_safe"] = True
+            return res
+
+        meta = None
+        if meta_bytes is not None:
+            try:
+                parsed = json.loads(meta_bytes.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("state_dir") == canon_state:
+                    meta = parsed
+            except Exception:
+                meta = None
+
+        if meta is None:
+            if has_sock:
+                res = make_launcher_skeleton("warn", "stale launcher.sock without readable launcher.meta")
+                res["socket_safe"] = True
+                res["warning_code"] = "launcher_stale"
+                res["remediation"] = "Start PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh)"
+                return res
+            res = make_launcher_skeleton("fail", "corrupt launcher.meta")
+            res["error_code"] = "unsafe_launcher_meta"
+            return res
+
+        if not pidfd_ok:
+            res = make_launcher_skeleton("fail", "launcher verification unavailable")
+            res["socket_safe"] = True if has_sock else None
+            res["error_code"] = pidfd_err or "pidfd_unavailable"
+            return res
+
+        rec_pid = meta.get("pid")
+        meta_pgid = meta.get("pgid")
+        meta_start = str(meta.get("starttime") or "")
+        alive, live_ppid = verify_recorded_launcher(rec_pid, meta_pgid, meta_start, deadline=deadline)
+        if not alive:
+            res = make_launcher_skeleton("warn", "launcher is not running (stale launcher metadata/socket)")
+            res["socket_safe"] = True
+            res["warning_code"] = "launcher_stale"
+            res["remediation"] = "Start PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh)"
+            return res
+
+        if not has_sock:
+            res = make_launcher_skeleton("fail", "launcher process alive but launcher.sock is missing")
+            res["pid"] = rec_pid
+            res["launcher_ppid"] = live_ppid
+            res["detached_to_pid1"] = (live_ppid == 1)
+            res["socket_safe"] = False
+            res["error_code"] = "launcher_socket_missing"
+            return res
+
+        if sfd is None:
+            res = make_launcher_skeleton("fail", "launcher socket ping failed")
+            res["pid"] = rec_pid
+            res["launcher_ppid"] = live_ppid
+            res["detached_to_pid1"] = (live_ppid == 1)
+            res["socket_safe"] = False
+            res["error_code"] = "launcher_ping_failed"
+            return res
+
+        ping_resp = ping_launcher_socket_fd(sfd, deadline)
+        if (
+            not isinstance(ping_resp, dict)
+            or ping_resp.get("ok") is not True
+            or ping_resp.get("pid") != rec_pid
+            or ping_resp.get("state_dir") != canon_state
+        ):
+            res = make_launcher_skeleton("fail", "launcher socket identity mismatch")
+            res["pid"] = rec_pid
+            res["launcher_ppid"] = live_ppid
+            res["detached_to_pid1"] = (live_ppid == 1)
+            res["socket_safe"] = False
+            res["error_code"] = "launcher_identity_mismatch"
+            return res
+
+        if live_ppid == 1:
+            res = make_launcher_skeleton("pass", "PID-1 launcher active and verified (0600 socket)")
+            res["running"] = True
+            res["pid"] = rec_pid
+            res["launcher_ppid"] = 1
+            res["detached_to_pid1"] = True
+            res["socket_safe"] = True
+            return res
+
+        res = make_launcher_skeleton("warn", f"launcher running under non-PID-1 parent (ppid={live_ppid})")
+        res["running"] = True
+        res["pid"] = rec_pid
+        res["launcher_ppid"] = live_ppid
+        res["detached_to_pid1"] = False
+        res["socket_safe"] = True
+        res["warning_code"] = "launcher_not_pid1"
+        res["remediation"] = "Restart web-launcher from outside Orca (.devcontainer/start-proj-web-launcher.sh) so launcher PPID is 1"
+        return res
+    finally:
+        if sfd is not None:
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+
+
+def check_web_launcher(run_dir, run_fd, canon_state, has_active_services, pidfd_ok, pidfd_err, deadline):
+    try:
+        return run_with_deadline(
+            deadline,
+            _inspect_launcher_sync,
+            run_dir,
+            run_fd,
+            canon_state,
+            has_active_services,
+            pidfd_ok,
+            pidfd_err,
+            deadline,
+        )
+    except DeadlineExceededError:
+        res = make_launcher_skeleton("fail", "deadline_exceeded")
+        res["error_code"] = "deadline_exceeded"
+        return res
+    except ProbeError as exc:
+        res = make_launcher_skeleton("fail", f"launcher check failed ({exc.code})")
+        res["socket_safe"] = False
+        res["error_code"] = exc.code
+        return res
+
+
 def run_doctor(started=None):
     started = time.monotonic() if started is None else started
     deadline = started + DOCTOR_BUDGET_SEC
@@ -1784,6 +2150,7 @@ def run_doctor(started=None):
         "ok": True,
         "duration_ms": 0,
         "checks": {
+            "launcher": make_launcher_skeleton("skip", "launcher not running"),
             "services": {
                 "status": "skip",
                 "error_code": None,
@@ -1815,6 +2182,8 @@ def run_doctor(started=None):
         )
     except DeadlineExceededError:
         report["ok"] = False
+        report["checks"]["launcher"] = make_launcher_skeleton("fail", "deadline_exceeded")
+        report["checks"]["launcher"]["error_code"] = "deadline_exceeded"
         report["checks"]["services"] = {
             "status": "fail",
             "error_code": "deadline_exceeded",
@@ -1855,9 +2224,35 @@ def run_doctor(started=None):
         return report
     if load_status == "state_missing":
         report["checks"]["services"]["detail"] = "PROJ_STATE not present"
+        report["checks"]["launcher"]["detail"] = "PROJ_STATE not present"
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
     if load_status == "reg_missing":
+        # Even without web.tsv, inspect existing run_dir read-only if present (catches unsafe launcher.sock).
+        try:
+            if run_with_deadline(deadline, os.path.lexists, run_dir):
+                ro_run_fd, ro_err = run_with_deadline(deadline, open_dir_nofollow, os.path.abspath(run_dir))
+                try:
+                    if ro_err is not None and ro_err != "ENOENT":
+                        report["checks"]["launcher"] = make_launcher_skeleton("fail", f"unsafe PROJ_WEB_RUN ({ro_err})")
+                        report["checks"]["launcher"]["socket_safe"] = False
+                        report["checks"]["launcher"]["error_code"] = "unsafe_launcher_run_dir"
+                    elif ro_run_fd is not None:
+                        p_ok, p_err = run_with_deadline(deadline, preflight_pidfd)
+                        ro_canon = run_with_deadline(deadline, os.path.realpath, os.path.abspath(state_dir))
+                        report["checks"]["launcher"] = check_web_launcher(
+                            run_dir, ro_run_fd, ro_canon, False, p_ok, p_err, deadline
+                        )
+                finally:
+                    if ro_run_fd is not None:
+                        try:
+                            os.close(ro_run_fd)
+                        except OSError:
+                            pass
+        except DeadlineExceededError:
+            report["checks"]["launcher"] = make_launcher_skeleton("fail", "deadline_exceeded")
+            report["checks"]["launcher"]["error_code"] = "deadline_exceeded"
+        report["ok"] = all(c["status"] != "fail" for c in report["checks"].values())
         report["duration_ms"] = int((time.monotonic() - started) * 1000)
         return report
     if load_status == "fail_detail":
@@ -1889,6 +2284,11 @@ def run_doctor(started=None):
                 )
             items.append(item)
             by_name[svc_name] = item
+
+        has_active = any(i["status"] == "pass" or i.get("supervised") for i in items)
+        report["checks"]["launcher"] = check_web_launcher(
+            run_dir, run_fd, canon_state, has_active, pidfd_ok, pidfd_err, deadline
+        )
     finally:
         if run_fd is not None:
             try:
@@ -1943,18 +2343,25 @@ def run_doctor(started=None):
 
 def format_human(report):
     checks = report["checks"]
+    launcher = checks.get("launcher")
     svc = checks["services"]
     q_host = checks["quota_allowed_host"]
     kb_fence = checks["kb_mcp_write_fence"]
     lines = [
         f"proj web doctor: {'OK' if report['ok'] else 'FAILED'} ({report['duration_ms']}ms)",
-        f"  [services:{svc['status']}] {svc['detail']}",
     ]
+    if launcher is not None:
+        lines.append(f"  [launcher:{launcher['status']}] {launcher['detail']}")
+        if launcher.get("remediation"):
+            lines.append(f"    remediation: {launcher['remediation']}")
+    lines.append(f"  [services:{svc['status']}] {svc['detail']}")
     for item in svc["items"]:
         port_lbl = f":{item['port']}" if item["port"] is not None else ""
         lines.append(
             f"    - {item['name']}{port_lbl}: {item['status']} ({item['service_status']}) — {item['detail']}"
         )
+        if item.get("remediation"):
+            lines.append(f"      remediation: {item['remediation']}")
     lines.append(f"  [quota-allowed-host:{q_host['status']}] {q_host['detail']}")
     lines.append(f"  [kb-mcp-write-fence:{kb_fence['status']}] {kb_fence['detail']}")
     return "\n".join(lines)
