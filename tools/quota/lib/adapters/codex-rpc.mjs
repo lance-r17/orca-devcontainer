@@ -244,7 +244,7 @@ function buildTelemetryDowngradeResult({ nowMs, previousFailures, message }) {
   };
 }
 
-function buildFailureResult({ status, message, nowMs }) {
+function buildFailureResult({ status, message }) {
   const safeMsg = sanitizeErrorMessage(message);
   return {
     provider: "codex",

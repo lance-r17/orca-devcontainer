@@ -21,13 +21,21 @@ export PROJ_MANIFEST="${PROJ_MANIFEST:-$PROJ_STATE/installed.tsv}"
 proj_init() {
 	_validate_live_state_paths || return 1
 	mkdir -p "$PROJ_ROOT" "$PROJ_CACHE/sources" "$PROJ_STATE/presets" || return 1
-	if [ ! -e "$PROJ_SOURCES_FILE" ]; then
-		_atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" < /dev/null || return 1
+	local sources_existed=0 sources_nonempty=0
+	if [ -e "$PROJ_SOURCES_FILE" ]; then
+		sources_existed=1
+		[ -s "$PROJ_SOURCES_FILE" ] && sources_nonempty=1
 	fi
 	if [ ! -e "$PROJ_MANIFEST" ]; then
 		_atomic_write_file "$(dirname "$PROJ_MANIFEST")" "$(basename "$PROJ_MANIFEST")" < /dev/null || return 1
 	fi
-	if ! grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null; then
+	if [ "$sources_existed" -eq 0 ] || [ "$sources_nonempty" -eq 0 ]; then
+		printf '%s\n' \
+			$'mattpocock\thttps://github.com/mattpocock/skills.git' \
+			$'pstack\thttps://github.com/backnotprop/pstack.git' \
+			$'humanlayer\thttps://github.com/humanlayer/skills.git' \
+			| _atomic_write_file "$(dirname "$PROJ_SOURCES_FILE")" "$(basename "$PROJ_SOURCES_FILE")" || return 1
+	elif ! grep -q '^mattpocock	' "$PROJ_SOURCES_FILE" 2>/dev/null; then
 		{
 			cat "$PROJ_SOURCES_FILE"
 			printf 'mattpocock\thttps://github.com/mattpocock/skills.git\n'
@@ -63,6 +71,18 @@ proj_init() {
 			"reflect" \
 			"teach" \
 			| _atomic_write_file "$PROJ_STATE/presets" "pstack.txt" || return 1
+	fi
+	if [ ! -f "$PROJ_STATE/presets/humanlayer.txt" ]; then
+		printf '%s\n' \
+			"# Recommended daily starter set for humanlayer/skills. Edit freely." \
+			"# Leave design-control-loop and build-iterated-agentic-loop opt-in via:" \
+			"#   proj skill install humanlayer <skill>" \
+			"show-me" \
+			"rpi" \
+			"visual-pr" \
+			"improve-claude-md" \
+			"narrow-react-prop-types" \
+			| _atomic_write_file "$PROJ_STATE/presets" "humanlayer.txt" || return 1
 	fi
 }
 
@@ -2867,25 +2887,98 @@ skill_sync() {
 # productivity); "root" when the skill sits directly under the source root.
 # status = ✓ when the skill is recorded in the install manifest, else blank.
 skill_list_rows() {
-	local dir="$PROJ_CACHE/sources/$1" f skilldir cat sname desc status
+	local dir="$PROJ_CACHE/sources/$1"
 	[ -d "$dir" ] || return 0
-	find "$dir" -name SKILL.md -not -path '*/.git/*' | sort | while read -r f; do
-		skilldir=$(dirname "$f")
-		if [ "$(dirname "$skilldir")" = "$dir" ]; then
-			cat="root"
-		else
-			cat=$(basename "$(dirname "$skilldir")")
-			# generic wrapper dirs carry no category information
-			[ "$cat" = "skills" ] && cat="root"
-		fi
-		sname=$(awk -F': *' '/^name: */{print $2; exit}' "$f")
-		# first line of the description only; multi-line values are truncated
-		desc=$(awk '/^description: */{sub(/^description: *>?-? */,""); gsub(/^"|"$/,""); print; exit}' "$f")
-		[ -n "$sname" ] || sname=$(basename "$skilldir")
-		status=" "
-		awk -F'\t' -v s="$sname" '$1==s{f=1} END{exit !f}' "$PROJ_MANIFEST" && status="✓"
-		printf '%s\t%s\t%s\t%s\t%s\n' "$f" "$cat" "$sname" "$status" "$desc"
-	done
+	python3 -c '
+import os, sys
+
+root_dir, manifest_path = sys.argv[1], sys.argv[2]
+abs_root = os.path.abspath(root_dir)
+
+installed = set()
+if manifest_path and os.path.isfile(manifest_path) and not os.path.islink(manifest_path):
+    try:
+        with open(manifest_path, "r", encoding="utf-8", errors="replace") as mf:
+            for line in mf:
+                col1 = line.rstrip("\r\n").split("\t", 1)[0]
+                if col1:
+                    installed.add(col1)
+    except OSError:
+        pass
+
+def unquote_yaml(val):
+    v = val.strip()
+    if len(v) >= 2 and v[0] == "\"" and v[-1] == "\"":
+        return v[1:-1]
+    if len(v) >= 2 and v[0] == "\x27" and v[-1] == "\x27":
+        return v[1:-1]
+    return v
+
+def parse_frontmatter(path):
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return "", ""
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(65536)
+    except OSError:
+        return "", ""
+    lines = text.splitlines()
+    if not lines:
+        return "", ""
+    first = lines[0].lstrip("\ufeff").rstrip(" \t")
+    if first != "---":
+        return "", ""
+    name = ""
+    desc = ""
+    in_desc_block = False
+    for line in lines[1:]:
+        marker = line.rstrip(" \t")
+        if marker in ("---", "..."):
+            break
+        if in_desc_block:
+            if line[:1] in (" ", "\t"):
+                cand = line.strip()
+                if cand and not cand.startswith("#"):
+                    desc = unquote_yaml(cand)
+                    in_desc_block = False
+                continue
+            in_desc_block = False
+        if not name and line.startswith("name:"):
+            name = unquote_yaml(line[5:])
+        elif not desc and line.startswith("description:"):
+            raw_d = line[12:].strip()
+            if raw_d in (">", ">-", "|", "|-"):
+                in_desc_block = True
+            else:
+                if raw_d.startswith((">-", "| -", ">", "|")):
+                    raw_d = raw_d.lstrip(">|-").strip()
+                desc = unquote_yaml(raw_d)
+    return name, desc.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+skill_files = []
+for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
+    dirnames[:] = [d for d in dirnames if d != ".git"]
+    if "SKILL.md" in filenames:
+        f = os.path.join(dirpath, "SKILL.md")
+        if not os.path.islink(f):
+            skill_files.append(f)
+
+skill_files.sort()
+for f in skill_files:
+    skilldir = os.path.dirname(f)
+    parent = os.path.dirname(skilldir)
+    if parent == abs_root:
+        cat = "root"
+    else:
+        cat = os.path.basename(parent)
+        if cat == "skills":
+            cat = "root"
+    sname, desc = parse_frontmatter(f)
+    if not sname:
+        sname = os.path.basename(skilldir)
+    status = "✓" if sname in installed else " "
+    sys.stdout.write(f"{f}\t{cat}\t{sname}\t{status}\t{desc}\n")
+' "$dir" "$PROJ_MANIFEST"
 }
 
 # skill_list_available <source> → category <TAB> skill <TAB> description
@@ -2911,10 +3004,55 @@ _source_repo_dir() {
 }
 
 _skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
-	local root
-	root=$(_source_repo_dir "$1")
-	find "$root" -type d -name "$2" -not -path '*/.git/*' \
-		-exec test -f '{}/SKILL.md' ';' -print -quit
+	local src="${1:-}" skill="${2:-}" root found
+	[ -n "$src" ] && [ -n "$skill" ] && _is_safe_name "$skill" || return 0
+	root=$(_source_repo_dir "$src")
+	[ -d "$root" ] || return 0
+	found=$(find "$root" -type d -name "$skill" -not -path '*/.git/*' \
+		-exec test -f '{}/SKILL.md' ';' -print -quit 2>/dev/null)
+	if [ -n "$found" ]; then
+		printf '%s\n' "$found"
+		return 0
+	fi
+	python3 -c '
+import os, re, sys
+
+root_dir, target = sys.argv[1], sys.argv[2]
+
+def extract_frontmatter_name(path):
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(65536)
+    except OSError:
+        return None
+    lines = text.splitlines()
+    if not lines:
+        return None
+    first = lines[0].lstrip("\ufeff").rstrip(" \t")
+    if first != "---":
+        return None
+    for line in lines[1:]:
+        marker = line.rstrip(" \t")
+        if marker in ("---", "..."):
+            break
+        if line.startswith("name:"):
+            raw = line[5:].strip()
+            if len(raw) >= 2 and raw[0] == "\"" and raw[-1] == "\"":
+                return raw[1:-1]
+            if len(raw) >= 2 and raw[0] == "\x27" and raw[-1] == "\x27":
+                return raw[1:-1]
+            return re.sub(r"\s+#.*$", "", raw).strip()
+    return None
+
+for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+    dirnames[:] = sorted(d for d in dirnames if d != ".git")
+    if "SKILL.md" in filenames:
+        if extract_frontmatter_name(os.path.join(dirpath, "SKILL.md")) == target:
+            print(dirpath)
+            sys.exit(0)
+' "$root" "$skill"
 }
 
 _skill_scope_dir() { # <user|project> [project-name]
@@ -2925,12 +3063,12 @@ _skill_scope_dir() { # <user|project> [project-name]
 	fi
 }
 
-# skill_install_dir <source> <skill-dir> <user|project> [project-name]
+# skill_install_dir <source> <skill-dir> <user|project> [project-name] [skill-name-override]
 skill_install_dir() {
 	_validate_live_state_paths || return 1
-	local src="$1" sdir="$2" scope="${3:-user}" proj="${4:-}"
+	local src="$1" sdir="$2" scope="${3:-user}" proj="${4:-}" skill_override="${5:-}"
 	local skill dest_root sroot
-	skill=$(basename "$sdir")
+	skill="${skill_override:-$(basename "$sdir")}"
 	if ! _is_safe_name "$skill"; then
 		echo "invalid skill name: $skill" >&2
 		return 1
@@ -3002,13 +3140,21 @@ skill_install_dir() {
 
 # skill_install <source> <skill> <user|project> [project-name]
 skill_install() {
-	local sdir
-	sdir=$(_skill_dir_in_source "$1" "$2")
-	if [ -z "$sdir" ]; then
-		echo "skill not found in $1: $2 (run a sync first)" >&2
+	local src="${1:-}" skill="${2:-}" scope="${3:-user}" proj="${4:-}" sdir
+	if [ -z "$src" ] || _has_control_chars "$src" || ! _is_safe_name "$src"; then
+		echo "invalid source name: $src" >&2
 		return 1
 	fi
-	skill_install_dir "$1" "$sdir" "${3:-user}" "${4:-}"
+	if [ -z "$skill" ] || _has_control_chars "$skill" || ! _is_safe_name "$skill"; then
+		echo "invalid skill name: $skill" >&2
+		return 1
+	fi
+	sdir=$(_skill_dir_in_source "$src" "$skill")
+	if [ -z "$sdir" ]; then
+		echo "skill not found in $src: $skill (run a sync first)" >&2
+		return 1
+	fi
+	skill_install_dir "$src" "$sdir" "$scope" "$proj" "$skill"
 }
 
 skill_remove() { # <skill> [scope] — removes matching installs and rows
@@ -3253,6 +3399,83 @@ skill_preset_rows() {
 		fi
 		printf '%s\t%s\t%s\t%s\n' "$s" "$status" "$from" "$scope"
 	done
+}
+
+# skill_install_preset <source> [user|project] [project-name]
+skill_install_preset() {
+	local src="${1:-}" scope="${2:-user}" proj="${3:-}"
+	if [ -z "$src" ] || _has_control_chars "$src" || ! _is_safe_name "$src"; then
+		echo "invalid source name '$src' (use letters, digits, dash, dot, underscore)" >&2
+		return 1
+	fi
+	if [ "$scope" != "user" ] && [ "$scope" != "project" ]; then
+		echo "invalid install scope: $scope" >&2
+		return 1
+	fi
+	if [ "$scope" = "project" ]; then
+		if [ -z "$proj" ] || _has_control_chars "$proj" || _path_has_unsafe_segments "$proj"; then
+			echo "invalid project path: $proj" >&2
+			return 1
+		fi
+		if [ ! -d "$PROJ_ROOT/$proj" ] || [ -L "$PROJ_ROOT/$proj" ]; then
+			echo "no such project: $proj" >&2
+			return 1
+		fi
+	elif [ -n "$proj" ]; then
+		echo "--project requires --scope project" >&2
+		return 1
+	fi
+	_validate_live_state_paths || return 1
+	if [ ! -e "$PROJ_SOURCES_FILE" ] && [ ! -L "$PROJ_SOURCES_FILE" ]; then
+		echo "unknown source: $src" >&2
+		return 1
+	fi
+	_validate_regular_text_file "$PROJ_SOURCES_FILE" "sources.tsv" || return 1
+	if ! awk -F'\t' -v n="$src" '$1==n{f=1} END{exit !f}' "$PROJ_SOURCES_FILE"; then
+		echo "unknown source: $src" >&2
+		return 1
+	fi
+	local preset_file="$PROJ_STATE/presets/$src.txt"
+	if [ ! -e "$preset_file" ] && [ ! -L "$preset_file" ]; then
+		echo "no preset file for source '$src': $preset_file" >&2
+		return 1
+	fi
+	if ! _assert_path_contained "$PROJ_STATE/presets" "$preset_file" --no-symlinks; then
+		echo "unsafe or symlinked preset file: $preset_file" >&2
+		return 1
+	fi
+	_validate_regular_text_file "$preset_file" "presets/$src.txt" || return 1
+
+	local -a skills=()
+	local line trimmed
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%$'\r'}
+		trimmed="${line#"${line%%[![:space:]]*}"}"
+		trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+		[ -n "$trimmed" ] || continue
+		case "$trimmed" in
+			\#*) continue ;;
+		esac
+		if _has_control_chars "$trimmed" || ! _is_safe_name "$trimmed"; then
+			echo "invalid skill name in preset $src: $trimmed" >&2
+			return 1
+		fi
+		skills+=("$trimmed")
+	done < "$preset_file"
+	if [ "${#skills[@]}" -eq 0 ]; then
+		echo "preset for source '$src' is empty: $preset_file" >&2
+		return 1
+	fi
+
+	local s failed=0
+	for s in "${skills[@]}"; do
+		if skill_install "$src" "$s" "$scope" "$proj"; then
+			printf 'installed: %s (%s)\n' "$s" "$scope"
+		else
+			failed=1
+		fi
+	done
+	return "$failed"
 }
 
 # ------------------------------------------------------------- json helpers ---
@@ -4476,9 +4699,11 @@ manifest_apply() {
 
 	_manifest_validate_files "$abs_dir" "$include_web" || return 1
 
-	local had_mattpocock=0
-	if [ -f "$PROJ_SOURCES_FILE" ] && awk -F'\t' '$1=="mattpocock"{f=1} END{exit !f}' "$PROJ_SOURCES_FILE" 2>/dev/null; then
-		had_mattpocock=1
+	local had_mattpocock=0 had_pstack=0 had_humanlayer=0
+	if [ -f "$PROJ_SOURCES_FILE" ]; then
+		awk -F'\t' '$1=="mattpocock"{f=1} END{exit !f}' "$PROJ_SOURCES_FILE" 2>/dev/null && had_mattpocock=1
+		awk -F'\t' '$1=="pstack"{f=1} END{exit !f}' "$PROJ_SOURCES_FILE" 2>/dev/null && had_pstack=1
+		awk -F'\t' '$1=="humanlayer"{f=1} END{exit !f}' "$PROJ_SOURCES_FILE" 2>/dev/null && had_humanlayer=1
 	fi
 
 	if [ "$dry_run" = "0" ]; then
@@ -4500,8 +4725,12 @@ manifest_apply() {
 			if [ -f "$PROJ_SOURCES_FILE" ]; then
 				existing_url=$(awk -F'\t' -v n="$sname" '$1==n{print $2; exit}' "$PROJ_SOURCES_FILE" 2>/dev/null || true)
 			fi
-			if [ "$dry_run" = "0" ] && [ "$sname" = "mattpocock" ] && [ "$had_mattpocock" = "0" ]; then
-				existing_url=""
+			if [ "$dry_run" = "0" ]; then
+				if { [ "$sname" = "mattpocock" ] && [ "$had_mattpocock" = "0" ]; } \
+					|| { [ "$sname" = "pstack" ] && [ "$had_pstack" = "0" ]; } \
+					|| { [ "$sname" = "humanlayer" ] && [ "$had_humanlayer" = "0" ]; }; then
+					existing_url=""
+				fi
 			fi
 			action=""
 			detail=""

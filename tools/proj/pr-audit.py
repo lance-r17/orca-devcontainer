@@ -5,9 +5,11 @@ import errno
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 
 HIGH_RISK_BASENAMES = frozenset((
@@ -83,6 +85,7 @@ SAFE_OS_USERS = frozenset((
 ))
 
 MAX_PR_BODY_BYTES = 256 * 1024
+MAX_OXLINT_FILE_BYTES = 4 * 1024 * 1024
 
 RE_PRIVATE_KNOWLEDGE = re.compile(
     r"(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]*knowledge[A-Za-z0-9_.-]*)(?:\.git)?",
@@ -126,6 +129,10 @@ def usage(exit_code=0):
     sys.stdout.write(
         "usage: proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] "
         "[--pr-body <file>] [--require-pr-body] [--json]\n"
+        "\n"
+        "Checks: rollback_plan (HIGH requires '## Blast Radius & Rollback Plan'),\n"
+        "public_safety, skill_parity, and oxlint (skipped_missing_binary if absent).\n"
+        "For MEDIUM/HIGH PRs, include a concise <= 25-line '## Structural Sketch'.\n"
     )
     sys.exit(exit_code)
 
@@ -924,6 +931,208 @@ def check_skill_parity(repo_root, head_oid):
     }
 
 
+def _discover_head_mjs_entries(repo_root, head_oid):
+    rc_ls, ls_out, ls_err = run_git_bytes(
+        repo_root, ["ls-tree", "-r", "-z", head_oid, "--", "tools/kb", "tools/quota"]
+    )
+    if rc_ls != 0:
+        raise ValueError(
+            f"git ls-tree failed for .mjs targets: {ls_err.decode('utf-8', errors='replace').strip()}"
+        )
+    entries = []
+    for rec in ls_out.split(b"\0"):
+        if not rec or b"\t" not in rec:
+            continue
+        meta_bytes, path_bytes = rec.split(b"\t", 1)
+        rel_path = path_bytes.decode("utf-8", errors="replace")
+        if not rel_path.endswith(".mjs"):
+            continue
+        if (
+            rel_path.startswith("/")
+            or ".." in rel_path.split("/")
+            or any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel_path)
+            or not (rel_path.startswith("tools/kb/") or rel_path.startswith("tools/quota/"))
+        ):
+            raise ValueError(f"unsafe .mjs path in commit tree: {rel_path}")
+        meta_parts = meta_bytes.decode("utf-8", errors="replace").split()
+        if len(meta_parts) < 3:
+            raise ValueError(f"malformed ls-tree metadata for {rel_path}")
+        mode, obj_type, obj_oid = meta_parts[0], meta_parts[1], meta_parts[2]
+        if obj_type != "blob" or mode == "120000":
+            raise ValueError(f"refusing non-blob .mjs entry at {head_oid[:12]}:{rel_path}")
+        entries.append((rel_path, obj_oid))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _format_oxlint_diagnostics(stdout_text, stderr_text):
+    diagnostics = []
+    parsed_json = False
+    if stdout_text and stdout_text.strip().startswith("{"):
+        try:
+            payload = json.loads(stdout_text)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("diagnostics"), list):
+            parsed_json = True
+            for item in payload["diagnostics"][:50]:
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("filename") or "<unknown>"
+                sev = item.get("severity") or "error"
+                code = item.get("code") or "oxlint"
+                msg = str(item.get("message") or "").strip().replace("\n", " ")[:200]
+                loc = ""
+                labels = item.get("labels")
+                if isinstance(labels, list) and labels and isinstance(labels[0], dict):
+                    span = labels[0].get("span")
+                    if isinstance(span, dict) and isinstance(span.get("line"), int):
+                        col = span.get("column")
+                        loc = f":{span['line']}:{col}" if isinstance(col, int) else f":{span['line']}"
+                diagnostics.append(f"{fn}{loc} [{sev}] {code}: {msg}")
+            return diagnostics, parsed_json
+    for stream in (stdout_text, stderr_text):
+        if not stream:
+            continue
+        for raw_line in stream.splitlines():
+            trimmed = raw_line.strip()
+            if trimmed:
+                diagnostics.append(trimmed[:240])
+                if len(diagnostics) >= 50:
+                    return diagnostics, parsed_json
+    return diagnostics, parsed_json
+
+
+def check_oxlint(repo_root, head_oid):
+    try:
+        mjs_entries = _discover_head_mjs_entries(repo_root, head_oid)
+    except ValueError as exc:
+        return {
+            "status": "fail",
+            "targets": [],
+            "target_count": 0,
+            "diagnostic_count": 1,
+            "diagnostics": [str(exc)],
+            "detail": str(exc),
+        }
+
+    mjs_paths = [p for p, _ in mjs_entries]
+    oxlint_bin = shutil.which("oxlint")
+    if not oxlint_bin:
+        return {
+            "status": "skip",
+            "reason": "skipped_missing_binary",
+            "targets": mjs_paths,
+            "target_count": len(mjs_paths),
+            "diagnostic_count": 0,
+            "diagnostics": [],
+            "detail": "skipped_missing_binary: oxlint binary not found on PATH",
+        }
+
+    if not mjs_entries:
+        return {
+            "status": "skip",
+            "reason": "no_mjs_targets",
+            "targets": [],
+            "target_count": 0,
+            "diagnostic_count": 0,
+            "diagnostics": [],
+            "detail": "no tools/kb or tools/quota .mjs files present in commit",
+        }
+
+    cfg_text = read_git_blob_at_commit(repo_root, head_oid, ".oxlintrc.json")
+    has_config = cfg_text is not None
+    with tempfile.TemporaryDirectory(prefix="proj-pr-audit-oxlint-") as tmp_dir:
+        abs_tmp = os.path.realpath(tmp_dir)
+        cfg_path = None
+        if has_config:
+            cfg_path = os.path.join(abs_tmp, ".oxlintrc.json")
+            with open(cfg_path, "w", encoding="utf-8") as cf:
+                cf.write(cfg_text)
+
+        for rel_path, obj_oid in mjs_entries:
+            rc_cat, blob_bytes, cat_err = run_git_bytes(repo_root, ["cat-file", "blob", obj_oid])
+            if rc_cat != 0:
+                msg = f"git cat-file failed for {rel_path}: {cat_err.decode('utf-8', errors='replace').strip()}"
+                return {
+                    "status": "fail",
+                    "targets": mjs_paths,
+                    "target_count": len(mjs_paths),
+                    "diagnostic_count": 1,
+                    "diagnostics": [msg],
+                    "detail": msg,
+                }
+            if len(blob_bytes) > MAX_OXLINT_FILE_BYTES:
+                msg = f"git blob exceeds {MAX_OXLINT_FILE_BYTES} bytes: {rel_path}"
+                return {
+                    "status": "fail",
+                    "targets": mjs_paths,
+                    "target_count": len(mjs_paths),
+                    "diagnostic_count": 1,
+                    "diagnostics": [msg],
+                    "detail": msg,
+                }
+            dest_path = os.path.realpath(os.path.join(abs_tmp, rel_path))
+            if os.path.commonpath([abs_tmp, dest_path]) != abs_tmp or dest_path == abs_tmp:
+                msg = f"unsafe materialized path: {rel_path}"
+                return {
+                    "status": "fail",
+                    "targets": mjs_paths,
+                    "target_count": len(mjs_paths),
+                    "diagnostic_count": 1,
+                    "diagnostics": [msg],
+                    "detail": msg,
+                }
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "wb") as fh:
+                fh.write(blob_bytes)
+
+        cmd = [oxlint_bin]
+        if has_config:
+            cmd.extend(["-c", cfg_path])
+        cmd.extend(["--deny-warnings", "--format", "json", *mjs_paths])
+        try:
+            proc = subprocess.run(cmd, cwd=abs_tmp, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            msg = f"oxlint execution failed: {exc}"
+            return {
+                "status": "fail",
+                "config": ".oxlintrc.json" if has_config else None,
+                "targets": mjs_paths,
+                "target_count": len(mjs_paths),
+                "diagnostic_count": 1,
+                "diagnostics": [msg],
+                "detail": msg,
+            }
+
+    diagnostics, parsed_json = _format_oxlint_diagnostics(proc.stdout, proc.stderr)
+    if proc.returncode == 0 and (not parsed_json or not diagnostics):
+        return {
+            "status": "pass",
+            "config": ".oxlintrc.json" if has_config else None,
+            "targets": mjs_paths,
+            "target_count": len(mjs_paths),
+            "diagnostic_count": 0,
+            "diagnostics": [],
+            "detail": f"oxlint passed on {len(mjs_paths)} .mjs file(s)",
+        }
+
+    return {
+        "status": "fail",
+        "exit_code": proc.returncode,
+        "config": ".oxlintrc.json" if has_config else None,
+        "targets": mjs_paths,
+        "target_count": len(mjs_paths),
+        "diagnostic_count": len(diagnostics),
+        "diagnostics": diagnostics,
+        "detail": (
+            f"oxlint reported {len(diagnostics)} finding(s) across {len(mjs_paths)} .mjs file(s)"
+            if diagnostics
+            else f"oxlint exited {proc.returncode} across {len(mjs_paths)} .mjs file(s)"
+        ),
+    }
+
+
 def parse_numstat_z(ns_bytes):
     """Parse `git -c core.quotePath=false diff -z --numstat` raw bytes including rename records."""
     tokens = ns_bytes.split(b"\0")
@@ -1051,10 +1260,23 @@ def run_audit(opts):
             "detail": str(exc),
         }
 
+    try:
+        oxlint_check = check_oxlint(repo_root, head_oid)
+    except ValueError as exc:
+        oxlint_check = {
+            "status": "fail",
+            "targets": [],
+            "target_count": 0,
+            "diagnostic_count": 1,
+            "diagnostics": [str(exc)],
+            "detail": str(exc),
+        }
+
     checks = {
         "rollback_plan": rollback_check,
         "public_safety": public_safety_check,
         "skill_parity": skill_parity_check,
+        "oxlint": oxlint_check,
     }
     ok = all(c["status"] != "fail" for c in checks.values())
 
@@ -1086,6 +1308,10 @@ def format_human(report):
     )
     for issue in report["checks"]["skill_parity"]["issues"]:
         lines.append(f"    - {issue}")
+    ox_check = report["checks"]["oxlint"]
+    lines.append(f"  [oxlint:{ox_check['status']}] {ox_check['detail']}")
+    for diag in ox_check.get("diagnostics", []):
+        lines.append(f"    - {diag}")
     return "\n".join(lines)
 
 

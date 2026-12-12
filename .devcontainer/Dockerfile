@@ -75,6 +75,10 @@ RUN curl -fsSL https://pi.dev/install.sh | sh
 # Antigravity CLI (agy): single self-updating binary at ~/.local/bin/agy.
 # Needs glibc >= 2.28 / glibcxx >= 3.4.25 (trixie satisfies both).
 RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+# Standalone Oxlint anti-slop AST linter (pinned stable release, zero repo runtime deps).
+ARG OXLINT_VERSION=1.97.0
+RUN npm install -g --no-audit --no-fund "oxlint@${OXLINT_VERSION}" && \
+    npm cache clean --force
 USER root
 # Put pi on PATH for all shells (the installer only drops it under ~/.pi).
 # The symlink target resolves through the orca-pi-home volume at runtime.
@@ -82,6 +86,11 @@ RUN ln -sf /home/node/.pi/agent/bin/pi /usr/local/bin/pi
 # agy lives in ~/.local/bin (covered by the home volume); symlink so it is on
 # PATH even in shells whose PATH lacks ~/.local/bin.
 RUN ln -sf /home/node/.local/bin/agy /usr/local/bin/agy
+# Ensure oxlint is on /usr/local/bin even in minimal-PATH non-interactive shells.
+RUN oxlint_bin="$(npm prefix -g)/bin/oxlint" && \
+    test -x "$oxlint_bin" && \
+    ln -sf "$oxlint_bin" /usr/local/bin/oxlint && \
+    /usr/local/bin/oxlint --version
 
 # Put the proj TUI (tools/proj in this repo), kb tool (tools/kb), and quota CLI (tools/quota) on PATH;
 # targets resolve once the workspace is mounted into the container.

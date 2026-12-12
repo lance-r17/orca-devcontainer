@@ -16,7 +16,6 @@ import {
 import { runStdioServer } from "../lib/mcp.mjs";
 import { parseTimestampMs, sanitizeErrorMessage } from "../lib/normalize.mjs";
 import {
-  VALID_HISTORY_GROUPS,
   VALID_RUN_OUTCOMES,
   VALID_TASK_ROLES,
   VALID_TASK_SIZES,
@@ -67,11 +66,11 @@ Serve Environment:
                        QUOTA_ALLOWED_HOSTS are set; auto-loaded by \`quota serve\`
                        and claude-statusline-hook.sh.
                        Token precedence: --auth-token > non-empty QUOTA_HTTP_TOKEN
-                         env > \$QUOTA_STATE/http.env > disabled.
+                         env > $QUOTA_STATE/http.env > disabled.
                        Host-list precedence: explicit allowedHosts > non-empty
-                         QUOTA_ALLOWED_HOSTS env > \$QUOTA_STATE/http.env > []
+                         QUOTA_ALLOWED_HOSTS env > $QUOTA_STATE/http.env > []
                          (honored on loopback only when auth is active).
-                       Remove fallback: rm -f "\${QUOTA_STATE:-\$HOME/.config/quota}/http.env" && proj web restart quota-mcp
+                       Remove fallback: rm -f "\${QUOTA_STATE:-$HOME/.config/quota}/http.env" && proj web restart quota-mcp
                        (removes persisted fallback only; non-empty env vars still
                        apply on restart and re-persist on future \`quota setup\`).
 
@@ -503,7 +502,8 @@ export function parseQuotaArgs(argv) {
   }
 
   if (command === "mcp") {
-    for (const arg of rest) {
+    if (rest.length > 0) {
+      const arg = rest[0];
       if (arg === "-h" || arg === "--help") {
         return { command: "help", flags: {} };
       }

@@ -26,6 +26,7 @@ function usageError(message) {
 export function parseHostHeaderValue(rawHost) {
   if (typeof rawHost !== "string") return null;
   const trimmed = rawHost.trim();
+  // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
   if (!trimmed || /[\s/@?#\x00-\x1f\x7f]/.test(trimmed)) return null;
 
   let hostname;
@@ -77,6 +78,7 @@ export function normalizeAllowedHosts(rawAllowed) {
 export function validateAllowedHostsConfig(rawAllowedHosts) {
   if (
     typeof rawAllowedHosts !== "string" ||
+    // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
     /[\x00-\x1f\x7f]/.test(rawAllowedHosts)
   ) {
     throw usageError("QUOTA_ALLOWED_HOSTS must not contain control characters");
@@ -123,6 +125,7 @@ export function parseHttpEnvText(rawText) {
     const line = lines[i];
 
     // Reject non-tab control characters (including bare CR, NUL, DEL) before comment skipping.
+    // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
     if (/[\x00-\x08\x0b-\x1f\x7f]/.test(line)) {
       throw usageError(
         `Invalid http.env line ${lineNo}: control characters are not allowed`
@@ -170,6 +173,7 @@ export function parseHttpEnvText(rawText) {
           `Invalid http.env line ${lineNo}: unexpected trailing content after closing quote`
         );
       }
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(val)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`
@@ -215,6 +219,7 @@ export function parseHttpEnvText(rawText) {
           `Invalid http.env line ${lineNo}: unexpected trailing content after closing quote`
         );
       }
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(acc)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`
@@ -223,6 +228,7 @@ export function parseHttpEnvText(rawText) {
       val = acc;
     } else {
       val = rawRest.replace(/[ \t]+#.*$/, "").trim();
+      // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
       if (/[\x00-\x1f\x7f]/.test(val)) {
         throw usageError(
           `Invalid http.env line ${lineNo}: control characters are not allowed in value`

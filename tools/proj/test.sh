@@ -4793,8 +4793,8 @@ test_proj_pr_audit_risk_and_preflight() {
 		mkdir -p "$rdir/tools/proj" "$rdir/tools/quota/lib/adapters" "$rdir/.devcontainer" "$rdir/.github/workflows"
 		printf '#!/usr/bin/env bash\necho ok\n' > "$rdir/tools/proj/lib.sh"
 		printf '# supervisor\n' > "$rdir/tools/proj/web-supervisor.py"
-		printf '// http env\n' > "$rdir/tools/quota/lib/http-env.mjs"
-		printf '// codex\n' > "$rdir/tools/quota/lib/adapters/codex.mjs"
+		printf 'export const HTTP_ENV = true;\n' > "$rdir/tools/quota/lib/http-env.mjs"
+		printf 'export const CODEX = true;\n' > "$rdir/tools/quota/lib/adapters/codex.mjs"
 		printf '#!/usr/bin/env bash\necho post-start\n' > "$rdir/.devcontainer/post-start.sh"
 		printf 'name: ci\n' > "$rdir/.github/workflows/ci.yml"
 		printf '#!/usr/bin/env bash\necho test\n' > "$rdir/tools/proj/test.sh"
@@ -4838,7 +4838,11 @@ test_proj_pr_audit_risk_and_preflight() {
 		".github/workflows/ci.yml"; do
 		local r_hi="$sb/repo-hi-$(printf '%s' "$high_file" | tr '/.' '__')"
 		make_test_repo "$r_hi"
-		printf '# touched\n' >> "$r_hi/$high_file"
+		if [[ "$high_file" == *.mjs ]]; then
+			printf 'export const TOUCHED = true;\n' >> "$r_hi/$high_file"
+		else
+			printf '# touched\n' >> "$r_hi/$high_file"
+		fi
 		git -C "$r_hi" add -A && git -C "$r_hi" commit -m "touch $high_file" >/dev/null 2>&1
 		out=$(run_proj "$sb" pr-audit --repo "$r_hi" --base main --head HEAD --json)
 		printf '%s' "$out" | jq -e '.risk_tier == "HIGH"' >/dev/null || fail "expected HIGH risk for $high_file: $out"
@@ -5014,6 +5018,290 @@ for p in sys.argv[1:3]:
 	printf '%s' "$out" | jq -e '.ok == true and .checks.public_safety.status == "pass" and .checks.public_safety.finding_count == 0' >/dev/null || fail "safe placeholder user paths false-positived: $out"
 }
 
+# ----------------------------------------------------------------------------
+test_humanlayer_init_presets_and_frontmatter_layout() {
+	local sb out
+	sb=$(make_sandbox)
+
+	# 1. Clean fresh PROJ_STATE seeds all 3 sources + humanlayer 5-skill preset
+	out=$(run_proj "$sb" skill sources --json)
+	printf '%s' "$out" | jq -e '
+		length == 3 and
+		any(.[]; .name == "mattpocock" and .url == "https://github.com/mattpocock/skills.git") and
+		any(.[]; .name == "pstack" and .url == "https://github.com/backnotprop/pstack.git") and
+		any(.[]; .name == "humanlayer" and .url == "https://github.com/humanlayer/skills.git")
+	' >/dev/null || fail "fresh proj_init must seed mattpocock, pstack, and humanlayer: $out"
+
+	[ -f "$sb/state/presets/humanlayer.txt" ] || fail "missing presets/humanlayer.txt"
+	local preset_lines
+	preset_lines=$(run_proj "$sb" skill preset humanlayer)
+	assert_eq "$preset_lines" $'show-me\nrpi\nvisual-pr\nimprove-claude-md\nnarrow-react-prop-types' "humanlayer preset must contain exact 5 daily skills"
+
+	# 2. Existing user-edited preset is never overwritten by subsequent proj_init
+	printf 'show-me\ncustom-opt-in\n' > "$sb/state/presets/humanlayer.txt"
+	run_proj "$sb" skill sources >/dev/null
+	assert_eq "$(cat "$sb/state/presets/humanlayer.txt")" $'show-me\ncustom-opt-in' "proj_init must not overwrite edited humanlayer.txt"
+
+	# 3. Empty (0-byte) sources.tsv also seeds all 3 curated defaults
+	local sb_empty
+	sb_empty=$(make_sandbox)
+	mkdir -p "$sb_empty/state"
+	: > "$sb_empty/state/sources.tsv"
+	out=$(run_proj "$sb_empty" skill sources --json)
+	printf '%s' "$out" | jq -e 'length == 3 and any(.[]; .name == "humanlayer")' >/dev/null || fail "empty sources.tsv should seed all 3 defaults: $out"
+
+	# 4. Pre-populated custom sources.tsv must NOT receive unexpected pstack/humanlayer rows
+	local sb_custom bare_custom
+	sb_custom=$(make_sandbox)
+	bare_custom=$(make_bare_repo "$sb_custom" "custom-only" "skills/x/SKILL.md" "---
+name: x
+description: X
+---
+x")
+	mkdir -p "$sb_custom/state"
+	printf 'custom-only\t%s\n' "$bare_custom" > "$sb_custom/state/sources.tsv"
+	out=$(run_proj "$sb_custom" skill sources --json)
+	printf '%s' "$out" | jq -e '
+		length == 2 and
+		any(.[]; .name == "custom-only") and
+		any(.[]; .name == "mattpocock") and
+		(any(.[]; .name == "pstack") | not) and
+		(any(.[]; .name == "humanlayer") | not)
+	' >/dev/null || fail "custom non-empty sources.tsv should not inject pstack or humanlayer: $out"
+
+	# 5. Fresh manifest_apply with custom/offline pstack + humanlayer URLs matches dry-run
+	local sb_hl bare_hl bare_ps bare_mp snap_hl
+	sb_hl=$(make_sandbox)
+	bare_mp=$(make_bare_repo "$sb_hl" "mattpocock" "skills/m/SKILL.md" "---
+name: m
+description: m
+---
+m")
+	bare_ps=$(make_bare_repo "$sb_hl" "pstack" "skills/p/SKILL.md" "---
+name: p
+description: p
+---
+p")
+	bare_hl=$(make_bare_repo "$sb_hl" "humanlayer" "plugins/dev/skills/show-me/SKILL.md" "---
+name: show-me
+description: Show me skill
+---
+show-me v1")
+	snap_hl="$sb_hl/snap"
+	mkdir -p "$snap_hl"
+	printf 'mattpocock\t%s\npstack\t%s\nhumanlayer\t%s\n' "$bare_mp" "$bare_ps" "$bare_hl" > "$snap_hl/skills-sources.tsv"
+	out=$(run_proj "$sb_hl" manifest apply "$snap_hl" --json)
+	printf '%s' "$out" | jq -e '
+		(.errors | length == 0) and
+		(.sources | length == 3) and
+		all(.sources[]; .action == "add" and .detail == "added and synced")
+	' >/dev/null || fail "manifest apply fresh sandbox default sources edge handling failed: $out"
+
+	# 6. Nested plugins/<plugin>/skills/<skill>/SKILL.md + frontmatter name: fallback (CRLF, quotes, body decoy)
+	add_skill_commit "$sb_hl" "$bare_hl" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Quoted CRLF aliased skill"\r\n---\r\nname: decoy-skill\r\nbody v1' "add aliased-skill"
+	run_proj "$sb_hl" skill sync humanlayer >/dev/null
+
+	out=$(run_proj "$sb_hl" skill list humanlayer --json)
+	printf '%s' "$out" | jq -e '
+		any(.[]; .skill == "show-me" and .category == "root" and .description == "Show me skill") and
+		any(.[]; .skill == "aliased-skill" and .category == "root" and .description == "Quoted CRLF aliased skill")
+	' >/dev/null || fail "skill list failed on nested plugins/ + frontmatter name layout: $out"
+
+	run_proj "$sb_hl" skill install humanlayer show-me --scope user >/dev/null
+	run_proj "$sb_hl" skill install humanlayer aliased-skill --scope user >/dev/null
+	[ -f "$sb_hl/home/.agents/skills/show-me/SKILL.md" ] || fail "missing nested show-me install"
+	[ -f "$sb_hl/home/.agents/skills/aliased-skill/SKILL.md" ] || fail "missing frontmatter-fallback aliased-skill install"
+
+	if run_proj "$sb_hl" skill install humanlayer decoy-skill --scope user >/dev/null 2>&1; then
+		fail "body-only name: decoy-skill must NOT be matched as YAML frontmatter"
+	fi
+
+	out=$(run_proj "$sb_hl" skill installed --json)
+	printf '%s' "$out" | jq -e '
+		any(.[]; .skill == "show-me" and .status == "current" and (.sha | length > 0)) and
+		any(.[]; .skill == "aliased-skill" and .status == "current" and (.sha | length > 0))
+	' >/dev/null || fail "installed skills should report current with sha: $out"
+
+	# Staleness & upgrade detection for frontmatter-fallback skill
+	add_skill_commit "$sb_hl" "$bare_hl" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Quoted CRLF aliased skill"\r\n---\r\nbody v2' "bump aliased-skill"
+	run_proj "$sb_hl" skill sync humanlayer >/dev/null
+	out=$(run_proj "$sb_hl" skill installed --json)
+	printf '%s' "$out" | jq -e 'any(.[]; .skill == "aliased-skill" and .status == "outdated")' >/dev/null || fail "aliased-skill should detect outdated status: $out"
+
+	out=$(run_proj "$sb_hl" skill doctor --json)
+	printf '%s' "$out" | jq -e 'length == 0' >/dev/null || fail "expected clean skill doctor output, got: $out"
+}
+
+# ----------------------------------------------------------------------------
+test_headless_skill_source_add_and_install_preset() {
+	local sb bare_hl out
+	sb=$(make_sandbox)
+	bare_hl=$(make_bare_repo "$sb" "customhl" "plugins/core/skills/show-me/SKILL.md" "---
+name: show-me
+description: Show me
+---
+show-me")
+	add_skill_commit "$sb" "$bare_hl" "plugins/core/skills/rpi/SKILL.md" "---
+name: rpi
+description: RPI workflow
+---
+rpi" "add rpi"
+	add_skill_commit "$sb" "$bare_hl" "plugins/extra/skills/visual-pr/SKILL.md" "---
+name: visual-pr
+description: Visual PR
+---
+visual-pr" "add visual-pr"
+
+	# 1. proj skill source-add success + rejection paths
+	run_proj "$sb" skill source-add customhl "$bare_hl" >/dev/null
+	out=$(run_proj "$sb" skill sources --json)
+	printf '%s' "$out" | jq -e --arg u "$bare_hl" 'any(.[]; .name == "customhl" and .url == $u)' >/dev/null || fail "source-add did not register customhl: $out"
+
+	if run_proj "$sb" skill source-add customhl "$bare_hl" >/dev/null 2>&1; then
+		fail "duplicate skill source-add must fail"
+	fi
+	if run_proj "$sb" skill source-add "../bad" "$bare_hl" >/dev/null 2>&1; then
+		fail "invalid source name must fail"
+	fi
+	if run_proj "$sb" skill source-add "badurl" "https://user:pass@example.com/repo.git" >/dev/null 2>&1; then
+		fail "credentialed URL must fail in skill source-add"
+	fi
+	if run_proj "$sb" skill source-add only-one-arg >/dev/null 2>&1; then
+		fail "missing URL arg must fail in skill source-add"
+	fi
+
+	run_proj "$sb" skill sync customhl >/dev/null
+
+	# 2. proj skill install-preset user scope (comments, blanks, whitespace trimmed)
+	printf '# preset header\n\n  show-me  \n# skip\nrpi\nvisual-pr\n' > "$sb/state/presets/customhl.txt"
+	out=$(run_proj "$sb" skill install-preset customhl)
+	assert_contains "$out" "installed: show-me (user)" "user preset install output"
+	[ -f "$sb/home/.agents/skills/show-me/SKILL.md" ] || fail "missing user preset show-me"
+	[ -f "$sb/home/.agents/skills/rpi/SKILL.md" ] || fail "missing user preset rpi"
+	[ -f "$sb/home/.agents/skills/visual-pr/SKILL.md" ] || fail "missing user preset visual-pr"
+
+	# 3. proj skill install-preset project scope
+	mkdir -p "$sb/projects/work/app-repo/.git"
+	out=$(run_proj "$sb" skill install-preset customhl --scope project --project work/app-repo)
+	assert_contains "$out" "installed: rpi (project)" "project preset install output"
+	[ -f "$sb/projects/work/app-repo/.agents/skills/show-me/SKILL.md" ] || fail "missing project preset show-me"
+	[ -f "$sb/projects/work/app-repo/.agents/skills/rpi/SKILL.md" ] || fail "missing project preset rpi"
+	[ -f "$sb/projects/work/app-repo/.agents/skills/visual-pr/SKILL.md" ] || fail "missing project preset visual-pr"
+
+	# 4. Error paths for install-preset
+	if run_proj "$sb" skill install-preset unknown-src >/dev/null 2>&1; then
+		fail "unknown source must fail in install-preset"
+	fi
+	if run_proj "$sb" skill install-preset "../evil" >/dev/null 2>&1; then
+		fail "path traversal source must fail in install-preset"
+	fi
+	if run_proj "$sb" skill install-preset "a/b" >/dev/null 2>&1; then
+		fail "slash source name must fail in install-preset"
+	fi
+	run_proj "$sb" skill source-add nopreset "$bare_hl" >/dev/null
+	if run_proj "$sb" skill install-preset nopreset >/dev/null 2>&1; then
+		fail "missing preset file must fail in install-preset"
+	fi
+	printf '# comments only\n\n' > "$sb/state/presets/nopreset.txt"
+	if run_proj "$sb" skill install-preset nopreset >/dev/null 2>&1; then
+		fail "empty/comments-only preset file must fail in install-preset"
+	fi
+	printf 'show-me\nmissing-skill\n' > "$sb/state/presets/nopreset.txt"
+	run_proj "$sb" skill sync nopreset >/dev/null
+	if run_proj "$sb" skill install-preset nopreset >/dev/null 2>&1; then
+		fail "install-preset must fail non-zero if any skill in preset is missing"
+	fi
+	if run_proj "$sb" skill install-preset customhl --project work/app-repo >/dev/null 2>&1; then
+		fail "--project without --scope project must fail"
+	fi
+
+	# 5. Help text covers new subcommands
+	out=$(run_proj "$sb" --help)
+	assert_contains "$out" "proj skill source-add" "help lists proj skill source-add"
+	assert_contains "$out" "proj skill install-preset" "help lists proj skill install-preset"
+}
+
+# ----------------------------------------------------------------------------
+test_proj_pr_audit_oxlint_gate() {
+	local sb r_ox out rc=0
+	sb=$(make_sandbox)
+	r_ox="$sb/repo-ox"
+	mkdir -p "$r_ox/tools/kb/lib"
+	git -C "$r_ox" init -b main >/dev/null 2>&1
+	printf '# Repo\n' > "$r_ox/README.md"
+	printf '{"rules":{"no-empty":"error"}}\n' > "$r_ox/.oxlintrc.json"
+	printf 'export const VAL = "CLEAN_COMMITTED";\n' > "$r_ox/tools/kb/lib/sample.mjs"
+	git -C "$r_ox" add -A && git -C "$r_ox" commit -m "init" >/dev/null 2>&1
+	git -C "$r_ox" checkout -b feat >/dev/null 2>&1
+	printf 'export function getVal() { return VAL; }\n' >> "$r_ox/tools/kb/lib/sample.mjs"
+	git -C "$r_ox" add -A && git -C "$r_ox" commit -m "add fn" >/dev/null 2>&1
+	# Dirty working-tree content must NEVER be linted by pr-audit (only --head blobs)
+	printf 'export const DIRTY = "DIRTY_WORKING_TREE";\n' >> "$r_ox/tools/kb/lib/sample.mjs"
+
+	# 1. Active oxlint pass path
+	local pass_bin="$sb/mock-pass-bin"
+	mkdir -p "$pass_bin"
+	cat > "$pass_bin/oxlint" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg=""
+target=""
+for a in "$@"; do
+  case "$a" in
+    *.oxlintrc.json) cfg="$a" ;;
+    tools/kb/lib/sample.mjs) target="$a" ;;
+  esac
+done
+[ -n "$cfg" ] && [ -f "$cfg" ] || { echo "missing config arg" >&2; exit 2; }
+[ -n "$target" ] && [ -f "$target" ] || { echo "missing target arg" >&2; exit 2; }
+grep -q "CLEAN_COMMITTED" "$target" || { echo "missing committed content" >&2; exit 2; }
+if grep -q "DIRTY_WORKING_TREE" "$target"; then
+  echo "linted dirty working tree instead of HEAD blob" >&2
+  exit 2
+fi
+printf '{"diagnostics":[],"number_of_files":1}\n'
+EOF
+	chmod +x "$pass_bin/oxlint"
+
+	out=$(PATH="$pass_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.oxlint.status == "pass" and .checks.oxlint.target_count == 1 and .checks.oxlint.diagnostic_count == 0' >/dev/null || fail "active oxlint pass path failed: $out"
+
+	# 2. Active oxlint fail path
+	local fail_bin="$sb/mock-fail-bin"
+	mkdir -p "$fail_bin"
+	cat > "$fail_bin/oxlint" <<'EOF'
+#!/usr/bin/env bash
+printf '{"diagnostics":[{"filename":"tools/kb/lib/sample.mjs","severity":"error","code":"eslint(no-empty)","message":"Unexpected empty block statements","labels":[{"span":{"line":2,"column":10}}]}],"number_of_files":1}\n'
+exit 1
+EOF
+	chmod +x "$fail_bin/oxlint"
+
+	rc=0
+	out=$(PATH="$fail_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD --json) || rc=$?
+	assert_eq "$rc" "1" "active oxlint failure must exit 1"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.oxlint.status == "fail" and .checks.oxlint.diagnostic_count == 1 and (.checks.oxlint.diagnostics[0] | contains("tools/kb/lib/sample.mjs:2:10"))' >/dev/null || fail "active oxlint fail JSON failed: $out"
+
+	rc=0
+	out=$(PATH="$fail_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD) || rc=$?
+	assert_eq "$rc" "1" "active oxlint human failure must exit 1"
+	assert_contains "$out" "[oxlint:fail]" "human output marks oxlint fail"
+	assert_contains "$out" "eslint(no-empty)" "human output includes oxlint diagnostic"
+
+	# 3. Missing oxlint binary fallback -> skipped_missing_binary without crash
+	local no_oxlint_bin="$sb/no-oxlint-bin" tool tool_path
+	mkdir -p "$no_oxlint_bin"
+	for tool in bash env dirname readlink python3 git cat awk grep mkdir rm mv mktemp tr wc cut sort head tail sed jq realpath find cp chmod touch; do
+		tool_path=$(command -v "$tool" 2>/dev/null || true)
+		[ -n "$tool_path" ] && [ -x "$tool_path" ] && ln -sf "$tool_path" "$no_oxlint_bin/$tool"
+	done
+
+	out=$(PATH="$no_oxlint_bin" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.oxlint.status == "skip" and .checks.oxlint.reason == "skipped_missing_binary"' >/dev/null || fail "missing oxlint fallback JSON failed: $out"
+
+	out=$(PATH="$no_oxlint_bin" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD)
+	assert_contains "$out" "skipped_missing_binary" "human output records skipped_missing_binary"
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -5056,5 +5344,8 @@ run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI z
 run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough
 run_test "proj web doctor probes supervisor, listener ownership, allowed hosts, /mcp write fence, and redaction" test_proj_web_doctor_probes_and_hygiene
 run_test "proj pr-audit classifies LOW/MEDIUM/HIGH risk, enforces rollback plan, scans leaks, and checks SKILL.md parity" test_proj_pr_audit_risk_and_preflight
+run_test "proj_init seeds humanlayer source/preset hermetically and handles nested plugins/ + frontmatter fallback" test_humanlayer_init_presets_and_frontmatter_layout
+run_test "proj skill source-add and install-preset validate inputs and install user/project scopes non-interactively" test_headless_skill_source_add_and_install_preset
+run_test "proj pr-audit oxlint gate passes, fails deterministically, and records skipped_missing_binary when absent" test_proj_pr_audit_oxlint_gate
 
 printf 'All tools/proj tests passed.\n'
