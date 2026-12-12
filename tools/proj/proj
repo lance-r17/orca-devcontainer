@@ -621,8 +621,12 @@ spin_do() {
 		echo "spin_do: missing command" >&2
 		return 1
 	fi
+	if [ -z "${PROJ_DIR:-}" ] || [ ! -r "$PROJ_DIR/lib.sh" ]; then
+		echo "spin_do: missing PROJ_DIR or unreadable lib.sh" >&2
+		return 1
+	fi
 	local title="$1"; shift
-	gum spin --spinner dot --title "$title" --show-error -- bash -c 'source "$1/lib.sh" && shift && "$@"' _ "$PROJ_DIR" "$@"
+	gum spin --spinner dot --title="$title" --show-error -- bash -c 'source "$1/lib.sh" && shift && "$@"' _ "$PROJ_DIR" "$@"
 }
 
 # pick_category <header> [allow-root] → prints category name (or "root")
@@ -810,12 +814,39 @@ screen_skills_browse() {
 	sc=$(pick_scope) || return
 	read -r scope project <<< "$sc"
 
-	local line skilldir skill
+	local line tab_count skillfile skilldir col3 skill expected_skill
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
-		skilldir=$(dirname "$(printf '%s' "$line" | cut -f1)")
-		skill=$(printf '%s' "$line" | cut -s -f3)
+		if _has_control_chars "${line//$'\t'/}"; then
+			gum style --foreground 1 "failed: malformed skill selection"
+			continue
+		fi
+		tab_count=$(printf '%s' "$line" | LC_ALL=C tr -cd '\t' | wc -c | tr -d ' ')
+		if [ "$tab_count" -ne 4 ]; then
+			gum style --foreground 1 "failed: malformed skill selection"
+			continue
+		fi
+		skillfile=$(printf '%s' "$line" | cut -s -f1)
+		col3=$(printf '%s' "$line" | cut -s -f3)
+		if [ -z "$skillfile" ] || [[ "$skillfile" != */SKILL.md ]] || [ -L "$skillfile" ] || [ ! -f "$skillfile" ]; then
+			gum style --foreground 1 "failed: malformed skill selection"
+			continue
+		fi
+		skilldir=$(dirname "$skillfile")
+		skill="$col3"
 		[[ -n "$skill" ]] || skill=$(basename "$skilldir")
+		if ! _is_safe_name "$skill"; then
+			gum style --foreground 1 "failed: invalid skill name"
+			continue
+		fi
+		expected_skill=$(_skill_scan_frontmatter name "$skilldir" "") || {
+			gum style --foreground 1 "failed: invalid skill metadata ($skill)"
+			continue
+		}
+		if [ "$skill" != "$expected_skill" ]; then
+			gum style --foreground 1 "failed: skill name mismatch ($skill)"
+			continue
+		fi
 		if skill_install_dir "$source_name" "$skilldir" "$scope" "$project" "$skill"; then
 			gum style --foreground 2 "installed: $skill ($scope)"
 		else

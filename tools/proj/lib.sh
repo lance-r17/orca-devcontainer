@@ -3430,14 +3430,22 @@ skill_sync() {
 	_proj_git_clean - clone --depth 1 --quiet -- "$url" "$dir"
 }
 
-# _skill_scan_frontmatter <list|find> <source-dir> <manifest-or-target>
-# Single shared YAML frontmatter parser used by both skill_list_rows and _skill_dir_in_source.
+# _skill_scan_frontmatter <list|find|name> <source-dir> <manifest-or-target>
+# Single shared YAML frontmatter parser used by skill_list_rows, _skill_dir_in_source,
+# and TUI skill selection validation.
 _skill_scan_frontmatter() {
 	python3 -c '
 import os, re, sys
 
 mode, root_dir, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 abs_root = os.path.abspath(root_dir)
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+def is_safe_name(val):
+    return bool(val and SAFE_NAME_RE.match(val))
+
+def has_unsafe_tsv_chars(val):
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in val)
 
 def parse_yaml_scalar(raw):
     s = raw.strip()
@@ -3515,17 +3523,18 @@ def parse_yaml_scalar(raw):
 def parse_frontmatter(path):
     try:
         if os.path.islink(path) or not os.path.isfile(path):
-            return "", ""
+            return False, "", ""
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read(65536)
     except OSError:
-        return "", ""
+        return False, "", ""
     lines = text.splitlines()
     if not lines:
-        return "", ""
+        return False, "", ""
     first = lines[0].lstrip("\ufeff").rstrip(" \t")
     if first != "---":
-        return "", ""
+        return False, "", ""
+    saw_name = False
     name = ""
     desc = ""
     in_desc_block = False
@@ -3541,7 +3550,8 @@ def parse_frontmatter(path):
                     in_desc_block = False
                 continue
             in_desc_block = False
-        if not name and line.startswith("name:"):
+        if not saw_name and line.startswith("name:"):
+            saw_name = True
             name = parse_yaml_scalar(line[5:])
         elif not desc and line.startswith("description:"):
             raw_d = line[12:].strip()
@@ -3551,14 +3561,37 @@ def parse_frontmatter(path):
                 if raw_d.startswith((">-", "|-", ">", "|")):
                     raw_d = raw_d.lstrip(">|-").strip()
                 desc = parse_yaml_scalar(raw_d)
-    return name, desc.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    clean_desc = "".join(" " if (ord(c) < 0x20 or ord(c) == 0x7F) else c for c in desc)
+    return saw_name, name, clean_desc
+
+if mode == "name":
+    f = os.path.join(abs_root, "SKILL.md")
+    if has_unsafe_tsv_chars(abs_root) or has_unsafe_tsv_chars(f) or os.path.islink(f) or not os.path.isfile(f):
+        sys.exit(1)
+    saw_name, sname, _ = parse_frontmatter(f)
+    if saw_name:
+        if not is_safe_name(sname):
+            sys.exit(1)
+    else:
+        sname = os.path.basename(abs_root)
+        if not is_safe_name(sname):
+            sys.exit(1)
+    print(sname)
+    sys.exit(0)
 
 if mode == "find":
+    if not is_safe_name(arg):
+        sys.exit(0)
     for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        if has_unsafe_tsv_chars(dirpath):
+            continue
         if "SKILL.md" in filenames:
-            sname, _ = parse_frontmatter(os.path.join(dirpath, "SKILL.md"))
-            if sname == arg:
+            f = os.path.join(dirpath, "SKILL.md")
+            if os.path.islink(f) or has_unsafe_tsv_chars(f):
+                continue
+            saw_name, sname, _ = parse_frontmatter(f)
+            if saw_name and is_safe_name(sname) and sname == arg:
                 print(dirpath)
                 sys.exit(0)
     sys.exit(0)
@@ -3583,6 +3616,8 @@ if mode == "list":
                 skill_files.append(f)
     skill_files.sort()
     for f in skill_files:
+        if has_unsafe_tsv_chars(f):
+            continue
         skilldir = os.path.dirname(f)
         parent = os.path.dirname(skilldir)
         if parent == abs_root:
@@ -3591,9 +3626,16 @@ if mode == "list":
             cat = os.path.basename(parent)
             if cat == "skills":
                 cat = "root"
-        sname, desc = parse_frontmatter(f)
-        if not sname:
+        if not cat or has_unsafe_tsv_chars(cat):
+            continue
+        saw_name, sname, desc = parse_frontmatter(f)
+        if saw_name:
+            if not is_safe_name(sname):
+                continue
+        else:
             sname = os.path.basename(skilldir)
+            if not is_safe_name(sname):
+                continue
         status = "✓" if sname in installed else " "
         sys.stdout.write(f"{f}\t{cat}\t{sname}\t{status}\t{desc}\n")
 ' "$1" "$2" "$3"
@@ -3604,6 +3646,7 @@ if mode == "list":
 # productivity); "root" when the skill sits directly under the source root.
 # status = ✓ when the skill is recorded in the install manifest, else blank.
 skill_list_rows() {
+	[ -n "${1:-}" ] && _is_safe_name "$1" || return 0
 	local dir="$PROJ_CACHE/sources/$1"
 	[ -d "$dir" ] || return 0
 	_skill_scan_frontmatter list "$dir" "$PROJ_MANIFEST"
@@ -3649,7 +3692,7 @@ _skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
 	[ -d "$root" ] || return 0
 	found=$(find "$root" -type d -name "$skill" -not -path '*/.git/*' \
 		-exec test -f '{}/SKILL.md' ';' -print -quit 2>/dev/null)
-	if [ -n "$found" ]; then
+	if [ -n "$found" ] && ! _has_control_chars "$found" && _skill_scan_frontmatter name "$found" "" >/dev/null; then
 		printf '%s\n' "$found"
 		return 0
 	fi
@@ -3676,6 +3719,10 @@ skill_install_dir() {
 	fi
 	if [ "$scope" != "user" ] && [ "$scope" != "project" ]; then
 		echo "invalid install scope: $scope" >&2
+		return 1
+	fi
+	if [ -z "$sdir" ] || _has_control_chars "$sdir"; then
+		echo "refusing skill install from unsafe source path: $sdir" >&2
 		return 1
 	fi
 	if [ ! -f "$sdir/SKILL.md" ]; then
