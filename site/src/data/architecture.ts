@@ -736,8 +736,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill install-preset SOURCE [--scope user|project] [--project CATEGORY/REPO_NAME]',
       description: {
-        en: 'Plain-text headless command (rejects --json with exit 2): non-interactively install every non-comment skill in ~/.config/proj/presets/SOURCE.txt via skill_install (defaults to --scope user; --scope project requires --project CATEGORY/REPO_NAME; exits 2 on unknown flags, missing flag values, or wrong arg count; exits 1 on invalid --scope, missing/invalid --project, unknown source, missing/empty/symlinked preset, or any failed install).',
-        'zh-cn': '纯文本无头命令（传 --json 退出 2）：非交互安装 ~/.config/proj/presets/SOURCE.txt 中的全部非注释预设技能（默认 --scope user；--scope project 需传 --project CATEGORY/REPO_NAME；未知标志、缺少取值或参数个数错误退出 2；非法 --scope、缺失/无效 --project、未知源、预设缺失/为空/软链或任一安装失败退出 1）。',
+        en: 'Plain-text headless command (does not support --json): non-interactively install every non-comment skill in ~/.config/proj/presets/SOURCE.txt via skill_install (defaults to --scope user; --scope project requires --project CATEGORY/REPO_NAME; exits 2 on unknown standalone flags such as standalone --json, missing option values, or wrong positional count; exits 1 on invalid option values such as --scope bogus or --scope --json, invalid/missing --project, unknown source, missing/empty/symlinked preset, or failed install).',
+        'zh-cn': '纯文本无头命令（不支持 --json）：非交互安装 ~/.config/proj/presets/SOURCE.txt 中的全部非注释预设技能（默认 --scope user；--scope project 需传 --project CATEGORY/REPO_NAME；未知独立标志如独立 --json、缺少选项取值或位置参数个数错误退出 2；无效选项取值如 --scope bogus 或 --scope --json、无效/缺失 --project、未知源、预设缺失/为空/软链或安装失败退出 1）。',
       },
     },
     {
@@ -771,8 +771,8 @@ export const CLI_CONTRACTS = {
     {
       command: 'proj skill source-add SOURCE GIT_URL',
       description: {
-        en: 'Plain-text headless command (rejects --json with exit 2): register a skill source in ~/.config/proj/sources.tsv after validating ^[A-Za-z0-9][A-Za-z0-9._-]*$ (starts with ASCII letter/digit), rejecting HTTP(S)/file userinfo and SSH passwords while allowing passwordless SSH usernames (e.g. ssh://git@example.org/demo.git), rejecting tokens/traversal/query/fragment, and refusing duplicates (exits 2 on missing/extra args or unknown flags; exits 1 on invalid name/URL or duplicate source; run proj skill sync SOURCE afterward).',
-        'zh-cn': '纯文本无头命令（传 --json 退出 2）：向 ~/.config/proj/sources.tsv 注册新技能源，校验名称符合 ^[A-Za-z0-9][A-Za-z0-9._-]*$（ASCII 字母或数字开头），拒绝 HTTP(S)/file userinfo 与 SSH 密码而允许无密码 SSH 用户名（如 ssh://git@example.org/demo.git），拒绝令牌/路径穿越/查询串/片段与重名覆盖（缺参/多参/未知标志退出 2；非法名称、被拒 URL 或重名退出 1；随后执行 proj skill sync SOURCE）。',
+        en: 'Plain-text headless command (does not support --json): register a skill source in ~/.config/proj/sources.tsv after validating ^[A-Za-z0-9][A-Za-z0-9._-]*$ (starts with ASCII letter/digit), rejecting HTTP(S)/file userinfo and SSH passwords while allowing passwordless SSH usernames (e.g. ssh://git@example.org/demo.git), rejecting tokens/traversal/query/fragment, and refusing duplicates (checks argument count, not flag names: exits 2 on missing/extra args including appended --json; exits 1 on invalid operands including --json in an operand slot, malformed name, rejected URL, or duplicate source; run proj skill sync SOURCE afterward).',
+        'zh-cn': '纯文本无头命令（不支持 --json）：向 ~/.config/proj/sources.tsv 注册新技能源，校验名称符合 ^[A-Za-z0-9][A-Za-z0-9._-]*$（ASCII 字母或数字开头），拒绝 HTTP(S)/file userinfo 与 SSH 密码而允许无密码 SSH 用户名（如 ssh://git@example.org/demo.git），拒绝令牌/路径穿越/查询串/片段与重名覆盖（按参数数量而非标志名校验：缺参/多参含附加 --json 退出 2；无效位置参数含参数槽位中的 --json、非法名称、被拒 URL 或重名退出 1；随后执行 proj skill sync SOURCE）。',
       },
     },
     {

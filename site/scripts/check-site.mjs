@@ -406,8 +406,55 @@ function checkDist() {
     if (/verified continuously by proj web doctor|Dockerfile\*/.test(html)) {
       errors.push(`Stale Round-1 audit phrase found in rendered HTML on ${route}`);
     }
-    if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(html)) {
+    const htmlPlain = html.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ');
+    if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(htmlPlain)) {
       errors.push(`Stale blanket --json promise found in rendered HTML on ${route}`);
+    }
+    if (/rejects --json with exit 2|exit 2 if passed|do not accept --json and exit 2|传 --json 退出 2|传入时以退出码 2 拒绝/.test(htmlPlain)) {
+      errors.push(`Overbroad --json exit-2 claim found in rendered HTML on ${route}`);
+    }
+
+    if (route === '/proj-cli/' || route === '/zh-cn/proj-cli/') {
+      const isZhRoute = route === '/zh-cn/proj-cli/';
+      const tableRows = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+      const rowTexts = tableRows.map((row) => row.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim());
+      const sourceAddRow = rowTexts.find((txt) => txt.includes('proj skill source-add SOURCE GIT_URL'));
+      const installPresetRow = rowTexts.find((txt) => txt.includes('proj skill install-preset SOURCE'));
+
+      const sourceAddTokens = isZhRoute
+        ? ['不支持 --json', '参数数量', '附加 --json', '退出 2', '参数槽位', '退出 1']
+        : ['does not support --json', 'argument count', 'appended --json', 'exits 2', 'operand slot', 'exits 1'];
+      if (!sourceAddRow) {
+        errors.push(`Rendered HTML on ${route} missing proj skill source-add table row`);
+      } else {
+        for (const tok of sourceAddTokens) {
+          if (!sourceAddRow.includes(tok)) {
+            errors.push(`Rendered HTML source-add row on ${route} missing "${tok}"`);
+          }
+        }
+      }
+
+      const installPresetTokens = isZhRoute
+        ? ['不支持 --json', '独立 --json', '退出 2', '--scope --json', '退出 1']
+        : ['does not support --json', 'standalone --json', 'exits 2', '--scope --json', 'exits 1'];
+      if (!installPresetRow) {
+        errors.push(`Rendered HTML on ${route} missing proj skill install-preset table row`);
+      } else {
+        for (const tok of installPresetTokens) {
+          if (!installPresetRow.includes(tok)) {
+            errors.push(`Rendered HTML install-preset row on ${route} missing "${tok}"`);
+          }
+        }
+      }
+
+      const proseJsonTokens = isZhRoute
+        ? ['不支持 --json', '位置参数槽位', '独立传入 --json', '--scope --json']
+        : ['does not support --json', 'operand slot', 'standalone --json', '--scope --json'];
+      for (const tok of proseJsonTokens) {
+        if (!htmlPlain.includes(tok)) {
+          errors.push(`Rendered HTML prose on ${route} missing "${tok}"`);
+        }
+      }
     }
 
     const mainMatch = html.match(/<main\b[^>]*>[\s\S]*?<\/main>/i);
@@ -1446,8 +1493,54 @@ function checkMarkdownAndLlms() {
       if (/verified continuously by proj web doctor|Dockerfile\*/.test(md)) {
         errors.push(`${relMd} contains stale Round-1 audit phrase`);
       }
-      if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(md)) {
+      const mdPlain = md.replace(/`/g, '').replace(/\s+/g, ' ');
+      if (/every operation below works headlessly with|所有子命令均支持无头自动化执行与/.test(mdPlain)) {
         errors.push(`${relMd} contains stale blanket --json promise`);
+      }
+      if (/rejects --json with exit 2|exit 2 if passed|do not accept --json and exit 2|传 --json 退出 2|传入时以退出码 2 拒绝/.test(mdPlain)) {
+        errors.push(`${relMd} contains overbroad --json exit-2 claim`);
+      }
+
+      if (route === '/proj-cli/' || route === '/zh-cn/proj-cli/') {
+        const isZhRoute = route === '/zh-cn/proj-cli/';
+        const mdLines = md.split(/\r?\n/).map((ln) => ln.replace(/`/g, ''));
+        const sourceAddMdRow = mdLines.find((ln) => ln.startsWith('|') && ln.includes('proj skill source-add SOURCE GIT_URL'));
+        const installPresetMdRow = mdLines.find((ln) => ln.startsWith('|') && ln.includes('proj skill install-preset SOURCE'));
+
+        const sourceAddTokens = isZhRoute
+          ? ['不支持 --json', '参数数量', '附加 --json', '退出 2', '参数槽位', '退出 1']
+          : ['does not support --json', 'argument count', 'appended --json', 'exits 2', 'operand slot', 'exits 1'];
+        if (!sourceAddMdRow) {
+          errors.push(`${relMd} missing proj skill source-add GFM table row`);
+        } else {
+          for (const tok of sourceAddTokens) {
+            if (!sourceAddMdRow.includes(tok)) {
+              errors.push(`${relMd} source-add row missing "${tok}"`);
+            }
+          }
+        }
+
+        const installPresetTokens = isZhRoute
+          ? ['不支持 --json', '独立 --json', '退出 2', '--scope --json', '退出 1']
+          : ['does not support --json', 'standalone --json', 'exits 2', '--scope --json', 'exits 1'];
+        if (!installPresetMdRow) {
+          errors.push(`${relMd} missing proj skill install-preset GFM table row`);
+        } else {
+          for (const tok of installPresetTokens) {
+            if (!installPresetMdRow.includes(tok)) {
+              errors.push(`${relMd} install-preset row missing "${tok}"`);
+            }
+          }
+        }
+
+        const mdProseTokens = isZhRoute
+          ? ['不支持 --json', '位置参数槽位', '独立传入 --json', '--scope --json']
+          : ['does not support --json', 'operand slot', 'standalone --json', '--scope --json'];
+        for (const tok of mdProseTokens) {
+          if (!mdPlain.includes(tok)) {
+            errors.push(`${relMd} missing "${tok}"`);
+          }
+        }
       }
 
       for (const chrome of FORBIDDEN_UI_CHROME) {
