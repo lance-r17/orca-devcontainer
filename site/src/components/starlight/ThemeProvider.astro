@@ -1,4 +1,12 @@
-{/* Void Monolith locks pitch-black obsidian dark theme cleanly with zero light flash. */}
+{/* Void Monolith locks pitch-black obsidian dark theme cleanly and restores desktop sidebar collapse state before first paint with zero FOUC. */}
 <script is:inline>
-	document.documentElement.dataset.theme = 'dark';
+	(() => {
+		const root = document.documentElement;
+		root.dataset.theme = 'dark';
+		try {
+			if (root.hasAttribute('data-has-sidebar') && localStorage.getItem('vm-sidebar-collapsed') === 'true') {
+				root.dataset.vmSidebarCollapsed = 'true';
+			}
+		} catch {}
+	})();
 </script>

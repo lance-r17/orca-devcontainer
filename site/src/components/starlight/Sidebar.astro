@@ -1,0 +1,210 @@
+---
+import MobileMenuFooter from 'virtual:starlight/components/MobileMenuFooter';
+import SidebarPersister from '@astrojs/starlight/components/SidebarPersister.astro';
+import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
+import { getLocaleFromPathname } from '../../utils/paths';
+
+const { sidebar } = Astro.locals.starlightRoute;
+const isZh = getLocaleFromPathname(Astro.url.pathname) === 'zh-cn';
+const closeLabel = isZh ? '收起' : 'HIDE';
+const closeAria = isZh ? '收起 — 收起左侧导航栏' : 'HIDE — collapse navigation sidebar';
+const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sidebar (⌘\\ / Ctrl+\\ / [)';
+---
+
+<div class="vm-sidebar-c-bar" data-pagefind-ignore>
+	<span class="vm-sidebar-c-label">INDEX // 07</span>
+	<button
+		type="button"
+		class="vm-sidebar-pill vm-sidebar-close-pill"
+		data-vm-sidebar-close
+		aria-expanded="true"
+		aria-controls="starlight__sidebar"
+		aria-label={closeAria}
+		title={closeTitle}
+		data-pagefind-ignore
+	>
+		<svg
+			viewBox="0 0 16 16"
+			width="11"
+			height="11"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.5"
+			aria-hidden="true"
+		>
+			<path d="M10.5 3.5L6 8l4.5 4.5M4 3.5v9" />
+		</svg>
+		<span>{closeLabel}</span>
+	</button>
+</div>
+
+<SidebarPersister><SidebarSublist sublist={sidebar} /></SidebarPersister>
+
+<div class="md:sl-hidden"><MobileMenuFooter /></div>
+
+<script is:inline aria-hidden="true">
+	(() => {
+		const root = document.documentElement;
+		const pane = document.getElementById('starlight__sidebar');
+		if (
+			pane &&
+			root.hasAttribute('data-has-sidebar') &&
+			root.dataset.vmSidebarCollapsed === 'true' &&
+			matchMedia('(min-width: 50rem)').matches
+		) {
+			pane.inert = true;
+		}
+	})();
+</script>
+
+<script>
+	const STORAGE_KEY = 'vm-sidebar-collapsed';
+	const DESKTOP_MQ = '(min-width: 50rem)';
+
+	function isDesktop(): boolean {
+		return window.matchMedia(DESKTOP_MQ).matches;
+	}
+
+	function hasSidebar(): boolean {
+		return document.documentElement.hasAttribute('data-has-sidebar');
+	}
+
+	function isCollapsed(): boolean {
+		return document.documentElement.dataset.vmSidebarCollapsed === 'true';
+	}
+
+	function writeStoredCollapsed(collapsed: boolean): void {
+		try {
+			localStorage.setItem(STORAGE_KEY, collapsed ? 'true' : 'false');
+		} catch {
+			// Ignore storage failures in private browsing or restricted contexts
+		}
+	}
+
+	function syncAria(collapsed: boolean): void {
+		const expanded = String(!collapsed);
+		document.querySelectorAll<HTMLElement>('[data-vm-sidebar-close], [data-vm-sidebar-open]').forEach((btn) => {
+			btn.setAttribute('aria-expanded', expanded);
+		});
+	}
+
+	function syncSidebarInert(collapsed: boolean): void {
+		const sidebarEl = document.getElementById('starlight__sidebar') as HTMLElement | null;
+		if (!sidebarEl) return;
+		const shouldBeInert = hasSidebar() && isDesktop() && collapsed;
+		if (shouldBeInert && document.activeElement instanceof Node && sidebarEl.contains(document.activeElement)) {
+			focusControl('[data-vm-sidebar-open]');
+		}
+		sidebarEl.inert = shouldBeInert;
+	}
+
+	function isEditableElement(node: EventTarget | Element | null): boolean {
+		if (!(node instanceof Element)) return false;
+		if (node instanceof HTMLElement && node.isContentEditable) return true;
+		return Boolean(node.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
+	}
+
+	function hasOpenDialog(): boolean {
+		return Boolean(document.querySelector('dialog[open]'));
+	}
+
+	function focusControl(selector: string): void {
+		const el = document.querySelector<HTMLElement>(selector);
+		if (!el) return;
+		el.focus({ preventScroll: true });
+		if (document.activeElement !== el) {
+			requestAnimationFrame(() => {
+				const retryEl = document.querySelector<HTMLElement>(selector);
+				retryEl?.focus({ preventScroll: true });
+			});
+		}
+	}
+
+	function setCollapsed(
+		nextCollapsed: boolean,
+		options: { persist?: boolean; focusTarget?: 'open' | 'close' | 'auto' | 'none' } = {},
+	): void {
+		const { persist = true, focusTarget = 'none' } = options;
+		const sidebarEl = document.getElementById('starlight__sidebar');
+		const activeEl = document.activeElement;
+		const activeInsideSidebar = Boolean(sidebarEl && activeEl instanceof Node && sidebarEl.contains(activeEl));
+		const activeIsOpenBtn = Boolean(activeEl instanceof Element && activeEl.matches('[data-vm-sidebar-open]'));
+
+		if (nextCollapsed) {
+			document.documentElement.dataset.vmSidebarCollapsed = 'true';
+		} else {
+			delete document.documentElement.dataset.vmSidebarCollapsed;
+		}
+
+		if (persist) {
+			writeStoredCollapsed(nextCollapsed);
+		}
+
+		syncAria(nextCollapsed);
+		syncSidebarInert(nextCollapsed);
+
+		if (focusTarget === 'open' || (focusTarget === 'auto' && nextCollapsed && activeInsideSidebar)) {
+			focusControl('[data-vm-sidebar-open]');
+		} else if (focusTarget === 'close' || (focusTarget === 'auto' && !nextCollapsed && activeIsOpenBtn)) {
+			focusControl('[data-vm-sidebar-close]');
+		}
+	}
+
+	function initSidebarCollapse(): void {
+		syncAria(isCollapsed());
+		syncSidebarInert(isCollapsed());
+
+		if (document.documentElement.dataset.vmSidebarReady !== 'true') {
+			requestAnimationFrame(() => {
+				requestAnimationFrame(() => {
+					document.documentElement.dataset.vmSidebarReady = 'true';
+				});
+			});
+		}
+
+		if (document.documentElement.dataset.vmSidebarBound === 'true') return;
+		document.documentElement.dataset.vmSidebarBound = 'true';
+
+		const desktopMql = window.matchMedia(DESKTOP_MQ);
+		desktopMql.addEventListener('change', () => {
+			syncSidebarInert(isCollapsed());
+		});
+
+		document.addEventListener('click', (ev: MouseEvent) => {
+			if (!hasSidebar() || !isDesktop()) return;
+			const target = ev.target;
+			if (!(target instanceof Element)) return;
+
+			if (target.closest('[data-vm-sidebar-close]')) {
+				setCollapsed(true, { persist: true, focusTarget: 'open' });
+				return;
+			}
+			if (target.closest('[data-vm-sidebar-open]')) {
+				setCollapsed(false, { persist: true, focusTarget: 'close' });
+			}
+		});
+
+		window.addEventListener('keydown', (ev: KeyboardEvent) => {
+			if (ev.defaultPrevented || ev.isComposing || ev.repeat) return;
+			if (!hasSidebar() || !isDesktop()) return;
+			if (hasOpenDialog()) return;
+			if (isEditableElement(ev.target) || isEditableElement(document.activeElement)) return;
+
+			const isModBackslash =
+				ev.metaKey !== ev.ctrlKey &&
+				!ev.altKey &&
+				!ev.shiftKey &&
+				(ev.key === '\\' || ev.code === 'Backslash');
+			const isBareLeftBracket =
+				ev.key === '[' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+
+			if (!isModBackslash && !isBareLeftBracket) return;
+
+			ev.preventDefault();
+			setCollapsed(!isCollapsed(), { persist: true, focusTarget: 'auto' });
+		});
+	}
+
+	initSidebarCollapse();
+	document.addEventListener('astro:page-load', initSidebarCollapse);
+</script>
