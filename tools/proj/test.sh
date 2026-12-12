@@ -8284,6 +8284,747 @@ if offenses:
 	fi
 }
 
+_make_tui_spin_sandbox() {
+	local sb
+	sb=$(make_sandbox)
+	mkdir -p "$sb/bin" "$sb/state/presets" "$sb/cache/sources" "$sb/projects/experiments" "$sb/home"
+
+	cat > "$sb/bin/gum" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+sub="\${1:-}"
+shift || true
+case "\$sub" in
+	spin)
+		exec "$REAL_PYTHON3" - "\$@" <<'PY'
+import os, sys
+
+args = sys.argv[1:]
+if "--" not in args:
+    sys.stderr.write("mock gum spin: missing -- separator\\n")
+    sys.exit(98)
+sep = args.index("--")
+flags = args[:sep]
+cmd = args[sep + 1:]
+if "--show-error" not in flags:
+    sys.stderr.write("mock gum spin: missing required --show-error flag\\n")
+    sys.exit(97)
+i = 0
+saw_title = False
+while i < len(flags):
+    f = flags[i]
+    if f.startswith("--title="):
+        saw_title = True
+        i += 1
+    elif f == "--title":
+        if i + 1 >= len(flags):
+            sys.stderr.write("mock gum spin: --title missing value\\n")
+            sys.exit(80)
+        if flags[i + 1].startswith("-"):
+            sys.stderr.write(f"mock gum spin: --title rejects dash-leading arg {flags[i + 1]!r}; use --title=...\\n")
+            sys.exit(80)
+        saw_title = True
+        i += 2
+    elif f in ("--spinner", "-s") and i + 1 < len(flags):
+        i += 2
+    else:
+        i += 1
+if not saw_title:
+    sys.stderr.write("mock gum spin: missing --title flag\\n")
+    sys.exit(96)
+if not cmd:
+    sys.stderr.write("mock gum spin: missing command after --\\n")
+    sys.exit(98)
+sb = os.environ.get("PROJ_TEST_SB", "")
+if sb:
+    with open(os.path.join(sb, "gum-events.log"), "a", encoding="utf-8") as fh:
+        fh.write("spin " + " ".join(args) + "\\n")
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
+os.execvpe(cmd[0], cmd, clean_env)
+PY
+		;;
+	choose)
+		printf 'choose %s\n' "\$*" >> "\$PROJ_TEST_SB/gum-events.log"
+		if [ -f "\$PROJ_TEST_SB/gum-script.txt" ] && [ -s "\$PROJ_TEST_SB/gum-script.txt" ]; then
+			line=\$(head -n 1 "\$PROJ_TEST_SB/gum-script.txt")
+			tail -n +2 "\$PROJ_TEST_SB/gum-script.txt" > "\$PROJ_TEST_SB/gum-script.txt.tmp"
+			mv "\$PROJ_TEST_SB/gum-script.txt.tmp" "\$PROJ_TEST_SB/gum-script.txt"
+			[ -n "\$line" ] || exit 1
+			printf '%s\n' "\$line"
+			exit 0
+		fi
+		exit 1 ;;
+	table)
+		cat ;;
+	style)
+		out=()
+		skip=0
+		for a in "\$@"; do
+			if [ "\$skip" -eq 1 ]; then
+				skip=0
+				continue
+			fi
+			case "\$a" in
+				--faint|--bold|--italic) ;;
+				--foreground|--background|--border|--border-foreground|--padding|--margin|--width|--align)
+					skip=1 ;;
+				*)
+					out+=("\$a") ;;
+			esac
+		done
+		if [ "\${#out[@]}" -gt 0 ]; then
+			printf '%s\n' "\${out[*]}"
+		else
+			cat
+		fi ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/gum"
+
+	cat > "$sb/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+stdin_data=$(cat)
+printf '%s\n' "$stdin_data" > "$PROJ_TEST_SB/fzf-last-stdin.txt"
+if [ -f "$PROJ_TEST_SB/fzf-mode.txt" ]; then
+	mode=$(cat "$PROJ_TEST_SB/fzf-mode.txt")
+else
+	mode="cancel"
+fi
+case "$mode" in
+	cancel)
+		exit 1 ;;
+	once-file)
+		if [ -f "$PROJ_TEST_SB/fzf-out.txt" ] && [ -s "$PROJ_TEST_SB/fzf-out.txt" ]; then
+			cat "$PROJ_TEST_SB/fzf-out.txt"
+			: > "$PROJ_TEST_SB/fzf-out.txt"
+			exit 0
+		fi
+		exit 1 ;;
+	skills-alias-and-fallback)
+		printf '%s\n' "$stdin_data" | awk -F'\t' '
+			$3 == "aliased-skill" { print $0 }
+			$1 ~ /\/raw-fallback\/SKILL\.md$/ { printf "%s\t%s\t\t%s\t%s\n", $1, $2, $4, $5 }
+		'
+		exit 0 ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/fzf"
+
+	cat > "$sb/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+	chmod +x "$sb/bin/pgrep"
+
+	cat > "$sb/bin/tailscale" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+	chmod +x "$sb/bin/tailscale"
+
+	printf '%s\n' "$sb"
+}
+
+_run_proj_tui_mock() {
+	local sb="$1"
+	shift || true
+	env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
+		-u QUOTA_HTTP_TOKEN \
+		-u QUOTA_ALLOWED_HOSTS \
+		PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
+		PROJ_ROOT="$sb/projects" \
+		PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" \
+		PROJ_MANIFEST="$sb/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
+		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
+		PROJ_TEST_SB="$sb" \
+		PROJ_NO_ANIM=1 \
+		NO_COLOR=1 \
+		ORCA_BOTS_DIR="$sb/orca-bots" \
+		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
+		GIT_TERMINAL_PROMPT=0 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
+		"$@" \
+		"$PROJ_BIN"
+}
+
+test_tui_spin_do_sources_lib_and_propagates_errors() {
+	local sb bare_src bare_proj proj_clone_dir before_sha new_sha out rc=0
+	sb=$(_make_tui_spin_sandbox)
+
+	# 1. spin_do -> skill_sync against an offline local file:// bare git repo
+	bare_src=$(make_bare_repo "$sb" "mattpocock" "skills/demo-skill/SKILL.md" $'---\nname: demo-skill\ndescription: Demo skill\n---\nv1')
+	printf 'mattpocock\tfile://%s\n' "$bare_src" > "$sb/state/sources.tsv"
+	: > "$sb/state/presets/mattpocock.txt"
+	printf 'cancel' > "$sb/fzf-mode.txt"
+	printf '%s\n' "Skills" "Browse & install" "mattpocock" "Back" "Quit" > "$sb/gum-script.txt"
+
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/sync.err") || rc=$?
+	assert_eq "$rc" "0" "TUI spin_do skill_sync should exit 0 (stderr: $(cat "$sb/sync.err"))"
+	[ -d "$sb/cache/sources/mattpocock/.git" ] || fail "spin_do skill_sync did not clone isolated cache"
+	assert_contains "$(cat "$sb/cache/sources/mattpocock/skills/demo-skill/SKILL.md")" "v1" "synced cache should contain v1"
+	assert_contains "$(cat "$sb/gum-events.log")" "--show-error" "gum spin must pass --show-error"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync mattpocock" "gum spin must run skill_sync"
+
+	# Refresh existing cache via spin_do skill_sync after an upstream bare commit
+	add_skill_commit "$sb" "$bare_src" "skills/demo-skill/SKILL.md" $'---\nname: demo-skill\ndescription: Demo skill\n---\nv2' "bump demo-skill"
+	printf '%s\n' "Skills" "Browse & install" "mattpocock" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" >/dev/null 2>"$sb/sync2.err" || fail "second TUI spin_do skill_sync failed: $(cat "$sb/sync2.err")"
+	assert_contains "$(cat "$sb/cache/sources/mattpocock/skills/demo-skill/SKILL.md")" "v2" "spin_do skill_sync should fast-forward existing cache to v2"
+
+	# 2. spin_do -> proj_fetch_all against an isolated local bare repo + clone
+	bare_proj=$(make_bare_repo "$sb" "sample-proj" "README.md" "hello v1")
+	proj_clone_dir="$sb/projects/experiments/sample-proj"
+	git clone --quiet "file://$bare_proj" "$proj_clone_dir"
+	before_sha=$(git -C "$proj_clone_dir" rev-parse refs/remotes/origin/main)
+	add_skill_commit "$sb" "$bare_proj" "README.md" "hello v2" "upstream project commit"
+	new_sha=$(git -C "$bare_proj" rev-parse refs/heads/main)
+	[ "$before_sha" != "$new_sha" ] || fail "bare project repo commit did not advance"
+
+	printf '%s\n' "Projects" "Fetch all" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" >/dev/null 2>"$sb/fetch.err" || fail "TUI spin_do proj_fetch_all failed: $(cat "$sb/fetch.err")"
+	assert_eq "$(git -C "$proj_clone_dir" rev-parse refs/remotes/origin/main)" "$new_sha" "spin_do proj_fetch_all must update origin/main ref"
+	assert_contains "$(cat "$sb/gum-events.log")" "proj_fetch_all" "gum spin must run proj_fetch_all"
+
+	# 3. spin_do -> web_restart inside TUI _web_manage
+	local svc_port old_pid new_pid
+	svc_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start spin-svc "$svc_port" -- sleep 60 >/dev/null
+	old_pid=$(run_proj "$sb" web status spin-svc --json | jq -r '.pid')
+	[ -n "$old_pid" ] && [ "$old_pid" != "0" ] || fail "failed to start sandbox spin-svc"
+	printf 'once-file' > "$sb/fzf-mode.txt"
+	printf '\nreg\tspin-svc\tspin-svc\t%s\n' "$svc_port" > "$sb/fzf-out.txt"
+	printf '%s\n' "Web services" "Restart" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" PROJ_WEB_START_WAIT_MS=0 >/dev/null 2>"$sb/webrestart.err" || fail "TUI spin_do web_restart failed: $(cat "$sb/webrestart.err")"
+	new_pid=$(run_proj "$sb" web status spin-svc --json | jq -r '.pid')
+	[ -n "$new_pid" ] && [ "$new_pid" != "0" ] && [ "$new_pid" != "$old_pid" ] || fail "spin_do web_restart did not relaunch managed service (old=$old_pid new=$new_pid)"
+	assert_contains "$(cat "$sb/gum-events.log")" "web_restart spin-svc" "gum spin must run web_restart"
+	run_proj "$sb" web stop spin-svc >/dev/null
+
+	# 4. spin_do failure path in TUI propagates stderr diagnostics and non-zero status
+	printf 'cancel' > "$sb/fzf-mode.txt"
+	printf '%s\n' "Skills" "Browse & install" "no-such-source" "Back" "Quit" > "$sb/gum-script.txt"
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/sync-fail.err") || fail "TUI should handle sync failure gracefully"
+	assert_contains "$out" "sync failed for no-such-source" "TUI must report sync failure"
+	assert_contains "$(cat "$sb/sync-fail.err")" "unknown source: no-such-source" "spin_do failure must surface stderr diagnostic"
+
+	# 5. Real production spin_do under set -euo pipefail: external command, helper script, special chars, failure rc, empty command, and BASH_FUNC stripping proof
+	local spin_def helper_script ext_out
+	spin_def=$(awk '/^spin_do\(\) \{/,/^\}/' "$PROJ_BIN")
+	[ -n "$spin_def" ] || fail "could not locate spin_do definition in $PROJ_BIN"
+	assert_not_contains "$spin_def" "export -f" "spin_do must not use export -f"
+	assert_contains "$spin_def" "--show-error" "spin_do must pass --show-error to gum spin"
+
+	helper_script="$sb/helper.sh"
+	cat > "$helper_script" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'helper:%s|%s\n' "$1" "$2"
+EOF
+	chmod +x "$helper_script"
+
+	ext_out=$(env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
+		-u QUOTA_HTTP_TOKEN \
+		-u QUOTA_ALLOWED_HOSTS \
+		PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
+		PROJ_ROOT="$sb/projects" \
+		PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" \
+		PROJ_MANIFEST="$sb/state/installed.tsv" \
+		ORCA_BOTS_DIR="$sb/orca-bots" \
+		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
+		GIT_TERMINAL_PROMPT=0 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
+		PROJ_TEST_SB="$sb" \
+		bash -euo pipefail -c '
+			PROJ_DIR="$1"
+			source "$PROJ_DIR/lib.sh"
+			eval "$2"
+			spin_do "External bash -c" bash -c '\''printf "ext:%s|%s\n" "$1" "$2"'\'' _ "a b; echo nope" '\''$HOME `id` --flag'\''
+			spin_do "-dash-leading-title" bash -c '\''printf "dash:%s\n" "ok"'\''
+			spin_do "Helper script" bash "$3" "space arg" "quote'\''test"
+			parent_only_fn() { echo "leaked"; }
+			export -f parent_only_fn
+			rc_leak=0
+			spin_do "Verify BASH_FUNC stripped" parent_only_fn 2>"$4/leak.err" || rc_leak=$?
+			printf "leak_rc=%s\n" "$rc_leak"
+			rc_fail=0
+			spin_do "Failing cmd" bash -c '\''echo "diag-stderr-42" >&2; exit 42'\'' 2>"$4/fail42.err" || rc_fail=$?
+			printf "fail_rc=%s\n" "$rc_fail"
+			rc_empty1=0
+			spin_do "Empty cmd" 2>"$4/empty1.err" || rc_empty1=$?
+			printf "empty1_rc=%s\n" "$rc_empty1"
+			rc_empty2=0
+			spin_do "Empty str" "" 2>"$4/empty2.err" || rc_empty2=$?
+			printf "empty2_rc=%s\n" "$rc_empty2"
+			rc_nodir=0
+			(PROJ_DIR="" spin_do "Empty dir" true) 2>"$4/nodir.err" || rc_nodir=$?
+			printf "nodir_rc=%s\n" "$rc_nodir"
+		' _ "$PROJ_DIR" "$spin_def" "$helper_script" "$sb" 2>"$sb/ext.err") || fail "direct spin_do tests failed: $(cat "$sb/ext.err")"
+
+	assert_eq "$(cat "$sb/ext.err")" "" "external spin_do commands should emit zero stderr"
+	assert_contains "$ext_out" 'ext:a b; echo nope|$HOME `id` --flag' "spin_do must preserve special-character arguments verbatim"
+	assert_contains "$ext_out" "dash:ok" "spin_do must handle dash-leading titles via --title=..."
+	assert_contains "$ext_out" "helper:space arg|quote'test" "spin_do must execute external helper scripts without export -f errors"
+	assert_eq "$(printf '%s\n' "$ext_out" | awk -F= '$1=="leak_rc"{print $2}')" "127" "mock gum must strip BASH_FUNC_* so export -f cannot satisfy child calls"
+	assert_not_contains "$ext_out" "leaked" "exported parent-only function must not run in stripped gum spin child"
+	assert_contains "$ext_out" "fail_rc=42" "spin_do must propagate exact non-zero exit code"
+	assert_contains "$(cat "$sb/fail42.err")" "diag-stderr-42" "spin_do must propagate stderr diagnostics on failure"
+	assert_contains "$ext_out" "empty1_rc=1" "spin_do with missing command must return non-zero"
+	assert_contains "$(cat "$sb/empty1.err")" "spin_do: missing command" "spin_do missing command must emit diagnostic"
+	assert_contains "$ext_out" "empty2_rc=1" "spin_do with empty command must return non-zero"
+	assert_contains "$(cat "$sb/empty2.err")" "spin_do: missing command" "spin_do empty command must emit diagnostic"
+	assert_contains "$ext_out" "nodir_rc=1" "spin_do with empty PROJ_DIR must return non-zero"
+	assert_contains "$(cat "$sb/nodir.err")" "missing PROJ_DIR" "spin_do with empty PROJ_DIR must emit diagnostic"
+
+	# 6. Hermetic real-gum PTY smoke test (guarded when real gum is installed)
+	if command -v gum >/dev/null 2>&1; then
+		local real_sb real_bare
+		real_sb=$(make_sandbox)
+		mkdir -p "$real_sb/state/presets" "$real_sb/cache/sources" "$real_sb/projects" "$real_sb/home"
+		real_bare=$(make_bare_repo "$real_sb" "mattpocock" "skills/pty-skill/SKILL.md" $'---\nname: pty-skill\ndescription: PTY smoke\n---\npty ok')
+		printf 'mattpocock\tfile://%s\n' "$real_bare" > "$real_sb/state/sources.tsv"
+		"$REAL_PYTHON3" - "$PROJ_DIR" "$spin_def" "$real_sb" "$TEST_GITCONFIG" "$PROJ_TEST_RUN_ID" <<'PY'
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios
+
+proj_dir, spin_def, sb, gitconfig, run_id = sys.argv[1:6]
+env = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
+for k in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GH_HOST", "QUOTA_HTTP_TOKEN", "QUOTA_ALLOWED_HOSTS"):
+    env.pop(k, None)
+env.update({
+    "HOME": f"{sb}/home",
+    "CODEX_HOME": f"{sb}/home/.codex",
+    "CLAUDE_CONFIG_DIR": f"{sb}/home/.claude",
+    "PI_CODING_AGENT_DIR": f"{sb}/home/.pi/agent",
+    "GH_CONFIG_DIR": f"{sb}/home/.config/gh",
+    "QUOTA_STATE": f"{sb}/quota-state",
+    "PROJ_ROOT": f"{sb}/projects",
+    "PROJ_STATE": f"{sb}/state",
+    "PROJ_CACHE": f"{sb}/cache",
+    "PROJ_SOURCES_FILE": f"{sb}/state/sources.tsv",
+    "PROJ_MANIFEST": f"{sb}/state/installed.tsv",
+    "ORCA_BOTS_DIR": f"{sb}/orca-bots",
+    "KB_ROOT": f"{sb}/kb",
+    "PROJ_TEST_RUN_ID": run_id,
+    "GIT_ALLOW_PROTOCOL": "file",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": gitconfig,
+    "TERM": "xterm-256color",
+})
+
+def run_in_pty(bash_snippet):
+    m, s = pty.openpty()
+    proc = None
+    pgid = None
+    try:
+        fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        def set_ctty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        proc = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", bash_snippet, "_", proj_dir, spin_def],
+            stdin=s, stdout=s, stderr=s, env=env, start_new_session=True, preexec_fn=set_ctty, close_fds=True,
+        )
+        pgid = proc.pid
+        os.close(s)
+        s = -1
+        chunks = []
+        while True:
+            r, _, _ = select.select([m], [], [], 10.0)
+            if not r:
+                raise AssertionError("real-gum PTY smoke timed out")
+            try:
+                data = os.read(m, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return proc.wait(timeout=5), b"".join(chunks).decode("utf-8", "replace")
+    finally:
+        if s >= 0:
+            try:
+                os.close(s)
+            except OSError:
+                pass
+        try:
+            os.close(m)
+        except OSError:
+            pass
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, ChildProcessError):
+                pass
+
+rc_ok, out_ok = run_in_pty('PROJ_DIR="$1"; source "$PROJ_DIR/lib.sh"; eval "$2"; spin_do "-Syncing mattpocock..." skill_sync mattpocock')
+assert rc_ok == 0, f"real gum spin skill_sync failed (rc={rc_ok}): {out_ok!r}"
+assert os.path.isfile(f"{sb}/cache/sources/mattpocock/skills/pty-skill/SKILL.md"), "real gum spin did not populate cache"
+
+rc_err, out_err = run_in_pty('PROJ_DIR="$1"; source "$PROJ_DIR/lib.sh"; eval "$2"; spin_do "-Failing..." bash -c "echo real-gum-stderr-42 >&2; exit 42"')
+assert rc_err == 42, f"real gum spin did not propagate exit 42 (got rc={rc_err}): {out_err!r}"
+assert "real-gum-stderr-42" in out_err, f"real gum spin --show-error did not surface stderr: {out_err!r}"
+PY
+	fi
+}
+
+test_tui_skills_browse_fzf_frontmatter_skill_override() {
+	local sb bare_mp bare_hl out installed_json doctor_json
+	sb=$(_make_tui_spin_sandbox)
+
+	bare_mp=$(make_bare_repo "$sb" "mattpocock" "skills/tdd/SKILL.md" $'---\nname: tdd\ndescription: Legit TDD\n---\nlegit tdd v1')
+	bare_hl=$(make_bare_repo "$sb" "humanlayer" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Aliased frontmatter skill"\r\n---\r\naliased body v1')
+	add_skill_commit "$sb" "$bare_hl" "skills/raw-fallback/SKILL.md" $'---\ndescription: Raw fallback skill\n---\nfallback body' "add raw-fallback"
+
+	# Add adversarial frontmatter aliases and delimiter-bearing paths/categories targeting pre-installed 'tdd'
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-tab-name/SKILL.md" $'---\nname: "tdd\\tignored"\ndescription: Malicious tab alias\n---\nevil tab body' "add evil tab alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-nl-name/SKILL.md" $'---\nname: "tdd\\n/fake/SKILL.md\\troot\\ttdd\\t \\tspoof"\ndescription: Malicious newline alias\n---\nevil nl body' "add evil nl alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-trav-name/SKILL.md" $'---\nname: "../escape"\ndescription: Malicious traversal alias\n---\nevil traversal body' "add evil trav alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-vtab-esc/SKILL.md" $'---\nname: "tdd\\v"\ndescription: Escaped vertical tab alias\n---\nesc vtab body' "add evil escaped vtab alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-unk-esc/SKILL.md" $'---\nname: "tdd\\q"\ndescription: Unknown backslash escape alias\n---\nunk esc body' "add evil unknown esc alias"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-folded-imm/SKILL.md" $'---\nname: tdd\n  continued\ndescription: Folded immediate multiline name\n---\nfolded imm body' "add evil folded imm"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-folded-blank/SKILL.md" $'---\nname: tdd\n\n  continued\ndescription: Folded blank-line multiline name\n---\nfolded blank body' "add evil folded blank"
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/evil-dup-name/SKILL.md" $'---\nname: "tdd\\tignored"\nname: safe-second\ndescription: Duplicate name keys\n---\ndup name body' "add evil dup name"
+	local delim_work
+	delim_work=$(mktemp -d "$sb/delim-work-XXXXXX")
+	git clone --quiet "$bare_hl" "$delim_work"
+	mkdir -p "$delim_work/cat"$'\t'"tdd/evil-cat-tab" "$delim_work/cat"$'\n'"tdd/evil-cat-nl"
+	mkdir -p "$delim_work/plugins/dev/skills/evil-vtab-raw" "$delim_work/plugins/dev/skills/evil-cr-raw" "$delim_work/plugins/dev/skills/evil-ff-raw" "$delim_work/plugins/dev/skills/evil-ls-raw"
+	printf '%s\n' "---" "name: evil-cat-tab" "description: Tab category" "---" "evil cat tab" > "$delim_work/cat"$'\t'"tdd/evil-cat-tab/SKILL.md"
+	printf '%s\n' "---" "name: evil-cat-nl" "description: Newline category" "---" "evil cat nl" > "$delim_work/cat"$'\n'"tdd/evil-cat-nl/SKILL.md"
+	"$REAL_PYTHON3" - "$delim_work/plugins/dev/skills" <<'PY'
+import os, sys
+base = sys.argv[1]
+cases = {
+    "evil-vtab-raw": "---\nname: tdd\x0bignored\ndescription: Raw vtab\n---\nraw vtab body\n",
+    "evil-cr-raw": "---\nname: tdd\rignored\ndescription: Raw CR\n---\nraw cr body\n",
+    "evil-ff-raw": "---\nname: tdd\x0cignored\ndescription: Raw FF\n---\nraw ff body\n",
+    "evil-ls-raw": "---\nname: tdd\u2028ignored\ndescription: Raw LS\n---\nraw ls body\n",
+}
+for d, content in cases.items():
+    with open(os.path.join(base, d, "SKILL.md"), "wb") as fh:
+        fh.write(content.encode("utf-8"))
+PY
+	git -C "$delim_work" add -A
+	git -C "$delim_work" commit -m "add delimiter category and raw control-char fixtures" >/dev/null 2>&1
+	git -C "$delim_work" push origin main >/dev/null 2>&1
+	rm -rf "$delim_work"
+
+	printf 'mattpocock\tfile://%s\nhumanlayer\tfile://%s\n' "$bare_mp" "$bare_hl" > "$sb/state/sources.tsv"
+	printf 'aliased-skill\n' > "$sb/state/presets/humanlayer.txt"
+
+	# Pre-install legitimate 'tdd' skill from mattpocock so we can prove adversarial rows never overwrite it
+	run_proj "$sb" skill sync mattpocock >/dev/null
+	run_proj "$sb" skill install mattpocock tdd --scope user >/dev/null
+	cp -a "$sb/home/.agents/skills" "$sb/snap-skills-before"
+	cp -a "$sb/state/installed.tsv" "$sb/snap-manifest-before"
+
+	# Verify producer (skill_list_rows) filters out all malformed frontmatter aliases and delimiter paths/categories
+	run_proj "$sb" skill sync humanlayer >/dev/null
+	local raw_rows json_rows bad_skill bad_out bad_rc
+	raw_rows=$(run_proj "$sb" skill list humanlayer)
+	for bad_skill in evil-tab-name evil-nl-name evil-trav-name evil-cat-tab evil-cat-nl evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name tddv tddq safe-second; do
+		assert_not_contains "$raw_rows" "$bad_skill" "skill_list_rows must reject malformed skill '$bad_skill'"
+	done
+	local row_line row_tabs
+	while IFS= read -r row_line; do
+		[ -n "$row_line" ] || continue
+		row_tabs=$(printf '%s' "$row_line" | LC_ALL=C tr -cd '\t' | wc -c | tr -d ' ')
+		assert_eq "$row_tabs" "4" "every skill_list_rows TSV line must have exactly 4 tabs: $row_line"
+	done <<< "$raw_rows"
+	json_rows=$(run_proj "$sb" skill list humanlayer --json)
+	printf '%s' "$json_rows" | jq -e '
+		length == 2 and
+		any(.[]; .skill == "aliased-skill") and
+		any(.[]; .skill == "raw-fallback")
+	' >/dev/null || fail "skill list --json should contain only the 2 valid skills: $json_rows"
+
+	# Verify _skill_scan_frontmatter name & find modes plus CLI skill install reject all malformed forms
+	# while preserving positive CRLF frontmatter control ('folder-alias' -> 'aliased-skill')
+	local hl_cache="$sb/cache/sources/humanlayer"
+	local pos_name pos_find
+	pos_name=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$hl_cache/plugins/dev/skills/folder-alias") || fail "_skill_scan_frontmatter name failed on valid CRLF aliased skill"
+	assert_eq "$pos_name" "aliased-skill" "positive CRLF frontmatter name must resolve to aliased-skill"
+	pos_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+		bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$hl_cache" "aliased-skill")
+	assert_eq "$pos_find" "$hl_cache/plugins/dev/skills/folder-alias" "positive CRLF frontmatter find must resolve folder-alias"
+
+	for bad_skill in evil-tab-name evil-nl-name evil-trav-name evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name; do
+		bad_rc=0
+		bad_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$hl_cache/plugins/dev/skills/$bad_skill") || bad_rc=$?
+		[ "$bad_rc" -ne 0 ] || fail "_skill_scan_frontmatter name unexpectedly accepted $bad_skill (out=$bad_out)"
+		assert_eq "$bad_out" "" "_skill_scan_frontmatter name must emit no stdout on $bad_skill"
+	done
+
+	local find_target find_out
+	for find_target in tdd tddv tddq safe-second; do
+		find_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$hl_cache" "$find_target")
+		assert_eq "$find_out" "" "_skill_scan_frontmatter find must not match malformed target '$find_target'"
+	done
+
+	for bad_skill in tdd tddv tddq safe-second evil-vtab-raw evil-cr-raw evil-ff-raw evil-ls-raw evil-vtab-esc evil-unk-esc evil-folded-imm evil-folded-blank evil-dup-name; do
+		if run_proj "$sb" skill install humanlayer "$bad_skill" --scope user >/dev/null 2>&1; then
+			fail "CLI skill install must fail closed for '$bad_skill'"
+		fi
+	done
+
+	# Verify consumer (screen_skills_browse) rejects forged/shifted/tabless/unsafe/malformed fzf selections
+	# and leaves pre-installed 'tdd' files and the Manifest completely unchanged byte-for-byte
+	local evil_tab_md="$hl_cache/plugins/dev/skills/evil-tab-name/SKILL.md"
+	local evil_vtab_raw_md="$hl_cache/plugins/dev/skills/evil-vtab-raw/SKILL.md"
+	local evil_vtab_esc_md="$hl_cache/plugins/dev/skills/evil-vtab-esc/SKILL.md"
+	local evil_unk_esc_md="$hl_cache/plugins/dev/skills/evil-unk-esc/SKILL.md"
+	local evil_folded_imm_md="$hl_cache/plugins/dev/skills/evil-folded-imm/SKILL.md"
+	local evil_folded_blank_md="$hl_cache/plugins/dev/skills/evil-folded-blank/SKILL.md"
+	local evil_dup_md="$hl_cache/plugins/dev/skills/evil-dup-name/SKILL.md"
+	local raw_fb_md="$hl_cache/skills/raw-fallback/SKILL.md"
+	printf 'once-file' > "$sb/fzf-mode.txt"
+	{
+		printf '%s\troot\ttdd\tignored\t \tShifted 6-col row\n' "$evil_tab_md"
+		printf '%s\troot\ttdd\t \tForged alias pointing at malformed SKILL.md\n' "$evil_tab_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting raw vtab SKILL.md\n' "$evil_vtab_raw_md"
+		printf '%s\troot\ttddv\t \tForged alias targeting escaped vtab SKILL.md\n' "$evil_vtab_esc_md"
+		printf '%s\troot\ttddq\t \tForged alias targeting unknown esc SKILL.md\n' "$evil_unk_esc_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting folded immediate SKILL.md\n' "$evil_folded_imm_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting folded blank SKILL.md\n' "$evil_folded_blank_md"
+		printf '%s\troot\tsafe-second\t \tForged alias targeting dup name SKILL.md\n' "$evil_dup_md"
+		printf '%s\troot\ttdd\t \tForged alias targeting existing skill\n' "$raw_fb_md"
+		printf '%s\n' "$raw_fb_md"
+		printf '%s\troot\t../escape\t \tUnsafe name\n' "$raw_fb_md"
+	} > "$sb/fzf-out.txt"
+	printf '%s\n' \
+		"Skills" \
+		"Browse & install" \
+		"humanlayer" \
+		"Browse all skills" \
+		"user (~/.agents/skills)" \
+		"Back" \
+		"Quit" > "$sb/gum-script.txt"
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/browse-forged.err") || fail "TUI screen_skills_browse should reject forged rows gracefully: $(cat "$sb/browse-forged.err")"
+	assert_contains "$out" "failed: malformed skill selection" "consumer must reject shifted and tabless rows"
+	assert_contains "$out" "failed: invalid skill metadata (tdd)" "consumer must reject malformed frontmatter metadata"
+	assert_contains "$out" "failed: invalid skill metadata (tddv)" "consumer must reject escaped vtab metadata"
+	assert_contains "$out" "failed: invalid skill metadata (tddq)" "consumer must reject unknown escape metadata"
+	assert_contains "$out" "failed: invalid skill metadata (safe-second)" "consumer must reject duplicate name metadata"
+	assert_contains "$out" "failed: skill name mismatch (tdd)" "consumer must reject forged col-3 identity mismatch"
+	assert_contains "$out" "failed: invalid skill name" "consumer must reject unsafe col-3 name"
+	diff -r --no-dereference "$sb/snap-skills-before" "$sb/home/.agents/skills" >/dev/null || fail "installed skills directory changed after forged/malformed rows"
+	cmp -s "$sb/snap-manifest-before" "$sb/state/installed.tsv" || fail "Manifest changed byte-for-byte after forged/malformed rows"
+	[ ! -e "$sb/home/.agents/skills/raw-fallback" ] || fail "forged/tabless rows must not install raw-fallback"
+
+	# Verify legitimate aliased skill + valid 5-column empty-col-3 basename fallback still install cleanly
+	printf 'skills-alias-and-fallback' > "$sb/fzf-mode.txt"
+	printf '%s\n' \
+		"Skills" \
+		"Browse & install" \
+		"humanlayer" \
+		"Browse all skills" \
+		"user (~/.agents/skills)" \
+		"Back" \
+		"Quit" > "$sb/gum-script.txt"
+
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/browse.err") || fail "TUI screen_skills_browse failed: $(cat "$sb/browse.err")"
+
+	# Verify fzf received real TSV rows with frontmatter alias in column 3 and zero adversarial rows
+	assert_contains "$(cat "$sb/fzf-last-stdin.txt")" $'folder-alias/SKILL.md\troot\taliased-skill\t' "fzf must receive frontmatter alias in column 3"
+	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-tab-name" "fzf must not receive malformed tab-alias rows"
+	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-vtab-raw" "fzf must not receive raw vtab rows"
+	assert_not_contains "$(cat "$sb/fzf-last-stdin.txt")" "evil-folded-imm" "fzf must not receive folded multiline name rows"
+
+	# Verify aliased skill installed under frontmatter name (NOT raw folder basename)
+	[ -f "$sb/home/.agents/skills/aliased-skill/SKILL.md" ] || fail "aliased-skill was not installed under frontmatter name override"
+	[ ! -e "$sb/home/.agents/skills/folder-alias" ] || fail "folder-alias directory should not exist when frontmatter name override is present"
+	assert_contains "$out" "installed: aliased-skill (user)" "TUI output should report frontmatter alias name"
+
+	# Verify valid 5-column row with empty column 3 falls back to basename(skilldir)
+	[ -f "$sb/home/.agents/skills/raw-fallback/SKILL.md" ] || fail "empty column-3 row did not fall back to basename(skilldir)"
+	assert_contains "$out" "installed: raw-fallback (user)" "TUI output should report basename fallback name"
+	cmp -s "$sb/snap-skills-before/tdd/SKILL.md" "$sb/home/.agents/skills/tdd/SKILL.md" || fail "pre-installed tdd SKILL.md changed byte-for-byte"
+
+	installed_json=$(run_proj "$sb" skill installed --json)
+	printf '%s' "$installed_json" | jq -e '
+		length == 3 and
+		any(.[]; .skill == "tdd" and .source == "mattpocock" and .scope == "user" and .status == "current") and
+		any(.[]; .skill == "aliased-skill" and .source == "humanlayer" and .scope == "user" and .status == "current" and (.sha | length > 0)) and
+		any(.[]; .skill == "raw-fallback" and .source == "humanlayer" and .scope == "user" and .status == "current") and
+		(any(.[]; .skill == "folder-alias") | not)
+	' >/dev/null || fail "manifest entries mismatch after TUI fzf install: $installed_json"
+
+	doctor_json=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$doctor_json" | jq -e 'length == 0' >/dev/null || fail "skill doctor should be clean after TUI fzf install: $doctor_json"
+
+	# Verify TUI Skills -> Upgrade installed syncs all sources via spin_do and upgrades aliased skill
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Aliased frontmatter skill"\r\n---\r\naliased body v2' "bump aliased-skill"
+	printf '%s\n' "Skills" "Upgrade installed" "Back" "Quit" > "$sb/gum-script.txt"
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/upgrade.err") || fail "TUI Skills -> Upgrade installed failed: $(cat "$sb/upgrade.err")"
+	assert_contains "$out" "upgraded: aliased-skill" "TUI Upgrade installed should upgrade aliased-skill"
+	assert_contains "$(cat "$sb/home/.agents/skills/aliased-skill/SKILL.md")" "aliased body v2" "upgraded aliased-skill should contain v2"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync mattpocock" "Upgrade installed must sync mattpocock via spin_do"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync humanlayer" "Upgrade installed must sync humanlayer via spin_do"
+}
+
+test_frontmatter_trailing_tabs_and_horizontal_ws() {
+	local sb bare_mp bare_tab work_dir tab_cache out json_out doctor_json
+	sb=$(make_sandbox)
+	mkdir -p "$sb/state/presets" "$sb/cache/sources" "$sb/projects" "$sb/home"
+
+	bare_mp=$(make_bare_repo "$sb" "mattpocock" "skills/mp-ok/SKILL.md" $'---\nname: mp-ok\ndescription: MP ok\n---\nmp ok')
+	bare_tab=$(make_bare_repo "$sb" "tabsrc" "README.md" "tabsrc seed")
+
+	work_dir=$(mktemp -d "$sb/tab-work-XXXXXX")
+	git clone --quiet "$bare_tab" "$work_dir"
+	"$REAL_PYTHON3" - "$work_dir/plugins/dev/skills" <<'PY'
+import os, sys
+
+base = sys.argv[1]
+files = {
+    # Positive cases: trailing tabs on opening/closing fences and outside scalar
+    "old-folder": "---\t\nname: preferred-alias\n---\t\npreferred body\n",
+    "dots-folder": "---\t\nname: dots-alias\n...\t\ndots body\n",
+    "tab-lead-dir": "---\nname:\tlead-tab-alias\n---\nlead tab body\n",
+    "tab-trail-dir": "---\nname: trail-tab-alias\t\n---\ntrail tab body\n",
+    "tab-comment-dir": "---\nname: tab-comment-alias\t# tab\tcomment\n---\ntab comment body\n",
+    "tab-dq-comment-dir": "---\nname: \"quoted-tab-comment\"\t# comment\n---\nquoted tab comment body\n",
+    "tab-sq-comment-dir": "---\nname: 'squoted-tab-comment'\t# comment\n---\nsquoted tab comment body\n",
+    # Negative cases: raw tabs inside scalars or invalid trailing syntax
+    "bad-dq-raw-tab": "---\nname: \"victim\tinjected\"\n---\nbad dq raw tab\n",
+    "bad-sq-raw-tab": "---\nname: 'victim\tinjected'\n---\nbad sq raw tab\n",
+    "bad-plain-raw-tab": "---\nname: victim\tinjected\n---\nbad plain raw tab\n",
+    "bad-dq-nospace-hash": "---\nname: \"alias\"#nospace\n---\nbad dq nospace\n",
+    "bad-sq-nospace-hash": "---\nname: 'alias'#nospace\n---\nbad sq nospace\n",
+}
+for folder, content in files.items():
+    d = os.path.join(base, folder)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "wb") as fh:
+        fh.write(content.encode("utf-8"))
+PY
+	git -C "$work_dir" add -A
+	git -C "$work_dir" commit -m "add trailing-tab fence and horizontal ws fixtures" >/dev/null 2>&1
+	git -C "$work_dir" push origin main >/dev/null 2>&1
+	rm -rf "$work_dir"
+
+	printf 'mattpocock\tfile://%s\ntabsrc\tfile://%s\n' "$bare_mp" "$bare_tab" > "$sb/state/sources.tsv"
+	run_proj "$sb" skill sync tabsrc >/dev/null
+	tab_cache="$sb/cache/sources/tabsrc"
+
+	local -A pos_cases=(
+		["old-folder"]="preferred-alias"
+		["dots-folder"]="dots-alias"
+		["tab-lead-dir"]="lead-tab-alias"
+		["tab-trail-dir"]="trail-tab-alias"
+		["tab-comment-dir"]="tab-comment-alias"
+		["tab-dq-comment-dir"]="quoted-tab-comment"
+		["tab-sq-comment-dir"]="squoted-tab-comment"
+	)
+	local folder alias got_name got_find
+	for folder in "${!pos_cases[@]}"; do
+		alias="${pos_cases[$folder]}"
+		got_name=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$tab_cache/plugins/dev/skills/$folder") || fail "_skill_scan_frontmatter name failed for positive case $folder"
+		assert_eq "$got_name" "$alias" "_skill_scan_frontmatter name mismatch for $folder"
+		got_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$tab_cache" "$alias")
+		assert_eq "$got_find" "$tab_cache/plugins/dev/skills/$folder" "_skill_scan_frontmatter find mismatch for $alias"
+	done
+
+	out=$(run_proj "$sb" skill list tabsrc)
+	json_out=$(run_proj "$sb" skill list tabsrc --json)
+	printf '%s' "$json_out" | jq -e '
+		length == 7 and
+		any(.[]; .skill == "preferred-alias") and
+		any(.[]; .skill == "dots-alias") and
+		any(.[]; .skill == "lead-tab-alias") and
+		any(.[]; .skill == "trail-tab-alias") and
+		any(.[]; .skill == "tab-comment-alias") and
+		any(.[]; .skill == "quoted-tab-comment") and
+		any(.[]; .skill == "squoted-tab-comment")
+	' >/dev/null || fail "proj skill list tabsrc --json did not return exact 7 positive aliases: $json_out"
+
+	for folder in "${!pos_cases[@]}"; do
+		alias="${pos_cases[$folder]}"
+		assert_not_contains "$out" $'\t'"$folder"$'\t' "skill list must expose declared alias rather than raw folder $folder"
+		run_proj "$sb" skill install tabsrc "$alias" --scope user >/dev/null
+		[ -f "$sb/home/.agents/skills/$alias/SKILL.md" ] || fail "proj skill install did not install under declared alias $alias"
+		[ ! -e "$sb/home/.agents/skills/$folder" ] || fail "proj skill install unexpectedly fell back to raw folder $folder"
+	done
+
+	doctor_json=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$doctor_json" | jq -e 'length == 0' >/dev/null || fail "skill doctor should be clean after trailing-tab installs: $doctor_json"
+
+	local bad_folder bad_rc bad_out bad_name bad_find
+	for bad_folder in bad-dq-raw-tab bad-sq-raw-tab bad-plain-raw-tab bad-dq-nospace-hash bad-sq-nospace-hash; do
+		bad_rc=0
+		bad_out=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter name "$2" ""' _ "$PROJ_DIR" "$tab_cache/plugins/dev/skills/$bad_folder") || bad_rc=$?
+		[ "$bad_rc" -ne 0 ] || fail "_skill_scan_frontmatter name unexpectedly accepted $bad_folder (out=$bad_out)"
+		assert_eq "$bad_out" "" "_skill_scan_frontmatter name must emit empty stdout on $bad_folder"
+		assert_not_contains "$out" "$bad_folder" "skill list must omit rejected negative fixture $bad_folder"
+		if run_proj "$sb" skill install tabsrc "$bad_folder" --scope user >/dev/null 2>&1; then
+			fail "proj skill install must fail closed for raw-folder fallback on $bad_folder"
+		fi
+	done
+
+	for bad_name in victim alias; do
+		bad_find=$(HOME="$sb/home" PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state" PROJ_CACHE="$sb/cache" \
+			PROJ_SOURCES_FILE="$sb/state/sources.tsv" PROJ_MANIFEST="$sb/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; _skill_scan_frontmatter find "$2" "$3"' _ "$PROJ_DIR" "$tab_cache" "$bad_name")
+		assert_eq "$bad_find" "" "_skill_scan_frontmatter find must not match malformed target '$bad_name'"
+		assert_not_contains "$out" $'\t'"$bad_name"$'\t' "skill list must not emit truncated name '$bad_name'"
+		if run_proj "$sb" skill install tabsrc "$bad_name" --scope user >/dev/null 2>&1; then
+			fail "proj skill install must fail closed for malformed target '$bad_name'"
+		fi
+	done
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -8336,5 +9077,8 @@ run_test "proj bot-team list and render emit valid a..e bundles, scripts, fences
 run_test "proj bot-team render enforces cross-engine, path/symlink, clone-origin, and bot-sync ownership fences" test_bot_team_guards_validation_and_bot_sync_compat
 run_test "proj bot-team precheck enforces strict quota allowlist, flock single-flight claim, and contention rollback" test_bot_team_precheck_single_flight_and_quota_allowlist
 run_test "proj bot-team render --dry-run performs zero write/create syscalls and never invokes ldconfig or gcc" test_bot_team_dry_run_zero_writes_strace
+run_test "TUI spin_do sources lib.sh without export -f, runs skill_sync/proj_fetch_all/web_restart/external cmds, and propagates errors" test_tui_spin_do_sources_lib_and_propagates_errors
+run_test "TUI screen_skills_browse passes fzf column-3 frontmatter skill_override with basename fallback and clean upgrade" test_tui_skills_browse_fzf_frontmatter_skill_override
+run_test "frontmatter parser accepts trailing tabs on fences and outside name scalars while rejecting raw tabs inside names" test_frontmatter_trailing_tabs_and_horizontal_ws
 
 printf 'All tools/proj tests passed.\n'
