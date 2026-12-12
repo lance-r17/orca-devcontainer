@@ -2,7 +2,12 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { convertHtmlToMarkdown } from '../src/integrations/markdown-export.mjs';
+import { parse as parseHtml } from 'ultrahtml';
+import { querySelector, querySelectorAll } from 'ultrahtml/selector';
+import { convertHtmlToMarkdown, decodeHtmlEntities } from '../src/integrations/markdown-export.mjs';
+
+const STALE_BOT_PATTERN_ORDER_RE =
+  /(?<![A-Za-z0-9_])C\s*,\s*B\s*,\s*A\s*,\s*D\s*,\s*E(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])C\s*、\s*B\s*、\s*A\s*、\s*D\s*、\s*E(?![A-Za-z0-9_])/i;
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(SCRIPT_DIR, '..');
@@ -406,29 +411,63 @@ function checkDist() {
           errors.push(`Rendered HTML on ${route} missing required Bot Playbook token "${requiredToken}"`);
         }
       }
-      const pickerKeys = ['A', 'B', 'C', 'D', 'E'];
-      const pickerPositions = pickerKeys.map((k) => html.indexOf(`data-t="${k}"`));
-      const [posA, posB, posC, posD, posE] = pickerPositions;
-      if (pickerPositions.some((pos) => pos === -1)) {
-        const missing = pickerKeys.filter((_, idx) => pickerPositions[idx] === -1);
-        errors.push(
-          `Rendered HTML on ${route} missing BotTopologyExplorer picker tab(s): ${missing.map((k) => `data-t="${k}"`).join(', ')}`,
-        );
-      } else if (!(posA < posB && posB < posC && posC < posD && posD < posE)) {
-        errors.push(
-          `Rendered HTML on ${route} BotTopologyExplorer picker tabs not in A -> B -> C -> D -> E order (positions: A=${posA}, B=${posB}, C=${posC}, D=${posD}, E=${posE})`,
-        );
-      }
-      const tabCMatch = html.match(/<button\b[^>]*\bdata-t="C"[^>]*>/i);
-      if (!html.includes('data-active-pattern="C"') || !tabCMatch || !/\baria-selected="true"/i.test(tabCMatch[0])) {
-        errors.push(`Rendered HTML on ${route} must keep Pattern C pre-selected as the default active tab`);
-      }
       const expectedOrderSummary = route === '/zh-cn/bot-playbook/' ? '模式 A、B、C、D、E' : 'Patterns A, B, C, D, E';
-      if (!html.includes(expectedOrderSummary)) {
-        errors.push(`Rendered HTML on ${route} missing sequential pattern summary "${expectedOrderSummary}"`);
+      const ast = parseHtml(html);
+      const explorer = querySelector(ast, 'section[data-bot-explorer]');
+      if (!explorer) {
+        errors.push(`Rendered HTML on ${route} missing section[data-bot-explorer]`);
+      } else {
+        if (explorer.attributes?.['data-active-pattern'] !== 'C') {
+          errors.push(
+            `Rendered HTML on ${route} must keep data-active-pattern="C" (got "${explorer.attributes?.['data-active-pattern'] || ''}")`,
+          );
+        }
+        const mdSummaryAttr = decodeHtmlEntities(explorer.attributes?.['data-md-summary'] || '');
+        if (!mdSummaryAttr.includes(expectedOrderSummary)) {
+          errors.push(`Rendered HTML on ${route} data-md-summary missing "${expectedOrderSummary}"`);
+        }
+        if (STALE_BOT_PATTERN_ORDER_RE.test(mdSummaryAttr)) {
+          errors.push(`Rendered HTML on ${route} data-md-summary contains stale C, B, A, D, E sequence`);
+        }
+
+        const picker = querySelector(explorer, '.sc-picker[data-sc-picker][role="tablist"]');
+        if (!picker) {
+          errors.push(
+            `Rendered HTML on ${route} missing .sc-picker[data-sc-picker][role="tablist"] inside section[data-bot-explorer]`,
+          );
+        } else {
+          const tabs = querySelectorAll(picker, '[role="tab"]');
+          const tabKeys = tabs.map((tab) => tab.attributes?.['data-t'] || '');
+          if (tabs.length !== 5 || tabKeys.join(',') !== 'A,B,C,D,E') {
+            errors.push(
+              `Rendered HTML on ${route} .sc-picker must render 5 [role="tab"] elements in A,B,C,D,E order (found ${tabs.length}: [${tabKeys.join(', ')}])`,
+            );
+          } else {
+            for (const tab of tabs) {
+              const key = tab.attributes?.['data-t'] || '';
+              const expectedSelected = key === 'C' ? 'true' : 'false';
+              const expectedTabIndex = key === 'C' ? '0' : '-1';
+              if (tab.name !== 'button') {
+                errors.push(`Rendered HTML on ${route} .sc-picker tab "${key}" must be a <button> (found <${tab.name}>)`);
+              }
+              if (tab.attributes?.['aria-selected'] !== expectedSelected) {
+                errors.push(
+                  `Rendered HTML on ${route} .sc-picker tab "${key}" expected aria-selected="${expectedSelected}", got "${tab.attributes?.['aria-selected'] || ''}"`,
+                );
+              }
+              if (tab.attributes?.tabindex !== expectedTabIndex) {
+                errors.push(
+                  `Rendered HTML on ${route} .sc-picker tab "${key}" expected tabindex="${expectedTabIndex}", got "${tab.attributes?.tabindex || ''}"`,
+                );
+              }
+            }
+          }
+        }
       }
-      if (/Patterns C,\s*B,\s*A,\s*D,\s*E|模式 C、B、A、D、E/.test(html)) {
-        errors.push(`Rendered HTML on ${route} contains stale C, B, A, D, E pattern order reference`);
+
+      const decodedHtmlText = decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '));
+      if (STALE_BOT_PATTERN_ORDER_RE.test(decodedHtmlText)) {
+        errors.push(`Rendered HTML on ${route} contains stale C, B, A, D, E pattern order sequence`);
       }
       const plainCheck = html.replace(/<[^>]+>/g, ' ');
       if (/[\u{1F000}-\u{1FAFF}]|\p{Emoji_Presentation}|\p{Emoji}\uFE0F/u.test(plainCheck)) {
@@ -1694,8 +1733,12 @@ function checkMarkdownAndLlms() {
       }
 
       if (route === '/bot-playbook/' || route === '/zh-cn/bot-playbook/') {
-        if (/Patterns C,\s*B,\s*A,\s*D,\s*E|模式 C、B、A、D、E/.test(md)) {
-          errors.push(`${relMd} contains stale C, B, A, D, E pattern order reference`);
+        const expectedOrderSummary = route === '/zh-cn/bot-playbook/' ? '模式 A、B、C、D、E' : 'Patterns A, B, C, D, E';
+        if (!md.includes(expectedOrderSummary)) {
+          errors.push(`${relMd} missing sequential pattern summary "${expectedOrderSummary}"`);
+        }
+        if (STALE_BOT_PATTERN_ORDER_RE.test(md)) {
+          errors.push(`${relMd} contains stale C, B, A, D, E pattern order sequence`);
         }
       }
 
