@@ -2882,37 +2882,87 @@ skill_sync() {
 	_proj_git_clean - clone --depth 1 --quiet -- "$url" "$dir"
 }
 
-# skill_list_rows <source> → path <TAB> category <TAB> skill <TAB> status <TAB> description
-# category = name of the directory holding the skill dir (e.g. engineering,
-# productivity); "root" when the skill sits directly under the source root.
-# status = ✓ when the skill is recorded in the install manifest, else blank.
-skill_list_rows() {
-	local dir="$PROJ_CACHE/sources/$1"
-	[ -d "$dir" ] || return 0
+# _skill_scan_frontmatter <list|find> <source-dir> <manifest-or-target>
+# Single shared YAML frontmatter parser used by both skill_list_rows and _skill_dir_in_source.
+_skill_scan_frontmatter() {
 	python3 -c '
-import os, sys
+import os, re, sys
 
-root_dir, manifest_path = sys.argv[1], sys.argv[2]
+mode, root_dir, arg = sys.argv[1], sys.argv[2], sys.argv[3]
 abs_root = os.path.abspath(root_dir)
 
-installed = set()
-if manifest_path and os.path.isfile(manifest_path) and not os.path.islink(manifest_path):
-    try:
-        with open(manifest_path, "r", encoding="utf-8", errors="replace") as mf:
-            for line in mf:
-                col1 = line.rstrip("\r\n").split("\t", 1)[0]
-                if col1:
-                    installed.add(col1)
-    except OSError:
-        pass
-
-def unquote_yaml(val):
-    v = val.strip()
-    if len(v) >= 2 and v[0] == "\"" and v[-1] == "\"":
-        return v[1:-1]
-    if len(v) >= 2 and v[0] == "\x27" and v[-1] == "\x27":
-        return v[1:-1]
-    return v
+def parse_yaml_scalar(raw):
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return ""
+    if s[0] == "\"":
+        buf = []
+        i = 1
+        n = len(s)
+        esc_map = {
+            "\"": "\"",
+            "\\": "\\",
+            "/": "/",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "0": "\x00",
+            "b": "\b",
+            "f": "\f",
+            " ": " ",
+        }
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = s[i + 1]
+                if nxt in esc_map:
+                    buf.append(esc_map[nxt])
+                    i += 2
+                elif nxt == "x" and i + 3 < n:
+                    try:
+                        buf.append(chr(int(s[i + 2 : i + 4], 16)))
+                        i += 4
+                        continue
+                    except ValueError:
+                        buf.append(nxt)
+                        i += 2
+                elif nxt == "u" and i + 5 < n:
+                    try:
+                        buf.append(chr(int(s[i + 2 : i + 6], 16)))
+                        i += 6
+                        continue
+                    except ValueError:
+                        buf.append(nxt)
+                        i += 2
+                else:
+                    buf.append(nxt)
+                    i += 2
+            elif ch == "\"":
+                tail = s[i + 1 :]
+                if not tail or (tail[0] in (" ", "\t") and (not tail.strip() or tail.lstrip(" \t").startswith("#"))):
+                    return "".join(buf)
+                break
+            else:
+                buf.append(ch)
+                i += 1
+    elif s[0] == "\x27":
+        buf = []
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\x27":
+                if i + 1 < n and s[i + 1] == "\x27":
+                    buf.append("\x27")
+                    i += 2
+                    continue
+                tail = s[i + 1 :]
+                if not tail or (tail[0] in (" ", "\t") and (not tail.strip() or tail.lstrip(" \t").startswith("#"))):
+                    return "".join(buf)
+                break
+            buf.append(ch)
+            i += 1
+    return re.sub(r"[ \t]+#.*$", "", s).strip()
 
 def parse_frontmatter(path):
     try:
@@ -2939,46 +2989,76 @@ def parse_frontmatter(path):
             if line[:1] in (" ", "\t"):
                 cand = line.strip()
                 if cand and not cand.startswith("#"):
-                    desc = unquote_yaml(cand)
+                    desc = parse_yaml_scalar(cand)
                     in_desc_block = False
                 continue
             in_desc_block = False
         if not name and line.startswith("name:"):
-            name = unquote_yaml(line[5:])
+            name = parse_yaml_scalar(line[5:])
         elif not desc and line.startswith("description:"):
             raw_d = line[12:].strip()
-            if raw_d in (">", ">-", "|", "|-"):
+            if re.match(r"^[>|][+-]?(?:[ \t]+#.*)?$", raw_d):
                 in_desc_block = True
             else:
-                if raw_d.startswith((">-", "| -", ">", "|")):
+                if raw_d.startswith((">-", "|-", ">", "|")):
                     raw_d = raw_d.lstrip(">|-").strip()
-                desc = unquote_yaml(raw_d)
+                desc = parse_yaml_scalar(raw_d)
     return name, desc.replace("\t", " ").replace("\r", " ").replace("\n", " ")
 
-skill_files = []
-for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
-    dirnames[:] = [d for d in dirnames if d != ".git"]
-    if "SKILL.md" in filenames:
-        f = os.path.join(dirpath, "SKILL.md")
-        if not os.path.islink(f):
-            skill_files.append(f)
+if mode == "find":
+    for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        if "SKILL.md" in filenames:
+            sname, _ = parse_frontmatter(os.path.join(dirpath, "SKILL.md"))
+            if sname == arg:
+                print(dirpath)
+                sys.exit(0)
+    sys.exit(0)
 
-skill_files.sort()
-for f in skill_files:
-    skilldir = os.path.dirname(f)
-    parent = os.path.dirname(skilldir)
-    if parent == abs_root:
-        cat = "root"
-    else:
-        cat = os.path.basename(parent)
-        if cat == "skills":
+if mode == "list":
+    installed = set()
+    if arg and os.path.isfile(arg) and not os.path.islink(arg):
+        try:
+            with open(arg, "r", encoding="utf-8", errors="replace") as mf:
+                for line in mf:
+                    col1 = line.rstrip("\r\n").split("\t", 1)[0]
+                    if col1:
+                        installed.add(col1)
+        except OSError:
+            pass
+    skill_files = []
+    for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        if "SKILL.md" in filenames:
+            f = os.path.join(dirpath, "SKILL.md")
+            if not os.path.islink(f):
+                skill_files.append(f)
+    skill_files.sort()
+    for f in skill_files:
+        skilldir = os.path.dirname(f)
+        parent = os.path.dirname(skilldir)
+        if parent == abs_root:
             cat = "root"
-    sname, desc = parse_frontmatter(f)
-    if not sname:
-        sname = os.path.basename(skilldir)
-    status = "✓" if sname in installed else " "
-    sys.stdout.write(f"{f}\t{cat}\t{sname}\t{status}\t{desc}\n")
-' "$dir" "$PROJ_MANIFEST"
+        else:
+            cat = os.path.basename(parent)
+            if cat == "skills":
+                cat = "root"
+        sname, desc = parse_frontmatter(f)
+        if not sname:
+            sname = os.path.basename(skilldir)
+        status = "✓" if sname in installed else " "
+        sys.stdout.write(f"{f}\t{cat}\t{sname}\t{status}\t{desc}\n")
+' "$1" "$2" "$3"
+}
+
+# skill_list_rows <source> → path <TAB> category <TAB> skill <TAB> status <TAB> description
+# category = name of the directory holding the skill dir (e.g. engineering,
+# productivity); "root" when the skill sits directly under the source root.
+# status = ✓ when the skill is recorded in the install manifest, else blank.
+skill_list_rows() {
+	local dir="$PROJ_CACHE/sources/$1"
+	[ -d "$dir" ] || return 0
+	_skill_scan_frontmatter list "$dir" "$PROJ_MANIFEST"
 }
 
 # skill_list_available <source> → category <TAB> skill <TAB> description
@@ -3014,45 +3094,7 @@ _skill_dir_in_source() { # <source> <skill> → prints dir containing SKILL.md
 		printf '%s\n' "$found"
 		return 0
 	fi
-	python3 -c '
-import os, re, sys
-
-root_dir, target = sys.argv[1], sys.argv[2]
-
-def extract_frontmatter_name(path):
-    try:
-        if os.path.islink(path) or not os.path.isfile(path):
-            return None
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            text = fh.read(65536)
-    except OSError:
-        return None
-    lines = text.splitlines()
-    if not lines:
-        return None
-    first = lines[0].lstrip("\ufeff").rstrip(" \t")
-    if first != "---":
-        return None
-    for line in lines[1:]:
-        marker = line.rstrip(" \t")
-        if marker in ("---", "..."):
-            break
-        if line.startswith("name:"):
-            raw = line[5:].strip()
-            if len(raw) >= 2 and raw[0] == "\"" and raw[-1] == "\"":
-                return raw[1:-1]
-            if len(raw) >= 2 and raw[0] == "\x27" and raw[-1] == "\x27":
-                return raw[1:-1]
-            return re.sub(r"\s+#.*$", "", raw).strip()
-    return None
-
-for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
-    dirnames[:] = sorted(d for d in dirnames if d != ".git")
-    if "SKILL.md" in filenames:
-        if extract_frontmatter_name(os.path.join(dirpath, "SKILL.md")) == target:
-            print(dirpath)
-            sys.exit(0)
-' "$root" "$skill"
+	_skill_scan_frontmatter find "$root" "$skill"
 }
 
 _skill_scope_dir() { # <user|project> [project-name]

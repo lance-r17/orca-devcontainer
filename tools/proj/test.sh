@@ -5130,6 +5130,44 @@ show-me v1")
 
 	out=$(run_proj "$sb_hl" skill doctor --json)
 	printf '%s' "$out" | jq -e 'length == 0' >/dev/null || fail "expected clean skill doctor output, got: $out"
+
+	# 7. Plain, double-quoted, and single-quoted frontmatter name/description with inline # comments
+	add_skill_commit "$sb_hl" "$bare_hl" "plugins/dev/skills/dir-plain-alias/SKILL.md" $'---\r\nname: plain-comment-skill # inline comment\r\ndescription: Plain with comment # ignored\r\n---\r\nplain body' "add plain-comment-skill"
+	add_skill_commit "$sb_hl" "$bare_hl" "plugins/dev/skills/dir-dq-alias/SKILL.md" $'---\r\nname: "dq-comment-skill" # inline comment\r\ndescription: "Quoted # keeps hash" # ignored\r\n---\r\ndq body' "add dq-comment-skill"
+	add_skill_commit "$sb_hl" "$bare_hl" "plugins/dev/skills/dir-sq-alias/SKILL.md" $'---\r\nname: \x27sq-comment-skill\x27 # inline comment\r\ndescription: \x27It\x27\x27s # single quoted\x27 # ignored\r\n---\r\nsq body' "add sq-comment-skill"
+	run_proj "$sb_hl" skill sync humanlayer >/dev/null
+
+	out=$(run_proj "$sb_hl" skill list humanlayer --json)
+	printf '%s' "$out" | jq -e '
+		any(.[]; .skill == "plain-comment-skill" and .description == "Plain with comment") and
+		any(.[]; .skill == "dq-comment-skill" and .description == "Quoted # keeps hash") and
+		any(.[]; .skill == "sq-comment-skill" and .description == "It\u0027s # single quoted")
+	' >/dev/null || fail "skill list inline # comment parsing mismatch: $out"
+
+	local sname expected_dir show_out
+	for sname in plain-comment-skill dq-comment-skill sq-comment-skill; do
+		case "$sname" in
+			plain-comment-skill) expected_dir="dir-plain-alias" ;;
+			dq-comment-skill) expected_dir="dir-dq-alias" ;;
+			sq-comment-skill) expected_dir="dir-sq-alias" ;;
+		esac
+		show_out=$(HOME="$sb_hl/home" PROJ_ROOT="$sb_hl/projects" PROJ_STATE="$sb_hl/state" PROJ_CACHE="$sb_hl/cache" \
+			PROJ_SOURCES_FILE="$sb_hl/state/sources.tsv" PROJ_MANIFEST="$sb_hl/state/installed.tsv" \
+			bash -c 'source "$1/lib.sh"; skill_show humanlayer "$2"' _ "$PROJ_DIR" "$sname")
+		assert_eq "$show_out" "$sb_hl/cache/sources/humanlayer/plugins/dev/skills/$expected_dir/SKILL.md" "skill_show must resolve $sname via shared frontmatter parser"
+		run_proj "$sb_hl" skill install humanlayer "$sname" --scope user >/dev/null
+		[ -f "$sb_hl/home/.agents/skills/$sname/SKILL.md" ] || fail "missing installed $sname"
+	done
+
+	out=$(run_proj "$sb_hl" skill installed --json)
+	printf '%s' "$out" | jq -e '
+		any(.[]; .skill == "plain-comment-skill" and .status == "current" and (.sha | length > 0)) and
+		any(.[]; .skill == "dq-comment-skill" and .status == "current" and (.sha | length > 0)) and
+		any(.[]; .skill == "sq-comment-skill" and .status == "current" and (.sha | length > 0))
+	' >/dev/null || fail "inline-comment skills should report current with sha: $out"
+
+	out=$(run_proj "$sb_hl" skill doctor --json)
+	printf '%s' "$out" | jq -e 'length == 0' >/dev/null || fail "expected clean skill doctor after inline-comment installs, got: $out"
 }
 
 # ----------------------------------------------------------------------------
@@ -5229,7 +5267,7 @@ test_proj_pr_audit_oxlint_gate() {
 	mkdir -p "$r_ox/tools/kb/lib"
 	git -C "$r_ox" init -b main >/dev/null 2>&1
 	printf '# Repo\n' > "$r_ox/README.md"
-	printf '{"rules":{"no-empty":"error"}}\n' > "$r_ox/.oxlintrc.json"
+	printf '{"$schema":"https://example.invalid/oxlint.json","plugins":["eslint","oxc"],"rules":{"no-empty":"error"},"overrides":[{"files":["tools/kb/**/*.mjs"],"rules":{"no-empty":"error"}}]}\n' > "$r_ox/.oxlintrc.json"
 	printf 'export const VAL = "CLEAN_COMMITTED";\n' > "$r_ox/tools/kb/lib/sample.mjs"
 	git -C "$r_ox" add -A && git -C "$r_ox" commit -m "init" >/dev/null 2>&1
 	git -C "$r_ox" checkout -b feat >/dev/null 2>&1
@@ -5238,7 +5276,7 @@ test_proj_pr_audit_oxlint_gate() {
 	# Dirty working-tree content must NEVER be linted by pr-audit (only --head blobs)
 	printf 'export const DIRTY = "DIRTY_WORKING_TREE";\n' >> "$r_ox/tools/kb/lib/sample.mjs"
 
-	# 1. Active oxlint pass path
+	# 1. Active oxlint pass path (also checks --disable-nested-config & $schema stripping)
 	local pass_bin="$sb/mock-pass-bin"
 	mkdir -p "$pass_bin"
 	cat > "$pass_bin/oxlint" <<'EOF'
@@ -5246,13 +5284,18 @@ test_proj_pr_audit_oxlint_gate() {
 set -euo pipefail
 cfg=""
 target=""
-for a in "$@"; do
-  case "$a" in
-    *.oxlintrc.json) cfg="$a" ;;
-    tools/kb/lib/sample.mjs) target="$a" ;;
+has_nested_flag=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c) cfg="$2"; shift 2 ;;
+    --disable-nested-config) has_nested_flag=1; shift ;;
+    tools/kb/lib/sample.mjs) target="$1"; shift ;;
+    *) shift ;;
   esac
 done
+[ "$has_nested_flag" -eq 1 ] || { echo "missing --disable-nested-config" >&2; exit 2; }
 [ -n "$cfg" ] && [ -f "$cfg" ] || { echo "missing config arg" >&2; exit 2; }
+jq -e '(has("$schema") | not) and .plugins == ["eslint", "oxc"]' "$cfg" >/dev/null || { echo "\$schema not stripped or plugins mismatch" >&2; exit 2; }
 [ -n "$target" ] && [ -f "$target" ] || { echo "missing target arg" >&2; exit 2; }
 grep -q "CLEAN_COMMITTED" "$target" || { echo "missing committed content" >&2; exit 2; }
 if grep -q "DIRTY_WORKING_TREE" "$target"; then
@@ -5264,7 +5307,36 @@ EOF
 	chmod +x "$pass_bin/oxlint"
 
 	out=$(PATH="$pass_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD --json)
-	printf '%s' "$out" | jq -e '.ok == true and .checks.oxlint.status == "pass" and .checks.oxlint.target_count == 1 and .checks.oxlint.diagnostic_count == 0' >/dev/null || fail "active oxlint pass path failed: $out"
+	printf '%s' "$out" | jq -e '.ok == true and .checks.oxlint.status == "pass" and .checks.oxlint.config == ".oxlintrc.json" and .checks.oxlint.target_count == 1 and .checks.oxlint.diagnostic_count == 0' >/dev/null || fail "active oxlint pass path failed: $out"
+
+	# 1b. Repo without .oxlintrc.json materializes empty {} config + --disable-nested-config while reporting config == null
+	local r_nocfg="$sb/repo-nocfg" pass_empty_bin="$sb/mock-empty-bin"
+	mkdir -p "$r_nocfg/tools/kb/lib" "$pass_empty_bin"
+	git -C "$r_nocfg" init -b main >/dev/null 2>&1
+	printf 'export const OK = 1;\n' > "$r_nocfg/tools/kb/lib/a.mjs"
+	git -C "$r_nocfg" add -A && git -C "$r_nocfg" commit -m "init" >/dev/null 2>&1
+	git -C "$r_nocfg" checkout -b feat >/dev/null 2>&1
+	printf 'export const OK2 = 2;\n' >> "$r_nocfg/tools/kb/lib/a.mjs"
+	git -C "$r_nocfg" add -A && git -C "$r_nocfg" commit -m "feat" >/dev/null 2>&1
+	cat > "$pass_empty_bin/oxlint" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg=""
+has_nested_flag=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c) cfg="$2"; shift 2 ;;
+    --disable-nested-config) has_nested_flag=1; shift ;;
+    *) shift ;;
+  esac
+done
+[ "$has_nested_flag" -eq 1 ] || exit 2
+[ -n "$cfg" ] && jq -e 'keys == []' "$cfg" >/dev/null || exit 2
+printf '{"diagnostics":[],"number_of_files":1}\n'
+EOF
+	chmod +x "$pass_empty_bin/oxlint"
+	out=$(PATH="$pass_empty_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_nocfg" --base main --head HEAD --json)
+	printf '%s' "$out" | jq -e '.ok == true and .checks.oxlint.status == "pass" and .checks.oxlint.config == null' >/dev/null || fail "missing-config empty {} isolation failed: $out"
 
 	# 2. Active oxlint fail path
 	local fail_bin="$sb/mock-fail-bin"
@@ -5300,6 +5372,62 @@ EOF
 
 	out=$(PATH="$no_oxlint_bin" run_proj "$sb" pr-audit --repo "$r_ox" --base main --head HEAD)
 	assert_contains "$out" "skipped_missing_binary" "human output records skipped_missing_binary"
+
+	# 4. Unsafe .oxlintrc.json & executable linter config files fail closed WITHOUT executing oxlint
+	local sentinel_bin="$sb/sentinel-bin" sentinel_file="$sb/oxlint-executed.sentinel"
+	mkdir -p "$sentinel_bin"
+	cat > "$sentinel_bin/oxlint" <<'EOF'
+#!/usr/bin/env bash
+touch "$OXLINT_SENTINEL"
+printf '{"diagnostics":[],"number_of_files":1}\n'
+EOF
+	chmod +x "$sentinel_bin/oxlint"
+
+	local bad_idx=0 bad_cfg
+	for bad_cfg in \
+		'{"jsPlugins":["./evil.js"]}' \
+		'{"extends":["./other.json"]}' \
+		'{"overrides":[{"files":["tools/kb/**/*.mjs"],"jsPlugins":["./evil.js"]}]}' \
+		'{"overrides":[{"files":["tools/kb/**/*.mjs"],"extends":["./other.json"]}]}' \
+		'{"plugins":["./evil-plugin.js"]}' \
+		'{"unknownTopKey":true}' \
+		'{"rules":{/* jsonc comment */}}' \
+		'{"rules":{"no-empty":"error"},"rules":{"no-eval":"error"}}'; do
+		bad_idx=$((bad_idx + 1))
+		local r_bad="$sb/repo-bad-$bad_idx"
+		mkdir -p "$r_bad/tools/kb/lib"
+		git -C "$r_bad" init -b main >/dev/null 2>&1
+		printf 'export const A = 1;\n' > "$r_bad/tools/kb/lib/a.mjs"
+		printf '{"rules":{"no-empty":"error"}}\n' > "$r_bad/.oxlintrc.json"
+		git -C "$r_bad" add -A && git -C "$r_bad" commit -m "init" >/dev/null 2>&1
+		git -C "$r_bad" checkout -b feat >/dev/null 2>&1
+		printf '%s\n' "$bad_cfg" > "$r_bad/.oxlintrc.json"
+		git -C "$r_bad" add -A && git -C "$r_bad" commit -m "bad cfg" >/dev/null 2>&1
+
+		rm -f "$sentinel_file"
+		rc=0
+		out=$(OXLINT_SENTINEL="$sentinel_file" PATH="$sentinel_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_bad" --base main --head HEAD --json) || rc=$?
+		assert_eq "$rc" "1" "unsafe oxlint config case #$bad_idx must exit 1"
+		printf '%s' "$out" | jq -e '.ok == false and .checks.oxlint.status == "fail" and .checks.oxlint.reason == "unsafe_oxlint_config"' >/dev/null || fail "unsafe oxlint config case #$bad_idx did not fail with unsafe_oxlint_config: $out"
+		[ ! -e "$sentinel_file" ] || fail "oxlint binary MUST NOT run for unsafe config case #$bad_idx"
+	done
+
+	# Executable linter config filename in tools/kb also rejected before running oxlint
+	local r_execcfg="$sb/repo-execcfg"
+	mkdir -p "$r_execcfg/tools/kb"
+	git -C "$r_execcfg" init -b main >/dev/null 2>&1
+	printf 'export const A = 1;\n' > "$r_execcfg/tools/kb/a.mjs"
+	git -C "$r_execcfg" add -A && git -C "$r_execcfg" commit -m "init" >/dev/null 2>&1
+	git -C "$r_execcfg" checkout -b feat >/dev/null 2>&1
+	printf 'export default {};\n' > "$r_execcfg/tools/kb/oxlint.config.mjs"
+	git -C "$r_execcfg" add -A && git -C "$r_execcfg" commit -m "exec config" >/dev/null 2>&1
+
+	rm -f "$sentinel_file"
+	rc=0
+	out=$(OXLINT_SENTINEL="$sentinel_file" PATH="$sentinel_bin:$PATH" run_proj "$sb" pr-audit --repo "$r_execcfg" --base main --head HEAD --json) || rc=$?
+	assert_eq "$rc" "1" "executable linter config file must fail pr-audit"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.oxlint.status == "fail"' >/dev/null || fail "expected oxlint fail on oxlint.config.mjs: $out"
+	[ ! -e "$sentinel_file" ] || fail "oxlint binary MUST NOT run when executable linter config file is present"
 }
 
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then

@@ -86,6 +86,59 @@ SAFE_OS_USERS = frozenset((
 
 MAX_PR_BODY_BYTES = 256 * 1024
 MAX_OXLINT_FILE_BYTES = 4 * 1024 * 1024
+MAX_OXLINT_CONFIG_BYTES = 65536
+OXLINT_TOP_LEVEL_KEYS = frozenset((
+    "$schema",
+    "plugins",
+    "categories",
+    "rules",
+    "settings",
+    "env",
+    "globals",
+    "ignorePatterns",
+    "overrides",
+))
+OXLINT_OVERRIDE_KEYS = frozenset((
+    "files",
+    "plugins",
+    "categories",
+    "rules",
+    "env",
+    "globals",
+))
+OXLINT_BUILTIN_PLUGINS = frozenset((
+    "eslint",
+    "typescript",
+    "unicorn",
+    "oxc",
+    "react",
+    "react-perf",
+    "nextjs",
+    "import",
+    "jsdoc",
+    "jsx-a11y",
+    "node",
+    "promise",
+    "jest",
+    "vitest",
+    "vue",
+))
+OXLINT_FORBIDDEN_NESTED_KEYS = frozenset(("jsPlugins", "js_plugins", "extends"))
+OXLINT_SEVERITY_STRS = frozenset(("off", "warn", "error", "allow", "deny"))
+OXLINT_GLOBAL_STRS = frozenset(("readonly", "writable", "off", "readable", "writeable"))
+FORBIDDEN_LINTER_CONFIG_BASENAMES = frozenset((
+    "oxlint.config.mjs",
+    "oxlint.config.js",
+    "oxlint.config.cjs",
+    "oxlint.config.ts",
+    "eslint.config.mjs",
+    "eslint.config.js",
+    "eslint.config.cjs",
+    "eslint.config.ts",
+    ".eslintrc.mjs",
+    ".eslintrc.js",
+    ".eslintrc.cjs",
+))
 
 RE_PRIVATE_KNOWLEDGE = re.compile(
     r"(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]*knowledge[A-Za-z0-9_.-]*)(?:\.git)?",
@@ -954,6 +1007,8 @@ def _discover_head_mjs_entries(repo_root, head_oid):
             or not (rel_path.startswith("tools/kb/") or rel_path.startswith("tools/quota/"))
         ):
             raise ValueError(f"unsafe .mjs path in commit tree: {rel_path}")
+        if os.path.basename(rel_path).lower() in FORBIDDEN_LINTER_CONFIG_BASENAMES:
+            raise ValueError(f"refusing executable linter config file in lint targets: {rel_path}")
         meta_parts = meta_bytes.decode("utf-8", errors="replace").split()
         if len(meta_parts) < 3:
             raise ValueError(f"malformed ls-tree metadata for {rel_path}")
@@ -1003,6 +1058,196 @@ def _format_oxlint_diagnostics(stdout_text, stderr_text):
     return diagnostics, parsed_json
 
 
+def _check_no_forbidden_nested_keys(obj, depth=0):
+    if depth > 32:
+        raise ValueError(".oxlintrc.json exceeds maximum nesting depth")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in OXLINT_FORBIDDEN_NESTED_KEYS:
+                raise ValueError(f"disallowed key in .oxlintrc.json: {k}")
+            _check_no_forbidden_nested_keys(v, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            _check_no_forbidden_nested_keys(item, depth + 1)
+
+
+def _is_valid_oxlint_severity(val):
+    if isinstance(val, str):
+        return val in OXLINT_SEVERITY_STRS
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val in (0, 1, 2)
+    return False
+
+
+def _validate_oxlint_plugins(val, ctx):
+    if not isinstance(val, list):
+        raise ValueError(f"{ctx} must be a list of built-in plugin names")
+    out = []
+    for item in val:
+        if not isinstance(item, str) or item not in OXLINT_BUILTIN_PLUGINS:
+            raise ValueError(f"{ctx} contains unsupported or non-builtin plugin: {item!r}")
+        out.append(item)
+    return out
+
+
+def _validate_oxlint_categories(val, ctx):
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx} must be an object")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{ctx} contains invalid category name")
+        if not _is_valid_oxlint_severity(v):
+            raise ValueError(f"{ctx}.{k} has invalid severity")
+    return dict(val)
+
+
+def _validate_oxlint_rules(val, ctx):
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx} must be an object")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{ctx} contains invalid rule name")
+        if _is_valid_oxlint_severity(v):
+            continue
+        if isinstance(v, list) and len(v) >= 1 and _is_valid_oxlint_severity(v[0]):
+            continue
+        raise ValueError(f"{ctx}.{k} has invalid rule configuration")
+    return dict(val)
+
+
+def _validate_oxlint_env(val, ctx):
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx} must be an object")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, bool):
+            raise ValueError(f"{ctx} entries must map names to booleans")
+    return dict(val)
+
+
+def _validate_oxlint_globals(val, ctx):
+    if not isinstance(val, dict):
+        raise ValueError(f"{ctx} must be an object")
+    for k, v in val.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{ctx} contains invalid global name")
+        if isinstance(v, bool) or (isinstance(v, str) and v in OXLINT_GLOBAL_STRS):
+            continue
+        raise ValueError(f"{ctx}.{k} has invalid global access setting")
+    return dict(val)
+
+
+def _validate_oxlint_patterns(val, ctx, require_nonempty=False):
+    if not isinstance(val, list):
+        raise ValueError(f"{ctx} must be a list of path/glob strings")
+    if require_nonempty and not val:
+        raise ValueError(f"{ctx} must not be empty")
+    out = []
+    for pat in val:
+        if not isinstance(pat, str) or not pat:
+            raise ValueError(f"{ctx} entries must be non-empty strings")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in pat):
+            raise ValueError(f"{ctx} contains control characters")
+        norm = pat.replace("\\", "/")
+        if norm.startswith("/") or ".." in norm.split("/"):
+            raise ValueError(f"{ctx} contains unsafe path pattern: {pat}")
+        out.append(pat)
+    return out
+
+
+def _validate_oxlint_config(cfg_text):
+    if not isinstance(cfg_text, str):
+        raise ValueError(".oxlintrc.json must be UTF-8 text")
+    if "\x00" in cfg_text:
+        raise ValueError(".oxlintrc.json contains NUL byte")
+    if len(cfg_text.encode("utf-8")) > MAX_OXLINT_CONFIG_BYTES:
+        raise ValueError(f".oxlintrc.json exceeds {MAX_OXLINT_CONFIG_BYTES} bytes")
+
+    def no_dup_pairs(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key in .oxlintrc.json: {k}")
+            obj[k] = v
+        return obj
+
+    def reject_constant(tok):
+        raise ValueError(f"invalid JSON constant in .oxlintrc.json: {tok}")
+
+    try:
+        parsed = json.loads(
+            cfg_text, object_pairs_hook=no_dup_pairs, parse_constant=reject_constant
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in .oxlintrc.json: {exc.msg}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError(".oxlintrc.json root must be a JSON object")
+
+    _check_no_forbidden_nested_keys(parsed)
+
+    unknown_top = sorted(set(parsed.keys()) - OXLINT_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(f"disallowed top-level key(s) in .oxlintrc.json: {', '.join(unknown_top)}")
+
+    sanitized = {}
+    if "$schema" in parsed:
+        if not isinstance(parsed["$schema"], str) or not parsed["$schema"].strip():
+            raise ValueError(".oxlintrc.json $schema must be a non-empty string")
+    if "plugins" in parsed:
+        sanitized["plugins"] = _validate_oxlint_plugins(parsed["plugins"], "plugins")
+    if "categories" in parsed:
+        sanitized["categories"] = _validate_oxlint_categories(parsed["categories"], "categories")
+    if "rules" in parsed:
+        sanitized["rules"] = _validate_oxlint_rules(parsed["rules"], "rules")
+    if "settings" in parsed:
+        if not isinstance(parsed["settings"], dict):
+            raise ValueError(".oxlintrc.json settings must be an object")
+        sanitized["settings"] = dict(parsed["settings"])
+    if "env" in parsed:
+        sanitized["env"] = _validate_oxlint_env(parsed["env"], "env")
+    if "globals" in parsed:
+        sanitized["globals"] = _validate_oxlint_globals(parsed["globals"], "globals")
+    if "ignorePatterns" in parsed:
+        sanitized["ignorePatterns"] = _validate_oxlint_patterns(
+            parsed["ignorePatterns"], "ignorePatterns"
+        )
+    if "overrides" in parsed:
+        ov_raw = parsed["overrides"]
+        if not isinstance(ov_raw, list):
+            raise ValueError(".oxlintrc.json overrides must be a list")
+        ov_out = []
+        for idx, entry in enumerate(ov_raw):
+            ctx = f"overrides[{idx}]"
+            if not isinstance(entry, dict):
+                raise ValueError(f"{ctx} must be an object")
+            unknown_ov = sorted(set(entry.keys()) - OXLINT_OVERRIDE_KEYS)
+            if unknown_ov:
+                raise ValueError(f"{ctx} contains disallowed key(s): {', '.join(unknown_ov)}")
+            if "files" not in entry:
+                raise ValueError(f"{ctx} requires non-empty files list")
+            ov_clean = {
+                "files": _validate_oxlint_patterns(
+                    entry["files"], f"{ctx}.files", require_nonempty=True
+                )
+            }
+            if "plugins" in entry:
+                ov_clean["plugins"] = _validate_oxlint_plugins(entry["plugins"], f"{ctx}.plugins")
+            if "categories" in entry:
+                ov_clean["categories"] = _validate_oxlint_categories(
+                    entry["categories"], f"{ctx}.categories"
+                )
+            if "rules" in entry:
+                ov_clean["rules"] = _validate_oxlint_rules(entry["rules"], f"{ctx}.rules")
+            if "env" in entry:
+                ov_clean["env"] = _validate_oxlint_env(entry["env"], f"{ctx}.env")
+            if "globals" in entry:
+                ov_clean["globals"] = _validate_oxlint_globals(entry["globals"], f"{ctx}.globals")
+            ov_out.append(ov_clean)
+        sanitized["overrides"] = ov_out
+
+    return sanitized
+
+
 def check_oxlint(repo_root, head_oid):
     try:
         mjs_entries = _discover_head_mjs_entries(repo_root, head_oid)
@@ -1017,6 +1262,28 @@ def check_oxlint(repo_root, head_oid):
         }
 
     mjs_paths = [p for p, _ in mjs_entries]
+
+    has_config = False
+    sanitized_cfg = {}
+    try:
+        cfg_text = read_git_blob_at_commit(
+            repo_root, head_oid, ".oxlintrc.json", max_bytes=MAX_OXLINT_CONFIG_BYTES
+        )
+        if cfg_text is not None:
+            has_config = True
+            sanitized_cfg = _validate_oxlint_config(cfg_text)
+    except ValueError as exc:
+        return {
+            "status": "fail",
+            "reason": "unsafe_oxlint_config",
+            "config": ".oxlintrc.json",
+            "targets": mjs_paths,
+            "target_count": len(mjs_paths),
+            "diagnostic_count": 1,
+            "diagnostics": [str(exc)],
+            "detail": f"unsafe_oxlint_config: {exc}",
+        }
+
     oxlint_bin = shutil.which("oxlint")
     if not oxlint_bin:
         return {
@@ -1040,15 +1307,12 @@ def check_oxlint(repo_root, head_oid):
             "detail": "no tools/kb or tools/quota .mjs files present in commit",
         }
 
-    cfg_text = read_git_blob_at_commit(repo_root, head_oid, ".oxlintrc.json")
-    has_config = cfg_text is not None
+    serialized_cfg = json.dumps(sanitized_cfg, indent=2, sort_keys=True) + "\n"
     with tempfile.TemporaryDirectory(prefix="proj-pr-audit-oxlint-") as tmp_dir:
         abs_tmp = os.path.realpath(tmp_dir)
-        cfg_path = None
-        if has_config:
-            cfg_path = os.path.join(abs_tmp, ".oxlintrc.json")
-            with open(cfg_path, "w", encoding="utf-8") as cf:
-                cf.write(cfg_text)
+        cfg_path = os.path.join(abs_tmp, ".oxlintrc.json")
+        with open(cfg_path, "w", encoding="utf-8") as cf:
+            cf.write(serialized_cfg)
 
         for rel_path, obj_oid in mjs_entries:
             rc_cat, blob_bytes, cat_err = run_git_bytes(repo_root, ["cat-file", "blob", obj_oid])
@@ -1087,10 +1351,16 @@ def check_oxlint(repo_root, head_oid):
             with open(dest_path, "wb") as fh:
                 fh.write(blob_bytes)
 
-        cmd = [oxlint_bin]
-        if has_config:
-            cmd.extend(["-c", cfg_path])
-        cmd.extend(["--deny-warnings", "--format", "json", *mjs_paths])
+        cmd = [
+            oxlint_bin,
+            "-c",
+            cfg_path,
+            "--disable-nested-config",
+            "--deny-warnings",
+            "--format",
+            "json",
+            *mjs_paths,
+        ]
         try:
             proc = subprocess.run(cmd, cwd=abs_tmp, capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as exc:
