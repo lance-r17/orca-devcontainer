@@ -55,8 +55,6 @@ import {
   syncSessionLogs,
 } from "./lib/adapters/session-logs.mjs";
 import {
-  DEFAULT_LOG_SYNC_INTERVAL_MS,
-  acquireSingleFlightLock,
   applyPoolLatches,
   collectQuota,
 } from "./lib/cache.mjs";
@@ -120,7 +118,6 @@ import {
   canonicalizeTelemetryPoolId,
   canonicalizeTelemetryProvider,
   clearPoolLatch,
-  computeEffectiveLatchResetMs,
   countTelemetryRows,
   getLogCursor,
   getPoolActivityMap,
@@ -128,7 +125,6 @@ import {
   getQuotaMeta,
   insertTelemetryRows,
   listActivePoolLatches,
-  normalizeLatchWindowKind,
   openQuotaStore,
   readQuotaConfig,
   recordCollectorResult,
@@ -4832,7 +4828,7 @@ exit 2
 
           const badTok = await fetch(`${authBase}${ep.path}`, {
             method: ep.method,
-            headers: { ...(ep.headers || {}), Authorization: "Bearer wrong_token_value" },
+            headers: { ...ep.headers, Authorization: "Bearer wrong_token_value" },
             body: ep.body,
           });
           assert.equal(badTok.status, 401);
@@ -5776,11 +5772,11 @@ exit 2
               settled = true;
               try {
                 child.kill("SIGTERM");
-              } catch {}
+              } catch { /* best-effort process cleanup */ }
               forceKillTimer = setTimeout(() => {
                 try {
                   if (child.exitCode === null) child.kill("SIGKILL");
-                } catch {}
+                } catch { /* best-effort process cleanup */ }
               }, 500);
               reject(new Error(`Hook timed out after ${timeoutMs}ms`));
             }, timeoutMs);
@@ -6629,7 +6625,7 @@ exit 2
             headers: {
               Host: tailnetHostPort,
               Accept: qReq.accept,
-              ...(qReq.extraHeaders || {}),
+              ...qReq.extraHeaders,
             },
           });
           assert.equal(qRes.status, 401, `Query param token must be rejected on ${qReq.path}`);
@@ -8881,7 +8877,7 @@ exit 1
     assert.equal(parsedSubEnded.noCooldown, true);
     assert.equal(parsedSubEnded.error, "Copilot subscription inactive or ended");
 
-    await withSandbox(async ({ stateDir, homeDir, binDir, env }) => {
+    await withSandbox(async ({ stateDir, env }) => {
       const T0 = Date.parse("2026-12-06T16:00:00Z");
       let clock = T0;
 
@@ -9224,9 +9220,7 @@ exit 1
 
   // 25. CLI `quota latch list|clear`, `quota record finish --window|--reset-at`, & MCP `quota_record_run`
   await runTest("cli & mcp latches: quota latch list|clear, record finish --window/--reset-at, and MCP round-trip", async () => {
-    await withSandbox(async ({ stateDir, binDir, env }) => {
-      const T0 = Date.parse("2026-12-06T18:00:00Z");
-
+    await withSandbox(async ({ binDir, env }) => {
       // CLI parsing checks
       assert.equal(parseQuotaArgs(["latch", "list", "--json"]).command, "latch");
       assert.deepEqual(parseQuotaArgs(["latch", "clear", "kimi:default", "--window", "30d", "--json"]), {
@@ -10714,6 +10708,7 @@ exit 1
         assert.throws(
           () => parseHttpEnvText(badLine),
           (err) => err?.isUsageError === true && !err.message.includes(secretLeakCanary),
+          // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char sanitization in assertion message
           `Bad dotenv input must fail closed without leaking canary: ${badLine.replace(/[\x00-\x1f\x7f]/g, "?")}`
         );
       }
@@ -12472,7 +12467,7 @@ print(json.dumps({"launch_sid": launch_sid}))
     });
 
     // 25f. Blocking 2 & Non-blocking 2: Live probeHttpLivenessSync wiring + spoofed /health listener ownership rejection
-    await withSandbox(async ({ homeDir, stateDir, binDir, projState, sysBin, env }) => {
+    await withSandbox(async ({ homeDir, stateDir, sysBin, env }) => {
       const portProbe = await allocFreePort();
       const portDead = await allocFreePort();
       const probeToken = "probe_liveness_secret_canary_2026";
@@ -12545,10 +12540,6 @@ print(json.dumps({"launch_sid": launch_sid}))
 
       const portSpoof = await allocFreePort();
       let spoofChild = null;
-      const projEnv = {
-        ...env,
-        PROJ_WEB_START_WAIT_MS: "0",
-      };
       try {
         // 1) Pre-bound spoofed /health listener blocks runSetup via port-conflict and preserves http_env_reload_pending
         spoofChild = await startExternalSpoofer(portSpoof);

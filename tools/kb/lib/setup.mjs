@@ -27,7 +27,7 @@ function symlinkForce(target, linkPath, { allowSudo = false } = {}) {
     fs.mkdirSync(path.dirname(linkPath), { recursive: true });
     execFileSync("ln", ["-sf", target, linkPath], { stdio: "pipe" });
     return true;
-  } catch (err) {
+  } catch {
     if (!allowSudo || !commandExists("sudo")) return false;
     try {
       execFileSync("sudo", ["-n", "ln", "-sf", target, linkPath], {

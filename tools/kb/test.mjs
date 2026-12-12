@@ -47,7 +47,6 @@ import {
   readPublicFocusFile,
   redactSecrets,
   resolveCredentials,
-  validatePublicFocusText,
 } from "./lib/youtube.mjs";
 
 const KB_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1217,10 +1216,10 @@ async function run() {
         } finally {
           try {
             occupier.close();
-          } catch {}
+          } catch { /* best-effort teardown */ }
           try {
             execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
       });
     });
@@ -1263,7 +1262,7 @@ async function run() {
         } finally {
           try {
             execFileSync(repoProjBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
       });
     });
@@ -2463,12 +2462,12 @@ async function run() {
         for (const r of stalledResponses) {
           try {
             r.destroy();
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
         for (const s of sockets) {
           try {
             s.destroy();
-          } catch {}
+          } catch { /* best-effort teardown */ }
         }
         await new Promise((resolve) => mockServer.close(resolve));
       }

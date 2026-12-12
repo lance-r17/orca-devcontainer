@@ -9,7 +9,7 @@ Canonical terms for this repo (the devcontainer + `proj` tool).
   convention; repos at the top level are category `root`.
 - **Source** — a git repository of Agent Skills (`<skill>/SKILL.md`), registered in
   `~/.config/proj/sources.tsv` and cached under `~/.cache/proj/sources/`.
-  Currently: `mattpocock`, `pstack`.
+  Currently: `mattpocock`, `pstack`, `humanlayer`.
 - **Preset** — a per-source recommended starter set of skills,
   `~/.config/proj/presets/<source>.txt`. User-editable; seeded once, never overwritten.
 - **Scope** — where a skill is installed: `user` (`~/.agents/skills`, visible to every

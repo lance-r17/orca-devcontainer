@@ -137,6 +137,7 @@ export function validateAuthTokenConfig(host, rawToken) {
   const token = String(rawToken);
   if (
     token.length < MIN_HTTP_AUTH_TOKEN_LEN ||
+    // oxlint-disable-next-line no-control-regex -- intentional ASCII control-char rejection
     /[\s\x00-\x1f\x7f]/.test(token)
   ) {
     throw usageError(

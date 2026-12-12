@@ -32,7 +32,9 @@ Skills:
   proj skill preset <source>
   proj skill sync <source>
   proj skill install <source> <skill> [--scope user|project] [--project <cat/name>]
+  proj skill install-preset <source> [--scope user|project] [--project <cat/name>]
   proj skill remove <skill> --yes
+  proj skill source-add <name> <url>
   proj skill source-remove <name> --yes
   proj skill upgrade
   proj skill doctor [--json]
@@ -231,7 +233,23 @@ cli_pr_audit() {
 			--require-pr-body|--json)
 				args+=("$1"); shift ;;
 			-h|--help)
-				echo "usage: proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]"
+				cat <<'EOF'
+usage: proj pr-audit [--repo <dir>] [--base <ref>] [--head <ref>] [--pr-body <file>] [--require-pr-body] [--json]
+
+Risk tiers:
+  LOW     Docs/tests-only diffs <= 150 lines with no script, Dockerfile, auth, or supervisor touches
+  MEDIUM  Scoped tools/proj, tools/kb, or tools/quota changes <= 400 lines
+  HIGH    Touches .devcontainer/, supervisor, HTTP/auth/adapter modules, workflows, or > 400 lines
+
+Checks:
+  rollback_plan  HIGH risk requires non-empty '## Blast Radius & Rollback Plan' in PR body
+  public_safety  Scans added diff lines and PR body for private repo URLs, tailnet hosts, tokens, and personal paths
+  skill_parity   Verifies CLI subcommands and flags in --head match SKILL.md docs
+  oxlint         Runs pinned standalone oxlint over tools/kb & tools/quota .mjs blobs (records skipped_missing_binary if absent)
+
+PR body guidance:
+  For MEDIUM and HIGH PRs, include a concise <= 25-line '## Structural Sketch' (call-tree, module tree, or diff shape).
+EOF
 				return 0 ;;
 			*)
 				echo "unknown flag for pr-audit: $1" >&2
@@ -319,6 +337,26 @@ cli_main() {
 				esac
 			done
 			skill_install "$src" "$skill" "$scope" "$projname" ;;
+		"skill install-preset")
+			local src="${1:-}"
+			[ -n "$src" ] && [[ "$src" != -* ]] || { echo "usage: proj skill install-preset <source> [--scope user|project] [--project <cat/name>]" >&2; return 2; }
+			shift
+			local scope="user" projname=""
+			while [ $# -gt 0 ]; do
+				case "$1" in
+					--scope)
+						[ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "--scope needs a value" >&2; return 2; }
+						scope="$2"; shift 2 ;;
+					--project)
+						[ $# -ge 2 ] && [ -n "${2:-}" ] || { echo "--project needs a value" >&2; return 2; }
+						projname="$2"; shift 2 ;;
+					*) echo "unknown flag: $1" >&2; return 2 ;;
+				esac
+			done
+			skill_install_preset "$src" "$scope" "$projname" ;;
+		"skill source-add")
+			[ $# -eq 2 ] && [ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "usage: proj skill source-add <name> <url>" >&2; return 2; }
+			skill_source_add "$1" "$2" ;;
 		"skill source-remove")
 			[ -n "${1:-}" ] || { echo "usage: proj skill source-remove <name> --yes" >&2; return 2; }
 			require_yes "$@" || return 1

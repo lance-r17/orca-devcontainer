@@ -510,7 +510,7 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
     if (pool.raw_status === "ok") {
       if (primary.window_kind === "w30") {
         next.w30 = {
-          ...(pool.w30 || {}),
+          ...pool.w30,
           rem_pct: 0,
           used_pct: 100,
           reset_at_ms: primary.reset_at_ms ?? pool.w30?.reset_at_ms ?? null,
@@ -536,7 +536,7 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
         }
       } else if (primary.window_kind === "w7") {
         next.w7 = {
-          ...(pool.w7 || {}),
+          ...pool.w7,
           rem_pct: 0,
           used_pct: 100,
           reset_at_ms: primary.reset_at_ms ?? pool.w7?.reset_at_ms ?? null,
@@ -554,7 +554,7 @@ export function applyPoolLatches(db, pools, nowMs = Date.now()) {
         }
       } else if (primary.window_kind === "w5") {
         next.w5 = {
-          ...(pool.w5 || {}),
+          ...pool.w5,
           rem_pct: 0,
           used_pct: 100,
           reset_at_ms: primary.reset_at_ms ?? pool.w5?.reset_at_ms ?? null,
@@ -708,7 +708,7 @@ export async function collectQuota({
 
       const adapterMap = {
         ...defaultAdapters(),
-        ...(adapters || {}),
+        ...adapters,
       };
       const providersToCheck = targetProvider ? [targetProvider] : [...ALL_PROVIDERS];
       const byProviderPools = new Map();
@@ -965,7 +965,7 @@ export async function collectQuota({
                   stateDir: resolvedStateDir,
                   previousFailures,
                 });
-                res = { provider: p, ...(rawRes || {}) };
+                res = { provider: p, ...rawRes };
               } catch (err) {
                 res = {
                   provider: p,
