@@ -44,8 +44,24 @@ Docker 在挂载容器卷时会按先父目录后子目录的顺序依次挂载�
 
 <LifecycleTable locale="zh-cn" phase="start" />
 
+<Aside type="note" title="启动阶段端口冲突告警与最终 proj web doctor 门禁">
+`.devcontainer/post-start.sh` 按顺序执行步骤 `01` 至 `09` 并通过 `exit_rc` 汇总错误状态。其中第 `05` 步（`proj web autostart`）在遇到退出码 `2`（仅发生 `port-conflict`）时仅输出警告而不置位失败，从而保证后续第 `06`–`08` 步（`proj self install-skill`、`kb setup`、`quota setup`）仍能顺利运行；第 `09` 步（`proj web doctor`）作为最终 `<2s` 运行时冒烟门禁执行收口（不修改 `$PROJ_STATE`、监督状态或知识库笔记——注意探测 `quota-mcp` `/health` 会打开 `quota.sqlite`），一旦仍有未解决的 `port-conflict`、`/health` 异常、`quota-mcp` 允许主机头回归或未鉴权 `:6770/mcp` 写入越权，`post-start.sh` 即以非零状态码退出。
+</Aside>
+
 ## 容器端口分布
 
 <PortsTable locale="zh-cn" />
+
+## PR 爆炸半径风险分级与提交前自检工作流
+
+面向 `main` 分支的改动在提交 PR 前均可通过 `proj pr-audit`（`tools/proj/pr-audit.py`）基于 `git merge-base` 进行确定性风险定级，并同步校验回滚方案、开源安全规范与 `SKILL.md` 参数一致性：
+
+| 风险等级 | 确定性判定规则（`tools/proj/pr-audit.py`） | 合入前强制校验门禁 |
+| :--- | :--- | :--- |
+| **`LOW`** | 零 `HIGH` 触发条件、`changed_lines <= 150`、零二进制资源，且仅修改文档/测试（`*.md`、非脚本 `docs/`、`site/` 的 `.md`/`.mdx`/`.css`/`.svg`/`.png`，或 `test.*` / `tests/` / `__tests__/`）。 | `public_safety` 扫描 + `skill_parity` 一致性校验（`rollback_plan` 可选）。 |
+| **`MEDIUM`** | 零 `HIGH` 触发条件且 `changed_lines <= 400`，但满足 `changed_lines > 150`、含二进制文件，或修改非文档/测试代码（如 `tools/proj/`、`tools/kb/`、`tools/quota/` 或 `site/` 的 `.ts`/`.mjs` 脚本）。 | `public_safety` 扫描 + `skill_parity` 一致性校验（`rollback_plan` 可选）。 |
+| **`HIGH`** | 修改 `.devcontainer/`、`.github/workflows/`、`tools/proj/web-supervisor.py`（或 `tools/proj/*supervisor*.py`）、`http.mjs` / `http-env.mjs` / `youtube.mjs`、`tools/quota/lib/adapters/`、`tools/quota/bin/claude-statusline-hook.sh`、`Dockerfile` / `Dockerfile.*`，**或** `changed_lines > 400`。 | **强制要求** `--pr-body` 包含非空的 `## Blast Radius & Rollback Plan` 章节（配合 `--require-pr-body`）+ `public_safety` + `skill_parity`。 |
+
+完整命令参数、退出码与 JSON 字段说明请参阅 [`proj` CLI 手册](../proj-cli/)。
 
 下一步：查看 [`proj` CLI 手册](../proj-cli/) 了解工作区分类、技能清单与持久化 Web 服务管理。

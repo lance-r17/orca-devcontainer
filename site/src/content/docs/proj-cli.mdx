@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import CategoriesTable from '../../components/specs/CategoriesTable.astro';
 import CliReferenceTable from '../../components/specs/CliReferenceTable.astro';
 
-`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, and background web daemons. Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `SKILL`, `SERVICE_NAME`, `PORT`, `YOUR_HOST_ADDRESS`) with your real values.
+`proj` (`tools/proj/proj` + `tools/proj/lib.sh`) is the environment manager for projects, Agent Skills, Orca server status, background web daemons, runtime smoke verification (`proj web doctor`), and PR blast-radius pre-audits (`proj pr-audit`). Invoking `proj` with **no arguments** opens the interactive Charm (`gum` / `fzf` / `glow`) TUI for humans; every operation below works headlessly with `--json` output for scripts and AI agents. Substitute uppercase placeholders (`CATEGORY`, `REPO_NAME`, `SOURCE`, `SKILL`, `SERVICE_NAME`, `PORT`, `DIR`, `REF`, `PR_BODY_FILE`, `FIRST_ALLOWED_HOST`, `YOUR_HOST_ADDRESS`, `USERNAME`) with your real values.
 
 ## Project Categories
 
@@ -44,13 +44,77 @@ After installing or upgrading user-scope skills, run `/reload` inside active `pi
 
 <CliReferenceTable locale="en" group="projWebDiscovery" />
 
-### Persistent Daemon Registry
+### Persistent Daemon Registry & Single-Owner Supervision
 
 <CliReferenceTable locale="en" group="projWebManaged" />
+
+Every **Managed service** registered via `proj web start` or `proj web ensure` runs behind the zero-dependency Python 3 supervisor (`tools/proj/web-supervisor.py`) under `$PROJ_STATE/web.lock`:
+
+- **Session teardown immunity**: Double-fork detaches (`setsid`, non-leader `setpgid(0, 0)`, `/dev/null` stdin, UID-verified regular `0600` log via `O_NOFOLLOW` + `fchmod`, closes inherited lock/PTY FDs, ignores `SIGHUP`) and strips transient launch-session/IPC variables matching prefixes `ANTIGRAVITY_*`, `TMUX*`, `VSCODE_*`, `ORCA_AGENT_*`, `ORCA_TERMINAL_*`, `ORCA_CHAT_*`, `ORCA_STRUCTURED_*`, `ORCA_SESSION_*`, `ORCA_WORKTREE_*`, `ORCA_DISPATCH_*` and exact names `ORCA_PAIRING_CODE`, `TERM_SESSION_ID`, `STY`, `WINDOW`, `WT_SESSION`, `ITERM_SESSION_ID`, `SSH_TTY`, `GPG_TTY`, `_PROJ_WEB_LOCK_BASHPID`.
+- **Distinct supervisor vs. child state & bounded restarts**: Persists supervisor identity in `$PROJ_WEB_RUN/SERVICE_NAME.meta` (`pid`, `pgid`, `starttime`, random `instance_id`, canonical `$PROJ_STATE`, `supervised: true`) alongside child state in `$PROJ_WEB_RUN/SERVICE_NAME.supervisor.json` (`child_pid`, `child_starttime`, `restarts`, `state`, `last_exit_code`, `last_exit_signal`). Unexpected exits restart with bounded `1s..30s` exponential backoff that resets after `60s` healthy uptime; readiness waits verify `/proc` socket-inode ownership (`PROJ_WEB_START_WAIT_MS` default `2000`, `0` skips for non-listening test commands) and roll back metadata/registration only when `pidfd` stop positively confirms termination (`rc=0`).
+- **Kernel `pidfd` verification & `.stopped` persistence**: Lifecycle commands verify process identity strictly through `pidfd_open` + `/proc/<pid>/stat` + `pidfd_send_signal` (zero bare-PID `kill`), distinguish explicit states (`running`, `restarting`, `stopping`, `legacy`, `unsupervised`, `stopped`, `port-conflict`, `unverifiable`), fail closed as `unverifiable` preserving metadata when verification is denied, and honor `$PROJ_WEB_RUN/SERVICE_NAME.stopped` across `proj web autostart` and `proj web ensure --respect-stopped` (even across port changes or unrelated listeners) until `proj web restart SERVICE_NAME` or `proj web rm SERVICE_NAME --yes`.
+- **`proj web ensure` & `autostart` return contracts**: `proj web ensure ... --json` returns `{ name, port, action, status, pid }` (exiting `0` on success, `2` on `port-conflict`/usage, `1` on hard error), seamlessly upgrading pre-upgrade `legacy`/`unsupervised` daemons. `proj web autostart` exits `0` when all active services run cleanly, `2` on `port-conflict` only (warning in `.devcontainer/post-start.sh`), and `1` on hard registry, lock, `unverifiable`, or launch errors.
+
+### Runtime Smoke Probes (`proj web doctor`)
+
+`proj web doctor [--json]` (also `-h`/`--help`) is the fast, non-mutating post-deploy and post-restart runtime smoke probe (`1.5s` shared monotonic `<2s` wall-clock deadline from process start, `0.45s` per-probe cap, zero upstream LLM calls, zero `$PROJ_STATE` or supervisor registry/process mutations, and zero KB write-tool invocations — note that probing `quota-mcp` `GET /health` opens `quota.sqlite` via `openQuotaStore()`, which can initialize or migrate an uninitialized ledger). `.devcontainer/post-start.sh` executes `proj web doctor` as its final startup gate, turning any unresolved `autostart` `port-conflict`, unhealthy service, allowed-host regression, or unauthenticated `/mcp` write exposure into a non-zero startup exit. Note that exit code `0` (`ok: true`) only means **zero checks returned `fail`** — `checks.quota_allowed_host` and `checks.kb_mcp_write_fence` can return `skip` (and `checks.services` can return `skip` or `stopped`) while `proj web doctor` still exits `0`, so inspect each check's `status` (`pass` vs `skip`) explicitly (`1` on check failure, `2` on invalid flags). If the shared wall-clock deadline expires, remaining checks abort immediately with pure in-memory `deadline_exceeded` items and zero additional filesystem or `/proc` I/O.
+
+| Check | Scope & Condition | Read-Only Verification & Failure Modes |
+| :--- | :--- | :--- |
+| **Check A** (`checks.services`) | Every row in `$PROJ_WEB_REGISTRY` (`web.tsv`) | Regular non-symlink `.stopped` markers (`O_NOFOLLOW`) report `status: "stopped"` (`stopped_intentionally: true`) without failing `ok` (still-alive processes fail `stopped_marker_process_alive`). Active services must pass `pidfd` preflight, verified supervisor (`supervised: true`, `supervisor_state: "running"`, `/proc/<pid>/stat` + `cmdline`, zero `/environ` scans) and child identity, `/proc/net/tcp`+`tcp6` socket-inode listener ownership strictly under `child_pid`'s tree (`port-conflict` fails), and loopback `GET http://127.0.0.1:PORT/health` returning HTTP `200` via 1-byte status-line-only `recv` (`<= 256` bytes, reading zero header/body bytes past `\n`). |
+| **Check B** (`checks.quota_allowed_host`) | Evaluates persisted `$QUOTA_STATE/http.env` whenever `quota-mcp` is registered and not `.stopped`; validates `$QUOTA_STATE` & `http.env` **before** skipping if Check A failed (`skip` when `quota-mcp` is absent/stopped, `http.env` is absent/incomplete, or — after valid `http.env` checks — Check A failed) | Reads **only** persisted `$QUOTA_STATE/http.env` (never `.devcontainer/.env` or the running daemon's process environment). Verifies trusted ancestor directories and leaf `$QUOTA_STATE` (`O_DIRECTORY \| O_NOFOLLOW`, UID match, non-group/world-writable), opens `http.env` via dirfd-anchored `O_NOFOLLOW` (regular file, UID match, mode `0600`/`0400`, `<= 16 KiB`), and validates dotenv syntax and `QUOTA_ALLOWED_HOSTS` entries **first** — so unsafe permissions, symlinks, parse errors, or invalid hosts fail Check B **even when Check A failed**. When valid and both `QUOTA_HTTP_TOKEN` and `QUOTA_ALLOWED_HOSTS` are present and `quota-mcp` passed Check A, probes loopback `GET /health` with `Host: FIRST_ALLOWED_HOST:PORT` (status-line-only read), asserting HTTP `200` to catch `403 Forbidden host` regressions while strictly redacting hostnames, tokens, and raw exception strings across stdout, stderr, and JSON. |
+| **Check C** (`checks.kb_mcp_write_fence`) | One-shot probe active when `kb-mcp` passes Check A (`skip` when unregistered, `.stopped`, or Check A failed) | Sends a one-shot unauthenticated JSON-RPC 2.0 `POST http://127.0.0.1:PORT/mcp` `tools/list` request at startup or on demand (`Accept: application/json, text/event-stream`, optional `initialize` + `Mcp-Session-Id` handshake if required, `32 KiB` header / `256 KiB` body cap; never invokes `tools/call` or mutates `$KB_ROOT`, and verifies only the unauthenticated write-fence, not the authenticated tool set). Asserts HTTP `200`, non-empty `result.tools[]`, and `exposed_write_tools: []` (fails with `mcp_write_tools_exposed` if `kb_save_draft`, `kb_promote`, `kb_delete_draft`, or `kb_ingest_youtube` appear). |
+
+- **`proj web doctor --json` schema**: Emits `{ ok, duration_ms, checks: { services, quota_allowed_host, kb_mcp_write_fence } }`. `checks.services` exposes `{ status, error_code, total, active, stopped, failed, items[], detail }` where each item reports `{ name, port, status, service_status, error_code, supervised, supervisor_state, stopped_intentionally, owns_listener, port_conflict, http_status, detail }`; `checks.quota_allowed_host` reports `{ status, error_code, http_status, detail }`; and `checks.kb_mcp_write_fence` reports `{ status, error_code, http_status, tool_count, exposed_write_tools, detail }` (`http_status` included on HTTP failures, `tool_count` / `exposed_write_tools` included when `tools/list` decodes).
+
+```bash
+# Run post-deploy / post-restart runtime smoke probes (<2s, read-only)
+proj web doctor
+proj web doctor --json
+
+# Inspect individual supervised service metadata & restart counters
+proj web status kb-mcp --json
+```
 
 <Aside type="tip" title="Internal daemon filtering">
 `proj web list` automatically filters internal sockets owned by `tailscaled`, `agy`, `agy remote-control serve`, and `vscode-server` so only developer and container services appear.
 </Aside>
+
+## PR Blast-Radius Risk Tiers & Pre-Audit (`proj pr-audit`)
+
+`proj pr-audit` (`tools/proj/pr-audit.py`) classifies a branch diff into deterministic blast-radius tiers (`LOW | MEDIUM | HIGH`) and executes pre-handoff rollback, public-safety, and CLI/`SKILL.md` parity checks.
+
+<CliReferenceTable locale="en" group="projPrAudit" />
+
+### Flags, Defaults & JSON Output Contract
+
+- **Defaults**: `--repo .`, `--base` resolves the first valid commit among `origin/main` and `main` (diffing from `git merge-base BASE HEAD`, falling back to `BASE`), and `--head HEAD`. Accepts both `--flag VALUE` and `--flag=VALUE` forms (`-h`/`--help` prints usage).
+- **Exit codes**: `0` when `ok: true`, `1` when any check (`rollback_plan`, `public_safety`, `skill_parity`) returns `fail`, and `2` on invalid flags, Git resolution errors, or symlinked/non-regular/oversized (`> 256 KiB`) `--pr-body` files.
+- **`--json` schema**: `{ ok, base, head, head_oid, risk_tier, risk_reasons, changed_files, changed_lines, files, checks: { rollback_plan, public_safety, skill_parity } }`, where `files[]` lists `{ path, added, deleted, binary, old_path? }` from `git -c core.quotePath=false diff -z --numstat`.
+
+### Deterministic Blast-Radius Risk Tiers (`LOW | MEDIUM | HIGH`)
+
+Every touched file (`path`, plus `old_path` for renames) and total `changed_lines` (`added + deleted`) determines the tier deterministically:
+
+| Tier | Deterministic Classification Rule (`classify_risk()`) | Rollback Gate & Review Scope |
+| :--- | :--- | :--- |
+| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary assets, and **all** touched paths are docs/tests-only: `*.md`; `docs/` (excluding `.sh`, `.py`, `.mjs`, `.js`, `.ts`); `site/` ending in `.md`, `.mdx`, `.css`, `.svg`, `.png`; `test.{sh,mjs,js,py}`; `*.test.{mjs,js,ts}`; `*_test.py`; `test_*.py`; or paths under `tests/` / `__tests__/`. | `rollback_plan` is optional (`skip` if omitted). Standard docs/test verification applies. |
+| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, when either `changed_lines > 150`, a binary asset is included, or non-doc/test code files change (e.g., `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `rollback_plan` is optional (`skip` if omitted). Scoped module tests + pre-audit checks apply. |
+| **`HIGH`** | Triggers on **any** match: `.devcontainer/*`, `.github/workflows/*`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), basenames `http.mjs`, `http-env.mjs`, or `youtube.mjs`, `tools/quota/lib/adapters/*`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body PR_BODY_FILE` (use `--require-pr-body` to fail when `--pr-body` is omitted). |
+
+### Pre-Audit Checks (`rollback_plan`, `public_safety`, `skill_parity`)
+
+1. **`rollback_plan`**: Evaluates `--pr-body PR_BODY_FILE` (`O_NOFOLLOW`, `<= 256 KiB`). When `risk_tier` is `HIGH`, requires a non-empty `## Blast Radius & Rollback Plan` heading whose body contains real content (ignoring HTML comments, `---` dividers, and blank subheadings); pass `--require-pr-body` in CI or final handoff scripts so omitting `--pr-body` fails rather than returning `skip`.
+2. **`public_safety`**: Scans added diff lines (`git diff -U0 --no-color`, tracking `@@` hunk line numbers and unquoting C-escaped Git pathnames) plus `--pr-body` across 7 leak rules without printing raw secret values: `private_knowledge_repo`, `url_embedded_credentials` (embedded `user:password` credentials), `tailscale_hostname` (non-placeholder `*.ts.net`), `orca_pairing_link` (concrete pairing URLs), `private_key_material`, `api_or_auth_token` (provider token prefixes, concrete `Authorization: Bearer` headers, and hardcoded secret env assignments), and `personal_absolute_path` (`/Users/USERNAME/` and `C:\Users\USERNAME\`). This is a deterministic pre-audit aid, not a complete privacy gate replacing manual review.
+3. **`skill_parity`**: Reads regular Git blobs strictly from the resolved `--head` commit OID (`git ls-tree` + `git cat-file`, never the working tree) and verifies subcommand + `--flag` parity across `proj` (`tools/proj/proj` impl → `cli_usage()` → `tools/proj/proj-cli/SKILL.md`), `quota` (`tools/quota/bin/quota.mjs` `USAGE` → `tools/quota/skills/quota-broker/SKILL.md`), and `kb ingest-youtube` (`tools/kb/bin/kb.mjs` → `tools/kb/skills/researcher/SKILL.md`).
+
+```bash
+# Classify current branch diff and run public_safety + skill_parity checks
+proj pr-audit --base origin/main --head HEAD --json
+
+# Enforce HIGH-risk rollback section check with an explicit PR body file
+proj pr-audit --repo . --base origin/main --head HEAD --pr-body /tmp/pr-body.md --require-pr-body --json
+```
 
 ## Orca Server & Self Commands
 

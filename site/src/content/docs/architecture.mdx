@@ -42,8 +42,24 @@ Keeping `orca-pi-home` and `orca-server-data` as dedicated child volumes protect
 
 <LifecycleTable locale="en" phase="start" />
 
+<Aside type="note" title="Startup port-conflict warning vs. final proj web doctor gate">
+`.devcontainer/post-start.sh` runs steps `01` through `09` sequentially and tracks failures via `exit_rc`. Step `05` (`proj web autostart`) treats exit code `2` (`port-conflict` only) as a non-fatal warning so steps `06`–`08` (`proj self install-skill`, `kb setup`, `quota setup`) still execute. Step `09` (`proj web doctor`) then runs as the final `<2s` runtime smoke gate (mutating no `$PROJ_STATE`, supervisor state, or KB notes — though probing `quota-mcp` `/health` opens `quota.sqlite`), causing `post-start.sh` to exit non-zero if any unresolved `port-conflict`, unhealthy `/health` endpoint, `quota-mcp` allowed-host regression, or unauthenticated `:6770/mcp` write-tool exposure remains.
+</Aside>
+
 ## Exposed Port Surface
 
 <PortsTable locale="en" />
+
+## PR Blast-Radius Risk Tiers & Pre-Audit Workflow
+
+Every branch targeting `main` can be evaluated locally before handoff via `proj pr-audit` (`tools/proj/pr-audit.py`), which classifies blast-radius risk deterministically from `git merge-base` and enforces rollback, public-safety, and `SKILL.md` flag parity gates:
+
+| Risk Tier | Deterministic Criteria (`tools/proj/pr-audit.py`) | Required Pre-Merge Gates |
+| :--- | :--- | :--- |
+| **`LOW`** | Zero `HIGH` triggers, `changed_lines <= 150`, zero binary files, and docs/tests-only paths (`*.md`, non-code `docs/`, `site/` `.md`/`.mdx`/`.css`/`.svg`/`.png`, or `test.*` / `tests/` / `__tests__/`). | `public_safety` scan + `skill_parity` check (`rollback_plan` optional). |
+| **`MEDIUM`** | Zero `HIGH` triggers and `changed_lines <= 400`, with `changed_lines > 150`, binary assets, or non-doc/test code files (such as `tools/proj/`, `tools/kb/`, `tools/quota/`, or `site/` `.ts`/`.mjs` scripts). | `public_safety` scan + `skill_parity` check (`rollback_plan` optional). |
+| **`HIGH`** | Touches `.devcontainer/`, `.github/workflows/`, `tools/proj/web-supervisor.py` (or `tools/proj/*supervisor*.py`), `http.mjs` / `http-env.mjs` / `youtube.mjs`, `tools/quota/lib/adapters/`, `tools/quota/bin/claude-statusline-hook.sh`, `Dockerfile` / `Dockerfile.*`, **or** `changed_lines > 400`. | **Mandatory** non-empty `## Blast Radius & Rollback Plan` section in `--pr-body` (`--require-pr-body`) + `public_safety` + `skill_parity`. |
+
+See [`proj` CLI](../proj-cli/) for full `proj web doctor` and `proj pr-audit` flags, exit codes, and JSON output fields.
 
 Next: Manage cloned repos, skills, and web daemons with [`proj` CLI](../proj-cli/).

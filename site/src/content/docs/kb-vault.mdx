@@ -97,18 +97,26 @@ KB_YOUTUBE_GEMINI_MODEL=gemini-flash-latest
 
 ## Dual MCP Server & Web Reader (`:6770`)
 
-`kb setup` registers `kb` across installed agent runtimes and starts the `kb-mcp` web daemon on port `6770` via `proj web`:
+`kb setup` registers `kb` across installed agent runtimes and supervises the `kb-mcp` web daemon on port `6770` via `proj web ensure`:
 
 - **Antigravity**: `~/.gemini/config/mcp_config.json` (`mcpServers.kb` → `kb mcp`)
 - **Codex CLI**: `codex mcp add kb -- /usr/local/bin/kb mcp`
 - **Pi**: `pi mcp add kb --exposure deferred -- /usr/local/bin/kb mcp`
 
+### `kb-mcp` Supervision Parity (`proj web ensure`)
+
+Unless `--skip-web` is passed, `kb setup` (`tools/kb/lib/setup.mjs`) manages `kb-mcp` (`kb serve --port PORT`) through one locked `proj web ensure kb-mcp PORT --respect-stopped --json -- kb serve --port PORT` invocation under `$PROJ_STATE/web.lock` (`PROJ_WEB_START_WAIT_MS` default `5000`), achieving full supervision parity with `quota-mcp` (`:6771`):
+
+- **Single-owner supervisor & teardown immunity**: Runs behind `tools/proj/web-supervisor.py` (double-fork `setsid`, non-leader `setpgid(0, 0)`, closed inherited/lock/PTY FDs, `SIGHUP` ignored, stripped launch-session/IPC variables, UID-verified `0600` log at `~/.config/proj/web-logs/kb-mcp.log`), restarting unexpected exits with bounded `1s..30s` exponential backoff (reset after `60s` healthy uptime) and delivering lifecycle signals strictly through kernel `pidfd`s.
+- **Intentional-stop state tracking (`--respect-stopped`)**: Running `proj web stop kb-mcp` writes `$PROJ_WEB_RUN/kb-mcp.stopped`, which is honored by both `proj web autostart` and `kb setup` (`--respect-stopped`) across container starts and port/command updates until explicitly restarted (`proj web restart kb-mcp`) or removed (`proj web rm kb-mcp --yes`). Note that `kb setup --skip-web` skips web registration/launch only for that invocation and is not persistent across `.devcontainer/post-start.sh`.
+- **Listener ownership & health verification**: Inner `proj web ensure` refuses to hijack an existing unmanaged listener with `port-conflict` (exit `2`), which `kb setup` catches and re-throws so the outer `kb` CLI exits `1`. When started/running, `kb setup` verifies via `proj web status kb-mcp --json`, `/proc/net/tcp`+`tcp6` socket-inode ownership scoped to `child_pid`'s tree, and `GET http://127.0.0.1:PORT/health` (`HTTP 200`, `{ ok: true }`) before completing.
+
 ### HTTP Endpoints (`kb serve`)
 
 <KbSpecTable locale="en" kind="endpoints" />
 
-<Aside type="caution" title="HTTP draft & canWrite isolation">
-When `KB_MCP_TOKEN` is unset or mismatched on `POST /mcp` (`crypto.timingSafeEqual` check on `Authorization: Bearer`), all `4` `canWrite`-gated tools (`kb_save_draft`, `kb_promote`, `kb_delete_draft`, `kb_ingest_youtube`) are hidden from `tools/list` and rejected with JSON-RPC `-32001`, and `draft:*` notes remain inaccessible over both HTTP MCP and the Web Reader. When a valid `Bearer KB_MCP_TOKEN` is supplied, calling `kb_ingest_youtube` returns matching local vault metadata — including staged draft titles and summaries (`includeDrafts: true`) — inside `relatedKbMatches`.
+<Aside type="caution" title="HTTP draft & canWrite isolation (verified by proj web doctor)">
+When `KB_MCP_TOKEN` is unset or mismatched on `POST /mcp` (`crypto.timingSafeEqual` check on `Authorization: Bearer`), all `4` `canWrite`-gated tools (`kb_save_draft`, `kb_promote`, `kb_delete_draft`, `kb_ingest_youtube`) are hidden from `tools/list` and rejected with JSON-RPC `-32001`, and `draft:*` notes remain inaccessible over both HTTP MCP and the Web Reader. When a valid `Bearer KB_MCP_TOKEN` is supplied, calling `kb_ingest_youtube` returns matching local vault metadata — including staged draft titles and summaries (`includeDrafts: true`) — inside `relatedKbMatches`. `proj web doctor [--json]` (and `.devcontainer/post-start.sh` step `09`) checks this unauthenticated write-fence via a one-shot `POST /mcp` `tools/list` probe (`Check C`, `kb_mcp_write_fence`) run at startup or on demand, asserting HTTP `200` with `exposed_write_tools: []` (without verifying the authenticated tool set).
 </Aside>
 
 ### MCP Tools & Resources (8 Tools Total)

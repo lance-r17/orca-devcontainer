@@ -20,7 +20,7 @@ import CliReferenceTable from '../../../components/specs/CliReferenceTable.astro
 <QuotaSpecTable locale="zh-cn" kind="collectors" />
 
 <Aside type="note" title="Claude 被动 statusLine 钩子与自定义配置保护">
-执行 `quota setup` 时，仅当 `~/.claude/settings.json` 中尚未设置 `statusLine` 或原有配置由 `quota` 托管时，才会写入 `tools/quota/bin/claude-statusline-hook.sh --port 6771` —— 用户自定义的 `statusLine` 命令会被完整保留。该钩子使用 `flock(2)` 进行 `>= 15s` 节流（`claude-statusline.last_post`），清空所有代理环境变量（`http_proxy`、`https_proxy`、`NO_PROXY`、`CURL_HOME`），仅保留白名单数值窗口、消费与 `plan_tier` 字段；当环境设置 `QUOTA_HTTP_TOKEN` 时直接从 Node 进程环境附加 `Authorization: Bearer` 请求头（绝不通过命令行 argv 传递）并向 `http://127.0.0.1:6771/statusline/claude` 发起本地推送；被动快照有效期为 `60` 分钟（`MAX_CLAUDE_STATUSLINE_AGE_MS`），超时自动标注为过期。
+执行 `quota setup` 时，仅当 `~/.claude/settings.json` 中尚未设置 `statusLine` 或原有配置由 `quota` 托管时，才会写入 `tools/quota/bin/claude-statusline-hook.sh --port 6771` —— 用户自定义的 `statusLine` 命令会被完整保留。该钩子使用 `flock(2)` 进行 `>= 15s` 节流（`claude-statusline.last_post`），清空所有代理环境变量（`http_proxy`、`https_proxy`、`NO_PROXY`、`CURL_HOME`），仅保留白名单数值窗口、消费与 `plan_tier` 字段；当环境设置 `QUOTA_HTTP_TOKEN` 时直接从 Node 进程环境附加 `Authorization: Bearer` 请求头——未设置或为空时只读回退至经校验的 `0600`/`0400` `$QUOTA_STATE/http.env`（绝不通过命令行 argv 传递）并向 `http://127.0.0.1:6771/statusline/claude` 发起本地推送；被动快照有效期为 `60` 分钟（`MAX_CLAUDE_STATUSLINE_AGE_MS`），超时自动标注为过期。
 </Aside>
 
 ## 双源耗尽锁存与 Kimi 月度盲区防护
@@ -110,7 +110,7 @@ quota history --days 30 --group-by task_size --json
 
 通过 `quota config get|set` 管理 `$QUOTA_STATE/config.json` 时，仅允许以下白名单键名：`monthly_budget_usd`、`overflow_api.enabled`、`overflow_api.providers`、`overflow_api.monthly_budget_usd`、`default_allow_degrade`、`enable_claude_oauth_probe`、`preferred_agent`（支持规范 Provider/Pool ID 及 `kimi`、`kimi:default`、`kimi-coding`、`moonshot`、`agy`、`gemini`、`claude-gpt`、`openai`、`github-copilot`、`gh` 等别名）、`cache_ttl_ms`、`providers.PROVIDER.monthly_budget_usd` 与 `providers.PROVIDER.overflow_enabled`。
 
-### Devcontainer 初始化与 `proj web` 托管集成
+### Devcontainer 初始化与 `proj web` 监督托管集成
 
 `quota setup` 在容器 `postCreateCommand`（携带 `--skip-web`）与 `postStartCommand`（完整启动 `:6771`）中自动幂等运行：
 
@@ -118,7 +118,8 @@ quota history --days 30 --group-by task_size --json
 - 将 `tools/quota/skills/quota-broker` 安装至 `~/.agents/skills/quota-broker` 并登记至 `~/.config/proj/installed.tsv`。
 - 自动向 `~/.gemini/config/mcp_config.json`（Antigravity）、`codex mcp add quota`（Codex CLI）与 `pi mcp add quota --exposure deferred`（Pi）写入 `quota mcp` 配置。
 - 向 `~/.claude/settings.json` 安全写入被动 `claude-statusline-hook.sh`。
-- 通过 `proj web start` 注册并拉起 `quota-mcp`（`quota serve --port 6771 --host 127.0.0.1`），随后请求 `GET /health` 确认存活（若端口已被未托管进程占用则返回 `port-conflict` 错误，绝不劫持外部进程）。
+- 校验并将非空 `QUOTA_HTTP_TOKEN` / `QUOTA_ALLOWED_HOSTS` 原子持久化到 `0600` 权限的 `$QUOTA_STATE/http.env`（`O_NOFOLLOW` 与 dirfd 锚定写入，落盘前先记录 `quota_meta.http_env_reload_pending`，仅在确认实机就绪后清除——绝不向 `web.tsv` 或 `quota.sqlite` 写入令牌）。
+- 通过单条锁保护命令 `proj web ensure quota-mcp 6771 --respect-stopped --json [--reload] -- quota serve --port 6771 --host 127.0.0.1` 将 `quota-mcp`（`127.0.0.1:6771`）交由 `tools/proj/web-supervisor.py` 监督托管（双 `fork` 会话退出免疫、`1s..30s` 退避并在 `60s` 稳定后重置、内核 `pidfd` 信号传递，以及跨 `autostart` 和 `quota setup` 持续生效的 `.stopped` 意图停止标记），校验 `supervised: true`、`supervisor_state: "running"`、归属 `child_pid` 进程树的 `/proc/net/tcp` 回环套接字 inode、重载实例新鲜度以及 `GET /health` 上的 `classifyHttpLiveness()`（遇未托管端口占用拒绝接管并返回 `port-conflict`；`--skip-web` 仅对当次调用生效，持久化停用请用 `proj web stop quota-mcp`）。
 
 ## 双传输 MCP（`stdio` + `:6771/mcp`）与 HTTP 端点
 
@@ -161,12 +162,21 @@ QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771
 
 Docker **仅在创建或重建容器时**通过 `--env-file`（`.devcontainer/devcontainer.json`）读取 `.devcontainer/.env`（随后 `.devcontainer/post-start.sh` 依次运行 `proj web autostart` 与 `quota setup`，由 `_web_launch_daemon` 在 `tools/proj/lib.sh` 中将环境变量透传给 `quota-mcp`）。相比之下，**重启或重新打开现有容器时**会沿用容器创建时捕获的环境，因此修改 `.devcontainer/.env` 后**不会**立即生效，直到重建或重新创建容器为止。
 
-若希望在**当前现有容器会话中**不重建容器即刻生效，请使用行内环境变量重启 `quota-mcp`（注意 `proj web restart` 仅继承当前调用 Shell 的环境变量，**不会**重新读取 `.devcontainer/.env`；仍请同步保存至 `.devcontainer/.env` 以便下次重建或重新创建容器时持久保留）：
+若希望在**当前现有容器会话中**不重建容器即刻生效并持久化，请携带行内环境变量执行 `quota setup`（校验并写入 `0600` 权限的 `$QUOTA_STATE/http.env`，并在服务活跃时重载 `quota-mcp`——若 `quota-mcp` 处于 `.stopped` 意图停止状态，则通过 `--respect-stopped` 保持停止并将 `quota_meta.http_env_reload_pending` 保留至显式启动或重启；仅运行 `proj web restart quota-mcp` 时只继承当前 Shell 环境，除非同步落盘至 `http.env` 或 `.devcontainer/.env`）：
 
 ```bash
 QUOTA_HTTP_TOKEN=YOUR_HTTP_TOKEN \
 QUOTA_ALLOWED_HOSTS=orca-devcontainer.YOUR_TAILNET.ts.net:6771 \
-proj web restart quota-mcp
+quota setup --json
+
+# 运行快速（<2s）冒烟校验——请确认 checks.quota_allowed_host.status === "pass"（ok: true 允许 skip）
+proj web doctor --json
+```
+
+如需仅移除已持久化的 `http.env` 回退文件并重启 `quota-mcp`（请注意：这**并非**可靠的鉴权回退——直接执行 `proj web restart quota-mcp` 仍会读取当前 Shell 或容器环境中非空的 `QUOTA_HTTP_TOKEN` / `QUOTA_ALLOWED_HOSTS`，且后续携带这些非空环境变量运行 `quota setup` 会重新生成 `$QUOTA_STATE/http.env`；如需彻底关闭 HTTP 鉴权，必须同时取消这些环境变量并从 `.devcontainer/.env` 移除后重建/重新创建容器）：
+
+```bash
+rm -f "${QUOTA_STATE:-$HOME/.config/quota}/http.env" && proj web restart quota-mcp
 ```
 
 `QUOTA_ALLOWED_HOSTS` 仅执行 HTTP `Host` 头校验，**不构成网络隔离** —— 必须配合私有 Tailscale ACL 限制 `:6771` 访问，严禁对公网开放或开启 Tailscale Funnel。
