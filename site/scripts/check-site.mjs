@@ -1725,6 +1725,9 @@ function checkMarkdownAndLlms() {
       if (/<!--/.test(mdNoCode)) {
         errors.push(`${relMd} leaked unescaped HTML comment ("<!--") outside code spans/fences`);
       }
+      if (/^[ \t]*(?:HIDE|收起|INDEX|目录)[ \t]*$/m.test(mdNoFences)) {
+        errors.push(`${relMd} leaked standalone sidebar button label outside fenced code`);
+      }
 
       tableCountTotal += validateGfmTables(mdNoFences, relMd, errors);
 
@@ -2108,6 +2111,13 @@ function getAstClassList(node) {
   return String(cls).trim().split(/\s+/).filter(Boolean);
 }
 
+function stripJsComments(code) {
+  return code.replace(
+    /(['"`])(?:\\.|(?!\1)[^\\\r\n])*\1|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    (match, quote) => (quote ? match : ''),
+  );
+}
+
 function checkSidebarCollapseChrome() {
   const NON_DOC_ROUTES = new Set(['/', '/zh-cn/', '/404.html', '/zh-cn/404/']);
   const errors = [];
@@ -2120,12 +2130,27 @@ function checkSidebarCollapseChrome() {
     const rawHtml = fs.readFileSync(htmlFile, 'utf8');
     const headMatch = rawHtml.match(/<head\b[^>]*>[\s\S]*?<\/head>/i);
     const headHtml = headMatch ? headMatch[0] : '';
-    if (!headHtml.includes('vm-sidebar-collapsed') || !headHtml.includes('vmSidebarCollapsed')) {
-      errors.push(`Doc page ${route} <head> missing zero-FOUC vm-sidebar-collapsed inline script`);
+    const headInlineScripts = [];
+    for (const scriptMatch of headHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+      if (/\bsrc\s*=/i.test(scriptMatch[1] || '')) continue;
+      headInlineScripts.push(stripJsComments(scriptMatch[2] || ''));
+    }
+    const hasExecutableRestoreScript = headInlineScripts.some(
+      (code) =>
+        /localStorage\.getItem\(\s*['"]vm-sidebar-collapsed['"]\s*\)/.test(code) &&
+        /hasAttribute\(\s*['"]data-has-sidebar['"]\s*\)/.test(code) &&
+        /dataset\.vmSidebarCollapsed\s*=\s*['"]true['"]/.test(code),
+    );
+    if (!hasExecutableRestoreScript) {
+      errors.push(`Doc page ${route} <head> missing executable zero-FOUC vm-sidebar-collapsed inline restore script`);
     }
 
     const html = stripScriptAndStyle(rawHtml);
     const ast = parseHtml(html);
+    const htmlEl = querySelector(ast, 'html');
+    if (!htmlEl || !Object.hasOwn(htmlEl.attributes || {}, 'data-has-sidebar')) {
+      errors.push(`Doc page ${route} <html> missing data-has-sidebar attribute`);
+    }
     const isZh = route.startsWith('/zh-cn/');
     const expectedCloseLabel = isZh ? '收起' : 'HIDE';
     const expectedOpenLabel = isZh ? '目录' : 'INDEX';
@@ -2262,9 +2287,9 @@ function checkSidebarCollapseChrome() {
           const elemChildren = (pageMeta.children || []).filter((c) => c.type === ELEMENT_NODE);
           const openIdx = elemChildren.indexOf(openBtn);
           const numeralIdx = elemChildren.indexOf(numeralEl);
-          if (openIdx === -1 || numeralIdx === -1 || openIdx >= numeralIdx) {
+          if (openIdx === -1 || numeralIdx === -1 || openIdx + 1 !== numeralIdx) {
             errors.push(
-              `Doc page ${route} [data-vm-sidebar-open] must appear immediately before .vm-page-numeral inside .vm-page-meta`,
+              `Doc page ${route} [data-vm-sidebar-open] must be the immediate previous element sibling of .vm-page-numeral inside .vm-page-meta`,
             );
           }
         }
@@ -2279,6 +2304,10 @@ function checkSidebarCollapseChrome() {
     nonDocChecked++;
     const html = stripScriptAndStyle(fs.readFileSync(htmlFile, 'utf8'));
     const ast = parseHtml(html);
+    const htmlEl = querySelector(ast, 'html');
+    if (htmlEl && Object.hasOwn(htmlEl.attributes || {}, 'data-has-sidebar')) {
+      errors.push(`Non-doc page ${nonDocRoute} <html> must NOT carry data-has-sidebar attribute`);
+    }
     const leaked = querySelectorAll(
       ast,
       '.vm-sidebar-c-bar, .vm-sidebar-open-pill, [data-vm-sidebar-close], [data-vm-sidebar-open]',

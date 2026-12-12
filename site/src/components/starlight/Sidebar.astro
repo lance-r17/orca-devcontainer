@@ -42,6 +42,21 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 
 <div class="md:sl-hidden"><MobileMenuFooter /></div>
 
+<script is:inline aria-hidden="true">
+	(() => {
+		const root = document.documentElement;
+		const pane = document.getElementById('starlight__sidebar');
+		if (
+			pane &&
+			root.hasAttribute('data-has-sidebar') &&
+			root.dataset.vmSidebarCollapsed === 'true' &&
+			matchMedia('(min-width: 50rem)').matches
+		) {
+			pane.inert = true;
+		}
+	})();
+</script>
+
 <script>
 	const STORAGE_KEY = 'vm-sidebar-collapsed';
 	const DESKTOP_MQ = '(min-width: 50rem)';
@@ -71,6 +86,16 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 		document.querySelectorAll<HTMLElement>('[data-vm-sidebar-close], [data-vm-sidebar-open]').forEach((btn) => {
 			btn.setAttribute('aria-expanded', expanded);
 		});
+	}
+
+	function syncSidebarInert(collapsed: boolean): void {
+		const sidebarEl = document.getElementById('starlight__sidebar') as HTMLElement | null;
+		if (!sidebarEl) return;
+		const shouldBeInert = hasSidebar() && isDesktop() && collapsed;
+		if (shouldBeInert && document.activeElement instanceof Node && sidebarEl.contains(document.activeElement)) {
+			focusControl('[data-vm-sidebar-open]');
+		}
+		sidebarEl.inert = shouldBeInert;
 	}
 
 	function isEditableElement(node: EventTarget | Element | null): boolean {
@@ -116,6 +141,7 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 		}
 
 		syncAria(nextCollapsed);
+		syncSidebarInert(nextCollapsed);
 
 		if (focusTarget === 'open' || (focusTarget === 'auto' && nextCollapsed && activeInsideSidebar)) {
 			focusControl('[data-vm-sidebar-open]');
@@ -126,6 +152,7 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 
 	function initSidebarCollapse(): void {
 		syncAria(isCollapsed());
+		syncSidebarInert(isCollapsed());
 
 		if (document.documentElement.dataset.vmSidebarReady !== 'true') {
 			requestAnimationFrame(() => {
@@ -137,6 +164,11 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 
 		if (document.documentElement.dataset.vmSidebarBound === 'true') return;
 		document.documentElement.dataset.vmSidebarBound = 'true';
+
+		const desktopMql = window.matchMedia(DESKTOP_MQ);
+		desktopMql.addEventListener('change', () => {
+			syncSidebarInert(isCollapsed());
+		});
 
 		document.addEventListener('click', (ev: MouseEvent) => {
 			if (!hasSidebar() || !isDesktop()) return;
@@ -158,8 +190,13 @@ const closeTitle = isZh ? '收起导航栏 (⌘\\ / Ctrl+\\ / [)' : 'Hide sideba
 			if (hasOpenDialog()) return;
 			if (isEditableElement(ev.target) || isEditableElement(document.activeElement)) return;
 
-			const isModBackslash = (ev.metaKey || ev.ctrlKey) && !ev.altKey && (ev.key === '\\' || ev.code === 'Backslash');
-			const isBareLeftBracket = ev.key === '[' && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
+			const isModBackslash =
+				ev.metaKey !== ev.ctrlKey &&
+				!ev.altKey &&
+				!ev.shiftKey &&
+				(ev.key === '\\' || ev.code === 'Backslash');
+			const isBareLeftBracket =
+				ev.key === '[' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey;
 
 			if (!isModBackslash && !isBareLeftBracket) return;
 
