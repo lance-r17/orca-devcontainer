@@ -612,14 +612,17 @@ tsv_to_table() { # <comma-separated column names> — reads TSV on stdin
 	gum table --print --separator $'\t' --columns "$1"
 }
 
-# spin_do <title> <lib.sh function> [args...]
+# spin_do <title> <cmd> [args...]
 # gum spin execs its command directly, so it cannot see shell functions.
-# Export the function and invoke it through a child bash, which imports
-# exported functions from the environment.
+# Source lib.sh in the child bash so lib.sh functions (and all their internal
+# helpers) as well as external commands/builtins work without export -f.
 spin_do() {
+	if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+		echo "spin_do: missing command" >&2
+		return 1
+	fi
 	local title="$1"; shift
-	export -f "$1"
-	gum spin --spinner dot --title "$title" -- bash -c '"$@"' _ "$@"
+	gum spin --spinner dot --title "$title" --show-error -- bash -c 'source "$1/lib.sh" && shift && "$@"' _ "$PROJ_DIR" "$@"
 }
 
 # pick_category <header> [allow-root] → prints category name (or "root")
@@ -811,8 +814,9 @@ screen_skills_browse() {
 	while IFS= read -r line; do
 		[ -n "$line" ] || continue
 		skilldir=$(dirname "$(printf '%s' "$line" | cut -f1)")
-		skill=$(basename "$skilldir")
-		if skill_install_dir "$source_name" "$skilldir" "$scope" "$project"; then
+		skill=$(printf '%s' "$line" | cut -s -f3)
+		[[ -n "$skill" ]] || skill=$(basename "$skilldir")
+		if skill_install_dir "$source_name" "$skilldir" "$scope" "$project" "$skill"; then
 			gum style --foreground 2 "installed: $skill ($scope)"
 		else
 			gum style --foreground 1 "failed: $skill"

@@ -8284,6 +8284,363 @@ if offenses:
 	fi
 }
 
+_make_tui_spin_sandbox() {
+	local sb
+	sb=$(make_sandbox)
+	mkdir -p "$sb/bin" "$sb/state/presets" "$sb/cache/sources" "$sb/projects/experiments" "$sb/home"
+
+	cat > "$sb/bin/gum" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+sub="\${1:-}"
+shift || true
+case "\$sub" in
+	spin)
+		exec "$REAL_PYTHON3" - "\$@" <<'PY'
+import os, sys
+
+args = sys.argv[1:]
+if "--" not in args:
+    sys.stderr.write("mock gum spin: missing -- separator\\n")
+    sys.exit(98)
+sep = args.index("--")
+flags = args[:sep]
+cmd = args[sep + 1:]
+if "--show-error" not in flags:
+    sys.stderr.write("mock gum spin: missing required --show-error flag\\n")
+    sys.exit(97)
+if not cmd:
+    sys.stderr.write("mock gum spin: missing command after --\\n")
+    sys.exit(98)
+sb = os.environ.get("PROJ_TEST_SB", "")
+if sb:
+    with open(os.path.join(sb, "gum-events.log"), "a", encoding="utf-8") as fh:
+        fh.write("spin " + " ".join(args) + "\\n")
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith("BASH_FUNC_")}
+os.execvpe(cmd[0], cmd, clean_env)
+PY
+		;;
+	choose)
+		printf 'choose %s\n' "\$*" >> "\$PROJ_TEST_SB/gum-events.log"
+		if [ -f "\$PROJ_TEST_SB/gum-script.txt" ] && [ -s "\$PROJ_TEST_SB/gum-script.txt" ]; then
+			line=\$(head -n 1 "\$PROJ_TEST_SB/gum-script.txt")
+			tail -n +2 "\$PROJ_TEST_SB/gum-script.txt" > "\$PROJ_TEST_SB/gum-script.txt.tmp"
+			mv "\$PROJ_TEST_SB/gum-script.txt.tmp" "\$PROJ_TEST_SB/gum-script.txt"
+			[ -n "\$line" ] || exit 1
+			printf '%s\n' "\$line"
+			exit 0
+		fi
+		exit 1 ;;
+	table)
+		cat ;;
+	style)
+		out=()
+		skip=0
+		for a in "\$@"; do
+			if [ "\$skip" -eq 1 ]; then
+				skip=0
+				continue
+			fi
+			case "\$a" in
+				--faint|--bold|--italic) ;;
+				--foreground|--background|--border|--border-foreground|--padding|--margin|--width|--align)
+					skip=1 ;;
+				*)
+					out+=("\$a") ;;
+			esac
+		done
+		if [ "\${#out[@]}" -gt 0 ]; then
+			printf '%s\n' "\${out[*]}"
+		else
+			cat
+		fi ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/gum"
+
+	cat > "$sb/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+stdin_data=$(cat)
+printf '%s\n' "$stdin_data" > "$PROJ_TEST_SB/fzf-last-stdin.txt"
+if [ -f "$PROJ_TEST_SB/fzf-mode.txt" ]; then
+	mode=$(cat "$PROJ_TEST_SB/fzf-mode.txt")
+else
+	mode="cancel"
+fi
+case "$mode" in
+	cancel)
+		exit 1 ;;
+	once-file)
+		if [ -f "$PROJ_TEST_SB/fzf-out.txt" ] && [ -s "$PROJ_TEST_SB/fzf-out.txt" ]; then
+			cat "$PROJ_TEST_SB/fzf-out.txt"
+			: > "$PROJ_TEST_SB/fzf-out.txt"
+			exit 0
+		fi
+		exit 1 ;;
+	skills-alias-and-fallback)
+		printf '%s\n' "$stdin_data" | awk -F'\t' '
+			$3 == "aliased-skill" { print $0 }
+			$1 ~ /\/raw-fallback\/SKILL\.md$/ { printf "%s\t%s\t\t%s\t%s\n", $1, $2, $4, $5 }
+			$1 ~ /\/tabless-fallback\/SKILL\.md$/ { print $1 }
+		'
+		exit 0 ;;
+	*)
+		exit 1 ;;
+esac
+EOF
+	chmod +x "$sb/bin/fzf"
+
+	cat > "$sb/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+	chmod +x "$sb/bin/pgrep"
+
+	cat > "$sb/bin/tailscale" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+	chmod +x "$sb/bin/tailscale"
+
+	printf '%s\n' "$sb"
+}
+
+_run_proj_tui_mock() {
+	local sb="$1"
+	shift || true
+	env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
+		-u QUOTA_HTTP_TOKEN \
+		-u QUOTA_ALLOWED_HOSTS \
+		PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
+		PROJ_ROOT="$sb/projects" \
+		PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" \
+		PROJ_MANIFEST="$sb/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb/state/web.tsv" \
+		PROJ_WEB_LOGS="$sb/state/web-logs" \
+		PROJ_WEB_RUN="$sb/state/web-run" \
+		PROJ_WEB_LOCK="$sb/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
+		PROJ_TEST_SB="$sb" \
+		PROJ_NO_ANIM=1 \
+		NO_COLOR=1 \
+		ORCA_BOTS_DIR="$sb/orca-bots" \
+		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
+		GIT_TERMINAL_PROMPT=0 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
+		"$@" \
+		"$PROJ_BIN"
+}
+
+test_tui_spin_do_sources_lib_and_propagates_errors() {
+	local sb bare_src bare_proj proj_clone_dir before_sha new_sha out rc=0
+	sb=$(_make_tui_spin_sandbox)
+
+	# 1. spin_do -> skill_sync against an offline local file:// bare git repo
+	bare_src=$(make_bare_repo "$sb" "mattpocock" "skills/demo-skill/SKILL.md" $'---\nname: demo-skill\ndescription: Demo skill\n---\nv1')
+	printf 'mattpocock\tfile://%s\n' "$bare_src" > "$sb/state/sources.tsv"
+	: > "$sb/state/presets/mattpocock.txt"
+	printf 'cancel' > "$sb/fzf-mode.txt"
+	printf '%s\n' "Skills" "Browse & install" "mattpocock" "Back" "Quit" > "$sb/gum-script.txt"
+
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/sync.err") || rc=$?
+	assert_eq "$rc" "0" "TUI spin_do skill_sync should exit 0 (stderr: $(cat "$sb/sync.err"))"
+	[ -d "$sb/cache/sources/mattpocock/.git" ] || fail "spin_do skill_sync did not clone isolated cache"
+	assert_contains "$(cat "$sb/cache/sources/mattpocock/skills/demo-skill/SKILL.md")" "v1" "synced cache should contain v1"
+	assert_contains "$(cat "$sb/gum-events.log")" "--show-error" "gum spin must pass --show-error"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync mattpocock" "gum spin must run skill_sync"
+
+	# Refresh existing cache via spin_do skill_sync after an upstream bare commit
+	add_skill_commit "$sb" "$bare_src" "skills/demo-skill/SKILL.md" $'---\nname: demo-skill\ndescription: Demo skill\n---\nv2' "bump demo-skill"
+	printf '%s\n' "Skills" "Browse & install" "mattpocock" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" >/dev/null 2>"$sb/sync2.err" || fail "second TUI spin_do skill_sync failed: $(cat "$sb/sync2.err")"
+	assert_contains "$(cat "$sb/cache/sources/mattpocock/skills/demo-skill/SKILL.md")" "v2" "spin_do skill_sync should fast-forward existing cache to v2"
+
+	# 2. spin_do -> proj_fetch_all against an isolated local bare repo + clone
+	bare_proj=$(make_bare_repo "$sb" "sample-proj" "README.md" "hello v1")
+	proj_clone_dir="$sb/projects/experiments/sample-proj"
+	git clone --quiet "file://$bare_proj" "$proj_clone_dir"
+	before_sha=$(git -C "$proj_clone_dir" rev-parse refs/remotes/origin/main)
+	add_skill_commit "$sb" "$bare_proj" "README.md" "hello v2" "upstream project commit"
+	new_sha=$(git -C "$bare_proj" rev-parse refs/heads/main)
+	[ "$before_sha" != "$new_sha" ] || fail "bare project repo commit did not advance"
+
+	printf '%s\n' "Projects" "Fetch all" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" >/dev/null 2>"$sb/fetch.err" || fail "TUI spin_do proj_fetch_all failed: $(cat "$sb/fetch.err")"
+	assert_eq "$(git -C "$proj_clone_dir" rev-parse refs/remotes/origin/main)" "$new_sha" "spin_do proj_fetch_all must update origin/main ref"
+	assert_contains "$(cat "$sb/gum-events.log")" "proj_fetch_all" "gum spin must run proj_fetch_all"
+
+	# 3. spin_do -> web_restart inside TUI _web_manage
+	local svc_port old_pid new_pid
+	svc_port=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start spin-svc "$svc_port" -- sleep 60 >/dev/null
+	old_pid=$(run_proj "$sb" web status spin-svc --json | jq -r '.pid')
+	[ -n "$old_pid" ] && [ "$old_pid" != "0" ] || fail "failed to start sandbox spin-svc"
+	printf 'once-file' > "$sb/fzf-mode.txt"
+	printf '\nreg\tspin-svc\tspin-svc\t%s\n' "$svc_port" > "$sb/fzf-out.txt"
+	printf '%s\n' "Web services" "Restart" "Back" "Quit" > "$sb/gum-script.txt"
+	_run_proj_tui_mock "$sb" PROJ_WEB_START_WAIT_MS=0 >/dev/null 2>"$sb/webrestart.err" || fail "TUI spin_do web_restart failed: $(cat "$sb/webrestart.err")"
+	new_pid=$(run_proj "$sb" web status spin-svc --json | jq -r '.pid')
+	[ -n "$new_pid" ] && [ "$new_pid" != "0" ] && [ "$new_pid" != "$old_pid" ] || fail "spin_do web_restart did not relaunch managed service (old=$old_pid new=$new_pid)"
+	assert_contains "$(cat "$sb/gum-events.log")" "web_restart spin-svc" "gum spin must run web_restart"
+	run_proj "$sb" web stop spin-svc >/dev/null
+
+	# 4. spin_do failure path in TUI propagates stderr diagnostics and non-zero status
+	printf 'cancel' > "$sb/fzf-mode.txt"
+	printf '%s\n' "Skills" "Browse & install" "no-such-source" "Back" "Quit" > "$sb/gum-script.txt"
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/sync-fail.err") || fail "TUI should handle sync failure gracefully"
+	assert_contains "$out" "sync failed for no-such-source" "TUI must report sync failure"
+	assert_contains "$(cat "$sb/sync-fail.err")" "unknown source: no-such-source" "spin_do failure must surface stderr diagnostic"
+
+	# 5. Real production spin_do under set -euo pipefail: external command, helper script, special chars, failure rc, empty command, and BASH_FUNC stripping proof
+	local spin_def helper_script ext_out
+	spin_def=$(awk '/^spin_do\(\) \{/,/^\}/' "$PROJ_BIN")
+	[ -n "$spin_def" ] || fail "could not locate spin_do definition in $PROJ_BIN"
+	assert_not_contains "$spin_def" "export -f" "spin_do must not use export -f"
+	assert_contains "$spin_def" "--show-error" "spin_do must pass --show-error to gum spin"
+
+	helper_script="$sb/helper.sh"
+	cat > "$helper_script" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'helper:%s|%s\n' "$1" "$2"
+EOF
+	chmod +x "$helper_script"
+
+	ext_out=$(env \
+		-u DEEPSEEK_API_KEY \
+		-u OPENROUTER_API_KEY \
+		-u GH_HOST \
+		-u QUOTA_HTTP_TOKEN \
+		-u QUOTA_ALLOWED_HOSTS \
+		PATH="$sb/bin:$PATH" \
+		HOME="$sb/home" \
+		CODEX_HOME="$sb/home/.codex" \
+		CLAUDE_CONFIG_DIR="$sb/home/.claude" \
+		PI_CODING_AGENT_DIR="$sb/home/.pi/agent" \
+		GH_CONFIG_DIR="$sb/home/.config/gh" \
+		QUOTA_STATE="$sb/quota-state" \
+		PROJ_ROOT="$sb/projects" \
+		PROJ_STATE="$sb/state" \
+		PROJ_CACHE="$sb/cache" \
+		PROJ_SOURCES_FILE="$sb/state/sources.tsv" \
+		PROJ_MANIFEST="$sb/state/installed.tsv" \
+		ORCA_BOTS_DIR="$sb/orca-bots" \
+		KB_ROOT="$sb/kb" \
+		GIT_ALLOW_PROTOCOL=file \
+		GIT_TERMINAL_PROMPT=0 \
+		GIT_CONFIG_NOSYSTEM=1 \
+		GIT_CONFIG_GLOBAL="${TEST_GITCONFIG_OVERRIDE:-$TEST_GITCONFIG}" \
+		PROJ_TEST_SB="$sb" \
+		bash -euo pipefail -c '
+			PROJ_DIR="$1"
+			source "$PROJ_DIR/lib.sh"
+			eval "$2"
+			spin_do "External bash -c" bash -c '\''printf "ext:%s|%s\n" "$1" "$2"'\'' _ "a b; echo nope" '\''$HOME `id` --flag'\''
+			spin_do "Helper script" bash "$3" "space arg" "quote'\''test"
+			parent_only_fn() { echo "leaked"; }
+			export -f parent_only_fn
+			rc_leak=0
+			spin_do "Verify BASH_FUNC stripped" parent_only_fn 2>"$4/leak.err" || rc_leak=$?
+			printf "leak_rc=%s\n" "$rc_leak"
+			rc_fail=0
+			spin_do "Failing cmd" bash -c '\''echo "diag-stderr-42" >&2; exit 42'\'' 2>"$4/fail42.err" || rc_fail=$?
+			printf "fail_rc=%s\n" "$rc_fail"
+			rc_empty1=0
+			spin_do "Empty cmd" 2>"$4/empty1.err" || rc_empty1=$?
+			printf "empty1_rc=%s\n" "$rc_empty1"
+			rc_empty2=0
+			spin_do "Empty str" "" 2>"$4/empty2.err" || rc_empty2=$?
+			printf "empty2_rc=%s\n" "$rc_empty2"
+		' _ "$PROJ_DIR" "$spin_def" "$helper_script" "$sb" 2>"$sb/ext.err") || fail "direct spin_do tests failed: $(cat "$sb/ext.err")"
+
+	assert_eq "$(cat "$sb/ext.err")" "" "external spin_do commands should emit zero stderr"
+	assert_contains "$ext_out" 'ext:a b; echo nope|$HOME `id` --flag' "spin_do must preserve special-character arguments verbatim"
+	assert_contains "$ext_out" "helper:space arg|quote'test" "spin_do must execute external helper scripts without export -f errors"
+	assert_eq "$(printf '%s\n' "$ext_out" | awk -F= '$1=="leak_rc"{print $2}')" "127" "mock gum must strip BASH_FUNC_* so export -f cannot satisfy child calls"
+	assert_not_contains "$ext_out" "leaked" "exported parent-only function must not run in stripped gum spin child"
+	assert_contains "$ext_out" "fail_rc=42" "spin_do must propagate exact non-zero exit code"
+	assert_contains "$(cat "$sb/fail42.err")" "diag-stderr-42" "spin_do must propagate stderr diagnostics on failure"
+	assert_contains "$ext_out" "empty1_rc=1" "spin_do with missing command must return non-zero"
+	assert_contains "$(cat "$sb/empty1.err")" "spin_do: missing command" "spin_do missing command must emit diagnostic"
+	assert_contains "$ext_out" "empty2_rc=1" "spin_do with empty command must return non-zero"
+	assert_contains "$(cat "$sb/empty2.err")" "spin_do: missing command" "spin_do empty command must emit diagnostic"
+}
+
+test_tui_skills_browse_fzf_frontmatter_skill_override() {
+	local sb bare_mp bare_hl out installed_json doctor_json
+	sb=$(_make_tui_spin_sandbox)
+
+	bare_mp=$(make_bare_repo "$sb" "mattpocock" "skills/mp-sample/SKILL.md" $'---\nname: mp-sample\ndescription: MP sample\n---\nmp v1')
+	bare_hl=$(make_bare_repo "$sb" "humanlayer" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Aliased frontmatter skill"\r\n---\r\naliased body v1')
+	add_skill_commit "$sb" "$bare_hl" "skills/raw-fallback/SKILL.md" $'---\ndescription: Raw fallback skill\n---\nfallback body' "add raw-fallback"
+	add_skill_commit "$sb" "$bare_hl" "skills/tabless-fallback/SKILL.md" $'---\ndescription: Tabless fallback skill\n---\ntabless body' "add tabless-fallback"
+
+	printf 'mattpocock\tfile://%s\nhumanlayer\tfile://%s\n' "$bare_mp" "$bare_hl" > "$sb/state/sources.tsv"
+	printf 'aliased-skill\n' > "$sb/state/presets/humanlayer.txt"
+	printf 'skills-alias-and-fallback' > "$sb/fzf-mode.txt"
+	printf '%s\n' \
+		"Skills" \
+		"Browse & install" \
+		"humanlayer" \
+		"Browse all skills" \
+		"user (~/.agents/skills)" \
+		"Back" \
+		"Quit" > "$sb/gum-script.txt"
+
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/browse.err") || fail "TUI screen_skills_browse failed: $(cat "$sb/browse.err")"
+
+	# Verify fzf received real TSV rows with frontmatter alias in column 3
+	assert_contains "$(cat "$sb/fzf-last-stdin.txt")" $'folder-alias/SKILL.md\troot\taliased-skill\t' "fzf must receive frontmatter alias in column 3"
+
+	# Verify aliased skill installed under frontmatter name (NOT raw folder basename)
+	[ -f "$sb/home/.agents/skills/aliased-skill/SKILL.md" ] || fail "aliased-skill was not installed under frontmatter name override"
+	[ ! -e "$sb/home/.agents/skills/folder-alias" ] || fail "folder-alias directory should not exist when frontmatter name override is present"
+	assert_contains "$out" "installed: aliased-skill (user)" "TUI output should report frontmatter alias name"
+
+	# Verify empty column-3 and tabless lines fall back to basename(skilldir)
+	[ -f "$sb/home/.agents/skills/raw-fallback/SKILL.md" ] || fail "empty column-3 row did not fall back to basename(skilldir)"
+	[ -f "$sb/home/.agents/skills/tabless-fallback/SKILL.md" ] || fail "tabless row did not fall back to basename(skilldir)"
+	assert_contains "$out" "installed: raw-fallback (user)" "TUI output should report basename fallback name"
+	assert_contains "$out" "installed: tabless-fallback (user)" "TUI output should report tabless basename fallback name"
+
+	installed_json=$(run_proj "$sb" skill installed --json)
+	printf '%s' "$installed_json" | jq -e '
+		length == 3 and
+		any(.[]; .skill == "aliased-skill" and .source == "humanlayer" and .scope == "user" and .status == "current" and (.sha | length > 0)) and
+		any(.[]; .skill == "raw-fallback" and .source == "humanlayer" and .scope == "user" and .status == "current") and
+		any(.[]; .skill == "tabless-fallback" and .source == "humanlayer" and .scope == "user" and .status == "current") and
+		(any(.[]; .skill == "folder-alias") | not)
+	' >/dev/null || fail "manifest entries mismatch after TUI fzf install: $installed_json"
+
+	doctor_json=$(run_proj "$sb" skill doctor --json)
+	printf '%s' "$doctor_json" | jq -e 'length == 0' >/dev/null || fail "skill doctor should be clean after TUI fzf install: $doctor_json"
+
+	# Verify TUI Skills -> Upgrade installed syncs all sources via spin_do and upgrades aliased skill
+	add_skill_commit "$sb" "$bare_hl" "plugins/dev/skills/folder-alias/SKILL.md" $'---\r\nname: "aliased-skill"\r\ndescription: "Aliased frontmatter skill"\r\n---\r\naliased body v2' "bump aliased-skill"
+	printf '%s\n' "Skills" "Upgrade installed" "Back" "Quit" > "$sb/gum-script.txt"
+	out=$(_run_proj_tui_mock "$sb" 2>"$sb/upgrade.err") || fail "TUI Skills -> Upgrade installed failed: $(cat "$sb/upgrade.err")"
+	assert_contains "$out" "upgraded: aliased-skill" "TUI Upgrade installed should upgrade aliased-skill"
+	assert_contains "$(cat "$sb/home/.agents/skills/aliased-skill/SKILL.md")" "aliased body v2" "upgraded aliased-skill should contain v2"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync mattpocock" "Upgrade installed must sync mattpocock via spin_do"
+	assert_contains "$(cat "$sb/gum-events.log")" "skill_sync humanlayer" "Upgrade installed must sync humanlayer via spin_do"
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -8336,5 +8693,7 @@ run_test "proj bot-team list and render emit valid a..e bundles, scripts, fences
 run_test "proj bot-team render enforces cross-engine, path/symlink, clone-origin, and bot-sync ownership fences" test_bot_team_guards_validation_and_bot_sync_compat
 run_test "proj bot-team precheck enforces strict quota allowlist, flock single-flight claim, and contention rollback" test_bot_team_precheck_single_flight_and_quota_allowlist
 run_test "proj bot-team render --dry-run performs zero write/create syscalls and never invokes ldconfig or gcc" test_bot_team_dry_run_zero_writes_strace
+run_test "TUI spin_do sources lib.sh without export -f, runs skill_sync/proj_fetch_all/web_restart/external cmds, and propagates errors" test_tui_spin_do_sources_lib_and_propagates_errors
+run_test "TUI screen_skills_browse passes fzf column-3 frontmatter skill_override with basename fallback and clean upgrade" test_tui_skills_browse_fzf_frontmatter_skill_override
 
 printf 'All tools/proj tests passed.\n'
