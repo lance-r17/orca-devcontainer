@@ -1935,6 +1935,8 @@ def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pi
     my_uid = os.geteuid()
     opath_flag = getattr(os, "O_PATH", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+    launcher_dir_fd = None
     sfd = None
     try:
         try:
@@ -1950,10 +1952,40 @@ def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pi
             res["error_code"] = "unsafe_launcher_run_dir"
             return res
 
+        try:
+            launcher_dir_fd = os.open(".launcher", dir_flags, dir_fd=run_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                if has_active_services:
+                    res = make_launcher_skeleton("warn", "PID-1 launcher is not running while active Managed services exist")
+                    res["socket_safe"] = True
+                    res["warning_code"] = "launcher_not_running"
+                    res["remediation"] = "Start PID-1 launcher outside Orca (.devcontainer/start-proj-web-launcher.sh) and restart subreaper-captured services"
+                    return res
+                res = make_launcher_skeleton("skip", "launcher not running (no active services)")
+                res["socket_safe"] = True
+                return res
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                res = make_launcher_skeleton("fail", "refusing symlinked .launcher directory")
+                res["socket_safe"] = False
+                res["error_code"] = "unsafe_launcher_dir"
+                return res
+            res = make_launcher_skeleton("fail", "unsafe .launcher runtime directory")
+            res["socket_safe"] = False
+            res["error_code"] = "unsafe_launcher_dir"
+            return res
+
+        ldir_st = os.fstat(launcher_dir_fd)
+        if not stat.S_ISDIR(ldir_st.st_mode) or ldir_st.st_uid != my_uid or stat.S_IMODE(ldir_st.st_mode) != 0o700:
+            res = make_launcher_skeleton("fail", "refusing .launcher directory without exact 0700 mode and owner UID")
+            res["socket_safe"] = False
+            res["error_code"] = "unsafe_launcher_dir"
+            return res
+
         sst = None
         if opath_flag:
             try:
-                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=run_fd)
+                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=launcher_dir_fd)
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     sfd = None
@@ -1971,7 +2003,7 @@ def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pi
                 sst = os.fstat(sfd)
         else:
             try:
-                sst = os.lstat("launcher.sock", dir_fd=run_fd)
+                sst = os.lstat("launcher.sock", dir_fd=launcher_dir_fd)
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     sst = None
@@ -1997,14 +2029,16 @@ def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pi
                 res["socket_safe"] = False
                 res["error_code"] = "launcher_socket_owner_mismatch"
                 return res
-            if (stat.S_IMODE(sst.st_mode) & 0o077) != 0:
-                res = make_launcher_skeleton("fail", "refusing launcher.sock with unsafe permissions (require 0600)")
+            if stat.S_IMODE(sst.st_mode) != 0o600:
+                res = make_launcher_skeleton("fail", "refusing launcher.sock without exact 0600 mode")
                 res["socket_safe"] = False
                 res["error_code"] = "launcher_socket_unsafe_permissions"
                 return res
 
         has_sock = sst is not None
-        meta_bytes, _, meta_err = open_regular_at(run_fd, "launcher.meta", max_bytes=MAX_META_BYTES)
+        meta_bytes, _, meta_err = open_regular_at(
+            launcher_dir_fd, "launcher.meta", max_bytes=MAX_META_BYTES, required_modes=(0o600,)
+        )
         if meta_err not in (None, "ENOENT"):
             res = make_launcher_skeleton("fail", f"unsafe launcher.meta ({meta_err})")
             res["socket_safe"] = True if has_sock else None
@@ -2114,6 +2148,11 @@ def _inspect_launcher_sync(run_dir, run_fd, canon_state, has_active_services, pi
         if sfd is not None:
             try:
                 os.close(sfd)
+            except OSError:
+                pass
+        if launcher_dir_fd is not None:
+            try:
+                os.close(launcher_dir_fd)
             except OSError:
                 pass
 

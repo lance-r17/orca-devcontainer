@@ -4798,9 +4798,10 @@ test_proj_web_launcher_subreaper_and_security() {
 	chmod 0700 "$sb/quota-state"
 	printf 'OUTSIDE_LAUNCHER_CANARY\n' > "$sb/outside/canary.txt"
 
-	mkdir -p "$sb/state/web-run"
-	: > "$sb/state/web-run/launcher.log"
-	chmod 0644 "$sb/state/web-run/launcher.log"
+	mkdir -p "$sb/state/web-run/.launcher"
+	chmod 0700 "$sb/state/web-run" "$sb/state/web-run/.launcher"
+	: > "$sb/state/web-run/.launcher/launcher.log"
+	chmod 0644 "$sb/state/web-run/.launcher/launcher.log"
 
 	local token_canary="tok_launcher_canary_${PROJ_TEST_RUN_ID}_99"
 	local pair_canary="orca_pair_canary_${PROJ_TEST_RUN_ID}_99"
@@ -4828,10 +4829,11 @@ test_proj_web_launcher_subreaper_and_security() {
 
 	# Security checks on file modes and launcher /proc environ sanitization
 	assert_eq "$(stat -c '%a' "$sb/state/web-run")" "700" "web-run dir must be 0700"
-	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.sock")" "600" "launcher.sock must be 0600"
-	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.meta")" "600" "launcher.meta must be 0600"
-	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.lock")" "600" "launcher.lock must be 0600"
-	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.log")" "600" "pre-existing 0644 launcher.log must be tightened to 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/.launcher")" "700" ".launcher dir must be 0700"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/.launcher/launcher.sock")" "600" "launcher.sock must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/.launcher/launcher.meta")" "600" "launcher.meta must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/.launcher/launcher.lock")" "600" "launcher.lock must be 0600"
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/.launcher/launcher.log")" "600" "pre-existing 0644 launcher.log must be tightened to 0600"
 
 	"$REAL_PYTHON3" -c '
 import sys
@@ -5025,7 +5027,7 @@ TEST_SUBREAPER_SURVIVAL
 	# Launcher log must contain zero secret/canary values
 	local canary_chk
 	for canary_chk in "$sess_canary" "$pair_canary" "$token_canary" "$kb_canary" "$ds_canary"; do
-		assert_file_not_contains "$sb/state/web-run/launcher.log" "$canary_chk" "launcher.log must never contain secret/session canary"
+		assert_file_not_contains "$sb/state/web-run/.launcher/launcher.log" "$canary_chk" "launcher.log must never contain secret/session canary"
 	done
 
 	# 2. Stopping the launcher must NOT stop already-running supervised services
@@ -5045,24 +5047,33 @@ for port in sys.argv[1:]:
 	# 3. Restart launcher and verify raw socket security, abort cleanup, and >107-byte socket path support
 	run_proj "$sb" web launcher start --allow-non-pid1 --json >/dev/null
 	"$REAL_PYTHON3" - "$sb" "$PROJ_BIN" "$REAL_PYTHON3" <<'TEST_SOCKET_SECURITY'
-import json, os, socket, sys, time
+import array, fcntl, json, os, socket, sys, time
 
 sb, proj_bin, py_bin = sys.argv[1:4]
-run_dir = os.path.join(sb, "state", "web-run")
+run_dir = os.path.join(sb, "state", "web-run", ".launcher")
 canon_state = os.path.realpath(os.path.join(sb, "state"))
 dfd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+lock_path = os.path.join(sb, "state", "web.lock")
+lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
-def send_req(obj, close_after_ready=False):
+def send_req(obj, close_after_ready=False, pass_lock_fd=None):
     sfd = os.open("launcher.sock", os.O_PATH | os.O_NOFOLLOW, dir_fd=dfd)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(3.0)
     s.connect(f"/proc/self/fd/{sfd}")
     os.close(sfd)
     try:
-        if isinstance(obj, bytes):
-            s.sendall(obj)
+        payload = obj if isinstance(obj, bytes) else (json.dumps(obj) + "\n").encode("utf-8")
+        if pass_lock_fd is not None:
+            sent = s.sendmsg(
+                [payload],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [pass_lock_fd]))],
+            )
+            if sent < len(payload):
+                s.sendall(payload[sent:])
         else:
-            s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+            s.sendall(payload)
         data = b""
         while b"\n" not in data:
             chunk = s.recv(4096)
@@ -5094,7 +5105,11 @@ try:
     assert r["ok"] is False and r["error_code"] == "payload_too_large", r
 
     # Disconnecting after phase-1 ready must terminate supervisor cleanly without orphan processes
-    r = send_req({"action": "launch", "name": "abort-test", "port": 12345, "command": "sleep 60", "cwd": sb, "state_dir": canon_state}, close_after_ready=True)
+    r = send_req(
+        {"action": "launch", "name": "abort-test", "port": 12345, "command": "sleep 60", "cwd": sb, "state_dir": canon_state},
+        close_after_ready=True,
+        pass_lock_fd=lock_fd,
+    )
     assert r["ok"] is True and r["phase"] == "ready", r
     aborted_pid = int(r["pid"])
     dead = False
@@ -5105,6 +5120,7 @@ try:
         time.sleep(0.05)
     assert dead, f"aborted supervisor pid {aborted_pid} was not terminated"
 finally:
+    os.close(lock_fd)
     os.close(dfd)
 TEST_SOCKET_SECURITY
 
@@ -5112,10 +5128,10 @@ TEST_SOCKET_SECURITY
 	run_proj "$sb" web rm quota-mcp --yes >/dev/null
 	run_proj "$sb" web launcher stop --json >/dev/null
 
-	# Symlinked and permissive (0644) launcher.sock must fail closed on both proj web start and proj web doctor
+	# Symlinked, non-0600 (0644, 0700) launcher.sock, and non-0700 .launcher dir must fail closed
 	local p_bad
 	p_bad=$(alloc_free_port)
-	ln -s "$sb/outside/canary.txt" "$sb/state/web-run/launcher.sock"
+	ln -s "$sb/outside/canary.txt" "$sb/state/web-run/.launcher/launcher.sock"
 	rc=0
 	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start sym-sock "$p_bad" -- sleep 60 2>&1) || rc=$?
 	[ "$rc" -ne 0 ] || fail "web start must fail closed on symlinked launcher.sock"
@@ -5124,12 +5140,12 @@ TEST_SOCKET_SECURITY
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail on symlinked launcher.sock"
 	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "launcher_socket_symlink"' >/dev/null || fail "expected launcher_socket_symlink in doctor: $out"
-	rm -f "$sb/state/web-run/launcher.sock"
+	rm -f "$sb/state/web-run/.launcher/launcher.sock"
 
 	"$REAL_PYTHON3" -c '
 import os, socket, sys
-run_dir = sys.argv[1]
-dfd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+ldir = sys.argv[1]
+dfd = os.open(ldir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 orig = os.open(".", os.O_RDONLY)
 os.fchdir(dfd)
@@ -5137,19 +5153,42 @@ s.bind("launcher.sock")
 os.chmod("launcher.sock", 0o644)
 os.fchdir(orig); os.close(orig); os.close(dfd)
 s.close()
-' "$sb/state/web-run"
+' "$sb/state/web-run/.launcher"
 	rc=0
 	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mode-sock "$p_bad" -- sleep 60 2>&1) || rc=$?
 	[ "$rc" -ne 0 ] || fail "web start must fail closed on 0644 launcher.sock"
-	assert_contains "$out" "permissive mode" "0644 launcher.sock diagnostic"
+	assert_contains "$out" "without exact 0600 mode" "0644 launcher.sock diagnostic"
 	rc=0
 	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
 	assert_eq "$rc" "1" "web doctor must fail on 0644 launcher.sock"
 	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "launcher_socket_unsafe_permissions"' >/dev/null || fail "expected launcher_socket_unsafe_permissions in doctor: $out"
 
+	# Exact 0700 check on launcher.sock and exact 0700 check on .launcher dir
+	chmod 0700 "$sb/state/web-run/.launcher/launcher.sock"
+	rc=0
+	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mode-sock-700 "$p_bad" -- sleep 60 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web start must fail closed on 0700 launcher.sock"
+	assert_contains "$out" "without exact 0600 mode" "0700 launcher.sock diagnostic"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 0700 launcher.sock"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "launcher_socket_unsafe_permissions"' >/dev/null || fail "expected launcher_socket_unsafe_permissions on 0700 socket: $out"
+
+	chmod 0600 "$sb/state/web-run/.launcher/launcher.sock"
+	chmod 0755 "$sb/state/web-run/.launcher"
+	rc=0
+	out=$(PROJ_WEB_START_WAIT_MS=0 run_proj "$sb" web start mode-dir-755 "$p_bad" -- sleep 60 2>&1) || rc=$?
+	[ "$rc" -ne 0 ] || fail "web start must fail closed on 0755 .launcher dir"
+	assert_contains "$out" "without exact 0700 mode" "0755 .launcher dir diagnostic"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 0755 .launcher dir"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "unsafe_launcher_dir"' >/dev/null || fail "expected unsafe_launcher_dir on 0755 dir: $out"
+	chmod 0700 "$sb/state/web-run/.launcher"
+
 	# 4. Stale 0600 launcher.sock (dead launcher, unheld lock) falls back cleanly to direct launch,
 	#    and proj web status / proj web doctor flag non-PID-1 subreaper capture cleanly.
-	chmod 0600 "$sb/state/web-run/launcher.sock"
+	chmod 0600 "$sb/state/web-run/.launcher/launcher.sock"
 	local p_stale
 	p_stale=$(alloc_free_port)
 	"$REAL_PYTHON3" - "$PROJ_BIN" "$REAL_PYTHON3" "$sb" "$p_stale" "$PROJ_TEST_RUN_ID" <<'TEST_STALE_FALLBACK_SUBREAPER'
@@ -5263,7 +5302,7 @@ finally:
     os.close(td_w)
     os.waitpid(pid_reaper, 0)
 TEST_STALE_FALLBACK_SUBREAPER
-	rm -f "$sb/state/web-run/launcher.sock"
+	rm -f "$sb/state/web-run/.launcher/launcher.sock"
 
 	# 5. Deep >107-byte socket path support + idempotent start-proj-web-launcher.sh + fail-closed without --allow-non-pid1
 	local sb_long
@@ -5348,8 +5387,429 @@ TEST_NON_PID1_REFUSE
 	) || rc=$?
 	[ "$rc" -ne 0 ] || fail "start-proj-web-launcher.sh without --allow-non-pid1 must fail inside non-PID-1 subreaper"
 	assert_contains "$out" "PR_SET_CHILD_SUBREAPER" "non-PID-1 refusal diagnostic must explain subreaper constraint"
-	[ ! -e "$sb_np1/state/web-run/launcher.sock" ] || fail "refused non-PID-1 start must not leave launcher.sock"
-	[ ! -e "$sb_np1/state/web-run/launcher.meta" ] || fail "refused non-PID-1 start must not leave launcher.meta"
+	[ ! -e "$sb_np1/state/web-run/.launcher/launcher.sock" ] || fail "refused non-PID-1 start must not leave launcher.sock"
+	[ ! -e "$sb_np1/state/web-run/.launcher/launcher.meta" ] || fail "refused non-PID-1 start must not leave launcher.meta"
+}
+
+test_proj_web_launcher_round1_regressions() {
+	local sb repo_root out rc=0 real_node
+	sb=$(make_sandbox)
+	repo_root=$(cd "$PROJ_DIR/../.." && pwd)
+	real_node=$(command -v node)
+	local kb_dir="$repo_root/tools/kb"
+	local quota_dir="$repo_root/tools/quota"
+
+	cat > "$sb/health-svc.py" <<'HEALTH_SVC_R1'
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): return
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+HEALTH_SVC_R1
+
+	# Blocking 2: Service literally named "launcher" coexists with .launcher/ and survives start/stop cycles
+	local p_named
+	p_named=$(alloc_free_port)
+	PROJ_WEB_START_WAIT_MS=5000 run_proj "$sb" web start launcher "$p_named" -- "$REAL_PYTHON3" "$sb/health-svc.py" "$p_named" >/dev/null
+	local st_named_1 pid_named
+	st_named_1=$(run_proj "$sb" web status launcher --json)
+	printf '%s' "$st_named_1" | jq -e '.status == "running" and .supervised == true' >/dev/null || fail "service named launcher failed to start: $st_named_1"
+	pid_named=$(printf '%s' "$st_named_1" | jq -r '.pid')
+	assert_eq "$(stat -c '%a' "$sb/state/web-run/launcher.meta")" "600" "service launcher.meta must stay at top-level web-run/"
+
+	run_proj "$sb" web launcher start --allow-non-pid1 --json >/dev/null
+	run_proj "$sb" web launcher stop --json >/dev/null
+	run_proj "$sb" web launcher start --allow-non-pid1 --json >/dev/null
+
+	local st_named_2
+	st_named_2=$(run_proj "$sb" web status launcher --json)
+	printf '%s' "$st_named_2" | jq -e --arg p "$pid_named" '.status == "running" and .pid == $p and .restarts == 0' >/dev/null || fail "service named launcher disturbed by web launcher start/stop: $st_named_2"
+	"$REAL_PYTHON3" -c 'import sys, urllib.request; assert urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=2).status == 200' "$p_named"
+
+	# Non-blocking 2 (exact 0600 on launcher.meta): corrupt/permissive 0644 launcher.meta fails doctor cleanly
+	chmod 0644 "$sb/state/web-run/.launcher/launcher.meta"
+	rc=0
+	out=$(run_proj "$sb" web doctor --json 2>&1) || rc=$?
+	assert_eq "$rc" "1" "web doctor must fail on 0644 launcher.meta"
+	printf '%s' "$out" | jq -e '.ok == false and .checks.launcher.status == "fail" and .checks.launcher.error_code == "unsafe_launcher_meta"' >/dev/null || fail "expected unsafe_launcher_meta on 0644 meta: $out"
+	chmod 0600 "$sb/state/web-run/.launcher/launcher.meta"
+
+	# Blocking 4 & Non-blocking 1: web.lock SCM_RIGHTS ownership, committed .meta before go, and monotonic phase deadline
+	"$REAL_PYTHON3" - "$sb" <<'TEST_B4_NB1'
+import array, fcntl, json, os, socket, sys, time
+
+sb = sys.argv[1]
+ldir = os.path.join(sb, "state", "web-run", ".launcher")
+run_dir = os.path.join(sb, "state", "web-run")
+canon_state = os.path.realpath(os.path.join(sb, "state"))
+lock_path = os.path.join(sb, "state", "web.lock")
+ldfd = os.open(ldir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+def connect_sock(timeout=8.0):
+    sfd = os.open("launcher.sock", os.O_PATH | os.O_NOFOLLOW, dir_fd=ldfd)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(f"/proc/self/fd/{sfd}")
+    os.close(sfd)
+    return s
+
+def read_line(s):
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return json.loads(buf.decode("utf-8")) if buf else None
+
+stopped_sentinel = os.path.join(run_dir, "b4-svc.stopped")
+with open(stopped_sentinel, "w", encoding="utf-8") as fh:
+    fh.write("stopped\n")
+try:
+    os.chmod(lock_path, 0o600)
+except FileNotFoundError:
+    lfd_init = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.close(lfd_init)
+
+try:
+    # (a) Calling launch without holding web.lock -> web_lock_not_held and preserves .stopped
+    s = connect_sock()
+    try:
+        s.sendall((json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8"))
+        r = read_line(s)
+        assert r["ok"] is False and r["error_code"] == "web_lock_not_held", r
+        assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on web_lock_not_held"
+    finally:
+        s.close()
+
+    # (b) Another FD holds web.lock; peer sends a fresh un-owning FD -> web_lock_owner_mismatch
+    holder_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(holder_fd, fcntl.LOCK_EX)
+    bogus_fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        s = connect_sock()
+        try:
+            payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+            s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [bogus_fd]))])
+            r = read_line(s)
+            assert r["ok"] is False and r["error_code"] == "web_lock_owner_mismatch", r
+            assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on web_lock_owner_mismatch"
+        finally:
+            s.close()
+    finally:
+        os.close(bogus_fd)
+        fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        os.close(holder_fd)
+
+    # (c) Client holds web.lock via SCM_RIGHTS, sends go WITHOUT committing <name>.meta -> meta_not_committed + dead supervisor
+    owner_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(owner_fd, fcntl.LOCK_EX)
+    try:
+        s = connect_sock()
+        try:
+            payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+            s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            ready = read_line(s)
+            assert ready["ok"] is True and ready["phase"] == "ready", ready
+            sup_pid = int(ready["pid"])
+            go_payload = b'{"action":"go"}\n'
+            s.sendmsg([go_payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            go_res = read_line(s)
+            assert go_res["ok"] is False and go_res["error_code"] == "meta_not_committed" and go_res["confirmed_dead"] is True, go_res
+            assert os.path.exists(stopped_sentinel), ".stopped must remain untouched on meta_not_committed"
+            assert not os.path.exists(f"/proc/{sup_pid}"), f"aborted supervisor {sup_pid} leaked"
+        finally:
+            s.close()
+
+        # (d) Client drops web.lock before go -> web_lock_not_held + confirmed_dead
+        s = connect_sock()
+        try:
+            payload = (json.dumps({"action": "launch", "name": "b4-svc", "port": 19991, "command": "sleep 30", "cwd": sb, "state_dir": canon_state}) + "\n").encode("utf-8")
+            s.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            ready = read_line(s)
+            assert ready["ok"] is True and ready["phase"] == "ready", ready
+            sup_pid2 = int(ready["pid"])
+            fcntl.flock(owner_fd, fcntl.LOCK_UN)
+            go_payload = b'{"action":"go"}\n'
+            s.sendmsg([go_payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner_fd]))])
+            go_res = read_line(s)
+            assert go_res["ok"] is False and go_res["error_code"] == "web_lock_not_held" and go_res["confirmed_dead"] is True, go_res
+            assert not os.path.exists(f"/proc/{sup_pid2}"), f"aborted supervisor {sup_pid2} leaked after unlock"
+        finally:
+            s.close()
+    finally:
+        try:
+            fcntl.flock(owner_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(owner_fd)
+
+    # (e) Non-blocking 1: Slow-drip incomplete JSON hits monotonic 5s phase deadline (request_timeout)
+    s = connect_sock(timeout=10.0)
+    try:
+        t0 = time.monotonic()
+        s.sendall(b'{"action":"ping"')
+        timed_out_resp = None
+        for _ in range(18):
+            time.sleep(0.4)
+            try:
+                s.sendall(b" ")
+            except OSError:
+                break
+        timed_out_resp = read_line(s)
+        elapsed = time.monotonic() - t0
+        assert timed_out_resp is not None and timed_out_resp["ok"] is False and timed_out_resp["error_code"] == "request_timeout", (timed_out_resp, elapsed)
+        assert 4.0 <= elapsed <= 9.0, f"unexpected slow-drip timeout elapsed={elapsed}"
+    finally:
+        s.close()
+finally:
+    try:
+        os.unlink(stopped_sentinel)
+    except FileNotFoundError:
+        pass
+    os.close(ldfd)
+TEST_B4_NB1
+
+	# Blocking 1: stop-racing-start
+	# (a) Deterministic: launcher.lock actively held (mimicking concurrent start/daemon) + launcher.meta absent -> stop MUST NOT unlink launcher.sock
+	"$REAL_PYTHON3" - "$sb" "$PROJ_BIN" "$PROJ_TEST_RUN_ID" <<'TEST_STOP_LOCK_GUARD'
+import fcntl, json, os, socket, subprocess, sys
+
+sb, proj_bin, run_id = sys.argv[1:4]
+ldir = os.path.join(sb, "state", "web-run", ".launcher")
+subprocess.run([proj_bin, "web", "launcher", "stop", "--json"], env={
+    "PATH": os.environ["PATH"], "HOME": f"{sb}/home", "PROJ_STATE": f"{sb}/state",
+    "PROJ_WEB_RUN": f"{sb}/state/web-run", "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+    "PROJ_WEB_LOCK": f"{sb}/state/web.lock", "PROJ_TEST_RUN_ID": run_id,
+}, check=True, stdout=subprocess.DEVNULL)
+
+# Simulate concurrent start holding launcher.lock right after creating/binding before meta is written
+os.makedirs(ldir, mode=0o700, exist_ok=True)
+lock_fd = os.open(os.path.join(ldir, "launcher.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+orig = os.open(".", os.O_RDONLY)
+os.chdir(ldir)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind("launcher.sock")
+os.chmod("launcher.sock", 0o600)
+os.fchdir(orig); os.close(orig)
+try:
+    res = subprocess.run([proj_bin, "web", "launcher", "stop", "--json"], env={
+        "PATH": os.environ["PATH"], "HOME": f"{sb}/home", "PROJ_STATE": f"{sb}/state",
+        "PROJ_WEB_RUN": f"{sb}/state/web-run", "PROJ_WEB_LOGS": f"{sb}/state/web-logs",
+        "PROJ_WEB_LOCK": f"{sb}/state/web.lock", "PROJ_TEST_RUN_ID": run_id,
+    }, check=True, capture_output=True, text=True)
+    assert os.path.exists(os.path.join(ldir, "launcher.sock")), f"stop must NOT unlink launcher.sock while launcher.lock is held: {res.stdout}"
+finally:
+    srv.close()
+    os.unlink(os.path.join(ldir, "launcher.sock"))
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+TEST_STOP_LOCK_GUARD
+
+	# (b) Concurrent start-vs-stop race iterations must never leave a live launcher without its socket/meta
+	for _ in 1 2 3 4; do
+		run_proj "$sb" web launcher start --allow-non-pid1 --json >/dev/null 2>&1 &
+		local p_st=$!
+		run_proj "$sb" web launcher stop --json >/dev/null 2>&1 &
+		local p_sp=$!
+		wait "$p_st" || true
+		wait "$p_sp" || true
+		out=$(run_proj "$sb" web launcher status --json) || true
+		local st_now
+		st_now=$(printf '%s' "$out" | jq -r '.status')
+		if [ "$st_now" = "running" ]; then
+			[ -S "$sb/state/web-run/.launcher/launcher.sock" ] || fail "running launcher lost socket after stop-racing-start race"
+			[ -f "$sb/state/web-run/.launcher/launcher.meta" ] || fail "running launcher lost meta after stop-racing-start race"
+		fi
+		run_proj "$sb" web launcher stop --json >/dev/null || true
+	done
+
+	# Blocking 3: Positive delegated kb-mcp & quota-mcp tests under live web-launcher (stripped launcher env + non-default dirs + http.env auth)
+	local sb_del p_kb_del p_q_del
+	sb_del=$(make_sandbox)
+	p_kb_del=$(alloc_free_port)
+	p_q_del=$(alloc_free_port)
+	mkdir -p "$sb_del/isolated-bin" "$sb_del/sys-bin" "$sb_del/custom-kb-vault" "$sb_del/custom-kb-state" "$sb_del/custom-quota-state"
+	chmod 0700 "$sb_del/custom-kb-state" "$sb_del/custom-quota-state"
+	ln -s "$real_node" "$sb_del/isolated-bin/node"
+	ln -s "$REAL_PYTHON3" "$sb_del/isolated-bin/python3"
+
+	# Start sandbox launcher WITHOUT KB_ROOT / KB_STATE / QUOTA_STATE / KB_MCP_TOKEN / QUOTA_HTTP_TOKEN in launcher env!
+	env -i \
+		PATH="$sb_del/isolated-bin:/usr/bin:/bin" \
+		HOME="$sb_del/home" \
+		PROJ_ROOT="$sb_del/projects" \
+		PROJ_STATE="$sb_del/state" \
+		PROJ_CACHE="$sb_del/cache" \
+		PROJ_SOURCES_FILE="$sb_del/state/sources.tsv" \
+		PROJ_MANIFEST="$sb_del/state/installed.tsv" \
+		PROJ_WEB_REGISTRY="$sb_del/state/web.tsv" \
+		PROJ_WEB_LOGS="$sb_del/state/web-logs" \
+		PROJ_WEB_RUN="$sb_del/state/web-run" \
+		PROJ_WEB_LOCK="$sb_del/state/web.lock" \
+		PROJ_TEST_RUN_ID="$PROJ_TEST_RUN_ID" \
+		GIT_TERMINAL_PROMPT=0 \
+		"$PROJ_BIN" web launcher start --allow-non-pid1 --json >/dev/null
+
+	local kb_tok="kb_delegated_token_${PROJ_TEST_RUN_ID}_alpha"
+	local q_tok="quota_delegated_token_${PROJ_TEST_RUN_ID}_beta"
+	"$real_node" --input-type=module - "$sb_del" "$kb_dir" "$quota_dir" "$p_kb_del" "$p_q_del" "$kb_tok" "$q_tok" "$PROJ_TEST_RUN_ID" <<'TEST_DELEGATED_MCP'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const [sb, kbDir, quotaDir, pKbStr, pQStr, kbTok, qTok, runId] = process.argv.slice(2);
+const pKb = Number(pKbStr);
+const pQ = Number(pQStr);
+const projBin = path.resolve(kbDir, "..", "proj", "proj");
+const kbSetup = (await import(path.join(kbDir, "lib", "setup.mjs"))).runSetup;
+const quotaSetup = (await import(path.join(quotaDir, "lib", "setup.mjs"))).runSetup;
+
+const baseEnv = {
+  PATH: `${sb}/isolated-bin:/usr/bin:/bin`,
+  HOME: `${sb}/home`,
+  CODEX_HOME: `${sb}/home/.codex`,
+  CLAUDE_CONFIG_DIR: `${sb}/home/.claude`,
+  PI_CODING_AGENT_DIR: `${sb}/home/.pi/agent`,
+  GH_CONFIG_DIR: `${sb}/home/.config/gh`,
+  PROJ_ROOT: `${sb}/projects`,
+  PROJ_STATE: `${sb}/state`,
+  PROJ_CACHE: `${sb}/cache`,
+  PROJ_SOURCES_FILE: `${sb}/state/sources.tsv`,
+  PROJ_MANIFEST: `${sb}/state/installed.tsv`,
+  PROJ_WEB_REGISTRY: `${sb}/state/web.tsv`,
+  PROJ_WEB_LOGS: `${sb}/state/web-logs`,
+  PROJ_WEB_RUN: `${sb}/state/web-run`,
+  PROJ_WEB_LOCK: `${sb}/state/web.lock`,
+  PROJ_WEB_START_WAIT_MS: "5000",
+  PROJ_TEST_RUN_ID: runId,
+  GIT_TERMINAL_PROMPT: "0",
+};
+
+const customKbRoot = `${sb}/custom-kb-vault`;
+const customKbState = `${sb}/custom-kb-state`;
+const customQuotaState = `${sb}/custom-quota-state`;
+
+try {
+  // Delegated kb-mcp setup with custom KB_ROOT, KB_STATE, and KB_MCP_TOKEN
+  const kbRes = kbSetup({
+    kbRoot: customKbRoot,
+    stateDir: customKbState,
+    skipWeb: false,
+    port: pKb,
+    homeDir: `${sb}/home`,
+    sysBin: `${sb}/sys-bin/kb`,
+    toolDir: kbDir,
+    env: { ...baseEnv, KB_ROOT: customKbRoot, KB_STATE: customKbState, KB_MCP_TOKEN: kbTok },
+  });
+  assert.equal(kbRes.web.ready, true);
+
+  const stKb = JSON.parse(
+    execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { env: baseEnv, encoding: "utf8" })
+  );
+  assert.equal(stKb.status, "running");
+  assert.equal(stKb.launcher_used, true);
+  assert.equal(fs.existsSync(path.join(customKbRoot, "http.env")), false);
+  assert.equal(fs.statSync(path.join(customKbState, "http.env")).mode & 0o777, 0o600);
+
+  const kbCmdline = fs.readFileSync(`/proc/${stKb.child_pid}/cmdline`, "utf8");
+  assert.equal(kbCmdline.includes(kbTok), false);
+
+  const unauthTools = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  }).then((r) => r.json());
+  const unauthToolNames = unauthTools.result.tools.map((t) => t.name);
+  for (const wt of ["kb_save_draft", "kb_promote", "kb_delete_draft", "kb_ingest_youtube"]) {
+    assert.equal(unauthToolNames.includes(wt), false);
+  }
+  const unauthWrite = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "kb_save_draft", arguments: { slug: "d", title: "t", domain: "d", summary: "s", body: "b" } },
+    }),
+  }).then((r) => r.json());
+  assert.equal(unauthWrite.error.code, -32001);
+
+  const authTools = await fetch(`http://127.0.0.1:${pKb}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${kbTok}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+  }).then((r) => r.json());
+  const authToolNames = authTools.result.tools.map((t) => t.name);
+  for (const wt of ["kb_save_draft", "kb_promote", "kb_delete_draft", "kb_ingest_youtube"]) {
+    assert.equal(authToolNames.includes(wt), true, `Delegated kb-mcp missing write tool ${wt}`);
+  }
+
+  // Delegated quota-mcp setup with custom QUOTA_STATE and QUOTA_HTTP_TOKEN
+  const qRes = quotaSetup({
+    stateDir: customQuotaState,
+    skipWeb: false,
+    port: pQ,
+    homeDir: `${sb}/home`,
+    sysBin: `${sb}/sys-bin/quota`,
+    toolDir: quotaDir,
+    env: { ...baseEnv, QUOTA_STATE: customQuotaState, QUOTA_HTTP_TOKEN: qTok },
+  });
+  assert.ok(["started", "running", "reloaded"].includes(qRes.web.status));
+
+  const stQ = JSON.parse(
+    execFileSync(projBin, ["web", "status", "quota-mcp", "--json"], { env: baseEnv, encoding: "utf8" })
+  );
+  assert.equal(stQ.status, "running");
+  assert.equal(stQ.launcher_used, true);
+  assert.equal(fs.statSync(path.join(customQuotaState, "http.env")).mode & 0o777, 0o600);
+
+  const qCmdline = fs.readFileSync(`/proc/${stQ.child_pid}/cmdline`, "utf8");
+  assert.equal(qCmdline.includes(qTok), false);
+
+  const qUnauth = await fetch(`http://127.0.0.1:${pQ}/api/state`);
+  assert.equal(qUnauth.status, 401);
+  const qAuth = await fetch(`http://127.0.0.1:${pQ}/api/state`, {
+    headers: { Authorization: `Bearer ${qTok}` },
+  });
+  assert.equal(qAuth.status, 200);
+
+  // Assert zero secrets leaked to web.tsv or web/launcher logs
+  const webTsv = fs.readFileSync(`${sb}/state/web.tsv`, "utf8");
+  assert.equal(webTsv.includes(kbTok), false);
+  assert.equal(webTsv.includes(qTok), false);
+  for (const logPath of [
+    `${sb}/state/web-run/.launcher/launcher.log`,
+    `${sb}/state/web-logs/kb-mcp.log`,
+    `${sb}/state/web-logs/quota-mcp.log`,
+  ]) {
+    if (fs.existsSync(logPath)) {
+      const txt = fs.readFileSync(logPath, "utf8");
+      assert.equal(txt.includes(kbTok), false, `kbTok leaked in ${logPath}`);
+      assert.equal(txt.includes(qTok), false, `qTok leaked in ${logPath}`);
+    }
+  }
+} finally {
+  for (const svc of ["kb-mcp", "quota-mcp"]) {
+    try {
+      execFileSync(projBin, ["web", "rm", svc, "--yes"], { env: baseEnv, stdio: "ignore" });
+    } catch {}
+  }
+}
+TEST_DELEGATED_MCP
+
+	run_proj "$sb_del" web launcher stop --json >/dev/null
+	run_proj "$sb" web rm launcher --yes >/dev/null
+	run_proj "$sb" web launcher stop --json >/dev/null
 }
 
 # ----------------------------------------------------------------------------
@@ -5634,6 +6094,7 @@ run_test "TUI banner restores cursor on SIGINT/SIGTERM and leaves headless CLI z
 run_test "proj quota passthrough preserves args, exit codes, and isolates quota state" test_proj_quota_passthrough
 run_test "proj web doctor probes supervisor, listener ownership, allowed hosts, /mcp write fence, and redaction" test_proj_web_doctor_probes_and_hygiene
 run_test "proj web launcher defeats PR_SET_CHILD_SUBREAPER teardown, enforces socket/peer/env security, and warns when captured" test_proj_web_launcher_subreaper_and_security
+run_test "proj web launcher Revision Round 1 fixes: stop-lock race, service 'launcher', delegated kb/quota auth, web.lock+meta commit, deadlines, and exact modes" test_proj_web_launcher_round1_regressions
 run_test "proj pr-audit classifies LOW/MEDIUM/HIGH risk, enforces rollback plan, scans leaks, and checks SKILL.md parity" test_proj_pr_audit_risk_and_preflight
 
 printf 'All tools/proj tests passed.\n'

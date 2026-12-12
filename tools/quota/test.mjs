@@ -1764,13 +1764,13 @@ exit 1
 
       assert.deepEqual(parseQuotaArgs(["serve"]), {
         command: "serve",
-        flags: { port: null, host: null, authToken: null },
+        flags: { port: null, host: null, authToken: null, stateDir: null },
       });
       assert.deepEqual(
         parseQuotaArgs(["serve", "--port=6771", "--host", "127.0.0.1", "--auth-token", "0123456789abcdef"]),
         {
           command: "serve",
-          flags: { port: 6771, host: "127.0.0.1", authToken: "0123456789abcdef" },
+          flags: { port: 6771, host: "127.0.0.1", authToken: "0123456789abcdef", stateDir: null },
         }
       );
       assert.throws(() => parseQuotaArgs(["serve", "--port", "0"]), /between 1 and 65535/);
@@ -6011,7 +6011,14 @@ exit 2
           execFileSync(repoProj, ["web", "registered", "--json"], { env, encoding: "utf8" })
         );
         const quotaReg = reg1.find((e) => e.name === "quota-mcp");
-        assert.match(quotaReg.command, new RegExp(`--port ${portA} --host 127\\.0\\.0\\.1$`));
+        assert.match(
+          quotaReg.command,
+          new RegExp(
+            `--port ${portA} --host 127\\.0\\.0\\.1 --state-dir ${fs
+              .realpathSync(stateDir)
+              .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`
+          )
+        );
 
         const health = await fetch(`http://127.0.0.1:${portA}/health`).then((r) => r.json());
         assert.equal(health.ok, true);
@@ -12608,7 +12615,21 @@ print(json.dumps({"launch_sid": launch_sid}))
             fs.symlinkSync(mockQuotaBin, sysBin2);
             execFileSync(
               repoProj,
-              ["web", "start", "quota-mcp", String(portSpoof2), "--", sysBin2, "serve", "--port", String(portSpoof2), "--host", "127.0.0.1"],
+              [
+                "web",
+                "start",
+                "quota-mcp",
+                String(portSpoof2),
+                "--",
+                sysBin2,
+                "serve",
+                "--port",
+                String(portSpoof2),
+                "--host",
+                "127.0.0.1",
+                "--state-dir",
+                fs.realpathSync(state2),
+              ],
               { env: projEnv2, stdio: "ignore" }
             );
             const stNoBind = JSON.parse(
@@ -12801,6 +12822,100 @@ await runCli(["serve", "--port", ${JSON.stringify(String(fatalPort))}, "--host",
       assert.match(fatalProc.errOut, /event=fatal_uncaught_exception .*code=UNKNOWN/);
       assert.equal(fatalProc.errOut.includes(unlabelledCanary), false);
       assert.equal(fatalProc.out.includes(unlabelledCanary), false);
+    });
+
+    // 25h. Blocking 3: `quota serve --state-dir` loads non-default `$QUOTA_STATE/http.env` without QUOTA_STATE/token env, and `quota setup` omits `--state-dir` when stateDir == default
+    await withSandbox(async ({ homeDir, stateDir, sysBin, env }) => {
+      assert.equal(
+        parseQuotaArgs(["serve", "--state-dir", stateDir]).flags.stateDir,
+        path.resolve(stateDir)
+      );
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir", "/"]), /must not point to '\/'/);
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir", ""]), /non-empty directory path/);
+      assert.throws(() => parseQuotaArgs(["serve", "--state-dir="]), /requires a value/);
+      assert.throws(
+        () => parseQuotaArgs(["serve", "--state-dir", `${stateDir}\nbad`]),
+        /control characters/
+      );
+
+      const customState = path.join(path.dirname(stateDir), "explicit-quota-state");
+      fs.mkdirSync(customState, { recursive: true, mode: 0o700 });
+      const customToken = "custom_state_dir_token_gamma_2026";
+      const sCustom = runSetup({
+        stateDir: customState,
+        skipWeb: true,
+        homeDir,
+        sysBin,
+        env: { ...env, QUOTA_STATE: customState, QUOTA_HTTP_TOKEN: customToken },
+      });
+      assert.equal(sCustom.stateDir, customState);
+
+      // Launch real `quota serve --state-dir <customState>` with QUOTA_STATE & QUOTA_HTTP_TOKEN completely stripped
+      const srvPort = await allocFreePort();
+      const strippedEnv = { ...env };
+      delete strippedEnv.QUOTA_STATE;
+      delete strippedEnv.QUOTA_HTTP_TOKEN;
+      delete strippedEnv.QUOTA_ALLOWED_HOSTS;
+      const quotaBin = path.join(QUOTA_DIR, "quota");
+      const child = spawn(
+        quotaBin,
+        ["serve", "--port", String(srvPort), "--host", "127.0.0.1", "--state-dir", customState],
+        { env: strippedEnv, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      try {
+        const deadline = Date.now() + 5000;
+        let ready = false;
+        while (Date.now() < deadline) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${srvPort}/health`);
+            if (h.ok) {
+              ready = true;
+              break;
+            }
+          } catch {
+            // retry until ready
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.equal(ready, true, "quota serve --state-dir should bind and respond on /health");
+
+        const unauth = await fetch(`http://127.0.0.1:${srvPort}/api/state`);
+        assert.equal(unauth.status, 401);
+        const authed = await fetch(`http://127.0.0.1:${srvPort}/api/state`, {
+          headers: { Authorization: `Bearer ${customToken}` },
+        });
+        assert.equal(authed.status, 200);
+      } finally {
+        child.kill("SIGTERM");
+        await new Promise((r) => child.once("exit", r));
+      }
+
+      // Default `$HOME/.config/quota` omits `--state-dir` in registered command
+      const repoProj = path.resolve(QUOTA_DIR, "..", "proj", "proj");
+      const defaultStateDir = path.join(homeDir, ".config", "quota");
+      const defaultPort = await allocFreePort();
+      const sDef = runSetup({
+        stateDir: defaultStateDir,
+        skipWeb: false,
+        port: defaultPort,
+        homeDir,
+        sysBin,
+        env: { ...env, QUOTA_STATE: defaultStateDir },
+      });
+      try {
+        assert.ok(["started", "running", "reloaded"].includes(sDef.web.status));
+        const regDef = JSON.parse(
+          execFileSync(repoProj, ["web", "registered", "--json"], { env, encoding: "utf8" })
+        );
+        const qDef = regDef.find((e) => e.name === "quota-mcp");
+        assert.equal(qDef.command.includes("--state-dir"), false);
+      } finally {
+        try {
+          execFileSync(repoProj, ["web", "rm", "quota-mcp", "--yes"], { env, stdio: "ignore" });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     });
   });
 

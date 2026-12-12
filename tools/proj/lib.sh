@@ -530,8 +530,9 @@ _web_with_lock() {
 			return 1
 		fi
 		_PROJ_WEB_LOCK_BASHPID="$BASHPID"
+		export _PROJ_WEB_LOCK_FD="$lock_fd"
 		"$fn" "$@" || rc=$?
-		unset _PROJ_WEB_LOCK_BASHPID
+		unset _PROJ_WEB_LOCK_FD _PROJ_WEB_LOCK_BASHPID
 		exec {lock_fd}>&-
 		return "$rc"
 	fi
@@ -729,7 +730,7 @@ _web_launch_daemon() {
 	_web_validate_command "$cmd" || return 1
 	mkdir -p "$PROJ_WEB_LOGS" "$PROJ_WEB_RUN" || return 1
 	python3 -c '
-import errno, fcntl, json, os, secrets, select, signal, socket, stat, subprocess, sys, tempfile, time
+import array, errno, fcntl, json, os, secrets, select, signal, socket, stat, subprocess, sys, tempfile, time
 
 def preflight_pidfd():
     if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
@@ -837,6 +838,7 @@ STRIPPED_SESSION_ENV_EXACT = frozenset((
     "SSH_TTY",
     "GPG_TTY",
     "_PROJ_WEB_LOCK_BASHPID",
+    "_PROJ_WEB_LOCK_FD",
 ))
 
 def close_fd_quiet(fd):
@@ -859,17 +861,35 @@ def open_launcher_socket_if_healthy():
     except OSError as exc:
         fail_unsafe_launcher(f"cannot safely open PROJ_WEB_RUN ({exc.strerror or exc})")
 
+    launcher_dir_fd = None
     try:
         rst = os.fstat(run_fd)
         if not stat.S_ISDIR(rst.st_mode) or rst.st_uid != my_uid or (rst.st_mode & 0o022) != 0:
             fail_unsafe_launcher(f"refusing unsafe PROJ_WEB_RUN permissions/owner: {abs_run}")
+
+        try:
+            launcher_dir_fd = os.open(".launcher", dir_flags, dir_fd=run_fd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return None
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                fail_unsafe_launcher("refusing symlinked .launcher directory; refusing insecure fallback")
+            if exc.errno == errno.ENOTDIR:
+                fail_unsafe_launcher("refusing non-directory .launcher; refusing insecure fallback")
+            fail_unsafe_launcher(f"cannot inspect .launcher directory ({exc.strerror or exc})")
+
+        lst_dir = os.fstat(launcher_dir_fd)
+        if not stat.S_ISDIR(lst_dir.st_mode) or lst_dir.st_uid != my_uid:
+            fail_unsafe_launcher("refusing .launcher directory not owned by current user; refusing insecure fallback")
+        if stat.S_IMODE(lst_dir.st_mode) != 0o700:
+            fail_unsafe_launcher("refusing .launcher directory without exact 0700 mode; refusing insecure fallback")
 
         def inspect_and_connect_once():
             if not opath_flag:
                 return None, "O_PATH unavailable"
             sfd = None
             try:
-                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=run_fd)
+                sfd = os.open("launcher.sock", opath_flag | nofollow, dir_fd=launcher_dir_fd)
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     return None, "missing"
@@ -884,8 +904,8 @@ def open_launcher_socket_if_healthy():
                     fail_unsafe_launcher("refusing non-socket launcher.sock; refusing insecure fallback")
                 if sst.st_uid != my_uid:
                     fail_unsafe_launcher("refusing launcher.sock not owned by current user; refusing insecure fallback")
-                if (stat.S_IMODE(sst.st_mode) & 0o077) != 0:
-                    fail_unsafe_launcher("refusing launcher.sock with permissive mode (require 0600); refusing insecure fallback")
+                if stat.S_IMODE(sst.st_mode) != 0o600:
+                    fail_unsafe_launcher("refusing launcher.sock without exact 0600 mode; refusing insecure fallback")
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
                     sock.settimeout(5.0)
@@ -909,7 +929,7 @@ def open_launcher_socket_if_healthy():
         lock_flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
         lock_held = False
         try:
-            lfd = os.open("launcher.lock", lock_flags, dir_fd=run_fd)
+            lfd = os.open("launcher.lock", lock_flags, dir_fd=launcher_dir_fd)
         except OSError as exc:
             if exc.errno == errno.ENOENT:
                 return None
@@ -943,6 +963,7 @@ def open_launcher_socket_if_healthy():
                 return None
         fail_unsafe_launcher("launcher lock is held but launcher.sock is unreachable")
     finally:
+        close_fd_quiet(launcher_dir_fd)
         close_fd_quiet(run_fd)
 
 def read_json_line(sock_obj, buf):
@@ -1049,7 +1070,7 @@ def write_meta_atomic(pgid, starttime):
     }
     fd, tmp_meta = tempfile.mkstemp(prefix=f".{name}.meta.tmp.", dir=abs_run)
     try:
-        os.chmod(tmp_meta, 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(meta, fh, separators=(",", ":"))
             fh.write("\n")
@@ -1063,6 +1084,10 @@ def write_meta_atomic(pgid, starttime):
 
 try:
     if launcher_used:
+        raw_lock_fd = os.environ.get("_PROJ_WEB_LOCK_FD", "").strip()
+        if not raw_lock_fd.isdigit():
+            raise RuntimeError("missing _PROJ_WEB_LOCK_FD for web.lock ownership proof")
+        web_lock_fd = int(raw_lock_fd)
         req = {
             "action": "launch",
             "name": name,
@@ -1076,7 +1101,13 @@ try:
             "stable_uptime_ms": stable_uptime_ms,
             "stop_grace_ms": stop_grace_ms,
         }
-        launcher_sock.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
+        payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+        sent = launcher_sock.sendmsg(
+            [payload],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [web_lock_fd]))],
+        )
+        if sent < len(payload):
+            launcher_sock.sendall(payload[sent:])
         sock_buf = bytearray()
         ready_info = read_json_line(launcher_sock, sock_buf)
         if not isinstance(ready_info, dict) or ready_info.get("ok") is not True or ready_info.get("phase") != "ready":
@@ -1091,7 +1122,13 @@ try:
         write_meta_atomic(pgid, starttime)
         meta_written = True
 
-        launcher_sock.sendall(b"{\"action\":\"go\"}\n")
+        go_payload = (json.dumps({"action": "go"}) + "\n").encode("utf-8")
+        go_sent = launcher_sock.sendmsg(
+            [go_payload],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [web_lock_fd]))],
+        )
+        if go_sent < len(go_payload):
+            launcher_sock.sendall(go_payload[go_sent:])
         go_resp = read_json_line(launcher_sock, sock_buf)
         if not isinstance(go_resp, dict) or go_resp.get("ok") is not True or go_resp.get("phase") != "started":
             err_code = go_resp.get("error_code") if isinstance(go_resp, dict) else "unknown"

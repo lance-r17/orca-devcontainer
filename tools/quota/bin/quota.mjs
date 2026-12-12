@@ -54,7 +54,7 @@ Usage:
   quota history [--days 30] [--group-by model|task_size|day] [--json]
   quota config <get|set> [key] [val] [--json]
   quota mcp
-  quota serve [--port 6771] [--host 127.0.0.1] [--auth-token <token>]
+  quota serve [--port 6771] [--host 127.0.0.1] [--auth-token <token>] [--state-dir <dir>]
   quota setup [--skip-web] [--port 6771] [--json]
   quota --help
 
@@ -87,6 +87,21 @@ function validateHost(raw) {
     );
   }
   return host;
+}
+
+function validateDirFlag(raw, flagName) {
+  const value = String(raw ?? "");
+  if (!value || value.trim() === "") {
+    throw new CliUsageError(`Flag ${flagName} requires a non-empty directory path`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new CliUsageError(`Flag ${flagName} must not contain control characters`);
+  }
+  const resolved = path.resolve(value);
+  if (resolved === "/") {
+    throw new CliUsageError(`Flag ${flagName} must not point to '/'`);
+  }
+  return resolved;
 }
 
 class CliUsageError extends Error {
@@ -513,7 +528,7 @@ export function parseQuotaArgs(argv) {
   }
 
   if (command === "serve") {
-    const flags = { port: null, host: null, authToken: null };
+    const flags = { port: null, host: null, authToken: null, stateDir: null };
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
       if (arg === "-h" || arg === "--help") {
@@ -532,6 +547,10 @@ export function parseQuotaArgs(argv) {
         });
         i = nextIdx;
         flags.authToken = val;
+      } else if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
+        const { val, nextIdx } = readFlagValue(rest, i, "--state-dir");
+        i = nextIdx;
+        flags.stateDir = validateDirFlag(val, "--state-dir");
       } else {
         throw new CliUsageError(`Unknown argument for serve: '${arg}'`);
       }
@@ -1026,6 +1045,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
   }
 
   if (parsed.command === "serve") {
+    const serveStateDir = parsed.flags.stateDir ?? stateDir;
     const port =
       parsed.flags.port ??
       (env.QUOTA_PORT
@@ -1040,7 +1060,7 @@ export async function runCli(argv = process.argv.slice(2), env = process.env) {
     let serverHandle;
     try {
       serverHandle = await runHttpServer({
-        stateDir,
+        stateDir: serveStateDir,
         port,
         host,
         authToken,

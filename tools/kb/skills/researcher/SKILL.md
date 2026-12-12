@@ -193,3 +193,11 @@ external video scrapers:
   separate. Corroborate architecture claims, flags, code, and benchmarks against
   `outboundLinks`, official docs, RFCs, or upstream repositories before promoting
   a **Topic note**.
+
+---
+
+## HTTP MCP Server & Token Config (`kb serve` / `kb setup`)
+
+- **Command**: `kb serve [--port 6770] [--host 0.0.0.0] [--root <dir>] [--state-dir <dir>]`
+- **`$KB_STATE/http.env` (`0600`)**: `kb setup` validates `KB_MCP_TOKEN` (if set in `env`), records a write-ahead reload marker in `${KB_STATE:-${XDG_CONFIG_HOME:-$HOME/.config}/kb}`, and atomically persists `KB_MCP_TOKEN` to `0600` `$KB_STATE/http.env` (NEVER inside `$KB_ROOT`, `web.tsv`, CLI `argv`, logs, or SQLite), while preserving any existing `http.env` untouched when invoked from stripped environments (e.g. `.devcontainer/post-start.sh`).
+- **Delegated PID-1 Launch & Precedence**: When registering `kb-mcp` with `proj web ensure`, `kb setup` passes non-secret `--root <canonicalKbRoot>` and `--state-dir <canonicalStateDir>` whenever non-default so the PID-1 `web-launcher` does not receive secrets or arbitrary env maps over `launcher.sock`. `kb serve` enforces `assertStateDirOutsideVault` and zero-TOCTOU `0600`/`0400` `http.env` checks, resolving write auth via `process.env.KB_MCP_TOKEN > $KB_STATE/http.env > disabled`.

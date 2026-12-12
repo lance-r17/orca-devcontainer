@@ -1,6 +1,11 @@
 // CLI entrypoint for `kb` — Knowledge Base manager, MCP server, and Web Reader.
 
 import fs from "node:fs";
+import path from "node:path";
+import {
+  assertStateDirOutsideVault,
+  defaultKbStateDir,
+} from "../lib/http-env.mjs";
 import { runHttpServer } from "../lib/http.mjs";
 import { runStdioServer } from "../lib/mcp.mjs";
 import { runSetup } from "../lib/setup.mjs";
@@ -43,7 +48,7 @@ Usage:
   kb remote <set <url> | create-github [name] | push> [--json]
   kb setup [--skip-web] [--port 6770] [--json]
   kb mcp                                   Run stdio MCP server (read+write)
-  kb serve [--port 6770] [--host 0.0.0.0]  Run Streamable HTTP MCP (/mcp) + Web Reader (/)
+  kb serve [--port 6770] [--host 0.0.0.0] [--root <dir>] [--state-dir <dir>]  Run Streamable HTTP MCP (/mcp) + Web Reader (/)
 
 YouTube Ingestion Privacy & Limits:
   Uploads to Gemini ONLY: https://www.youtube.com/watch?v=<videoId>, generic schema prompt,
@@ -64,7 +69,27 @@ const FORBIDDEN_SECRET_FLAGS = new Set([
   "api-key",
   "gemini-api-key",
   "youtube-api-key",
+  "token",
+  "mcp-token",
+  "kb-mcp-token",
 ]);
+
+function validateDirFlag(raw, flagName) {
+  if (typeof raw !== "string") {
+    throw new Error(`Flag ${flagName} requires a non-empty directory path`);
+  }
+  if (!raw || raw.trim() === "") {
+    throw new Error(`Flag ${flagName} requires a non-empty directory path`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error(`Flag ${flagName} must not contain control characters`);
+  }
+  const resolved = path.resolve(raw);
+  if (resolved === "/") {
+    throw new Error(`Flag ${flagName} must not point to '/'`);
+  }
+  return resolved;
+}
 
 function parseArgs(argv) {
   const positionals = [];
@@ -90,7 +115,7 @@ function parseArgs(argv) {
       const key = eqIdx === -1 ? arg.slice(2) : arg.slice(2, eqIdx);
       if (FORBIDDEN_SECRET_FLAGS.has(key.toLowerCase())) {
         throw new Error(
-          `Refusing --${key} on command-line argv: set GEMINI_API_KEY / YOUTUBE_API_KEY in environment or use \`pi auth login google --api-key\`.`
+          `Refusing --${key} on command-line argv: set credentials in environment, $KB_STATE/http.env (0600), or use \`pi auth login google --api-key\`.`
         );
       }
       if (booleanFlags.has(key)) {
@@ -421,6 +446,7 @@ async function main() {
         kbRoot,
         skipWeb: Boolean(flags["skip-web"]),
         port: flags.port ? Number(flags.port) : undefined,
+        env: process.env,
       });
       printOut(res, asJson, (d) => {
         return [
@@ -442,10 +468,19 @@ async function main() {
       break;
     }
     case "serve": {
-      initVault(kbRoot);
-      runHttpServer(kbRoot, {
+      const serveKbRoot =
+        flags.root !== undefined ? validateDirFlag(flags.root, "--root") : kbRoot;
+      const serveStateDir =
+        flags["state-dir"] !== undefined
+          ? validateDirFlag(flags["state-dir"], "--state-dir")
+          : defaultKbStateDir(process.env);
+      assertStateDirOutsideVault(serveStateDir, serveKbRoot);
+      initVault(serveKbRoot);
+      runHttpServer(serveKbRoot, {
         port: flags.port ? Number(flags.port) : undefined,
         host: flags.host || "0.0.0.0",
+        stateDir: serveStateDir,
+        env: process.env,
       });
       break;
     }

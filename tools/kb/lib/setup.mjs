@@ -6,31 +6,180 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  assertStateDirOutsideVault,
+  clearKbReloadPending,
+  defaultKbStateDir,
+  ensureVerifiedKbStateDir,
+  hasKbReloadPending,
+  loadKbHttpEnvFileWithMeta,
+  openVerifiedKbStateDir,
+  persistKbHttpEnvFile,
+  serializeValidatedKbHttpEnv,
+  validateKbToken,
+  writeKbReloadPending,
+} from "./http-env.mjs";
 import { defaultKbRoot, initVault, reindexVault } from "./store.mjs";
 
 const KB_TOOL_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   ".."
 );
+const FLOCK_BIN = "/usr/bin/flock";
+const SETUP_LOCK_FILENAME = "setup.lock";
 
-function commandExists(cmd) {
+function shellSingleQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function shellSafeArg(value) {
+  const str = String(value);
+  return /^[A-Za-z0-9._\/:=@-]+$/.test(str) ? str : shellSingleQuote(str);
+}
+
+function canonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
   try {
-    execFileSync("which", [cmd], { stdio: "ignore" });
+    return fs.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent !== abs) {
+      try {
+        return path.join(fs.realpathSync(parent), path.basename(abs));
+      } catch {
+        return abs;
+      }
+    }
+    return abs;
+  }
+}
+
+function withKbSetupLock(stateDir, fn, { env = process.env, timeoutSec = 30 } = {}) {
+  const dirHandle = openVerifiedKbStateDir(stateDir, {
+    createIfMissing: true,
+    tightenMode: true,
+  });
+  let lockFd = null;
+  try {
+    const anchoredLock = `${dirHandle.anchorDir}/${SETUP_LOCK_FILENAME}`;
+    try {
+      const existingSt = fs.lstatSync(anchoredLock);
+      if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+        throw new Error(`Refusing non-regular setup lock: ${SETUP_LOCK_FILENAME}`);
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    const openFlags =
+      fs.constants.O_RDWR |
+      fs.constants.O_CREAT |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    lockFd = fs.openSync(anchoredLock, openFlags, 0o600);
+    const st = fs.fstatSync(lockFd);
+    if (!st.isFile()) {
+      throw new Error(`Refusing non-regular setup lock: ${SETUP_LOCK_FILENAME}`);
+    }
+    if (
+      process.platform !== "win32" &&
+      typeof process.getuid === "function" &&
+      st.uid !== process.getuid()
+    ) {
+      throw new Error("Refusing foreign setup lock owner");
+    }
+    if (process.platform !== "win32") {
+      fs.fchmodSync(lockFd, 0o600);
+    }
+    execFileSync(FLOCK_BIN, ["-x", "-w", String(timeoutSec), "3"], {
+      env,
+      stdio: ["ignore", "ignore", "pipe", lockFd],
+    });
+    return fn();
+  } finally {
+    if (lockFd !== null) {
+      try {
+        fs.closeSync(lockFd);
+      } catch {
+        // Ignore close error on cleanup path.
+      }
+    }
+    try {
+      fs.closeSync(dirHandle.dirFd);
+    } catch {
+      // Ignore close error on cleanup path.
+    }
+  }
+}
+
+function prepareKbHttpEnvUpdate(resolvedStateDir, kbRoot, env) {
+  assertStateDirOutsideVault(resolvedStateDir, kbRoot);
+  ensureVerifiedKbStateDir(resolvedStateDir, { tightenMode: true });
+  const existing = loadKbHttpEnvFileWithMeta(resolvedStateDir);
+  const rawToken = env?.KB_MCP_TOKEN;
+  const hasEnvToken = typeof rawToken === "string" && rawToken !== "";
+  const prevToken =
+    typeof existing.values.KB_MCP_TOKEN === "string"
+      ? existing.values.KB_MCP_TOKEN
+      : "";
+
+  if (!hasEnvToken) {
+    return {
+      willWriteOrUpdate: false,
+      httpEnv: {
+        status: existing.exists ? "unchanged" : "absent",
+        path: existing.path,
+        authConfigured: Boolean(prevToken),
+      },
+      nextValues: null,
+    };
+  }
+
+  const nextToken = validateKbToken(rawToken);
+  const unchanged = existing.exists && nextToken === prevToken;
+  if (unchanged) {
+    return {
+      willWriteOrUpdate: false,
+      httpEnv: {
+        status: "unchanged",
+        path: existing.path,
+        authConfigured: Boolean(nextToken),
+      },
+      nextValues: null,
+    };
+  }
+
+  const nextValues = { KB_MCP_TOKEN: nextToken };
+  serializeValidatedKbHttpEnv(nextValues);
+  return {
+    willWriteOrUpdate: true,
+    httpEnv: {
+      status: existing.exists ? "updated" : "created",
+      path: existing.path,
+      authConfigured: true,
+    },
+    nextValues,
+  };
+}
+
+function commandExists(cmd, env = process.env) {
+  try {
+    execFileSync("which", [cmd], { env, stdio: "ignore" });
     return true;
   } catch {
     return false;
   }
 }
 
-function symlinkForce(target, linkPath, { allowSudo = false } = {}) {
+function symlinkForce(target, linkPath, { allowSudo = false, env = process.env } = {}) {
   try {
     fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-    execFileSync("ln", ["-sf", target, linkPath], { stdio: "pipe" });
+    execFileSync("ln", ["-sf", target, linkPath], { env, stdio: "pipe" });
     return true;
   } catch (err) {
-    if (!allowSudo || !commandExists("sudo")) return false;
+    if (!allowSudo || !commandExists("sudo", env)) return false;
     try {
       execFileSync("sudo", ["-n", "ln", "-sf", target, linkPath], {
+        env,
         stdio: "pipe",
       });
       return true;
@@ -40,7 +189,7 @@ function symlinkForce(target, linkPath, { allowSudo = false } = {}) {
   }
 }
 
-function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR) {
+function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR, env = process.env) {
   const skillSrcDir = path.join(toolDir, "skills", "researcher");
   if (!fs.existsSync(path.join(skillSrcDir, "SKILL.md"))) {
     throw new Error(`Missing skill source directory: ${skillSrcDir}`);
@@ -66,7 +215,7 @@ function installResearcherSkill(homeDir, toolDir = KB_TOOL_DIR) {
     sha = "";
   }
 
-  const projState = process.env.PROJ_STATE || path.join(homeDir, ".config", "proj");
+  const projState = env.PROJ_STATE || path.join(homeDir, ".config", "proj");
   const manifestPath = path.join(projState, "installed.tsv");
   fs.mkdirSync(projState, { recursive: true });
 
@@ -108,11 +257,12 @@ function configureAntigravityMcp(homeDir, kbCmd) {
   return cfgPath;
 }
 
-function configureCodexMcp(kbCmd) {
-  if (!commandExists("codex")) return { status: "skipped (codex not found)" };
+function configureCodexMcp(kbCmd, env = process.env) {
+  if (!commandExists("codex", env)) return { status: "skipped (codex not found)" };
   let existing = null;
   try {
     const raw = execFileSync("codex", ["mcp", "get", "kb", "--json"], {
+      env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -132,21 +282,22 @@ function configureCodexMcp(kbCmd) {
 
   if (existing) {
     try {
-      execFileSync("codex", ["mcp", "remove", "kb"], { stdio: "ignore" });
+      execFileSync("codex", ["mcp", "remove", "kb"], { env, stdio: "ignore" });
     } catch {
       // Ignore removal error and let add surface any real problem.
     }
   }
 
   execFileSync("codex", ["mcp", "add", "kb", "--", kbCmd, "mcp"], {
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
   return { status: "configured" };
 }
 
-function configurePiMcp(kbCmd) {
-  if (!commandExists("pi")) return { status: "skipped (pi not found)" };
+function configurePiMcp(kbCmd, env = process.env) {
+  if (!commandExists("pi", env)) return { status: "skipped (pi not found)" };
   execFileSync(
     "pi",
     [
@@ -161,7 +312,7 @@ function configurePiMcp(kbCmd) {
       kbCmd,
       "mcp",
     ],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
   );
   return { status: "configured" };
 }
@@ -170,8 +321,8 @@ function sleepMs(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function resolveStatePath(envKey, defaultRel, projState) {
-  const cur = process.env[envKey];
+function resolveStatePath(envKey, defaultRel, projState, env = process.env) {
+  const cur = env[envKey];
   if (!cur) return path.join(projState, defaultRel);
   const absState = path.resolve(projState);
   const absCur = path.resolve(cur);
@@ -408,7 +559,7 @@ function configureProjWeb(
   port,
   toolDir = KB_TOOL_DIR,
   kbRoot = defaultKbRoot(),
-  { reload = false } = {}
+  { reload = false, stateDir = null, env = process.env } = {}
 ) {
   const repoProj = path.resolve(toolDir, "..", "proj", "proj");
   const projBin = fs.existsSync(repoProj)
@@ -418,22 +569,23 @@ function configureProjWeb(
       : null;
   if (!projBin) return { status: "skipped (proj not found)" };
 
-  const projState = process.env.PROJ_STATE || path.join(homeDir, ".config", "proj");
-  const projCache = process.env.PROJ_CACHE || path.join(homeDir, ".cache", "proj");
+  const projState = env.PROJ_STATE || path.join(homeDir, ".config", "proj");
+  const projCache = env.PROJ_CACHE || path.join(homeDir, ".cache", "proj");
   const projEnv = {
-    ...process.env,
+    ...env,
     HOME: homeDir,
     KB_ROOT: kbRoot,
     PROJ_STATE: projState,
     PROJ_CACHE: projCache,
-    PROJ_SOURCES_FILE: resolveStatePath("PROJ_SOURCES_FILE", "sources.tsv", projState),
-    PROJ_MANIFEST: resolveStatePath("PROJ_MANIFEST", "installed.tsv", projState),
-    PROJ_WEB_REGISTRY: resolveStatePath("PROJ_WEB_REGISTRY", "web.tsv", projState),
-    PROJ_WEB_LOGS: resolveStatePath("PROJ_WEB_LOGS", "web-logs", projState),
-    PROJ_WEB_RUN: resolveStatePath("PROJ_WEB_RUN", "web-run", projState),
-    PROJ_WEB_LOCK: resolveStatePath("PROJ_WEB_LOCK", "web.lock", projState),
-    PROJ_WEB_START_WAIT_MS: process.env.PROJ_WEB_START_WAIT_MS || "5000",
+    PROJ_SOURCES_FILE: resolveStatePath("PROJ_SOURCES_FILE", "sources.tsv", projState, env),
+    PROJ_MANIFEST: resolveStatePath("PROJ_MANIFEST", "installed.tsv", projState, env),
+    PROJ_WEB_REGISTRY: resolveStatePath("PROJ_WEB_REGISTRY", "web.tsv", projState, env),
+    PROJ_WEB_LOGS: resolveStatePath("PROJ_WEB_LOGS", "web-logs", projState, env),
+    PROJ_WEB_RUN: resolveStatePath("PROJ_WEB_RUN", "web-run", projState, env),
+    PROJ_WEB_LOCK: resolveStatePath("PROJ_WEB_LOCK", "web.lock", projState, env),
+    PROJ_WEB_START_WAIT_MS: env.PROJ_WEB_START_WAIT_MS || "5000",
   };
+  delete projEnv.KB_MCP_TOKEN;
 
   let prevStatus = null;
   try {
@@ -447,7 +599,31 @@ function configureProjWeb(
     prevStatus = null;
   }
 
-  const desiredCmd = `${kbCmd} serve --port ${port}`;
+  const canonicalDefaultVault = canonicalPath("/workspaces/projects/personal/knowledge");
+  const canonicalResolvedVault = canonicalPath(kbRoot);
+  const rootArgs =
+    canonicalResolvedVault !== canonicalDefaultVault
+      ? ["--root", shellSafeArg(canonicalResolvedVault)]
+      : [];
+
+  const canonicalDefaultStateDir = canonicalPath(path.join(homeDir, ".config", "kb"));
+  const canonicalResolvedStateDir = stateDir
+    ? canonicalPath(stateDir)
+    : canonicalDefaultStateDir;
+  const stateDirArgs =
+    canonicalResolvedStateDir !== canonicalDefaultStateDir
+      ? ["--state-dir", shellSafeArg(canonicalResolvedStateDir)]
+      : [];
+
+  const serveArgs = [
+    kbCmd,
+    "serve",
+    "--port",
+    String(port),
+    ...rootArgs,
+    ...stateDirArgs,
+  ];
+  const desiredCmd = serveArgs.join(" ");
   const specChanged = Boolean(
     prevStatus &&
       (String(prevStatus.port) !== String(port) || prevStatus.command !== desiredCmd)
@@ -462,10 +638,7 @@ function configureProjWeb(
     "--json",
     ...(reload ? ["--reload"] : []),
     "--",
-    kbCmd,
-    "serve",
-    "--port",
-    String(port),
+    ...serveArgs,
   ];
 
   let outRaw;
@@ -549,7 +722,7 @@ function isGhAuthenticated(env) {
  * Clone KB_REMOTE into an absent or empty target directory before initVault
  * so existing vault history and files are preserved without an orphan commit.
  */
-function cloneVaultIfNeeded(kbRoot, kbRemote) {
+function cloneVaultIfNeeded(kbRoot, kbRemote, env = process.env) {
   const remote = String(kbRemote || "").trim();
   if (!remote) return false;
 
@@ -573,7 +746,7 @@ function cloneVaultIfNeeded(kbRoot, kbRemote) {
   }
 
   const cloneEnv = {
-    ...process.env,
+    ...env,
     GIT_TERMINAL_PROMPT: "0",
     GH_PROMPT_DISABLED: "1",
   };
@@ -614,48 +787,103 @@ export function runSetup({
   kbRoot = defaultKbRoot(),
   skipWeb = false,
   reload = false,
-  port = Number(process.env.KB_PORT || 6770),
-  kbRemote = process.env.KB_REMOTE || "",
-  homeDir = os.homedir(),
+  port = null,
+  kbRemote = null,
+  homeDir = null,
   sysBin = "/usr/local/bin/kb",
   toolDir = KB_TOOL_DIR,
+  stateDir = null,
+  env = process.env,
 } = {}) {
-  const cloned = cloneVaultIfNeeded(kbRoot, kbRemote);
+  const resolvedHome = path.resolve(homeDir || env.HOME || os.homedir());
+  const resolvedStateDir = path.resolve(stateDir || defaultKbStateDir(env, resolvedHome));
+  const resolvedPort = Number(port ?? env.KB_PORT ?? 6770);
+  const resolvedKbRemote = kbRemote ?? env.KB_REMOTE ?? "";
+
+  // Phase 1: Validate containment, existing/incoming http.env, and token BEFORE mutating disk.
+  prepareKbHttpEnvUpdate(resolvedStateDir, kbRoot, env);
+
+  const cloned = cloneVaultIfNeeded(kbRoot, resolvedKbRemote, env);
   const vault = initVault(kbRoot);
   if (cloned) {
     reindexVault(vault);
   }
 
-  const selfBin = fs.realpathSync(path.join(toolDir, "kb"));
-  if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
-    fs.chmodSync(selfBin, 0o755);
-  }
+  return withKbSetupLock(
+    resolvedStateDir,
+    () => {
+      const httpEnvPlan = prepareKbHttpEnvUpdate(resolvedStateDir, vault, env);
 
-  const sysLinked = symlinkForce(selfBin, sysBin, {
-    allowSudo: true,
-  });
-  const localBin = path.join(homeDir, ".local", "bin", "kb");
-  symlinkForce(selfBin, localBin);
+      // Phase 2: Durably record write-ahead reload intent BEFORE replacing http.env.
+      let httpEnvReloadPending = false;
+      if (httpEnvPlan.willWriteOrUpdate) {
+        writeKbReloadPending(resolvedStateDir);
+        httpEnvReloadPending = true;
+      } else {
+        httpEnvReloadPending = hasKbReloadPending(resolvedStateDir);
+      }
 
-  const kbCmd = fs.existsSync(sysBin) ? sysBin : selfBin;
-  const skill = installResearcherSkill(homeDir, toolDir);
-  const antigravity = configureAntigravityMcp(homeDir, kbCmd);
-  const codex = configureCodexMcp(kbCmd);
-  const pi = configurePiMcp(kbCmd);
-  const web = skipWeb
-    ? { status: "skipped (--skip-web)" }
-    : configureProjWeb(homeDir, kbCmd, port, toolDir, vault.root, { reload });
+      // Phase 3: Atomically persist 0600 http.env ONLY after reload marker is durable.
+      let httpEnv = httpEnvPlan.httpEnv;
+      if (httpEnvPlan.willWriteOrUpdate) {
+        const writtenPath = persistKbHttpEnvFile(resolvedStateDir, httpEnvPlan.nextValues);
+        httpEnv = { ...httpEnv, path: writtenPath };
+      }
 
-  return {
-    vault,
-    kbBin: kbCmd,
-    sysLinked,
-    skill,
-    mcp: {
-      antigravity,
-      codex: codex.status,
-      pi: pi.status,
+      const selfBin = fs.realpathSync(path.join(toolDir, "kb"));
+      if ((fs.statSync(selfBin).mode & 0o777) !== 0o755) {
+        fs.chmodSync(selfBin, 0o755);
+      }
+
+      const sysLinked = symlinkForce(selfBin, sysBin, {
+        allowSudo: true,
+        env,
+      });
+      const localBin = path.join(resolvedHome, ".local", "bin", "kb");
+      symlinkForce(selfBin, localBin, { env });
+
+      const kbCmd = fs.existsSync(sysBin) ? sysBin : selfBin;
+      const skill = installResearcherSkill(resolvedHome, toolDir, env);
+      const antigravity = configureAntigravityMcp(resolvedHome, kbCmd);
+      const codex = configureCodexMcp(kbCmd, env);
+      const pi = configurePiMcp(kbCmd, env);
+      const web = skipWeb
+        ? { status: "skipped (--skip-web)" }
+        : configureProjWeb(resolvedHome, kbCmd, resolvedPort, toolDir, vault, {
+            reload: reload || httpEnvReloadPending,
+            stateDir: resolvedStateDir,
+            env,
+          });
+
+      if (
+        !skipWeb &&
+        web &&
+        web.status !== "stopped" &&
+        web.ready === true &&
+        httpEnvReloadPending
+      ) {
+        clearKbReloadPending(resolvedStateDir);
+      }
+
+      return {
+        vault,
+        state_dir: resolvedStateDir,
+        http_env: {
+          status: httpEnv.status,
+          path: httpEnv.path,
+          auth_configured: httpEnv.authConfigured,
+        },
+        kbBin: kbCmd,
+        sysLinked,
+        skill,
+        mcp: {
+          antigravity,
+          codex: codex.status,
+          pi: pi.status,
+        },
+        web,
+      };
     },
-    web,
-  };
+    { env }
+  );
 }

@@ -18,7 +18,17 @@ import {
   serializeNote,
   validateSlug,
 } from "./lib/frontmatter.mjs";
-import { createHttpServer } from "./lib/http.mjs";
+import { createHttpServer, resolveExpectedKbToken, runHttpServer } from "./lib/http.mjs";
+import {
+  assertStateDirOutsideVault,
+  clearKbReloadPending,
+  defaultKbStateDir,
+  hasKbReloadPending,
+  loadKbHttpEnvFileWithMeta,
+  parseKbHttpEnvText,
+  persistKbHttpEnvFile,
+  writeKbReloadPending,
+} from "./lib/http-env.mjs";
 import { runStdioServer } from "./lib/mcp.mjs";
 import { runSetup } from "./lib/setup.mjs";
 import {
@@ -167,12 +177,15 @@ async function withIsolatedSetupEnv(fn) {
   const keys = [
     "PATH",
     "HOME",
+    "XDG_CONFIG_HOME",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
     "GH_CONFIG_DIR",
     "QUOTA_STATE",
     "KB_ROOT",
+    "KB_STATE",
+    "KB_MCP_TOKEN",
     "PROJ_ROOT",
     "PROJ_STATE",
     "PROJ_CACHE",
@@ -190,12 +203,16 @@ async function withIsolatedSetupEnv(fn) {
 
   process.env.PATH = binDir;
   process.env.HOME = tmpHome;
+  delete process.env.XDG_CONFIG_HOME;
   process.env.CODEX_HOME = path.join(tmpHome, ".codex");
   process.env.CLAUDE_CONFIG_DIR = path.join(tmpHome, ".claude");
   process.env.PI_CODING_AGENT_DIR = path.join(tmpHome, ".pi", "agent");
   process.env.GH_CONFIG_DIR = path.join(tmpHome, ".config", "gh");
   process.env.QUOTA_STATE = path.join(sandbox, "quota-state");
   process.env.KB_ROOT = path.join(sandbox, "default-vault");
+  const tmpKbState = path.join(sandbox, "kb-state");
+  process.env.KB_STATE = tmpKbState;
+  delete process.env.KB_MCP_TOKEN;
   process.env.PROJ_ROOT = tmpProjRoot;
   process.env.PROJ_STATE = tmpProjState;
   process.env.PROJ_CACHE = tmpProjCache;
@@ -210,7 +227,7 @@ async function withIsolatedSetupEnv(fn) {
   delete process.env.KB_REMOTE;
 
   try {
-    return await fn({ sandbox, binDir, tmpHome, tmpSysBin, tmpProjState });
+    return await fn({ sandbox, binDir, tmpHome, tmpSysBin, tmpProjState, tmpKbState });
   } finally {
     for (const k of keys) {
       if (prevEnv[k] === undefined) delete process.env[k];
@@ -3838,6 +3855,350 @@ async function run() {
       assert.equal(res.metadata.durationSec, 900);
       assert.equal(res.pass1.observedDurationSec, 900);
       assert.equal(res.pass2.zoomStatus, "complete");
+    });
+
+    await test("http-env zero-TOCTOU 0600/0400 loader, vault containment, write-ahead reload, and precedence", () => {
+      const sandbox = makeTempVault();
+      tmpRoots.push(sandbox);
+      const vaultRoot = path.join(sandbox, "vault");
+      initVault(vaultRoot);
+      const stateDir = path.join(sandbox, "kb-state");
+
+      // defaultKbStateDir precedence: KB_STATE > XDG_CONFIG_HOME/kb > HOME/.config/kb
+      assert.equal(
+        defaultKbStateDir({ HOME: "/h", XDG_CONFIG_HOME: "/xdg", KB_STATE: "/kbstate" }),
+        "/kbstate"
+      );
+      assert.equal(
+        defaultKbStateDir({ HOME: "/h", XDG_CONFIG_HOME: "/xdg" }),
+        "/xdg/kb"
+      );
+      assert.equal(defaultKbStateDir({ HOME: "/h" }), "/h/.config/kb");
+
+      // Vault containment rejects KB_STATE == KB_ROOT or inside KB_ROOT
+      assert.throws(() => assertStateDirOutsideVault(vaultRoot, vaultRoot), /inside KB_ROOT/);
+      assert.throws(
+        () => assertStateDirOutsideVault(path.join(vaultRoot, ".kb-state"), vaultRoot),
+        /inside KB_ROOT/
+      );
+      assert.throws(() => assertStateDirOutsideVault("/", vaultRoot), /root directory/);
+
+      // Parser rejects unknown keys & never echoes secret value
+      const canary = "canary_kb_secret_987654";
+      assert.deepEqual(
+        parseKbHttpEnvText(`# comment\nKB_MCP_TOKEN="${canary}"\n`),
+        { KB_MCP_TOKEN: canary }
+      );
+      assert.deepEqual(
+        parseKbHttpEnvText(`export KB_MCP_TOKEN='${canary}' # trailing\n`),
+        { KB_MCP_TOKEN: canary }
+      );
+      assert.throws(
+        () => parseKbHttpEnvText(`QUOTA_HTTP_TOKEN="${canary}"\n`),
+        (err) => /unsupported key/.test(err.message) && !err.message.includes(canary)
+      );
+
+      // Persist 0600, verify 0400 passes, 0644/0700/symlink fail closed
+      const envPath = persistKbHttpEnvFile(stateDir, { KB_MCP_TOKEN: canary });
+      assert.equal(fs.statSync(envPath).mode & 0o777, 0o600);
+      assert.equal(loadKbHttpEnvFileWithMeta(stateDir).values.KB_MCP_TOKEN, canary);
+
+      fs.chmodSync(envPath, 0o400);
+      assert.equal(loadKbHttpEnvFileWithMeta(stateDir).values.KB_MCP_TOKEN, canary);
+
+      fs.chmodSync(envPath, 0o644);
+      assert.throws(() => loadKbHttpEnvFileWithMeta(stateDir), /0600 or 0400/);
+
+      fs.chmodSync(envPath, 0o700);
+      assert.throws(() => loadKbHttpEnvFileWithMeta(stateDir), /0600 or 0400/);
+
+      fs.chmodSync(envPath, 0o600);
+      const symDir = path.join(sandbox, "sym-kb-state");
+      fs.symlinkSync(stateDir, symDir);
+      assert.throws(() => loadKbHttpEnvFileWithMeta(symDir), /symlinked KB_STATE/);
+
+      // Precedence: env.KB_MCP_TOKEN > $KB_STATE/http.env > disabled
+      assert.equal(
+        resolveExpectedKbToken({ stateDir, env: { KB_MCP_TOKEN: "env_override_tok" } }),
+        "env_override_tok"
+      );
+      assert.equal(resolveExpectedKbToken({ stateDir, env: {} }), canary);
+      assert.equal(
+        resolveExpectedKbToken({ stateDir: path.join(sandbox, "absent-state"), env: {} }),
+        ""
+      );
+
+      // Write-ahead reload marker lifecycle
+      assert.equal(hasKbReloadPending(stateDir), false);
+      writeKbReloadPending(stateDir);
+      assert.equal(hasKbReloadPending(stateDir), true);
+      assert.equal(clearKbReloadPending(stateDir), true);
+      assert.equal(hasKbReloadPending(stateDir), false);
+    });
+
+    await test("kb serve --root --state-dir loads $KB_STATE/http.env with stripped env & rejects secret CLI flags", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome }) => {
+        fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+        const customVault = path.join(sandbox, "custom-vault");
+        const customState = path.join(sandbox, "custom-state");
+        initVault(customVault);
+        saveDraft(customVault, {
+          slug: "root-flag-note",
+          title: "Custom Vault Note",
+          domain: "infra",
+          summary: "Loaded via --root flag.",
+          sources: ["https://example.com"],
+          body: "Custom root content.",
+        });
+        promoteDraft(customVault, { slug: "root-flag-note" });
+
+        const token = "kb_serve_http_env_token_abc123";
+        persistKbHttpEnvFile(customState, { KB_MCP_TOKEN: token });
+
+        // Reject secret flags on CLI argv
+        for (const badFlag of ["--token=foo", "--mcp-token=foo", "--kb-mcp-token=foo"]) {
+          assert.throws(
+            () =>
+              execFileSync(KB_BIN, ["serve", badFlag], {
+                env: { PATH: `${binDir}:/usr/bin:/bin`, HOME: tmpHome },
+                encoding: "utf8",
+                stdio: ["ignore", "pipe", "pipe"],
+              }),
+            /Refusing --/
+          );
+        }
+
+        const srvPort = await allocFreePort();
+        const strippedEnv = { PATH: `${binDir}:/usr/bin:/bin`, HOME: tmpHome };
+        const child = spawn(
+          KB_BIN,
+          [
+            "serve",
+            "--port",
+            String(srvPort),
+            "--host",
+            "127.0.0.1",
+            "--root",
+            customVault,
+            "--state-dir",
+            customState,
+          ],
+          { env: strippedEnv, stdio: ["ignore", "pipe", "pipe"] }
+        );
+        try {
+          const deadline = Date.now() + 5000;
+          let ready = false;
+          while (Date.now() < deadline) {
+            try {
+              const r = await fetch(`http://127.0.0.1:${srvPort}/health`);
+              if (r.ok) {
+                ready = true;
+                break;
+              }
+            } catch {}
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          assert.equal(ready, true, "kb serve --root --state-dir should respond on /health");
+
+          const listUnauth = await fetch(`http://127.0.0.1:${srvPort}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          }).then((r) => r.json());
+          const unauthNames = listUnauth.result.tools.map((t) => t.name);
+          assert.equal(unauthNames.includes("kb_save_draft"), false);
+          assert.equal(unauthNames.includes("kb_promote"), false);
+          assert.equal(unauthNames.includes("kb_delete_draft"), false);
+          assert.equal(unauthNames.includes("kb_ingest_youtube"), false);
+
+          const writeDenied = await fetch(`http://127.0.0.1:${srvPort}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: { name: "kb_save_draft", arguments: { slug: "x", title: "x", domain: "d", summary: "s", body: "b" } },
+            }),
+          }).then((r) => r.json());
+          assert.equal(writeDenied.error.code, -32001);
+
+          const listAuth = await fetch(`http://127.0.0.1:${srvPort}/mcp`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+          }).then((r) => r.json());
+          const authNames = listAuth.result.tools.map((t) => t.name);
+          for (const wt of ["kb_save_draft", "kb_promote", "kb_delete_draft", "kb_ingest_youtube"]) {
+            assert.equal(authNames.includes(wt), true, `Missing ${wt} with Bearer auth`);
+          }
+
+          // Confirm note from custom --root vault is searchable
+          const searchRes = await fetch(`http://127.0.0.1:${srvPort}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/call",
+              params: { name: "kb_search", arguments: { query: "Custom Vault Note" } },
+            }),
+          }).then((r) => r.json());
+          assert.match(searchRes.result.content[0].text, /root-flag-note/);
+        } finally {
+          child.kill("SIGTERM");
+          await new Promise((r) => child.once("exit", r));
+        }
+      });
+    });
+
+    await test("runSetup persists 0600 http.env outside vault, preserves stripped env, rotates token on reload, and preserves pending reload when stopped", async () => {
+      await withIsolatedSetupEnv(async ({ sandbox, binDir, tmpHome, tmpSysBin, tmpProjState, tmpKbState }) => {
+        const projBin = path.resolve(KB_DIR, "..", "proj", "proj");
+        fs.symlinkSync(process.execPath, path.join(binDir, "node"));
+        process.env.PATH = `${binDir}:/usr/bin:/bin`;
+
+        const vaultDir = path.join(sandbox, "setup-auth-vault");
+        const port = await allocFreePort();
+        const tokenA = "kb_setup_token_alpha_12345";
+        const tokenB = "kb_setup_token_beta_67890";
+
+        // Reject KB_STATE inside KB_ROOT before touching disk
+        assert.throws(
+          () =>
+            runSetup({
+              kbRoot: vaultDir,
+              stateDir: path.join(vaultDir, "bad-state"),
+              skipWeb: true,
+              homeDir: tmpHome,
+              sysBin: tmpSysBin,
+              env: { ...process.env, KB_MCP_TOKEN: tokenA },
+            }),
+          /inside KB_ROOT/
+        );
+
+        try {
+          // 1) Initial setup with KB_MCP_TOKEN persists 0600 http.env, registers --root & --state-dir, zero token leaks
+          const r1 = runSetup({
+            kbRoot: vaultDir,
+            stateDir: tmpKbState,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: { ...process.env, KB_MCP_TOKEN: tokenA },
+          });
+          assert.equal(r1.http_env.status, "created");
+          assert.equal(r1.http_env.auth_configured, true);
+          assert.equal(r1.web.status, "started");
+          assert.equal(hasKbReloadPending(tmpKbState), false);
+          assert.equal(JSON.stringify(r1).includes(tokenA), false);
+
+          const httpEnvPath = path.join(tmpKbState, "http.env");
+          assert.equal(fs.statSync(httpEnvPath).mode & 0o777, 0o600);
+          assert.equal(fs.existsSync(path.join(vaultDir, "http.env")), false);
+
+          const webTsv = fs.readFileSync(path.join(tmpProjState, "web.tsv"), "utf8");
+          assert.equal(webTsv.includes(tokenA), false);
+          assert.match(webTsv, /--root /);
+          assert.match(webTsv, /--state-dir /);
+
+          const logPath = path.join(tmpProjState, "web-logs", "kb-mcp.log");
+          if (fs.existsSync(logPath)) {
+            assert.equal(fs.readFileSync(logPath, "utf8").includes(tokenA), false);
+          }
+
+          // Verify tokenA grants write tools on live service
+          const authA = await fetch(`http://127.0.0.1:${port}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          }).then((r) => r.json());
+          assert.equal(authA.result.tools.some((t) => t.name === "kb_save_draft"), true);
+
+          // 2) Re-run in stripped env: http.env stays untouched and live service keeps auth
+          const stBefore = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          const r2 = runSetup({
+            kbRoot: vaultDir,
+            stateDir: tmpKbState,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: { ...process.env }, // KB_MCP_TOKEN unset
+          });
+          assert.equal(r2.http_env.status, "unchanged");
+          assert.equal(r2.http_env.auth_configured, true);
+          assert.equal(loadKbHttpEnvFileWithMeta(tmpKbState).values.KB_MCP_TOKEN, tokenA);
+
+          // 3) Rotate KB_MCP_TOKEN -> reloads live kb-mcp and clears pending marker
+          const r3 = runSetup({
+            kbRoot: vaultDir,
+            stateDir: tmpKbState,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: { ...process.env, KB_MCP_TOKEN: tokenB },
+          });
+          assert.equal(r3.http_env.status, "updated");
+          assert.equal(r3.web.status, "restarted");
+          assert.equal(hasKbReloadPending(tmpKbState), false);
+          const stAfter = JSON.parse(
+            execFileSync(projBin, ["web", "status", "kb-mcp", "--json"], { encoding: "utf8" })
+          );
+          assert.notEqual(stAfter.child_pid, stBefore.child_pid);
+
+          const oldTokenRejected = await fetch(`http://127.0.0.1:${port}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenA}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+          }).then((r) => r.json());
+          assert.equal(oldTokenRejected.result.tools.some((t) => t.name === "kb_save_draft"), false);
+
+          const newTokenAccepted = await fetch(`http://127.0.0.1:${port}/mcp`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokenB}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+          }).then((r) => r.json());
+          assert.equal(newTokenAccepted.result.tools.some((t) => t.name === "kb_save_draft"), true);
+
+          // 4) When intentionally stopped, token update preserves .http-env-reload-pending and keeps service stopped
+          execFileSync(projBin, ["web", "stop", "kb-mcp"], { stdio: "ignore" });
+          const rStopped = runSetup({
+            kbRoot: vaultDir,
+            stateDir: tmpKbState,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: { ...process.env, KB_MCP_TOKEN: tokenA },
+          });
+          assert.equal(rStopped.web.status, "stopped");
+          assert.equal(hasKbReloadPending(tmpKbState), true);
+          execFileSync(projBin, ["web", "restart", "kb-mcp"], { stdio: "ignore" });
+          const rReconciled = runSetup({
+            kbRoot: vaultDir,
+            stateDir: tmpKbState,
+            skipWeb: false,
+            port,
+            homeDir: tmpHome,
+            sysBin: tmpSysBin,
+            env: { ...process.env },
+          });
+          assert.equal(rReconciled.web.status, "restarted");
+          assert.equal(hasKbReloadPending(tmpKbState), false);
+        } finally {
+          try {
+            execFileSync(projBin, ["web", "rm", "kb-mcp", "--yes"], { stdio: "ignore" });
+          } catch {}
+        }
+      });
     });
 
     process.stdout.write("\nAll tools/kb tests passed.\n");
