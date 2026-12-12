@@ -50,6 +50,7 @@ Bot sync:
 Bot team scaffolding:
   proj bot-team list [--json]
   proj bot-team render --pattern <a|b|c|d|e> --repo <owner/repo|cat/name> --out <dir> [--builder-agent <id>] [--auditor-agent <id>] [--fence-a <paths>] [--fence-b <paths>] [--allow-same-engine] [--dry-run] [--json]
+    note: --out must be a fresh non-existent path (published atomically via renameat2 RENAME_NOREPLACE); local <cat/name> clones resolve github.com origins only.
 
 Orca server:
   proj server status [--json]

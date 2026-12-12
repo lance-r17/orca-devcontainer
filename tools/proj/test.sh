@@ -5524,6 +5524,7 @@ test_bot_team_list_and_render_patterns() {
 		.pattern == "b" and
 		.ownership == "environment" and
 		.repo == "example-org/sample-app" and
+		.gh_repo == "github.com/example-org/sample-app" and
 		.repo_source == "slug" and
 		.builder_agent == "antigravity" and
 		.auditor_agent == "pi" and
@@ -5575,7 +5576,11 @@ test_bot_team_list_and_render_patterns() {
 		fi
 	done
 
-	# Pattern-specific details: b omits background cron for auditor, d uses weekly + NO_REPLY, e uses orca bot reply + --on
+	# Pattern-specific details: b omits background cron for auditor, host-qualified github.com/<owner>/<repo>, d uses weekly + NO_REPLY, e uses orca bot reply + --on
+	assert_contains "$(cat "$sb/out-b/labels.sh")" "--repo github.com/example-org/sample-app" "labels.sh uses host-qualified github.com repo"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "-R github.com/example-org/sample-app" "automations.sh uses host-qualified github.com repo"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "flock -x" "automations.sh uses flock single-flight"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "bot-team-locks" "automations.sh locks in state bot-team-locks"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-a" "Pattern b automations include builder-a"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-b" "Pattern b automations include builder-b"
 	assert_not_contains "$(cat "$sb/out-b/automations.sh")" "--bot auditor" "Pattern b auditor must not run background cron poll"
@@ -5636,14 +5641,17 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 		assert_eq "$rc" "2" "expected exit 2 for: $bad_call"
 	done
 
-	# 3. Path traversal, symlinks, control characters, unsafe IDs, and bad repo slugs fail closed
+	# 3. Path traversal, symlinks, existing-target/no-replace, control characters, unsafe IDs, and bad repo slugs fail closed
 	local outside="$sb/outside"
 	mkdir -p "$outside"
 	ln -s "$outside" "$sb/sym-out-dir"
 	ln -s "$sb/nonexistent-target" "$sb/sym-dangling"
-	mkdir -p "$sb/existing-out"
-	ln -s "$outside/hijack.sh" "$sb/existing-out/offer-bots.sh"
 	printf 'not-a-dir\n' > "$sb/regular-file"
+
+	# Deep fresh nested path via dir_fd ancestor walk succeeds cleanly
+	out=$(run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/deep/nested/bundle" --json)
+	printf '%s' "$out" | jq -e '.written == true and .pattern == "a"' >/dev/null || fail "deep nested dir_fd creation failed: $out"
+	[ -f "$sb/deep/nested/bundle/bots/specialist/SOUL.md" ] || fail "missing deep nested SOUL.md"
 
 	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "../escape" >/dev/null 2>&1; then
 		fail "must reject .. traversal in --out"
@@ -5660,12 +5668,52 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-out-dir/nested" >/dev/null 2>&1; then
 		fail "must reject symlinked ancestor dir in --out"
 	fi
-	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/existing-out" >/dev/null 2>&1; then
-		fail "must reject symlinked file inside existing --out"
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-out-dir/nested" --dry-run --json >/dev/null 2>&1; then
+		fail "must reject symlinked ancestor dir under --dry-run"
+	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/sym-dangling/nested" >/dev/null 2>&1; then
+		fail "must reject dangling symlink ancestor dir in --out"
 	fi
 	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/regular-file" >/dev/null 2>&1; then
 		fail "must reject regular file as --out"
 	fi
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/regular-file/nested" >/dev/null 2>&1; then
+		fail "must reject regular file ancestor as --out"
+	fi
+
+	# 3b. Fail-closed no-replace semantics when --out already exists (real & --dry-run)
+	local exist_b="$sb/exist-b" exist_empty="$sb/exist-empty"
+	run_proj "$sb" bot-team render --pattern b --repo example-org/sample --out "$exist_b" --json >/dev/null
+	printf 'keep-me\n' > "$exist_b/sentinel.txt"
+
+	# (a) Rendering Pattern c into existing Pattern b fails closed and leaves Pattern b intact
+	if run_proj "$sb" bot-team render --pattern c --repo example-org/sample --out "$exist_b" >/dev/null 2>&1; then
+		fail "must fail closed rendering Pattern c into existing Pattern b output"
+	fi
+	[ -f "$exist_b/bots.tsv" ] || fail "failed Pattern c render must preserve existing bots.tsv"
+	[ ! -e "$exist_b/docs" ] || fail "failed Pattern c render must not write docs/ into existing dir"
+	[ -z "$(find "$sb" -maxdepth 1 -name '.bot-team-stage.*' 2>/dev/null)" ] || fail "failed render must not leave staging dirs"
+
+	# (b) Rendering into existing empty dir fails closed leaving it empty
+	mkdir -p "$exist_empty"
+	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$exist_empty" >/dev/null 2>&1; then
+		fail "must fail closed rendering into existing empty dir"
+	fi
+	[ -z "$(ls -A "$exist_empty")" ] || fail "failed render must leave existing empty dir empty"
+
+	# (c) Rerendering same track into existing bundle fails closed preserving sentinel
+	if run_proj "$sb" bot-team render --pattern b --repo example-org/sample --out "$exist_b" >/dev/null 2>&1; then
+		fail "must fail closed rerendering same pattern into existing dir"
+	fi
+	assert_eq "$(cat "$exist_b/sentinel.txt")" "keep-me" "existing dir contents preserved on rerender rejection"
+
+	# (d) --dry-run also rejects existing targets without writing
+	for existing_target in "$exist_b" "$exist_empty" "$sb/regular-file" "$sb/sym-out-dir" "$sb/sym-dangling"; do
+		if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$existing_target" --dry-run --json >/dev/null 2>&1; then
+			fail "--dry-run must also reject existing target: $existing_target"
+		fi
+	done
+
 	if run_proj "$sb" bot-team render --pattern a --repo example-org/sample --out "$sb/ctrl"$'\n'"out" >/dev/null 2>&1; then
 		fail "must reject newline control char in --out"
 	fi
@@ -5686,19 +5734,41 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 		fi
 	done
 
-	# 4. Local <category>/<name> clone resolution under $PROJ_ROOT
+	# 4. Local <category>/<name> clone resolution under $PROJ_ROOT (strict github.com-only)
 	local bare_app
 	bare_app=$(make_bare_repo "$sb" "demo-app" "README.md" "demo")
 	mkdir -p "$sb/projects/work"
 	git clone "$bare_app" "$sb/projects/work/demo-app" >/dev/null 2>&1
-	git -C "$sb/projects/work/demo-app" remote set-url origin "https://github.com/example-org/demo-app.git"
+	git -C "$sb/projects/work/demo-app" remote set-url origin "https://GITHUB.COM/example-org/demo-app.git"
 
 	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-https" --dry-run --json)
-	printf '%s' "$out" | jq -e '.repo == "example-org/demo-app" and .repo_source == "project_clone"' >/dev/null || fail "HTTPS project_clone origin resolution failed: $out"
+	printf '%s' "$out" | jq -e '.repo == "example-org/demo-app" and .gh_repo == "github.com/example-org/demo-app" and .repo_source == "project_clone"' >/dev/null || fail "HTTPS project_clone origin resolution failed: $out"
 
 	git -C "$sb/projects/work/demo-app" remote set-url origin "git@github.com:example-org/demo-ssh.git"
 	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-ssh" --dry-run --json)
-	printf '%s' "$out" | jq -e '.repo == "example-org/demo-ssh" and .repo_source == "project_clone"' >/dev/null || fail "SSH project_clone origin resolution failed: $out"
+	printf '%s' "$out" | jq -e '.repo == "example-org/demo-ssh" and .gh_repo == "github.com/example-org/demo-ssh" and .repo_source == "project_clone"' >/dev/null || fail "SSH project_clone origin resolution failed: $out"
+
+	git -C "$sb/projects/work/demo-app" remote set-url origin "ssh://git@github.com/example-org/demo-ssh-url.git"
+	out=$(run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-ssh-real" --json)
+	printf '%s' "$out" | jq -e '.repo == "example-org/demo-ssh-url" and .gh_repo == "github.com/example-org/demo-ssh-url" and .repo_source == "project_clone"' >/dev/null || fail "ssh://git@github.com resolution failed: $out"
+	assert_contains "$(cat "$sb/clone-ssh-real/labels.sh")" "--repo github.com/example-org/demo-ssh-url" "clone labels.sh passes host-qualified github.com repo"
+	assert_contains "$(cat "$sb/clone-ssh-real/automations.sh")" "-R github.com/example-org/demo-ssh-url" "clone automations.sh passes host-qualified github.com repo"
+
+	# Non-github.com hosts, explicit ports, non-HTTPS/SSH schemes, and non-git SSH users must fail closed
+	local bad_origin
+	for bad_origin in \
+		"https://git.example.org/example-org/sample.git" \
+		"git@git.example.org:example-org/sample.git" \
+		"https://github.com:443/example-org/sample.git" \
+		"http://github.com/example-org/sample.git" \
+		"ssh://other@github.com/example-org/sample.git" \
+		"https://github.com/example-org/sample/extra.git"; do
+		git -C "$sb/projects/work/demo-app" remote set-url origin "$bad_origin"
+		if run_proj "$sb" bot-team render --pattern b --repo work/demo-app --out "$sb/clone-bad-host" --json >/dev/null 2>&1; then
+			fail "must fail closed on unsupported origin: $bad_origin"
+		fi
+		[ ! -e "$sb/clone-bad-host" ] || fail "unsupported origin must write zero files: $bad_origin"
+	done
 
 	# Unsafe credentialed HTTPS origin must fail closed
 	local cred_origin
@@ -5764,6 +5834,264 @@ test_bot_team_guards_validation_and_bot_sync_compat() {
 	' >/dev/null || fail "Pattern c SOUL.md provenance must still refuse without .repo-managed marker: $out"
 }
 
+# ----------------------------------------------------------------------------
+test_bot_team_precheck_single_flight_and_quota_allowlist() {
+	local sb out_b out_d stub_orca mock_bin cap_dir state_file mut_log pre_b pre_d
+	sb=$(make_sandbox)
+	out_b="$sb/team-b"
+	out_d="$sb/team-d"
+	cap_dir="$sb/captured"
+	mock_bin="$sb/mock-bin"
+	mkdir -p "$cap_dir" "$mock_bin"
+
+	run_proj "$sb" bot-team render --pattern b --repo example-org/sample-app --out "$out_b" --json >/dev/null
+	run_proj "$sb" bot-team render --pattern d --repo example-org/sample-app --out "$out_d" --json >/dev/null
+
+	# 1. Capture exact --precheck commands via stub ORCA_CLI_COMMAND
+	stub_orca="$sb/stub-orca"
+	cat > "$stub_orca" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+bot=""
+precheck=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --bot) bot="$2"; shift 2 ;;
+    --precheck) precheck="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$bot" ] && [ -n "$precheck" ] || exit 1
+printf '%s\n' "$precheck" > "$CAPTURE_DIR/precheck-${bot}.sh"
+EOF
+	chmod +x "$stub_orca"
+
+	CAPTURE_DIR="$cap_dir" ORCA_CLI_COMMAND="$stub_orca" bash "$out_b/automations.sh"
+	CAPTURE_DIR="$cap_dir" ORCA_CLI_COMMAND="$stub_orca" bash "$out_d/automations.sh"
+
+	pre_b="$cap_dir/precheck-builder-a.sh"
+	pre_d="$cap_dir/precheck-drift-sentinel.sh"
+	[ -f "$pre_b" ] && [ -f "$pre_d" ] || fail "failed to capture precheck scripts"
+	/bin/sh -n "$pre_b"
+	/bin/sh -n "$pre_d"
+	bash -n "$pre_b"
+	bash -n "$pre_d"
+	assert_contains "$(cat "$pre_b")" "github.com/example-org/sample-app" "builder-a precheck targets github.com/owner/repo"
+
+	# 2. Build hermetic mock quota and stateful file-backed mock gh
+	cat > "$mock_bin/quota" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+rc="${MOCK_QUOTA_RC:-0}"
+printf '%s\n' "${MOCK_QUOTA_JSON:-}"
+exit "$rc"
+EOF
+	chmod +x "$mock_bin/quota"
+
+	cat > "$mock_bin/gh" <<'EOF'
+#!/usr/bin/env python3
+import fcntl, json, os, sys, time
+
+state_path = os.environ["MOCK_GH_STATE"]
+log_path = os.environ["MOCK_GH_LOG"]
+expected_repo = os.environ.get("MOCK_GH_EXPECTED_REPO", "github.com/example-org/sample-app")
+delay = float(os.environ.get("MOCK_GH_DELAY", "0"))
+inject_num = os.environ.get("MOCK_GH_CONCURRENT_INJECT", "")
+inject_once_flag = os.environ.get("MOCK_GH_CONCURRENT_FLAG", "")
+
+args = sys.argv[1:]
+if len(args) < 2 or args[0] != "issue":
+    sys.stderr.write(f"unexpected gh call: {args}\n")
+    sys.exit(2)
+
+sub = args[1]
+rest = args[2:]
+
+repo_arg = None
+labels_filter = []
+issue_num = None
+remove_label = None
+add_label = None
+
+i = 0
+while i < len(rest):
+    a = rest[i]
+    if a in ("-R", "--repo"):
+        repo_arg = rest[i + 1]
+        i += 2
+    elif a in ("--state", "--json"):
+        i += 2
+    elif a == "--label":
+        labels_filter.append(rest[i + 1])
+        i += 2
+    elif a == "--remove-label":
+        remove_label = rest[i + 1]
+        i += 2
+    elif a == "--add-label":
+        add_label = rest[i + 1]
+        i += 2
+    elif not a.startswith("-") and issue_num is None:
+        issue_num = int(a)
+        i += 1
+    else:
+        i += 1
+
+if repo_arg != expected_repo:
+    sys.stderr.write(f"repo mismatch: expected {expected_repo}, got {repo_arg}\n")
+    sys.exit(1)
+
+if sub == "edit" and delay > 0:
+    time.sleep(delay)
+
+lock_path = state_path + ".lock"
+with open(lock_path, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    with open(state_path, "r", encoding="utf-8") as sfh:
+        issues = json.load(sfh)
+    if sub == "list":
+        matched = []
+        for it in issues:
+            if it.get("state") == "open" and all(lbl in it.get("labels", []) for lbl in labels_filter):
+                rec = dict(it)
+                rec["labels"] = [{"name": l} for l in it.get("labels", [])]
+                matched.append(rec)
+        sys.stdout.write(json.dumps(matched) + "\n")
+    elif sub == "edit":
+        found = False
+        for it in issues:
+            if it.get("number") == issue_num:
+                found = True
+                lbls = [l for l in it.get("labels", []) if l != remove_label]
+                if add_label and add_label not in lbls:
+                    lbls.append(add_label)
+                it["labels"] = lbls
+        if not found:
+            sys.exit(1)
+        if inject_num and inject_once_flag and not os.path.exists(inject_once_flag):
+            inj = int(inject_num)
+            for it in issues:
+                if it.get("number") == inj:
+                    it["labels"] = [l for l in it.get("labels", []) if l != "agent:queued"] + ["agent:in-flight"]
+            with open(inject_once_flag, "w", encoding="utf-8") as ffh:
+                ffh.write("1\n")
+        tmp_path = state_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as tfh:
+            json.dump(issues, tfh)
+        os.replace(tmp_path, state_path)
+        with open(log_path, "a", encoding="utf-8") as mfh:
+            mfh.write(f"edit:{issue_num}:-{remove_label}:+{add_label}\n")
+    else:
+        sys.exit(2)
+EOF
+	chmod +x "$mock_bin/gh"
+
+	state_file="$sb/gh-state.json"
+	mut_log="$sb/gh-mut.log"
+
+	# 3. Strict quota allowlist fails closed with zero GitHub mutations
+	printf '[{"number":8,"state":"open","labels":["route:fence-a","agent:queued"],"blockedBy":{"nodes":[]}}]\n' > "$state_file"
+	: > "$mut_log"
+
+	local rc=0 q_case q_json q_rc
+	for q_case in \
+		'0|{}' \
+		'0|{"action":"unknown"}' \
+		'0|{"action":"defer"}' \
+		'0|{"action":null}' \
+		'0|not-json' \
+		'1|{"action":"proceed"}'; do
+		q_rc="${q_case%%|*}"
+		q_json="${q_case#*|}"
+		rc=0
+		env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+			MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+			MOCK_QUOTA_RC="$q_rc" MOCK_QUOTA_JSON="$q_json" \
+			/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -ne 0 ] || fail "builder-a precheck must fail closed on quota ($q_case)"
+		rc=0
+		env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+			MOCK_QUOTA_RC="$q_rc" MOCK_QUOTA_JSON="$q_json" \
+			/bin/sh "$pre_d" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -ne 0 ] || fail "drift-sentinel precheck must fail closed on quota ($q_case)"
+	done
+	assert_eq "$(wc -l < "$mut_log" | tr -d ' ')" "0" "quota failures must cause zero GitHub mutations"
+
+	# Recognized quota allowlist actions succeed on weekly sentinel
+	local allowed_act
+	for allowed_act in proceed downgrade overflow_api; do
+		env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+			MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON="{\"action\":\"$allowed_act\"}" \
+			/bin/sh "$pre_d"
+	done
+
+	# 4. Two concurrent overlapping --precheck runs serialize under flock and claim lowest unblocked #8 once
+	cat > "$state_file" <<'EOF'
+[
+  {"number": 3, "state": "open", "labels": ["route:fence-a", "agent:queued", "agent:needs-owner"], "blockedBy": {"nodes": []}},
+  {"number": 5, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "OPEN"}]}},
+  {"number": 10, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": [{"state": "CLOSED"}]}},
+  {"number": 8, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}}
+]
+EOF
+	: > "$mut_log"
+
+	local rc1=0 rc2=0 pid1 pid2
+	env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_DELAY="0.25" \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid1=$!
+	env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_DELAY="0.25" \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 &
+	pid2=$!
+	wait "$pid1" || rc1=$?
+	wait "$pid2" || rc2=$?
+
+	if ! { [ "$rc1" -eq 0 ] && [ "$rc2" -ne 0 ]; } && ! { [ "$rc2" -eq 0 ] && [ "$rc1" -ne 0 ]; }; then
+		fail "expected exactly 1 concurrent precheck winner and 1 non-zero skip, got rc1=$rc1 rc2=$rc2"
+	fi
+
+	# Lock dir resides under $PROJ_STATE with 0700 mode (not /tmp)
+	[ -d "$sb/state/bot-team-locks" ] && [ ! -L "$sb/state/bot-team-locks" ] || fail "missing 0700 bot-team-locks dir under PROJ_STATE"
+	"$REAL_PYTHON3" -c 'import os, stat, sys; assert stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) == 0o700' "$sb/state/bot-team-locks" || fail "bot-team-locks must be mode 0700"
+
+	assert_eq "$(wc -l < "$mut_log" | tr -d ' ')" "1" "concurrent precheck runs must produce exactly 1 GitHub claim mutation"
+	assert_eq "$(cat "$mut_log")" "edit:8:-agent:queued:+agent:in-flight" "must claim lowest unblocked queued issue #8"
+	"$REAL_PYTHON3" -c '
+import json, sys
+issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))}
+assert "agent:in-flight" in issues[8] and "agent:queued" not in issues[8]
+for other in (3, 5, 10):
+    assert "agent:in-flight" not in issues[other] and "agent:queued" in issues[other]
+' "$state_file" || fail "unexpected issue label state after concurrent claim: $(cat "$state_file")"
+
+	# 5. Cross-host contention during claim triggers live revalidation rollback of #12
+	cat > "$state_file" <<'EOF'
+[
+  {"number": 12, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}},
+  {"number": 14, "state": "open", "labels": ["route:fence-a", "agent:queued"], "blockedBy": {"nodes": []}}
+]
+EOF
+	: > "$mut_log"
+	rm -f "$sb/concurrent-injected.flag"
+	rc=0
+	env PATH="$mock_bin:$PATH" HOME="$sb/home" PROJ_STATE="$sb/state" \
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" \
+		MOCK_GH_CONCURRENT_INJECT=14 MOCK_GH_CONCURRENT_FLAG="$sb/concurrent-injected.flag" \
+		MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"downgrade"}' \
+		/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "cross-host contention revalidation must fail closed"
+	assert_contains "$(cat "$mut_log")" "edit:12:-agent:queued:+agent:in-flight" "must log initial claim attempt"
+	assert_contains "$(cat "$mut_log")" "edit:12:-agent:in-flight:+agent:queued" "must log rollback on contention"
+	"$REAL_PYTHON3" -c '
+import json, sys
+issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))}
+assert "agent:queued" in issues[12] and "agent:in-flight" not in issues[12]
+' "$state_file" || fail "issue #12 was not rolled back cleanly: $(cat "$state_file")"
+}
+
 if [ "${1:-}" = "--self-test-abort-teardown" ]; then
 	abort_report="${2:?missing report path}"
 	abort_port="${3:?missing port}"
@@ -5812,5 +6140,6 @@ run_test "proj pr-audit oxlint gate passes, fails deterministically, and records
 run_test "proj self install-skill installs proj-cli and orca-bot-playbook idempotently with clean doctor checks" test_self_install_skill_multi_bundle
 run_test "proj bot-team list and render emit valid a..e bundles, scripts, fences, and zero-write --dry-run" test_bot_team_list_and_render_patterns
 run_test "proj bot-team render enforces cross-engine, path/symlink, clone-origin, and bot-sync ownership fences" test_bot_team_guards_validation_and_bot_sync_compat
+run_test "proj bot-team precheck enforces strict quota allowlist, flock single-flight claim, and contention rollback" test_bot_team_precheck_single_flight_and_quota_allowlist
 
 printf 'All tools/proj tests passed.\n'
