@@ -7244,15 +7244,27 @@ def render_automations_script():
     )
     resolve_quota_cmd = (
         "quota_bin=\"\"; "
-        "quota_sys_bin=\"${QUOTA_SYS_BIN-/usr/local/bin/quota}\"; "
-        "if quota_cand=$(command -v quota 2>/dev/null) && [ -n \"$quota_cand\" ] && [ -f \"$quota_cand\" ] && [ -x \"$quota_cand\" ]; then "
+        "quota_cand=$(command -v quota 2>/dev/null) || quota_cand=\"\"; "
+        "case \"$quota_cand\" in */*) ;; *) quota_cand=\"\" ;; esac; "
+        "if [ -n \"$quota_cand\" ] && [ -f \"$quota_cand\" ] && [ -x \"$quota_cand\" ]; then "
         "quota_bin=\"$quota_cand\"; "
-        "elif [ -n \"${HOME:-}\" ] && [ -f \"$HOME/.local/bin/quota\" ] && [ -x \"$HOME/.local/bin/quota\" ]; then "
-        "quota_bin=\"$HOME/.local/bin/quota\"; "
+        "else "
+        "quota_home_bin=\"\"; "
+        "if [ -n \"${HOME:-}\" ]; then "
+        "case \"$HOME\" in /*) quota_home_bin=\"$HOME/.local/bin/quota\" ;; *) quota_home_bin=\"./$HOME/.local/bin/quota\" ;; esac; "
+        "fi; "
+        "quota_sys_bin=\"${QUOTA_SYS_BIN-/usr/local/bin/quota}\"; "
+        "if [ -n \"$quota_sys_bin\" ]; then "
+        "case \"$quota_sys_bin\" in */*) ;; *) quota_sys_bin=\"./$quota_sys_bin\" ;; esac; "
+        "fi; "
+        "if [ -n \"$quota_home_bin\" ] && [ -f \"$quota_home_bin\" ] && [ -x \"$quota_home_bin\" ]; then "
+        "quota_bin=\"$quota_home_bin\"; "
         "elif [ -n \"$quota_sys_bin\" ] && [ -f \"$quota_sys_bin\" ] && [ -x \"$quota_sys_bin\" ]; then "
         "quota_bin=\"$quota_sys_bin\"; "
         "fi; "
-        "[ -n \"$quota_bin\" ] && [ -f \"$quota_bin\" ] && [ -x \"$quota_bin\" ] || exit 1; "
+        "fi; "
+        "case \"$quota_bin\" in */*) ;; *) exit 1 ;; esac; "
+        "[ -f \"$quota_bin\" ] && [ -x \"$quota_bin\" ] || exit 1; "
     )
     for b in roster:
         if b["poll"] == "on-demand":
@@ -7302,7 +7314,11 @@ def render_automations_script():
             )
             precheck = (
                 "set -eu; umask 077; "
-                "state_base=\"${PROJ_STATE:-${XDG_STATE_HOME:-$HOME/.config}/proj}\"; "
+                f"{resolve_quota_cmd}"
+                "if [ -n \"${PROJ_STATE:-}\" ]; then state_base=\"$PROJ_STATE\"; "
+                "elif [ -n \"${XDG_STATE_HOME:-}\" ]; then state_base=\"$XDG_STATE_HOME/proj\"; "
+                "elif [ -n \"${HOME:-}\" ]; then state_base=\"$HOME/.config/proj\"; "
+                "else exit 1; fi; "
                 "[ -n \"$state_base\" ] || exit 1; "
                 "[ ! -L \"$state_base\" ] || exit 1; "
                 "lock_dir=\"$state_base/bot-team-locks\"; "
@@ -7314,7 +7330,6 @@ def render_automations_script():
                 "[ ! -e \"$lock_file\" ] || [ -f \"$lock_file\" ] || exit 1; "
                 "( "
                 "flock -x -w 30 9 || exit 1; "
-                f"{resolve_quota_cmd}"
                 f"q_out=$(\"$quota_bin\" recommend --size M --role coding --preferred-agent {q_agent} --allow-degrade --caller {q_bid} --json) || exit 1; "
                 f"{printf_fmt} \"$q_out\" | jq -e {allow_jq} >/dev/null || exit 1; "
                 f"snap_json=$(gh api --hostname github.com graphql --paginate -f owner={q_owner} -f repo={q_repo} -f route={q_route} -f query={graphql_query}) || exit 1; "

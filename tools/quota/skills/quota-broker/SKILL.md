@@ -10,7 +10,7 @@ description: >-
 
 # Quota Broker (`quota` & `quota-broker`)
 
-Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio MCP server `quota mcp`, and the `:6771` HTTP/MCP service `quota serve`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them.
+Use **`quota`** (`tools/quota/quota`, also invoked via `proj quota`, the stdio MCP server `quota mcp`, and the `:6771` HTTP/MCP service `quota serve`) before dispatching substantial agent runs so work avoids mid-run cutoffs while burning soon-to-expire `5h` and `7d` **Quota pools** instead of wasting them. The `tools/quota/quota` launcher resolves `node` defensively (`PATH` via `command -v node` -> `${QUOTA_NODE_BIN-/usr/local/bin/node}`, rejecting bare non-path matches, normalizing relative paths, disabling fallback on explicit empty `QUOTA_NODE_BIN=""`, and exiting `127` fail-closed when no executable `node` is found).
 
 ---
 
@@ -133,4 +133,4 @@ quota setup [--skip-web] [--port 6771] [--json]
 
 - **Owner-approved provider-CLI auth boundary**: Official provider CLIs (`agy`, `codex app-server`, `gh`, `pi auth`) manage and read their own local auth during live probes. `tools/quota` itself **never** opens, parses, copies, or logs credential files (`~/.codex/auth.json`, `~/.claude/.credentials.json`, `~/.pi/agent/auth.json`, `.devcontainer/.env`, `~/.config/orca`), and `quota config set` refuses secret-named keys and token-like values.
 - **Zero prompt retention**: `session_telemetry`, `task_runs`, `pool_latches`, and `pool_activity` in the **Quota ledger** store strictly numeric counters, timestamps, and allowlisted categorical enum labels (`size_class`, `role`, `pool_id`, `model`, `outcome`, `window_kind`, `reason_code`, `source`) — never prompts, raw error strings, URLs, wallet IDs, message text, or tool payloads.
-- **Test isolation**: Always run tests and CLI sanity checks inside fresh `mktemp -d` directories overriding `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, `QUOTA_STATE`, `QUOTA_SYS_BIN`, `PROJ_ROOT`, `PROJ_STATE`, `PROJ_CACHE`, `KB_ROOT`, and `GIT_TERMINAL_PROMPT=0` so live container state is untouched.
+- **Test isolation**: Always run tests and CLI sanity checks inside fresh `mktemp -d` directories overriding `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, `GH_CONFIG_DIR`, `QUOTA_STATE`, `QUOTA_SYS_BIN`, `QUOTA_NODE_BIN`, `PROJ_ROOT`, `PROJ_STATE`, `PROJ_CACHE`, `KB_ROOT`, and `GIT_TERMINAL_PROMPT=0` so live container state is untouched.

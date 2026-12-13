@@ -2,7 +2,7 @@
 // 100% offline hermetic fixture unit & CLI suite for tools/quota.
 
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -319,6 +319,7 @@ async function withSandbox(fn) {
     "GH_CONFIG_DIR",
     "QUOTA_STATE",
     "QUOTA_SYS_BIN",
+    "QUOTA_NODE_BIN",
     "PROJ_ROOT",
     "PROJ_STATE",
     "PROJ_CACHE",
@@ -12916,6 +12917,114 @@ await runCli(["serve", "--port", ${JSON.stringify(String(fatalPort))}, "--host",
       }
     });
   });
+
+  await runTest(
+    "launcher: tools/quota/quota resolves node via PATH, QUOTA_NODE_BIN, relative normalization, and fail-closed fallback",
+    async () => {
+      await withSandbox(async ({ sandbox, env }) => {
+        const minPathDir = path.join(sandbox, "launcher-min-path");
+        fs.mkdirSync(minPathDir, { recursive: true });
+        for (const cmd of ["bash", "env", "dirname", "readlink"]) {
+          const target = path.join(activeFixtureSysBin, cmd);
+          assert.equal(fs.existsSync(target), true, `Missing fixture utility: ${cmd}`);
+          fs.symlinkSync(target, path.join(minPathDir, cmd));
+        }
+
+        const pathNodeDir = path.join(sandbox, "launcher-path-node");
+        fs.mkdirSync(pathNodeDir, { recursive: true });
+        const pathTrace = path.join(sandbox, "path-node.trace");
+        const stubTrace = path.join(sandbox, "stub-node.trace");
+        const relTrace = path.join(sandbox, "rel-node.trace");
+
+        writeExecutable(
+          path.join(pathNodeDir, "node"),
+          `#!/usr/bin/env bash\nprintf 'path:%s\\n' "$*" > ${JSON.stringify(pathTrace)}\n`
+        );
+        const trapNode = path.join(sandbox, "trap-node");
+        writeExecutable(trapNode, "#!/usr/bin/env bash\nexit 99\n");
+
+        const stubNode = path.join(sandbox, "stub-node");
+        writeExecutable(
+          stubNode,
+          `#!/usr/bin/env bash\nprintf 'stub:%s\\n' "$*" > ${JSON.stringify(stubTrace)}\n`
+        );
+
+        const relCwd = path.join(sandbox, "rel-cwd");
+        fs.mkdirSync(relCwd, { recursive: true });
+        writeExecutable(
+          path.join(relCwd, "rel-node"),
+          `#!/usr/bin/env bash\nprintf 'rel:%s\\n' "$*" > ${JSON.stringify(relTrace)}\n`
+        );
+
+        const nonExecNode = path.join(sandbox, "nonexec-node");
+        fs.writeFileSync(nonExecNode, "#!/usr/bin/env bash\nexit 0\n", { mode: 0o644 });
+
+        const quotaMjs = path.join(QUOTA_DIR, "bin", "quota.mjs");
+
+        // 1. Explicit PATH node wins over QUOTA_NODE_BIN
+        const rPath = spawnSync(QUOTA_BIN, ["--help"], {
+          env: { ...env, PATH: `${pathNodeDir}:${minPathDir}`, QUOTA_NODE_BIN: trapNode },
+          encoding: "utf8",
+        });
+        assert.equal(rPath.status, 0, rPath.stderr);
+        assert.equal(
+          fs.readFileSync(pathTrace, "utf8").trim(),
+          `path:--no-warnings ${quotaMjs} --help`
+        );
+
+        // 2. Reduced PATH falls back to QUOTA_NODE_BIN
+        const rStub = spawnSync(QUOTA_BIN, ["status", "--json"], {
+          env: { ...env, PATH: minPathDir, QUOTA_NODE_BIN: stubNode },
+          encoding: "utf8",
+        });
+        assert.equal(rStub.status, 0, rStub.stderr);
+        assert.equal(
+          fs.readFileSync(stubTrace, "utf8").trim(),
+          `stub:--no-warnings ${quotaMjs} status --json`
+        );
+
+        // 3. Relative QUOTA_NODE_BIN without '/' normalizes to ./<name> when '.' is not on PATH
+        const rRel = spawnSync(QUOTA_BIN, ["--help"], {
+          cwd: relCwd,
+          env: { ...env, PATH: minPathDir, QUOTA_NODE_BIN: "rel-node" },
+          encoding: "utf8",
+        });
+        assert.equal(rRel.status, 0, rRel.stderr);
+        assert.equal(
+          fs.readFileSync(relTrace, "utf8").trim(),
+          `rel:--no-warnings ${quotaMjs} --help`
+        );
+
+        // 4. Explicit empty QUOTA_NODE_BIN="" fails closed with exit 127
+        const rEmpty = spawnSync(QUOTA_BIN, ["--help"], {
+          env: { ...env, PATH: minPathDir, QUOTA_NODE_BIN: "" },
+          encoding: "utf8",
+        });
+        assert.equal(rEmpty.status, 127);
+        assert.match(rEmpty.stderr, /executable node binary not found/i);
+
+        // 5. Non-executable QUOTA_NODE_BIN fails closed with exit 127
+        const rNonExec = spawnSync(QUOTA_BIN, ["--help"], {
+          env: { ...env, PATH: minPathDir, QUOTA_NODE_BIN: nonExecNode },
+          encoding: "utf8",
+        });
+        assert.equal(rNonExec.status, 127);
+        assert.match(rNonExec.stderr, /executable node binary not found/i);
+
+        // 6. Reduced PATH with QUOTA_NODE_BIN unset executes /usr/local/bin/node when present
+        if (fs.existsSync("/usr/local/bin/node")) {
+          const unsetEnv = { ...env, PATH: minPathDir };
+          delete unsetEnv.QUOTA_NODE_BIN;
+          const rReal = spawnSync(QUOTA_BIN, ["--help"], {
+            env: unsetEnv,
+            encoding: "utf8",
+          });
+          assert.equal(rReal.status, 0, rReal.stderr);
+          assert.match(rReal.stdout, /Usage:/);
+        }
+      });
+    }
+  );
 
   process.stdout.write("All tools/quota tests passed.\n");
   } finally {
