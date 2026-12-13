@@ -3,4 +3,36 @@
 set -euo pipefail
 
 QUOTA_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-exec node --no-warnings "$QUOTA_DIR/bin/quota.mjs" "$@"
+
+NODE_BIN="$(command -v node 2>/dev/null || true)"
+case "$NODE_BIN" in
+	*/*)
+		if [ ! -f "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+			NODE_BIN=""
+		fi
+		;;
+	*)
+		NODE_BIN=""
+		;;
+esac
+
+if [ -z "$NODE_BIN" ]; then
+	NODE_BIN="${QUOTA_NODE_BIN-/usr/local/bin/node}"
+	if [ -n "$NODE_BIN" ]; then
+		case "$NODE_BIN" in
+			*/*) ;;
+			*) NODE_BIN="./$NODE_BIN" ;;
+		esac
+	fi
+fi
+
+if [ -z "$NODE_BIN" ] || [ ! -f "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+	if [ -n "$NODE_BIN" ]; then
+		echo "quota: executable node binary not found: $NODE_BIN" >&2
+	else
+		echo "quota: executable node binary not found on PATH and fallback disabled" >&2
+	fi
+	exit 127
+fi
+
+exec "$NODE_BIN" --no-warnings "$QUOTA_DIR/bin/quota.mjs" "$@"
