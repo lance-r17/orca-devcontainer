@@ -7316,7 +7316,11 @@ test_bot_team_list_and_render_patterns() {
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-a" "Pattern b automations include builder-a"
 	assert_contains "$(cat "$sb/out-b/automations.sh")" "builder-b" "Pattern b automations include builder-b"
 	assert_not_contains "$(cat "$sb/out-b/automations.sh")" "--bot auditor" "Pattern b auditor must not run background cron poll"
-	assert_contains "$(cat "$sb/out-b/automations.sh")" "quota recommend" "Pattern b precheck includes quota recommend"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "command -v quota" "Pattern b precheck checks command -v quota"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "\$HOME/.local/bin/quota" "Pattern b precheck includes \$HOME/.local/bin/quota fallback"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "/usr/local/bin/quota" "Pattern b precheck includes /usr/local/bin/quota fallback"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "\"\$quota_bin\" recommend" "Pattern b precheck invokes resolved quota_bin recommend"
+	assert_contains "$(cat "$sb/out-b/automations.sh")" "nodes{databaseId body}}}}}}" "Pattern b precheck emits complete 6-closing-brace GraphQL query"
 	assert_contains "$(cat "$sb/out-d/automations.sh")" "--trigger weekly --day 1 --time 09:00" "Pattern d uses weekly schedule"
 	assert_contains "$(cat "$sb/out-d/bots/drift-sentinel/SOUL.md")" "NO_REPLY" "Pattern d sentinel documents NO_REPLY"
 	assert_contains "$(cat "$sb/out-e/bots/front-desk/SOUL.md")" "orca bot reply" "Pattern e front-desk documents orca bot reply"
@@ -7612,6 +7616,7 @@ EOF
 	bash -n "$pre_d"
 	assert_contains "$(cat "$pre_b")" "--hostname github.com" "builder-a precheck pins gh api to --hostname github.com"
 	assert_contains "$(cat "$pre_b")" "repos/example-org/sample-app" "builder-a precheck targets repos/example-org/sample-app"
+	assert_contains "$(cat "$pre_b")" 'query($owner:String!,$repo:String!,$route:String!,$endCursor:String){repository(owner:$owner,name:$repo){issues(first:100,after:$endCursor,states:[OPEN],labels:[$route]){pageInfo{hasNextPage endCursor}nodes{number labels(first:100){nodes{name}}blockedBy(first:100){nodes{state}}comments(last:100){pageInfo{hasPreviousPage}nodes{databaseId body}}}}}}' "builder-a precheck contains complete balanced GraphQL query"
 
 	# 2. Build hermetic mock quota and stateful file-backed mock gh supporting GraphQL + REST CAS + paginated comments
 	cat > "$mock_bin/quota" <<'EOF'
@@ -7679,18 +7684,36 @@ i = 1
 while i < len(args):
     a = args[i]
     if a == "--hostname":
+        if i + 1 >= len(args):
+            sys.stderr.write("missing value for --hostname\n")
+            sys.exit(2)
         hostname = args[i + 1]
         i += 2
     elif a in ("-X", "--method"):
+        if i + 1 >= len(args):
+            sys.stderr.write(f"missing value for {a}\n")
+            sys.exit(2)
         method = args[i + 1].upper()
         i += 2
     elif a == "--paginate":
         paginate = True
         i += 1
-    elif a in ("-f", "-F"):
+    elif a in ("-f", "-F", "--field", "--raw-field"):
+        if i + 1 >= len(args):
+            sys.stderr.write(f"missing value for {a}\n")
+            sys.exit(2)
         fields.append(args[i + 1])
         i += 2
+    elif (a.startswith("-f") or a.startswith("-F")) and len(a) > 2:
+        fields.append(a[2:])
+        i += 1
+    elif a.startswith("--field=") or a.startswith("--raw-field="):
+        fields.append(a.split("=", 1)[1])
+        i += 1
     elif a == "--jq":
+        if i + 1 >= len(args):
+            sys.stderr.write("missing value for --jq\n")
+            sys.exit(2)
         jq_expr = args[i + 1]
         i += 2
     elif a.startswith("-"):
@@ -7699,6 +7722,126 @@ while i < len(args):
     else:
         pos.append(a)
         i += 1
+
+def validate_graphql_balance(query_text):
+    if not isinstance(query_text, str):
+        return "GraphQL syntax error: missing query string"
+    n = len(query_text)
+    i = 0
+    line = 1
+    col = 1
+    stack = []
+    has_token = False
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    closers = {"}": "{", ")": "(", "]": "["}
+
+    def advance(ch):
+        nonlocal line, col
+        if ch == "\n":
+            line += 1
+            col = 1
+        else:
+            col += 1
+
+    while i < n:
+        ch = query_text[i]
+        if ch in (" ", "\t", ","):
+            advance(ch)
+            i += 1
+            continue
+        if ch == "\r":
+            if i + 1 < n and query_text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            line += 1
+            col = 1
+            continue
+        if ch == "\n":
+            advance(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and query_text[i] not in ("\r", "\n"):
+                advance(query_text[i])
+                i += 1
+            continue
+        if query_text.startswith('"""', i):
+            has_token = True
+            start_line, start_col = line, col
+            i += 3
+            col += 3
+            closed = False
+            while i < n:
+                if query_text[i] == "\\" and query_text.startswith('\\"""', i):
+                    i += 4
+                    col += 4
+                    continue
+                if query_text.startswith('"""', i):
+                    i += 3
+                    col += 3
+                    closed = True
+                    break
+                if query_text[i] == "\r":
+                    if i + 1 < n and query_text[i + 1] == "\n":
+                        i += 2
+                    else:
+                        i += 1
+                    line += 1
+                    col = 1
+                    continue
+                advance(query_text[i])
+                i += 1
+            if not closed:
+                return f"GraphQL syntax error: unterminated block string starting at [{start_line}, {start_col}]"
+            continue
+        if ch == '"':
+            has_token = True
+            start_line, start_col = line, col
+            advance(ch)
+            i += 1
+            closed = False
+            while i < n:
+                sch = query_text[i]
+                if sch == "\\":
+                    if i + 1 >= n:
+                        return f"GraphQL syntax error: unterminated escape in string at [{line}, {col}]"
+                    if query_text[i + 1] in ("\r", "\n"):
+                        return f"GraphQL syntax error: invalid escaped newline in string at [{line}, {col}]"
+                    advance(sch)
+                    advance(query_text[i + 1])
+                    i += 2
+                    continue
+                if sch in ("\r", "\n"):
+                    return f"GraphQL syntax error: unterminated string literal at [{start_line}, {start_col}]"
+                if sch == '"':
+                    advance(sch)
+                    i += 1
+                    closed = True
+                    break
+                advance(sch)
+                i += 1
+            if not closed:
+                return f"GraphQL syntax error: unterminated string literal at [{start_line}, {start_col}]"
+            continue
+        has_token = True
+        if ch in pairs:
+            stack.append((ch, line, col))
+        elif ch in closers:
+            if not stack:
+                return f"GraphQL syntax error: unexpected '{ch}' at [{line}, {col}]"
+            top_ch, top_line, top_col = stack.pop()
+            if pairs[top_ch] != ch:
+                return f"GraphQL syntax error: expected '{pairs[top_ch]}' for '{top_ch}' from [{top_line}, {top_col}], got '{ch}' at [{line}, {col}]"
+        advance(ch)
+        i += 1
+
+    if not has_token:
+        return "GraphQL syntax error: empty query"
+    if stack:
+        unclosed = ", ".join(f"'{op}' at [{ol}, {oc}]" for op, ol, oc in reversed(stack))
+        return f"GraphQL syntax error: unclosed delimiter(s) {unclosed} at [{line}, {col}]"
+    return None
 
 if hostname != "github.com":
     sys.stderr.write(f"missing or invalid --hostname: expected github.com, got {hostname!r}\n")
@@ -7730,6 +7873,10 @@ if endpoint == "graphql":
     log_call("graphql")
     if kv.get("owner") != expected_owner or kv.get("repo") != expected_repo:
         sys.stderr.write(f"graphql repo mismatch: {kv.get('owner')}/{kv.get('repo')}\n")
+        sys.exit(1)
+    query_err = validate_graphql_balance(kv.get("query", ""))
+    if query_err:
+        sys.stderr.write(f"gh: {query_err}\n")
         sys.exit(1)
     route_lbl = kv.get("route", "")
     if not route_lbl or "blockedBy" not in kv.get("query", "") or "databaseId" not in kv.get("query", ""):
@@ -8140,6 +8287,224 @@ import json, sys
 issues = {it["number"]: it["labels"] for it in json.load(open(sys.argv[1]))["issues"]}
 assert "agent:queued" in issues[12] and "agent:in-flight" not in issues[12]
 ' "$state_file" || fail "issue #12 was not rolled back cleanly: $(cat "$state_file")"
+
+	# 9. Mock gh GraphQL delimiter-balance validation (negative regression + string/comment positive)
+	local gql_err gql_truncated gql_extra_brace gql_bad_paren gql_bad_bracket gql_unterm_str gql_unterm_block gql_comment_valid gql_str_valid gql_block_valid qflag good_query
+	gql_truncated='query($owner:String!,$repo:String!,$route:String!,$endCursor:String){repository(owner:$owner,name:$repo){issues(first:100,after:$endCursor,states:[OPEN],labels:[$route]){pageInfo{hasNextPage endCursor}nodes{number labels(first:100){nodes{name}}blockedBy(first:100){nodes{state}}comments(last:100){pageInfo{hasPreviousPage}nodes{databaseId body}}}}'
+	gql_extra_brace='query($owner:String!,$repo:String!,$route:String!,$endCursor:String){repository(owner:$owner,name:$repo){issues(first:100,after:$endCursor,states:[OPEN],labels:[$route]){pageInfo{hasNextPage endCursor}nodes{number labels(first:100){nodes{name}}blockedBy(first:100){nodes{state}}comments(last:100){pageInfo{hasPreviousPage}nodes{databaseId body}}}}}}}'
+	gql_bad_paren='query($owner:String!,$repo:String!,$route:String!{repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId}}}}}}'
+	gql_bad_bracket='query($owner:String!,$repo:String!,$route:String!){repository(owner:$owner,name:$repo){issues(first:100,states:[OPEN,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId}}}}}}'
+	gql_unterm_str='query($owner:String!,$repo:String!,$route:String!){repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId "unclosed}}}}}}'
+	gql_unterm_block='query($owner:String!,$repo:String!,$route:String!){repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId """unclosed}}}}}}'
+	gql_comment_valid='query($owner:String!,$repo:String!,$route:String!){# unclosed { ( [ "
+repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId body}}}}}# "quoted \" { [ ( \\"
+}'
+	gql_str_valid='query($owner:String!,$repo:String!,$route:String!,$s:String="quoted \" { [ ( \\"){# unclosed { ( [ "
+repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId body}}}}}}'
+	gql_block_valid='query($owner:String!,$repo:String!,$route:String!,$b:String="""block \""" { [ ("""){# comment { [ (
+repository(owner:$owner,name:$repo){issues(first:100,labels:[$route]){nodes{blockedBy(first:100){nodes{state}}comments(last:100){nodes{databaseId body}}}}}}'
+
+	printf '{"next_comment_id":1,"issues":[]}\n' > "$state_file"
+	: > "$mut_log"
+	: > "$call_log"
+
+	# Verify exact Issue #73 missing outer }} regression across -f query=..., -fquery=..., -F query=..., -Fquery=...
+	for qflag in "split-f" "attached-f" "split-F" "attached-F"; do
+		rc=0
+		gql_err=""
+		case "$qflag" in
+			split-f)
+				gql_err=$(MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+					"$mock_bin/gh" api --hostname github.com graphql -f owner=example-org -f repo=sample-app -f route=route:fence-a -f "query=$gql_truncated" 2>&1 >/dev/null) || rc=$? ;;
+			attached-f)
+				gql_err=$(MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+					"$mock_bin/gh" api --hostname github.com graphql -f owner=example-org -f repo=sample-app -f route=route:fence-a "-fquery=$gql_truncated" 2>&1 >/dev/null) || rc=$? ;;
+			split-F)
+				gql_err=$(MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+					"$mock_bin/gh" api --hostname github.com graphql -F owner=example-org -F repo=sample-app -F route=route:fence-a -F "query=$gql_truncated" 2>&1 >/dev/null) || rc=$? ;;
+			attached-F)
+				gql_err=$(MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+					"$mock_bin/gh" api --hostname github.com graphql -F owner=example-org -F repo=sample-app -F route=route:fence-a "-Fquery=$gql_truncated" 2>&1 >/dev/null) || rc=$? ;;
+		esac
+		[ "$rc" -ne 0 ] || fail "mock gh must reject truncated 4-brace GraphQL query ($qflag)"
+		assert_contains "$gql_err" "GraphQL syntax error" "truncated GraphQL error must report syntax error ($qflag)"
+		assert_contains "$gql_err" "unclosed" "truncated GraphQL error must mention unclosed delimiters ($qflag)"
+	done
+
+	local bad_case bad_name bad_query bad_expect
+	for bad_case in \
+		"extra-brace|unexpected '}'|$gql_extra_brace" \
+		"bad-paren|GraphQL syntax error|$gql_bad_paren" \
+		"bad-bracket|GraphQL syntax error|$gql_bad_bracket" \
+		"empty-query|empty query|" \
+		"comment-only|empty query|# only comment" \
+		"unterminated-string|unterminated|$gql_unterm_str" \
+		"unterminated-block|unterminated|$gql_unterm_block"; do
+		bad_name="${bad_case%%|*}"
+		bad_query="${bad_case#*|}"
+		bad_expect="${bad_query%%|*}"
+		bad_query="${bad_query#*|}"
+		rc=0
+		gql_err=$(MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+			"$mock_bin/gh" api --hostname github.com graphql -f owner=example-org -f repo=sample-app -f route=route:fence-a -f "query=$bad_query" 2>&1 >/dev/null) || rc=$?
+		[ "$rc" -ne 0 ] || fail "mock gh must reject malformed GraphQL query ($bad_name)"
+		assert_contains "$gql_err" "GraphQL syntax error" "malformed GraphQL ($bad_name) must emit GraphQL syntax error"
+		assert_contains "$gql_err" "$bad_expect" "malformed GraphQL ($bad_name) stderr mismatch"
+	done
+
+	for good_query in "$gql_comment_valid" "$gql_str_valid" "$gql_block_valid"; do
+		MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+			"$mock_bin/gh" api --hostname github.com graphql -f owner=example-org -f repo=sample-app -f route=route:fence-a -f "query=$good_query" >/dev/null || fail "valid GraphQL query with comments/strings should pass"
+	done
+
+	# 10. Hardened quota PATH resolution under minimal PATH & fail-closed behavior (strictly hermetic)
+	local min_bin min_cmd util_path quota_trace empty_home min_home sys_bin trap_home nonexec_home no_sys_quota
+	min_bin="$sb/min-bin"
+	empty_home="$sb/empty-home"
+	min_home="$sb/min-home"
+	sys_bin="$sb/sys-bin"
+	trap_home="$sb/trap-home"
+	nonexec_home="$sb/nonexec-home"
+	no_sys_quota="$sb/nonexistent-sys-quota"
+	quota_trace="$sb/quota-path-trace.log"
+	mkdir -p "$min_bin" "$empty_home" "$min_home/.local/bin" "$sys_bin" "$trap_home/.local/bin" "$nonexec_home/.local/bin"
+	: > "$quota_trace"
+
+	for min_cmd in env sh bash python3 mkdir chmod flock jq od tr printf; do
+		util_path=$(command -v "$min_cmd") || fail "required command missing: $min_cmd"
+		ln -s "$util_path" "$min_bin/$min_cmd"
+	done
+	ln -s "$mock_bin/gh" "$min_bin/gh"
+	if PATH="$min_bin" command -v quota >/dev/null 2>&1; then
+		fail "minimal PATH unexpectedly exposed quota"
+	fi
+
+	cat > "$min_home/.local/bin/quota" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'home-local:%s\n' "$*" >> "$MOCK_QUOTA_TRACE"
+printf '%s\n' "${MOCK_QUOTA_JSON:-}"
+exit "${MOCK_QUOTA_RC:-0}"
+EOF
+	chmod +x "$min_home/.local/bin/quota"
+
+	cat > "$sys_bin/quota" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'sys-bin:%s\n' "$*" >> "$MOCK_QUOTA_TRACE"
+printf '%s\n' "${MOCK_QUOTA_JSON:-}"
+exit "${MOCK_QUOTA_RC:-0}"
+EOF
+	chmod +x "$sys_bin/quota"
+
+	cat > "$trap_home/.local/bin/quota" <<'EOF'
+#!/usr/bin/env bash
+printf 'trap-home:%s\n' "$*" >> "$MOCK_QUOTA_TRACE"
+exit 99
+EOF
+	chmod +x "$trap_home/.local/bin/quota"
+
+	cat > "$nonexec_home/.local/bin/quota" <<'EOF'
+#!/usr/bin/env bash
+printf '{"action":"proceed"}\n'
+EOF
+	chmod 0644 "$nonexec_home/.local/bin/quota"
+
+	# 10a. Minimal PATH falls back to $HOME/.local/bin/quota for both weekly and queue-poll prechecks
+	printf '{"next_comment_id":200,"issues":[{"number":21,"state":"open","labels":["route:fence-a","agent:queued"],"blockedBy":{"nodes":[]},"comments":[]}]}\n' > "$state_file"
+	: > "$mut_log"
+	: > "$call_log"
+	: > "$quota_trace"
+	env PATH="$min_bin" HOME="$min_home" CODEX_HOME="$min_home/.codex" CLAUDE_CONFIG_DIR="$min_home/.claude" \
+		PI_CODING_AGENT_DIR="$min_home/.pi/agent" GH_CONFIG_DIR="$min_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-min-home" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-min-home" QUOTA_SYS_BIN="$no_sys_quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_QUOTA_TRACE="$quota_trace" MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_d" >/dev/null
+	env PATH="$min_bin" HOME="$min_home" CODEX_HOME="$min_home/.codex" CLAUDE_CONFIG_DIR="$min_home/.claude" \
+		PI_CODING_AGENT_DIR="$min_home/.pi/agent" GH_CONFIG_DIR="$min_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-min-home" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-min-home" QUOTA_SYS_BIN="$no_sys_quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+		MOCK_QUOTA_TRACE="$quota_trace" MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_b" >/dev/null
+	assert_contains "$(cat "$quota_trace")" "home-local:recommend --size S --role audit" "weekly precheck must resolve HOME/.local/bin/quota under minimal PATH"
+	assert_contains "$(cat "$quota_trace")" "home-local:recommend --size M --role coding" "queue-poll precheck must resolve HOME/.local/bin/quota under minimal PATH"
+	"$REAL_PYTHON3" -c '
+import json, sys
+it = json.load(open(sys.argv[1]))["issues"][0]
+assert "agent:in-flight" in it["labels"] and "agent:queued" not in it["labels"]
+' "$state_file" || fail "queue-poll precheck failed to claim #21 using HOME/.local/bin/quota"
+
+	# 10b. Minimal PATH + missing/unset HOME falls back to QUOTA_SYS_BIN
+	: > "$quota_trace"
+	env PATH="$min_bin" HOME="$empty_home" CODEX_HOME="$empty_home/.codex" CLAUDE_CONFIG_DIR="$empty_home/.claude" \
+		PI_CODING_AGENT_DIR="$empty_home/.pi/agent" GH_CONFIG_DIR="$empty_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-min-sys" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-min-sys" QUOTA_SYS_BIN="$sys_bin/quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_QUOTA_TRACE="$quota_trace" MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_d" >/dev/null
+	env -u HOME PATH="$min_bin" CODEX_HOME="$empty_home/.codex" CLAUDE_CONFIG_DIR="$empty_home/.claude" \
+		PI_CODING_AGENT_DIR="$empty_home/.pi/agent" GH_CONFIG_DIR="$empty_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-min-sys" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-min-sys" QUOTA_SYS_BIN="$sys_bin/quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_QUOTA_TRACE="$quota_trace" MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_d" >/dev/null
+	assert_eq "$(grep -c '^sys-bin:recommend ' "$quota_trace" || true)" "2" "both empty-HOME and unset-HOME must fall back to QUOTA_SYS_BIN"
+
+	# 10c. Explicit PATH entry takes precedence over $HOME/.local/bin/quota and QUOTA_SYS_BIN
+	: > "$quota_trace"
+	env PATH="$mock_bin:$min_bin" HOME="$trap_home" CODEX_HOME="$trap_home/.codex" CLAUDE_CONFIG_DIR="$trap_home/.claude" \
+		PI_CODING_AGENT_DIR="$trap_home/.pi/agent" GH_CONFIG_DIR="$trap_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-prec" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-prec" QUOTA_SYS_BIN="$sys_bin/quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_QUOTA_TRACE="$quota_trace" MOCK_QUOTA_RC=0 MOCK_QUOTA_JSON='{"action":"proceed"}' \
+		/bin/sh "$pre_d" >/dev/null
+	assert_eq "$(wc -l < "$quota_trace" | tr -d ' ')" "0" "PATH mock quota must win over HOME/.local/bin/quota and QUOTA_SYS_BIN"
+
+	# 10d. Missing quota everywhere fails closed with zero GitHub calls/mutations
+	printf '{"next_comment_id":210,"issues":[{"number":22,"state":"open","labels":["route:fence-a","agent:queued"],"blockedBy":{"nodes":[]},"comments":[]}]}\n' > "$state_file"
+	: > "$mut_log"
+	: > "$call_log"
+	local q_sys_val
+	for q_sys_val in "$no_sys_quota" ""; do
+		rc=0
+		env PATH="$min_bin" HOME="$empty_home" CODEX_HOME="$empty_home/.codex" CLAUDE_CONFIG_DIR="$empty_home/.claude" \
+			PI_CODING_AGENT_DIR="$empty_home/.pi/agent" GH_CONFIG_DIR="$empty_home/.config/gh" \
+			PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-missing" PROJ_CACHE="$sb/cache" \
+			KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-missing" QUOTA_SYS_BIN="$q_sys_val" \
+			GIT_TERMINAL_PROMPT=0 \
+			/bin/sh "$pre_d" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -ne 0 ] || fail "weekly precheck must fail closed when quota is absent (QUOTA_SYS_BIN='$q_sys_val')"
+		rc=0
+		env PATH="$min_bin" HOME="$empty_home" CODEX_HOME="$empty_home/.codex" CLAUDE_CONFIG_DIR="$empty_home/.claude" \
+			PI_CODING_AGENT_DIR="$empty_home/.pi/agent" GH_CONFIG_DIR="$empty_home/.config/gh" \
+			PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-missing" PROJ_CACHE="$sb/cache" \
+			KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-missing" QUOTA_SYS_BIN="$q_sys_val" \
+			GIT_TERMINAL_PROMPT=0 MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+			/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
+		[ "$rc" -ne 0 ] || fail "queue-poll precheck must fail closed when quota is absent (QUOTA_SYS_BIN='$q_sys_val')"
+	done
+
+	# 10e. Non-executable quota fails closed with zero GitHub calls/mutations
+	rc=0
+	env PATH="$min_bin" HOME="$nonexec_home" CODEX_HOME="$nonexec_home/.codex" CLAUDE_CONFIG_DIR="$nonexec_home/.claude" \
+		PI_CODING_AGENT_DIR="$nonexec_home/.pi/agent" GH_CONFIG_DIR="$nonexec_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-nonexec" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-nonexec" QUOTA_SYS_BIN="$no_sys_quota" \
+		GIT_TERMINAL_PROMPT=0 \
+		/bin/sh "$pre_d" >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "weekly precheck must fail closed when quota is non-executable"
+	rc=0
+	env PATH="$min_bin" HOME="$nonexec_home" CODEX_HOME="$nonexec_home/.codex" CLAUDE_CONFIG_DIR="$nonexec_home/.claude" \
+		PI_CODING_AGENT_DIR="$nonexec_home/.pi/agent" GH_CONFIG_DIR="$nonexec_home/.config/gh" \
+		PROJ_ROOT="$sb/projects" PROJ_STATE="$sb/state-nonexec" PROJ_CACHE="$sb/cache" \
+		KB_ROOT="$sb/kb" QUOTA_STATE="$sb/quota-nonexec" QUOTA_SYS_BIN="$no_sys_quota" \
+		GIT_TERMINAL_PROMPT=0 MOCK_GH_STATE="$state_file" MOCK_GH_LOG="$mut_log" MOCK_GH_CALL_LOG="$call_log" \
+		/bin/sh "$pre_b" >/dev/null 2>&1 || rc=$?
+	[ "$rc" -ne 0 ] || fail "queue-poll precheck must fail closed when quota is non-executable"
+	assert_eq "$(wc -l < "$mut_log" | tr -d ' ')" "0" "missing/non-exec quota must cause zero GitHub mutations"
+	assert_eq "$(wc -l < "$call_log" | tr -d ' ')" "0" "missing/non-exec quota must cause zero GitHub API calls"
 }
 
 # ----------------------------------------------------------------------------

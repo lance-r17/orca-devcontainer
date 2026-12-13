@@ -7198,15 +7198,16 @@ def render_automations_script():
     printf_fmt = f"printf {sq}%s\\n{sq}"
     jq_id_arg = f"{sq}.id{sq}"
     allow_jq = f"{sq}type == \"object\" and (.action | type == \"string\") and (.action == \"proceed\" or .action == \"downgrade\" or .action == \"overflow_api\"){sq}"
-    graphql_query = (
-        f"{sq}query($owner:String!,$repo:String!,$route:String!,$endCursor:String){{"
+    graphql_query_doc = (
+        "query($owner:String!,$repo:String!,$route:String!,$endCursor:String){"
         "repository(owner:$owner,name:$repo){"
         "issues(first:100,after:$endCursor,states:[OPEN],labels:[$route]){"
         "pageInfo{hasNextPage endCursor}"
         "nodes{number labels(first:100){nodes{name}}"
         "blockedBy(first:100){nodes{state}}"
-        f"comments(last:100){{pageInfo{{hasPreviousPage}}nodes{{databaseId body}}}}}}}}{sq}"
+        "comments(last:100){pageInfo{hasPreviousPage}nodes{databaseId body}}}}}}"
     )
+    graphql_query = sq + graphql_query_doc + sq
     snap_jq = (
         f"{sq}"
         "if any(.[]; (.errors // [] | length) > 0 or (.data.repository.issues.nodes | type) != \"array\") then empty "
@@ -7241,6 +7242,18 @@ def render_automations_script():
         "([.[][] | select(.pull_request == null) | .number] | length == 1 and .[0] == $n)"
         f"{sq}"
     )
+    resolve_quota_cmd = (
+        "quota_bin=\"\"; "
+        "quota_sys_bin=\"${QUOTA_SYS_BIN-/usr/local/bin/quota}\"; "
+        "if quota_cand=$(command -v quota 2>/dev/null) && [ -n \"$quota_cand\" ] && [ -f \"$quota_cand\" ] && [ -x \"$quota_cand\" ]; then "
+        "quota_bin=\"$quota_cand\"; "
+        "elif [ -n \"${HOME:-}\" ] && [ -f \"$HOME/.local/bin/quota\" ] && [ -x \"$HOME/.local/bin/quota\" ]; then "
+        "quota_bin=\"$HOME/.local/bin/quota\"; "
+        "elif [ -n \"$quota_sys_bin\" ] && [ -f \"$quota_sys_bin\" ] && [ -x \"$quota_sys_bin\" ]; then "
+        "quota_bin=\"$quota_sys_bin\"; "
+        "fi; "
+        "[ -n \"$quota_bin\" ] && [ -f \"$quota_bin\" ] && [ -x \"$quota_bin\" ] || exit 1; "
+    )
     for b in roster:
         if b["poll"] == "on-demand":
             continue
@@ -7250,7 +7263,8 @@ def render_automations_script():
         if b["poll"] == "weekly":
             precheck = (
                 "set -eu; "
-                f"q_out=$(quota recommend --size S --role audit --preferred-agent {q_agent} --allow-degrade --caller {q_bid} --json) || exit 1; "
+                f"{resolve_quota_cmd}"
+                f"q_out=$(\"$quota_bin\" recommend --size S --role audit --preferred-agent {q_agent} --allow-degrade --caller {q_bid} --json) || exit 1; "
                 f"{printf_fmt} \"$q_out\" | jq -e {allow_jq} >/dev/null || exit 1"
             )
             prompt = (
@@ -7300,7 +7314,8 @@ def render_automations_script():
                 "[ ! -e \"$lock_file\" ] || [ -f \"$lock_file\" ] || exit 1; "
                 "( "
                 "flock -x -w 30 9 || exit 1; "
-                f"q_out=$(quota recommend --size M --role coding --preferred-agent {q_agent} --allow-degrade --caller {q_bid} --json) || exit 1; "
+                f"{resolve_quota_cmd}"
+                f"q_out=$(\"$quota_bin\" recommend --size M --role coding --preferred-agent {q_agent} --allow-degrade --caller {q_bid} --json) || exit 1; "
                 f"{printf_fmt} \"$q_out\" | jq -e {allow_jq} >/dev/null || exit 1; "
                 f"snap_json=$(gh api --hostname github.com graphql --paginate -f owner={q_owner} -f repo={q_repo} -f route={q_route} -f query={graphql_query}) || exit 1; "
                 f"pick=$({printf_fmt} \"$snap_json\" | jq -ers --arg route {q_route} {snap_jq}) || exit 1; "
